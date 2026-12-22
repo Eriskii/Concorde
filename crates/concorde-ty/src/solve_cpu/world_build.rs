@@ -90,14 +90,12 @@ impl World {
             drop(s);
             let s = span("SWorld: discr_tys");
             let r = discr_tys(d);
+            let cd = crate_deps(d);
             drop(s);
-            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), (m, r))
+            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), (m, r, cd))
         });
         let (defs, gen_total, gen_own, mut ty_of, dflags) = pd;
-        let (impls, tent, tseg, spec_parent) = ip;
-        let impl_krate: Vec<u32> =
-            impls.iter().map(|im| d.defs.get(im.def as usize).map_or(NONE, |def| def.krate)).collect();
-        let crate_deps = crate_deps(d);
+        let (impls, impl_krate, tent, tseg, spec_parent) = ip;
         let mut impl_trait = vec![NONE; ty_of.len()];
         for im in &impls {
             if im.def != NONE {
@@ -106,7 +104,7 @@ impl World {
             }
         }
         let (lang, lang_def, pred_first, pred_count, preds) = lp;
-        let ((assoc, fields, trait_fns, trait_tys, trait_params), discr_ty) = mp;
+        let ((assoc, fields, trait_fns, trait_tys, trait_params), discr_ty, crate_deps) = mp;
         World {
             id: super::world::WorldId::default(),
             defs,
@@ -337,27 +335,32 @@ fn per_def_range_uninit(i: &In, lo: usize, hi: usize, out: PerDefUninit<'_>) {
     }
 }
 
-type ImplPart = (Vec<ImplRec>, Vec<[u32; 3]>, Vec<[u32; 3]>, Vec<u32>);
+type ImplPart = (Vec<ImplRec>, Vec<u32>, Vec<[u32; 3]>, Vec<[u32; 3]>, Vec<u32>);
 
-/// Impl records and the sorted trait-impl index.
+/// Impl records, their owning crates, and the sorted trait-impl index.
 fn impl_tables(i: &In) -> ImplPart {
-    let (r0, r1, abits) = (i.irec0, i.irec1, i.abits);
-    let impls: Vec<ImplRec> = (0..i.n_impls)
-        .map(|k| ImplRec {
-            def: r0[k][0],
+    let (r0, r1, abits, defs) = (i.irec0, i.irec1, i.abits, i.defs);
+    let mut impls = Vec::with_capacity(i.n_impls);
+    let mut impl_krate = Vec::with_capacity(i.n_impls);
+    for k in 0..i.n_impls {
+        let def = r0[k][0];
+        let node = r1[k][2];
+        impls.push(ImplRec {
+            def,
             trait_def: r0[k][1],
             self_ty: r0[k][2],
             flags: r0[k][3],
             simp: r1[k][0],
             tref: r1[k][1],
-            node: r1[k][2],
-            reservation: r1[k][2] != NONE && abits[r1[k][2] as usize] & (1 << attr::RESERVATION_IMPL) != 0,
-        })
-        .collect();
+            node,
+            reservation: node != NONE && abits[node as usize] & (1 << attr::RESERVATION_IMPL) != 0,
+        });
+        impl_krate.push(defs.get(def as usize).map_or(NONE, |d| d.krate));
+    }
     let (tk, tv) = (i.tkeys, i.tvals);
     let tent: Vec<[u32; 3]> = (0..tk.len()).map(|j| [(tk[j] >> 32) as u32, tk[j] as u32, tv[j]]).collect();
     let tseg = (0..=i.defs.len()).map(|t| [i.trait_lo[t], i.trait_bl[t], i.trait_hi[t]]).collect();
-    (impls, tent, tseg, i.spec_parent.to_vec())
+    (impls, impl_krate, tent, tseg, i.spec_parent.to_vec())
 }
 
 type LangPart = (Vec<u8>, super::world::LangDefs, Vec<u32>, Vec<u32>, Vec<Pred>);
@@ -412,16 +415,25 @@ fn lang_and_preds(i: &In) -> LangPart {
         }
     }
     let mut cursor = pred_first[..n_defs].to_vec();
-    let mut preds = vec_with_slack(total, Pred { kind: 0, tags: 0, neg: false, a: 0, b: 0 }, SYNTH_SLACK * 4);
+    let mut preds: Vec<Pred> = Vec::with_capacity(total + SYNTH_SLACK * 4);
+    let spare = &mut preds.spare_capacity_mut()[..total];
     for r in &p0[..i.n_rows] {
         let def = dof[r[0] as usize];
         if def != NONE {
             let dst = cursor[def as usize] as usize;
             cursor[def as usize] = (dst + 1) as u32;
-            preds[dst] =
-                Pred { kind: r[1] & 0xFF, tags: (r[1] >> 8) & 0xFF, neg: (r[1] >> 16) & 1 != 0, a: r[2], b: r[3] };
+            spare[dst].write(Pred {
+                kind: r[1] & 0xFF,
+                tags: (r[1] >> 8) & 0xFF,
+                neg: (r[1] >> 16) & 1 != 0,
+                a: r[2],
+                b: r[3],
+            });
         }
     }
+    // SAFETY: `pred_count` and `pred_first` were computed from the exact same `p0[..i.n_rows]` filter, so every index
+    // in `0..total` is written exactly once.
+    unsafe { preds.set_len(total) };
     (lang, lang_def, pred_first, pred_count, preds)
 }
 
@@ -456,6 +468,23 @@ fn maps(i: &In) -> Maps {
         let mut trait_fns: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 32, Default::default());
         let mut trait_tys: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 64, Default::default());
         let mut trait_params: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 64, Default::default());
+        // Coalesce contiguous runs of fields/variants sharing the same parent (AST-ordered `defs`) into one map probe.
+        let mut run_parent = NONE;
+        let mut run_ids: Vec<u32> = Vec::new();
+        let flush_fields = |fields: &mut FxMap<u32, Vec<u32>>, rp: &mut u32, rids: &mut Vec<u32>| {
+            if *rp != NONE {
+                match fields.entry(*rp) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(std::mem::take(rids));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        o.get_mut().extend_from_slice(rids);
+                        rids.clear();
+                    }
+                }
+                *rp = NONE;
+            }
+        };
         for def in i.defs {
             if def.parent == NONE {
                 continue;
@@ -463,7 +492,11 @@ fn maps(i: &In) -> Maps {
             let pk_ = i.defs[def.parent as usize].kind;
             match (def.kind, pk_) {
                 (dk::FIELD, dk::STRUCT | dk::UNION | dk::VARIANT) | (dk::VARIANT, dk::ENUM) => {
-                    fields.entry(def.parent).or_default().push(def.id);
+                    if def.parent != run_parent {
+                        flush_fields(&mut fields, &mut run_parent, &mut run_ids);
+                        run_parent = def.parent;
+                    }
+                    run_ids.push(def.id);
                 }
                 (dk::ASSOC_FN, dk::TRAIT) => trait_fns.entry(def.parent).or_default().push(def.id),
                 (dk::ASSOC_TY, dk::TRAIT)
@@ -477,6 +510,7 @@ fn maps(i: &In) -> Maps {
                 _ => {}
             }
         }
+        flush_fields(&mut fields, &mut run_parent, &mut run_ids);
         (assoc_h.join().unwrap(), fields, trait_fns, trait_tys, trait_params)
     })
 }

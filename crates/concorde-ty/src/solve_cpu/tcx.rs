@@ -231,7 +231,7 @@ impl Tcx {
     /// parameter is `HAS_PARAM`).
     pub fn from_view(v: TyView<'_>, pool_words: usize) -> Tcx {
         let n = v.n_types;
-        let ents = v.ents[..n].to_vec();
+        let src_ents = &v.ents[..n];
         let base_pool: Arc<[u32]> = Arc::from(&v.pool[..pool_words.max(1)]);
         let build_tmap = |ents: &[[u32; 4]]| {
             let mut tmap = FxMap::default();
@@ -277,18 +277,27 @@ impl Tcx {
             }
             (lmap, lmore)
         };
-        let (tmap, (lmap, lmore)) = if n >= 4096 {
+        let build_ents = |src: &[[u32; 4]], pool: &[u32]| {
+            // Single allocation: copy once into `Arc` and fill `e[3]` (flags) in place without a second copy.
+            let mut ents: Arc<[[u32; 4]]> = Arc::from(src);
+            if let Some(s) = Arc::get_mut(&mut ents) {
+                compute_all_flags(s, pool);
+            }
+            ents
+        };
+        let (base_ents, tmap, (lmap, lmore)) = if n >= 4096 {
             std::thread::scope(|sc| {
-                let h = sc.spawn(|| build_lmap(&base_pool));
-                let tm = build_tmap(&ents);
-                (tm, h.join().unwrap())
+                let h_l = sc.spawn(|| build_lmap(&base_pool));
+                let h_t = sc.spawn(|| build_tmap(src_ents));
+                let be = build_ents(src_ents, &base_pool);
+                (be, h_t.join().unwrap(), h_l.join().unwrap())
             })
         } else {
-            (build_tmap(&ents), build_lmap(&base_pool))
+            (build_ents(src_ents, &base_pool), build_tmap(src_ents), build_lmap(&base_pool))
         };
-        let mut t = Tcx {
-            base_ents: Arc::from(Vec::new()),
-            own_ents: ents,
+        Tcx {
+            base_ents,
+            own_ents: Vec::new(),
             base_pool,
             own_pool: Vec::new(),
             layers: if tmap.is_empty() && lmap.is_empty() {
@@ -301,13 +310,7 @@ impl Tcx {
             scratch: Default::default(),
             infer_ids: Vec::new(),
             shared_goals: Arc::new(super::shared_cache::SharedGoalCache::new()),
-        };
-        for id in 1..n {
-            let e = t.own_ents[id];
-            t.own_ents[id][3] = t.flags_for(e[0], e[1], e[2]);
         }
-        t.base_ents = Arc::from(std::mem::take(&mut t.own_ents));
-        t
     }
 
     pub fn view(&self) -> TcxView<'_> {
@@ -729,6 +732,92 @@ impl Tcx {
                 e[3] != self.flags_for(e[0], e[1], e[2])
             })
             .count()
+    }
+}
+
+fn pool_slice(pool: &[u32], id: u32) -> &[u32] {
+    if id == 0 || id == UNSET {
+        return &[];
+    }
+    let len = pool[id as usize - 1] as usize;
+    &pool[id as usize..id as usize + len]
+}
+
+fn const_flags_raw(ents: &[[u32; 4]], pool: &[u32], c: u32) -> u32 {
+    let l = pool_slice(pool, c);
+    let Some(&kind) = l.first() else { return tf::HAS_ERROR };
+    match kind {
+        ck::PARAM => tf::HAS_PARAM,
+        ck::INFER => tf::HAS_INFER,
+        ck::UNEVAL => {
+            let mut f = 0;
+            if l[2] != 0 && l[2] != UNSET {
+                for &e in pool_slice(pool, l[2]) {
+                    f |= arg_flags_raw(ents, pool, e);
+                }
+            }
+            f
+        }
+        _ => 0,
+    }
+}
+
+#[inline]
+fn arg_flags_raw(ents: &[[u32; 4]], pool: &[u32], e: u32) -> u32 {
+    if e == UNSET || e == 0 {
+        0
+    } else if e & CONST_TAG != 0 {
+        const_flags_raw(ents, pool, e & !CONST_TAG)
+    } else {
+        ents[e as usize][3]
+    }
+}
+
+fn compute_all_flags(ents: &mut [[u32; 4]], pool: &[u32]) {
+    for id in 1..ents.len() {
+        let [kind, a, b, _] = ents[id];
+        let mut f = own_flags(kind);
+        match kind {
+            tk::TUPLE => {
+                for &e in pool_slice(pool, a) {
+                    f |= arg_flags_raw(ents, pool, e);
+                }
+            }
+            tk::FN_PTR => {
+                for &e in pool_slice(pool, a).get(1..).unwrap_or(&[]) {
+                    f |= arg_flags_raw(ents, pool, e);
+                }
+            }
+            tk::FN_DEF
+            | tk::CLOSURE
+            | tk::ADT
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_OPAQUE
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE => {
+                for &e in pool_slice(pool, b) {
+                    f |= arg_flags_raw(ents, pool, e);
+                }
+            }
+            tk::ARRAY | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
+                f |= arg_flags_raw(ents, pool, a);
+                if kind == tk::ARRAY && b != 0 {
+                    f |= const_flags_raw(ents, pool, b);
+                }
+            }
+            tk::DYN => {
+                let l = pool_slice(pool, a);
+                let p = dyn_parts(l);
+                for &e in &l[p.args] {
+                    f |= arg_flags_raw(ents, pool, e);
+                }
+                for pair in l[p.binds].chunks(2) {
+                    f |= arg_flags_raw(ents, pool, pair[1]);
+                }
+            }
+            _ => {}
+        }
+        ents[id][3] = f;
     }
 }
 

@@ -363,13 +363,30 @@ pub(super) struct ArenaCols {
 pub(super) fn relocate_block(recs: &super::records::Records, s: &[u32], cols: &ArenaCols, total: usize, b: u32) {
     let raw = recs.raw();
     let used = recs.used(b) as usize;
+    // Direct-mapped per-block cache of `(rec_id, arena_pos, tok)`: since records are allocated in DFS pre-order,
+    // parents almost always precede their children in the same block or are shared across consecutive siblings,
+    // eliminating >95% of random `raw.get(pref)` loads and `same_token_ancestors_from` walks.
+    let mut cache: [(u32, u32, u32); 32] = [(NONE, 0, 0); 32];
     for r in b as usize * BLK as usize..b as usize * BLK as usize + used {
         // SAFETY: the pool is final (the workers that wrote it passed a barrier, or ran on this thread); each arena
         // position is written by one record, and the position is checked against the arena size once for all arrays.
         unsafe {
             let [h, pref, tok, thi, p] = raw.get(r);
-            let same = same_token_ancestors_from(&raw, pref, tok);
-            let a = s[tok as usize] + same;
+            let (a, par) = if pref == NONE {
+                (s[tok as usize], NONE)
+            } else {
+                let slot = (pref as usize) & 31;
+                let (cr, ca, ctok) = cache[slot];
+                if cr == pref {
+                    (if ctok == tok { ca + 1 } else { s[tok as usize] }, ca)
+                } else {
+                    let [_, ppref, ptok, _, _] = raw.get(pref as usize);
+                    let par = s[ptok as usize] + same_token_ancestors_from(&raw, ppref, ptok);
+                    cache[slot] = (pref, par, ptok);
+                    (if ptok == tok { par + 1 } else { s[tok as usize] }, par)
+                }
+            };
+            cache[r & 31] = (r as u32, a, tok);
             let i = a as usize;
             assert!(i < total);
             cols.head.set_unchecked(i, h);
@@ -380,15 +397,6 @@ pub(super) fn relocate_block(recs: &super::records::Records, s: &[u32], cols: &A
                 rec.set_unchecked(i, r as u32);
             }
             cols.size.set_unchecked(i, s[thi as usize].wrapping_sub(a));
-            let par = if pref == NONE {
-                NONE
-            } else if same > 0 {
-                // The parent starts at the same token: it is the next one up the chain.
-                a - 1
-            } else {
-                let [_, ppref, ptok, _, _] = raw.get(pref as usize);
-                s[ptok as usize] + same_token_ancestors_from(&raw, ppref, ptok)
-            };
             cols.parent.set_unchecked(i, par);
         }
     }

@@ -189,6 +189,43 @@ fn self_res(d0: &[[u32; 4]], d: u32, o: &mut u32, m: &mut Meter) -> u32 {
     r
 }
 
+/// Direct-mapped worker-persistent cache of module-scope `lex_lookup` results (`(mm, cr, w, ns_key) -> (res, flags)`).
+/// Pure function of immutable `Tab` tables, shared across all bodies resolved on the same worker thread.
+pub const MOD_CACHE: usize = 256;
+
+pub struct ModCache {
+    key: [[u32; 4]; MOD_CACHE],
+    val: [[u32; 2]; MOD_CACHE],
+}
+
+impl ModCache {
+    pub fn new() -> Self {
+        ModCache { key: [[NONE; 4]; MOD_CACHE], val: [[0; 2]; MOD_CACHE] }
+    }
+}
+
+/// Whether def `d` or any enclosing non-module def in its generic chain has a `GENERICS` child.
+pub(super) fn def_has_generics(a: &Arena<'_>, d0: &[[u32; 4]], d: u32, o: &mut u32, m: &mut Meter) -> bool {
+    let mut x = d;
+    let mut f = 0u32;
+    while x != NONE {
+        f += 1;
+        if f > fuel::DEFS {
+            *o |= ovf::FUEL;
+            return true;
+        }
+        let kd = def_kind_of(d0[x as usize]);
+        if kd == dk::MOD {
+            break;
+        }
+        if has_generics(kd) && find_child(a, d0[x as usize][0], k::GENERICS as u32, o, m) != NONE {
+            return true;
+        }
+        x = d0[x as usize][3];
+    }
+    *o & ovf::FUEL != 0
+}
+
 /// `first_named`: the first segment `w` of a path written in def `d` (module `mm`, crate `cr`): generic parameters of
 /// the enclosing items, then the module scope; a single-segment type path also tries the value namespace.
 pub fn first_named(
@@ -206,30 +243,86 @@ pub fn first_named(
     o: &mut u32,
     m: &mut Meter,
 ) -> u32 {
+    first_named_cached(t, a, d0, d, mm, cr, w, ns0, ns_last, n, flags, o, m, false, None)
+}
+
+/// Like [`first_named`], optionally skipping the generic-parameter chain walk when the caller already proved `d` has
+/// no enclosing `GENERICS` nodes (`d_no_generics`) and consulting a worker-persistent module-scope [`ModCache`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn first_named_cached(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    d: u32,
+    mm: u32,
+    cr: u32,
+    w: u32,
+    ns0: u32,
+    ns_last: u32,
+    n: u32,
+    flags: &mut u32,
+    o: &mut u32,
+    m: &mut Meter,
+    d_no_generics: bool,
+    mc: Option<&mut ModCache>,
+) -> u32 {
     let none3 = [NONE; 3];
     let mut r = 0;
-    let mut x = d;
-    let mut f = 0;
-    while r == 0 && x != NONE {
-        f += 1;
-        if f > fuel::DEFS {
-            *o |= ovf::FUEL;
-            break;
-        }
-        let kd = def_kind_of(d0[x as usize]);
-        if kd == dk::MOD {
-            break;
-        }
-        if has_generics(kd) {
-            r = generics_lookup(a, d0, x, ns0, w, o, m);
-            if r == 0 && n == 1 && ns_last == NS_TYPE {
-                r = generics_lookup(a, d0, x, NS_VALUE, w, o, m);
+    if !d_no_generics {
+        let mut x = d;
+        let mut f = 0;
+        while r == 0 && x != NONE {
+            f += 1;
+            if f > fuel::DEFS {
+                *o |= ovf::FUEL;
+                break;
             }
+            let kd = def_kind_of(d0[x as usize]);
+            if kd == dk::MOD {
+                break;
+            }
+            if has_generics(kd) {
+                r = generics_lookup(a, d0, x, ns0, w, o, m);
+                if r == 0 && n == 1 && ns_last == NS_TYPE {
+                    r = generics_lookup(a, d0, x, NS_VALUE, w, o, m);
+                }
+            }
+            x = d0[x as usize][3];
         }
-        x = d0[x as usize][3];
+        m.note(class::DEFS, f);
     }
-    m.note(class::DEFS, f);
     if r == 0 {
+        let single_ty = n == 1 && ns_last == NS_TYPE;
+        let ns_key = ns0 | ((single_ty as u32) << 2);
+        if let Some(mc) = mc {
+            let slot = (w ^ mm.wrapping_mul(31) ^ cr.wrapping_mul(131) ^ ns_key.wrapping_mul(17)) as usize
+                & (MOD_CACHE - 1);
+            if mc.key[slot] == [mm, cr, w, ns_key] {
+                *flags |= mc.val[slot][1];
+                return mc.val[slot][0];
+            }
+            let before_o = *o;
+            let mut fl = 0u32;
+            let l = t.lex_lookup(mm, cr, ns0, w, NONE, none3, o, m);
+            if l.status == LK_FOUND {
+                r = l.res;
+                if l.flags & 1 != 0 {
+                    fl |= pf::AMBIGUOUS;
+                }
+            }
+            if r == 0 && single_ty {
+                let l = t.lex_lookup(mm, cr, NS_VALUE, w, NONE, none3, o, m);
+                if l.status == LK_FOUND {
+                    r = l.res;
+                }
+            }
+            if (*o & !before_o) & ovf::FUEL == 0 {
+                mc.key[slot] = [mm, cr, w, ns_key];
+                mc.val[slot] = [r, fl];
+            }
+            *flags |= fl;
+            return r;
+        }
         let l = t.lex_lookup(mm, cr, ns0, w, NONE, none3, o, m);
         if l.status == LK_FOUND {
             r = l.res;
@@ -237,7 +330,7 @@ pub fn first_named(
                 *flags |= pf::AMBIGUOUS;
             }
         }
-        if r == 0 && n == 1 && ns_last == NS_TYPE {
+        if r == 0 && single_ty {
             let l = t.lex_lookup(mm, cr, NS_VALUE, w, NONE, none3, o, m);
             if l.status == LK_FOUND {
                 r = l.res;

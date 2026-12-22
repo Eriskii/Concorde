@@ -139,23 +139,79 @@ fn fill_loans(ir: &Ir, fs: &mut flow::Scratch, lo: &mut Loans) {
         }
     }
     if !ir.edges.is_empty() {
-        for _ in 0..nslots + 1 {
-            let mut changed = false;
-            for &(a, b) in &ir.edges {
-                let (a, b) = (a as usize, b as usize);
-                if a >= nslots || b >= nslots {
-                    continue;
-                }
-                for w in 0..nw {
-                    let x = slot[a * nw + w];
-                    if x & !slot[b * nw + w] != 0 {
-                        slot[b * nw + w] |= x;
+        if nw == 1 {
+            for _ in 0..nslots + 1 {
+                let mut changed = false;
+                for &(a, b) in &ir.edges {
+                    let (a, b) = (a as usize, b as usize);
+                    if a >= nslots || b >= nslots {
+                        continue;
+                    }
+                    let x = slot[a];
+                    if x & !slot[b] != 0 {
+                        slot[b] |= x;
                         changed = true;
                     }
                 }
+                if !changed {
+                    break;
+                }
             }
-            if !changed {
-                break;
+        } else {
+            // Worklist propagation over outgoing CSR `a -> b`: avoids O(diameter * |edges| * nw) scans
+            // on large bodies with > 64 loans.
+            fs.csr_off.clear();
+            fs.csr_off.resize(nslots + 1, 0);
+            for &(a, b) in &ir.edges {
+                if (a as usize) < nslots && (b as usize) < nslots {
+                    fs.csr_off[a as usize + 1] += 1;
+                }
+            }
+            for i in 0..nslots {
+                fs.csr_off[i + 1] += fs.csr_off[i];
+            }
+            let total = fs.csr_off[nslots] as usize;
+            fs.csr_data.clear();
+            fs.csr_data.resize(total, 0);
+            fs.stack.clear();
+            fs.stack.extend_from_slice(&fs.csr_off[..nslots]);
+            for &(a, b) in &ir.edges {
+                if (a as usize) < nslots && (b as usize) < nslots {
+                    let p = fs.stack[a as usize] as usize;
+                    fs.csr_data[p] = b;
+                    fs.stack[a as usize] += 1;
+                }
+            }
+            fs.stack.clear();
+            fs.queued.clear();
+            fs.queued.resize(nslots, false);
+            for l in &ir.loans {
+                let s = l.slot as usize;
+                if s < nslots && !fs.queued[s] && fs.csr_off[s] < fs.csr_off[s + 1] {
+                    fs.queued[s] = true;
+                    fs.stack.push(s as u32);
+                }
+            }
+            while let Some(a) = fs.stack.pop() {
+                let a = a as usize;
+                fs.queued[a] = false;
+                let a_off = a * nw;
+                for &b in &fs.csr_data[fs.csr_off[a] as usize..fs.csr_off[a + 1] as usize] {
+                    let b = b as usize;
+                    let b_off = b * nw;
+                    let mut grew = false;
+                    for w in 0..nw {
+                        let x = slot[a_off + w];
+                        if x & !slot[b_off + w] != 0 {
+                            slot[b_off + w] |= x;
+                            grew = true;
+                        }
+                    }
+                    if grew && !fs.queued[b] && fs.csr_off[b] < fs.csr_off[b + 1] {
+                        fs.queued[b] = true;
+                        fs.stack.push(b as u32);
+                    }
+                }
             }
         }
     }
@@ -396,10 +452,48 @@ fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
         let (np, mpw, mfw) = (s.np, s.mpw, s.mfw);
         reset(&mut fs.desc, np * mpw);
         if ir.paths.iter().any(|p| !p.projs.is_empty()) {
+            // Bucket move paths by `Root::Local(l)` in O(np) so prefix checks only compare paths of the same local.
+            let nloc = ir.locals.len();
+            fs.csr_off.clear();
+            fs.csr_off.resize(nloc + 1, 0);
+            for p in &ir.paths {
+                if let Root::Local(l) = p.root
+                    && (l as usize) < nloc
+                {
+                    fs.csr_off[l as usize + 1] += 1;
+                }
+            }
+            for l in 0..nloc {
+                fs.csr_off[l + 1] += fs.csr_off[l];
+            }
+            let total = fs.csr_off[nloc] as usize;
+            fs.csr_data.clear();
+            fs.csr_data.resize(total, 0);
+            fs.stack.clear();
+            fs.stack.extend_from_slice(&fs.csr_off[..nloc]);
             for (i, p) in ir.paths.iter().enumerate() {
-                for (j, q) in ir.paths.iter().enumerate() {
-                    if is_prefix(p, q) {
-                        set(&mut fs.desc[i * mpw..(i + 1) * mpw], j);
+                set(&mut fs.desc[i * mpw..(i + 1) * mpw], i);
+                if let Root::Local(l) = p.root
+                    && (l as usize) < nloc
+                {
+                    let pos = fs.stack[l as usize] as usize;
+                    fs.csr_data[pos] = i as u32;
+                    fs.stack[l as usize] += 1;
+                }
+            }
+            for l in 0..nloc {
+                let (a, b) = (fs.csr_off[l] as usize, fs.csr_off[l + 1] as usize);
+                if b - a <= 1 {
+                    continue;
+                }
+                let group = &fs.csr_data[a..b];
+                for &i in group {
+                    let p = &ir.paths[i as usize];
+                    let row = &mut fs.desc[i as usize * mpw..(i as usize + 1) * mpw];
+                    for &j in group {
+                        if i != j && is_prefix(p, &ir.paths[j as usize]) {
+                            set(row, j as usize);
+                        }
                     }
                 }
             }

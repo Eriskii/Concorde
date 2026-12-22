@@ -409,6 +409,7 @@ pub(crate) struct SymShared<'a> {
     user_krate: u32,
     sym_prefix: &'static str,
     libs: Arc<[crate::inst::LibKrate]>,
+    sh: Arc<crate::shared::Shared>,
 }
 
 // SAFETY: read-only tables (see above); the provider's expander, arena and Metal context are only read.
@@ -430,6 +431,7 @@ impl<'a> SymShared<'a> {
             user_krate: cx.user_krate,
             sym_prefix: cx.sym_prefix(),
             libs: cx.libs.clone(),
+            sh: cx.sh.clone(),
         }
     }
 
@@ -449,6 +451,7 @@ impl<'a> SymShared<'a> {
             user_krate: self.user_krate,
             sym_prefix: self.sym_prefix,
             libs: &self.libs,
+            sh: &self.sh,
         }
     }
 

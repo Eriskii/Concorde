@@ -124,7 +124,10 @@ pub struct Cx<'a> {
     pub prov: Provider<'a>,
     pub lc: LayoutCx<HeaderCx<'a>>,
     pub tls: FxMap<u32, Rc<TL>>,
-    pub nd: FxMap<u32, bool>,
+    pub prim_tls: [Option<Rc<TL>>; concorde_ty::consts::ty::UNIT as usize + 1],
+    /// Shard-local bit-packed type query cache (`bits 0..2`: `needs_drop`, `bits 2..4`: `is_copy`,
+    /// `bits 4..6`: `freeze`, `bits 6..8`: `has_uneval`, matching `Shared::needs_drop`).
+    pub nd: FxMap<u32, u8>,
     pub nad: FxMap<u32, bool>,
     pub fids: BaseMap<Key, FuncId>,
     pub queue: Vec<Key>,
@@ -157,7 +160,6 @@ pub struct Cx<'a> {
     pub const_vals: FxMap<(u32, u32, Vec<u32>), Rc<crate::ceval::CVal>>,
     pub const_active: Vec<(u32, u32, Vec<u32>)>,
     pub evald: FxMap<(u32, u32), u32>,
-    pub uneval: FxMap<u32, bool>,
     pub shapes_seen: concorde_cpu::FxSet<u32>,
     pub shapes_fixed: concorde_cpu::FxSet<u32>,
     pub canon_buf: Vec<u32>,
@@ -183,6 +185,8 @@ pub struct Cx<'a> {
     pub coro: crate::coro::CoroCx,
     pub mangle: crate::mangle::Cache,
     pub inst_cache_1: FxMap<u64, concorde_ty::solve_cpu::Instance>,
+    pub inst_cache_2: FxMap<(u32, u32, u32), concorde_ty::solve_cpu::Instance>,
+    pub inst_cache_n: FxMap<Box<[u32]>, concorde_ty::solve_cpu::Instance>,
     pub fx_scratch: Option<crate::fx::FxScratch>,
     pub prior: Option<&'a crate::prior::OnPrior>,
 }
@@ -216,7 +220,7 @@ pub(crate) struct CxGarbage {
     tcx: concorde_ty::solve_cpu::Tcx,
     layout_cache: FxMap<u32, Result<concorde_layout::L, concorde_layout::LayoutError>>,
     layout_table: Option<std::sync::Arc<concorde_layout::ty::LayoutTable>>,
-    nd: FxMap<u32, bool>,
+    nd: FxMap<u32, u8>,
     nad: FxMap<u32, bool>,
     fids: BaseMap<Key, FuncId>,
     queue: Vec<Key>,
@@ -230,7 +234,6 @@ pub(crate) struct CxGarbage {
     fixed_defs: FxMap<(&'static str, &'static str), Option<u32>>,
     locs: BaseMap<(u32, u32, u32), u32>,
     evald: FxMap<(u32, u32), u32>,
-    uneval: FxMap<u32, bool>,
     shapes_seen: concorde_cpu::FxSet<u32>,
     shapes_fixed: concorde_cpu::FxSet<u32>,
     canon_buf: Vec<u32>,
@@ -245,12 +248,15 @@ pub(crate) struct CxGarbage {
     coro: crate::coro::CoroCx,
     mangle: crate::mangle::Cache,
     inst_cache_1: FxMap<u64, concorde_ty::solve_cpu::Instance>,
+    inst_cache_2: FxMap<(u32, u32, u32), concorde_ty::solve_cpu::Instance>,
+    inst_cache_n: FxMap<Box<[u32]>, concorde_ty::solve_cpu::Instance>,
     fx_scratch: Option<crate::fx::FxScratch>,
     sess_lazy: Option<std::sync::Arc<concorde_check::remap::LazyBodies>>,
     sess_on_demand: Option<std::sync::Arc<concorde_check::on_demand::OnDemand>>,
     sess_typed: std::sync::Arc<FxMap<u32, std::sync::Arc<concorde_check::typed::TypedBody>>>,
     sess_closures: std::sync::Arc<FxMap<u32, (u32, u32)>>,
     tls: FxMap<u32, Rc<TL>>,
+    prim_tls: [Option<Rc<TL>>; concorde_ty::consts::ty::UNIT as usize + 1],
     const_vals: FxMap<(u32, u32, Vec<u32>), Rc<crate::ceval::CVal>>,
 }
 
@@ -264,6 +270,7 @@ impl<'a> Cx<'a> {
     /// `Qos::Utility` background thread without stalling the critical path.
     pub(crate) fn take_garbage(&mut self) -> CxGarbage {
         debug_assert!(self.tls.values().all(|r| Rc::strong_count(r) == 1));
+        debug_assert!(self.prim_tls.iter().flatten().all(|r| Rc::strong_count(r) == 1));
         debug_assert!(self.const_vals.values().all(|r| Rc::strong_count(r) == 1));
         let spare = concorde_ty::solve_cpu::Tcx::from_view(
             concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 },
@@ -288,7 +295,6 @@ impl<'a> Cx<'a> {
             fixed_defs: std::mem::take(&mut self.fixed_defs),
             locs: std::mem::take(&mut self.locs),
             evald: std::mem::take(&mut self.evald),
-            uneval: std::mem::take(&mut self.uneval),
             shapes_seen: std::mem::take(&mut self.shapes_seen),
             shapes_fixed: std::mem::take(&mut self.shapes_fixed),
             canon_buf: std::mem::take(&mut self.canon_buf),
@@ -303,12 +309,15 @@ impl<'a> Cx<'a> {
             coro: std::mem::take(&mut self.coro),
             mangle: std::mem::take(&mut self.mangle),
             inst_cache_1: std::mem::take(&mut self.inst_cache_1),
+            inst_cache_2: std::mem::take(&mut self.inst_cache_2),
+            inst_cache_n: std::mem::take(&mut self.inst_cache_n),
             fx_scratch: self.fx_scratch.take(),
             sess_lazy: self.sess.lazy.take(),
             sess_on_demand: self.sess.on_demand.take(),
             sess_typed: std::mem::take(&mut self.sess.typed),
             sess_closures: std::mem::take(&mut self.sess.closures),
             tls: std::mem::take(&mut self.tls),
+            prim_tls: std::mem::replace(&mut self.prim_tls, [const { None }; concorde_ty::consts::ty::UNIT as usize + 1]),
             const_vals: std::mem::take(&mut self.const_vals),
         }
     }
@@ -337,6 +346,7 @@ impl<'a> Cx<'a> {
             prov,
             lc: LayoutCx::new(hcx),
             tls: FxMap::default(),
+            prim_tls: [const { None }; concorde_ty::consts::ty::UNIT as usize + 1],
             nd: FxMap::default(),
             nad: FxMap::default(),
             fids: BaseMap::default(),
@@ -351,6 +361,8 @@ impl<'a> Cx<'a> {
             coro: Default::default(),
             mangle: Default::default(),
             inst_cache_1: FxMap::default(),
+            inst_cache_2: FxMap::default(),
+            inst_cache_n: FxMap::default(),
             fx_scratch: None,
             target: concorde_load::TargetSpec::HOST,
             user_file: String::new(),
@@ -370,7 +382,6 @@ impl<'a> Cx<'a> {
             const_vals: FxMap::default(),
             const_active: vec![],
             evald: FxMap::default(),
-            uneval: FxMap::default(),
             shapes_seen: Default::default(),
             shapes_fixed: Default::default(),
             canon_buf: Vec::new(),
@@ -863,6 +874,21 @@ impl<'a> Cx<'a> {
     /// so a call goes there.
     pub fn exported_fn(&mut self, def: u32) -> Option<u32> {
         self.exported_def(def).filter(|&d| matches!(self.w.kind(d), dk::FN | dk::ASSOC_FN))
+    }
+
+    /// The `compiler_builtins` implementation of a `core::num::imp::libm::*` foreign fn when `compiler_builtins`
+    /// defines it for the active target: on Linux `full_availability` supplies correctly-rounded `cbrt`/`cbrtf`/`fdim`
+    /// (matching `rustc` instead of glibc's 1-ULP-off `cbrt(-27.0) == -3.0000000000000004`), and on all targets
+    /// supplies `fmaximum`/`fminimum`/`roundeven`/`f16`/`f128` math, `__powi*`, and complex mul/div.
+    pub fn compiler_builtin_fn(&self, def: u32) -> Option<u32> {
+        if !self.path_str(def).starts_with("core::num::imp::libm::") {
+            return None;
+        }
+        let sym = self.link_name(def).unwrap_or_else(|| self.name_of(def));
+        let key = sym.strip_prefix('\x01').unwrap_or(&sym);
+        let module = compiler_builtin_libm_module(key);
+        let path = format!("{module}::{key}");
+        self.f.paths.find(&path).find(|&d| self.w.kind(d) == dk::FN)
     }
 
     /// The static of the program exported under the symbol the foreign static `def` imports (`extern "C" { static X:
@@ -1556,6 +1582,19 @@ fn canonicalize_poly_ptr_arg_in(tcx: &mut concorde_ty::solve_cpu::Tcx, t: u32, i
     if sized { tcx.mk(kd, ty::UINT0, 0) } else { t }
 }
 
+/// Maps a `core::num::imp::libm::*` symbol name to its owning `compiler_builtins` module path.
+fn compiler_builtin_libm_module(key: &str) -> &'static str {
+    if key.starts_with("__powi") {
+        "compiler_builtins::float::pow"
+    } else if key.starts_with("__mul") || key.starts_with("__rust_mul") {
+        "compiler_builtins::float::complex::mul"
+    } else if key.starts_with("__div") || key.starts_with("__rust_div") {
+        "compiler_builtins::float::complex::div"
+    } else {
+        "compiler_builtins::math::full_availability"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{canonical_inert_layout_ty, canonicalize_poly_ptr_arg_in, obj_symbol, parse_attr_flag, parse_attr_str};
@@ -1707,5 +1746,21 @@ mod tests {
             valid_range: WrappingRange { start: 1, end: u64::MAX as u128 },
         });
         assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_pod16_niche, 16, 8), adt_a);
+    }
+
+    #[test]
+    fn compiler_builtin_libm_module_routes_math_powi_and_complex() {
+        use super::compiler_builtin_libm_module;
+        assert_eq!(compiler_builtin_libm_module("cbrt"), "compiler_builtins::math::full_availability");
+        assert_eq!(compiler_builtin_libm_module("cbrtf"), "compiler_builtins::math::full_availability");
+        assert_eq!(compiler_builtin_libm_module("fdim"), "compiler_builtins::math::full_availability");
+        assert_eq!(compiler_builtin_libm_module("roundeven"), "compiler_builtins::math::full_availability");
+        assert_eq!(compiler_builtin_libm_module("fmaximum"), "compiler_builtins::math::full_availability");
+        assert_eq!(compiler_builtin_libm_module("__powidf2"), "compiler_builtins::float::pow");
+        assert_eq!(compiler_builtin_libm_module("__powisf2"), "compiler_builtins::float::pow");
+        assert_eq!(compiler_builtin_libm_module("__muldc3"), "compiler_builtins::float::complex::mul");
+        assert_eq!(compiler_builtin_libm_module("__rust_mulhc3"), "compiler_builtins::float::complex::mul");
+        assert_eq!(compiler_builtin_libm_module("__divsc3"), "compiler_builtins::float::complex::div");
+        assert_eq!(compiler_builtin_libm_module("__rust_divtc3"), "compiler_builtins::float::complex::div");
     }
 }

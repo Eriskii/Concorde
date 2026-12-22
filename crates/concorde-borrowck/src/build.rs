@@ -141,6 +141,8 @@ struct PredIterAdts {
     /// `core::pin::Pin::{as_ref, as_mut}` (reborrows `Pin<&[mut] T>` as `Pin<&[mut] T>` whose `Target` is `T`,
     /// never the outer pointer lifetime `'p` in `TOP`).
     pin_as_ref: [u32; 2],
+    /// `core::future::future::Future::poll` def.
+    future_poll: u32,
 }
 
 pub struct SharedCache {
@@ -548,8 +550,15 @@ impl SharedCache {
                 option_map: found[7],
                 slice_concat: [found[8], found[9]],
                 pin_as_ref: [found[10], found[11]],
+                future_poll: def("core::future::future::Future::poll"),
             }
         })
+    }
+
+    #[inline]
+    pub fn is_future_poll(&self, cx: &Cx<'_>, d: u32) -> bool {
+        let p = self.pred_iter_adts(cx).future_poll;
+        p != u32::MAX && d == p
     }
 
     #[inline]
@@ -1281,6 +1290,7 @@ fn build_with(
     keep.val_flags.clear();
     keep.tuple_inner_only_vals.clear();
     keep.temp_ref_vals.clear();
+    keep.split_fut_refs.clear();
     if !tb.adj.is_empty() {
         if keep.has_adj.len() < body_len {
             keep.has_adj.resize(body_len, false);
@@ -1537,6 +1547,10 @@ pub struct Keep {
     pub tuple_inner_only_vals: Vec<(u32, u8)>,
     /// `(ref_val, temp_adt_val)` for `&[mut] temp` borrowing a multi-region ADT temporary (e.g. `let selcx = &mut SelectionContext::new(&infcx)`).
     pub temp_ref_vals: Vec<(u32, u32)>,
+    /// `(ref_or_pin_val, orig_split_fut_val)` for `&mut fut` / `Pin::new_unchecked(&mut fut)` / `pin_fut.as_mut()`
+    /// borrowing a `VF_SPLIT_FUTURE` so `.await` / `Future::poll` releases both `'pin` and capture loans while
+    /// keeping `orig_split_fut_val.TOP` (`Output` loans).
+    pub split_fut_refs: Vec<(u32, u32)>,
 }
 
 /// Controls how `borrow_expr_mode` flows the borrowed place's existing loans into the reference's `INNER` slot.
@@ -1975,6 +1989,14 @@ impl B<'_, '_> {
         self.k.temp_ref_vals.iter().find(|&&(x, _)| x == v).map(|&(_, tv)| tv)
     }
 
+    #[inline]
+    pub(crate) fn split_fut_ref_val(&self, v: u32) -> Option<u32> {
+        if v == NONE || self.k.split_fut_refs.is_empty() {
+            return None;
+        }
+        self.k.split_fut_refs.iter().find(|&&(x, _)| x == v).map(|&(_, fv)| fv)
+    }
+
     /// Whether `t` is `&T`/`&mut T`, or a tuple with exactly one region-carrying element which is `&T`/`&mut T`
     /// (e.g. `(u128, &StatementKind<'tcx>)`), or a `Vec` / slice / array of such elements.
     pub(crate) fn is_ref_elem_ty(&mut self, t: u32) -> bool {
@@ -2056,6 +2078,9 @@ impl B<'_, '_> {
                 }
                 if p.projs.is_empty() {
                     self.set_val_flag(v, self.val_flags(rv) & (VF_SPLIT_FUTURE | VF_SPLIT_FUTURE_ITER | VF_SUMMARIZED));
+                    if let Some(fv) = self.split_fut_ref_val(rv) {
+                        self.k.split_fut_refs.push((v, fv));
+                    }
                 }
             }
         }
@@ -2252,16 +2277,29 @@ impl B<'_, '_> {
                 }
                 // A borrow uses the local (its regions must be live where the reference is made).
                 self.use_root(&p, node);
-                let read = if read == BorrowRead::All
+                let rv = self.root_val(&p);
+                let mut read = if read == BorrowRead::All
                     && !p.projs.is_empty()
                     && o.ty != 0
-                    && self.is_ref_only_top_val(self.root_val(&p))
+                    && self.is_ref_only_top_val(rv)
                     && !self.has_ref_ty(o.ty, 0)
                 {
                     BorrowRead::InnerOnly
                 } else {
                     read
                 };
+                if mutable && read == BorrowRead::All && p.projs.is_empty() && self.is_split_future_val(rv) {
+                    // `&mut fut` of a split future (`pin_mut!(fut)`, `Pin::new_unchecked(&mut fut)`):
+                    // keep `fut.ALL -> t.INNER` and `t.INNER -> fut.INNER` without polluting `fut.TOP` (`Output`).
+                    read = BorrowRead::ClosureRef;
+                    self.k.split_fut_refs.push((t, rv));
+                } else if mutable
+                    && p.projs.len() == 1
+                    && matches!(p.projs[0], Proj::Deref(Ptr::Mut))
+                    && let Some(fv) = self.split_fut_ref_val(rv)
+                {
+                    self.k.split_fut_refs.push((t, fv));
+                }
                 self.reborrow_flows(&p, o.root_ty, t, mutable, read);
             }
         }

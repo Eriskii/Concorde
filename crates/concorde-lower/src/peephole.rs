@@ -1583,6 +1583,43 @@ impl OpsPtr {
     }
 }
 
+/// Disjoint mutable metadata pointers for parallel `optimize_and_prune_reachable` (each `r` in `todo` is unique).
+#[derive(Clone, Copy)]
+struct MetaPtr {
+    words: *mut u32,
+    pads: *mut bool,
+    ms: *mut concorde_codegen::ir::MeasuredFn,
+    ms_len: usize,
+}
+unsafe impl Send for MetaPtr {}
+unsafe impl Sync for MetaPtr {}
+impl MetaPtr {
+    /// Writes `(new_words, new_pads)` for unique index `r`; returns `false` only if `ms` is non-empty and unaligned.
+    #[inline]
+    unsafe fn write(self, r: usize, first: u32, new_words: u32, new_pads: bool) -> bool {
+        unsafe {
+            if new_words != u32::MAX {
+                *self.words.add(r) = new_words;
+            }
+            *self.pads.add(r) = new_pads;
+            if self.ms_len == 0 {
+                return true;
+            }
+            if r < self.ms_len {
+                let mf = &mut *self.ms.add(r);
+                if mf.first == first {
+                    if new_words != u32::MAX {
+                        mf.words = new_words;
+                    }
+                    mf.pads = new_pads;
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 #[inline(always)]
 fn target_block_of(op: &Op) -> Option<u32> {
     match op.code {
@@ -1645,9 +1682,12 @@ fn prepare_fn_ops(
 struct PassAInfo {
     max_off: usize,
     has_copy: bool,
+    has_const: bool,
+    has_addi: bool,
     has_icmp: bool,
     has_ptridx: bool,
     has_call: bool,
+    has_multi_bb: bool,
     can_be_frameless: bool,
 }
 
@@ -1713,11 +1753,17 @@ fn classify_slots_fused(sc: &mut Scratch, ops: &[Op]) -> PassAInfo {
     let len = ops.len();
     let mut max_off = 0usize;
     let mut has_copy = false;
+    let mut has_const = false;
+    let mut has_addi = false;
     let mut has_icmp = false;
     let mut has_ptridx = false;
     let mut has_call = false;
+    let mut has_multi_bb = false;
     let mut can_be_frameless = ops[0].code == OP_PROLOGUE && (ops[0].flags & 7) == 0;
     for (i, op) in ops.iter().enumerate() {
+        if i > 1 && sc.is_head[i] {
+            has_multi_bb = true;
+        }
         if i + 1 < len && ends_bb(op.code) {
             sc.is_head[i + 1] = true;
         }
@@ -1759,6 +1805,8 @@ fn classify_slots_fused(sc: &mut Scratch, ops: &[Op]) -> PassAInfo {
         match op.code {
             OP_PROLOGUE | OP_NOP | OP_BR | OP_RET | OP_CALL | OP_CALLEXT | OP_TAILCALL | OP_TRAP => continue,
             OP_COPY => has_copy = true,
+            OP_CONST if matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) => has_const = true,
+            OP_ADDI if matches!(op.ty, TY_I64 | TY_PTR) && op.d != op.a => has_addi = true,
             OP_ICMP_EQ..=OP_ICMP_SLE => has_icmp = true,
             OP_PTRIDX => has_ptridx = true,
             OP_FRAMEADDR => {
@@ -1818,7 +1866,7 @@ fn classify_slots_fused(sc: &mut Scratch, ops: &[Op]) -> PassAInfo {
             }
         }
     }
-    PassAInfo { max_off, has_copy, has_icmp, has_ptridx, has_call, can_be_frameless }
+    PassAInfo { max_off, has_copy, has_const, has_addi, has_icmp, has_ptridx, has_call, has_multi_bb, can_be_frameless }
 }
 
 #[cfg(test)]
@@ -2049,6 +2097,16 @@ pub fn optimize_and_prune_reachable(
     });
 
     let ops_ptr = OpsPtr(m.ops.as_mut_slice().as_mut_ptr());
+    let (ms_ptr, ms_len) = match m.measured.as_mut() {
+        Some(ms) => (ms.funcs.as_mut_ptr(), ms.funcs.len()),
+        None => (std::ptr::null_mut(), 0),
+    };
+    let meta_ptr = MetaPtr {
+        words: plan.words.as_mut_ptr(),
+        pads: plan.pads.as_mut_ptr(),
+        ms: ms_ptr,
+        ms_len,
+    };
     let bfo: &[u32] = &m.block_first_op.as_slice()[..n_blocks];
     let starts: &[u32] = &plan.starts;
     let of_id: &[u32] = &plan.of_id;
@@ -2060,15 +2118,18 @@ pub fn optimize_and_prune_reachable(
                      hi: usize,
                      delta: &mut i64,
                      b_updates: &mut Vec<(u32, u32)>,
-                     meta_updates: &mut Vec<(usize, u32, bool)>| {
+                     ms_fallback: &mut Vec<(usize, u32, bool)>| {
         for &(r, strip_pads, run_peep) in &todo[lo..hi] {
             let s = starts[r] as usize;
             let e = end_of(r);
-            // SAFETY: live functions' `[s, e)` ranges in `plan.starts` are strictly sorted and non-overlapping.
+            // SAFETY: live functions' `[s, e)` ranges in `plan.starts` are strictly sorted and non-overlapping,
+            // and every `r` in `todo` is unique so `meta_ptr.write(r, ...)` writes disjoint elements.
             let fops = unsafe { std::slice::from_raw_parts_mut(ops_ptr.p().add(s), e - s) };
             if !run_peep {
                 if strip_pads && !strip_fn_pads(fops, of_id, nf, may_unwind_ref) {
-                    meta_updates.push((r, u32::MAX, false));
+                    if !unsafe { meta_ptr.write(r, s as u32, u32::MAX, false) } {
+                        ms_fallback.push((r, u32::MAX, false));
+                    }
                 }
                 continue;
             }
@@ -2080,7 +2141,9 @@ pub fn optimize_and_prune_reachable(
             fops[0].d = 0;
             if fops.len() <= 2 {
                 if strip_pads && !strip_fn_pads(fops, of_id, nf, may_unwind_ref) {
-                    meta_updates.push((r, u32::MAX, false));
+                    if !unsafe { meta_ptr.write(r, s as u32, u32::MAX, false) } {
+                        ms_fallback.push((r, u32::MAX, false));
+                    }
                 }
                 continue;
             }
@@ -2115,14 +2178,16 @@ pub fn optimize_and_prune_reachable(
             let (new_words, new_pads) = concorde_codegen::unwind::measure_fn_words_and_pads(&fops[..new_len]);
             *delta += new_words as i64 - old_b;
             sc.fn_block_ops = fn_block_ops;
-            meta_updates.push((r, new_words, new_pads));
+            if !unsafe { meta_ptr.write(r, s as u32, new_words, new_pads) } {
+                ms_fallback.push((r, new_words, new_pads));
+            }
         }
     };
 
     thread_local! {
         static PEEP_SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
     }
-    let (total_delta, all_updates, all_meta) = {
+    let (total_delta, all_updates, all_ms_fallback) = {
         let pool = concorde_cpu::shared_pool();
         if todo.len() <= 16 || pool.threads() <= 1 {
             let (mut d, mut u, mut mu) = (0i64, Vec::new(), Vec::new());
@@ -2178,25 +2243,14 @@ pub fn optimize_and_prune_reachable(
             bfo_mut[bid as usize] = new_op;
         }
     }
-    for chunk in &all_meta {
-        for &(r, new_words, new_pads) in chunk {
-            if new_words != u32::MAX {
-                plan.words[r] = new_words;
-            }
-            plan.pads[r] = new_pads;
-        }
-    }
-    if let Some(ms) = m.measured.as_mut() {
-        for chunk in &all_meta {
+    if !all_ms_fallback.is_empty()
+        && let Some(ms) = m.measured.as_mut()
+    {
+        for chunk in &all_ms_fallback {
             for &(r, new_words, new_pads) in chunk {
                 let first = plan.starts[r];
-                let mf = if ms.funcs.get(r).is_some_and(|f| f.first == first) {
-                    Some(&mut ms.funcs[r])
-                } else {
-                    let i = ms.funcs.partition_point(|f| f.first < first);
-                    ms.funcs.get_mut(i).filter(|f| f.first == first)
-                };
-                if let Some(mf) = mf {
+                let i = ms.funcs.partition_point(|f| f.first < first);
+                if let Some(mf) = ms.funcs.get_mut(i).filter(|f| f.first == first) {
                     if new_words != u32::MAX {
                         mf.words = new_words;
                     }
@@ -2817,9 +2871,10 @@ fn optimize_ops_inner(
     }
 
     // --- Pass B: Intra-BB copy propagation + `OP_CONST` -> immediate arithmetic, pow2 strength reduction & const-branch folding ---
+    let mut pass_b_changed = false;
+    if has_copy || pa.has_const || pa.has_addi {
     sc.begin_bb();
     let mut dead_tail = false;
-    let mut pass_b_changed = false;
     for i in 1..len {
         if sc.is_target[i] {
             dead_tail = false;
@@ -3144,6 +3199,7 @@ fn optimize_ops_inner(
             }
         }
     }
+    }
 
     // --- Pass C: Exact read/write counts + backward pure-scalar DCE + destination copy coalescing ---
     if fused_ovf || pass_b_changed {
@@ -3273,7 +3329,10 @@ fn optimize_ops_inner(
     }
 
     // --- Pass D2: Whole-function callee-saved (`x19..x26` on ARM64, `rbx, r12..r15` on x86_64) pinning ---
-    pin_callee_saved_slots(sc, ops, new_len, max_off, unlimited, after_b_finish, is_x86);
+    // Single-BB frameless-eligible leaves have `worth_frame == false` and skip Pass D2 directly.
+    if !(pa.can_be_frameless && !pa.has_multi_bb) {
+        pin_callee_saved_slots(sc, ops, new_len, max_off, unlimited, after_b_finish, is_x86);
+    }
 
     // --- Pass E: Adjacent single-use `FLAG_DEAD_D` (`0x8000` with `fd_lo == 0`) stamping ---
     for i in 1..new_len - 1 {
@@ -4251,5 +4310,25 @@ mod tests {
         let andi = ops[1..n].iter().find(|o| o.code == OP_ANDI).unwrap();
         assert!(is_scratch_tag(unpack_fd(andi.flags)), "narrow OP_ANDI must earn FD: {andi:?}");
         assert_ne!(andi.flags & FLAG_REG_ONLY_D, 0, "narrow OP_ANDI must earn REG_ONLY_D: {andi:?}");
+    }
+
+    #[test]
+    fn pass_b_and_d2_fast_skip_preserves_frameless_leaf_and_dce() {
+        let mut sc = Scratch::default();
+        // Single-BB leaf with zero `OP_COPY`, zero `OP_CONST`, and zero `OP_ADDI`: triggers both the Pass B skip
+        // and the Pass D2 (`pin_callee_saved_slots`) skip while still running DCE + Pass E/F + Pass G frameless leaf.
+        let mut ops = vec![
+            pro(128),
+            prm(0, TY_I64, 16),
+            prm(1, TY_I64, 24),
+            op(OP_ADD, TY_I64, 32, 16, 24),
+            op(OP_MUL, TY_I64, 40, 16, 24), // dead pure scalar op -> must still be DCE'd
+            op(OP_SUB, TY_I64, 48, 32, 16),
+            reti(TY_I64, 48),
+        ];
+        let n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, false, None);
+        assert_eq!(ops[0].a, 0, "single-BB leaf must still promote to frameless (a == 0): {:?}", ops[0]);
+        assert!(!ops[1..n].iter().any(|o| o.code == OP_MUL), "dead OP_MUL must still be DCE'd: {:?}", &ops[..n]);
+        assert!(ops[1..n].iter().any(|o| o.code == OP_SUB), "live OP_SUB must remain: {:?}", &ops[..n]);
     }
 }

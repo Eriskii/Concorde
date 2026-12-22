@@ -169,7 +169,7 @@ impl<'a> B<'a, '_> {
                         }
                     } else {
                         let idx = match rest {
-                            Some(r) if i > r => arity - (pats.len() - i),
+                            Some(r) if i > r => arity.saturating_sub(pats.len() - i),
                             _ => i,
                         };
                         Proj::Field(idx as u32)
@@ -293,6 +293,9 @@ impl<'a> B<'a, '_> {
             }
             if let Some(tv) = self.temp_ref_val(v) {
                 self.k.temp_ref_vals.push((lv, tv));
+            }
+            if let Some(fv) = self.split_fut_ref_val(v) {
+                self.k.split_fut_refs.push((lv, fv));
             }
         }
         // `local = v`: the local is written where `v` is last used (no point in between holds neither).

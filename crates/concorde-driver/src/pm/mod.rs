@@ -645,7 +645,19 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
             let crate_envs = env_rx.recv().unwrap_or_default();
             let r = r.and_then(|_| hosts::Hosts::start(&exe, &env, crate_envs)).and_then(|h| {
                 match sh.listed.get() {
-                    Some(l) if *l != decl_sigs(h.decls()) => Err("the proc-macro host lists other macros than its build".into()),
+                    Some(l) if *l != decl_sigs(h.decls()) => {
+                        if std::env::var_os("CONCORDE_PM_LOG").is_some() {
+                            let actual = decl_sigs(h.decls());
+                            eprintln!("[pm-scan] handshake mismatch: scanned {} vs host {}", l.len(), actual.len());
+                            for (idx, (a, b)) in l.iter().zip(actual.iter()).enumerate() {
+                                if a != b {
+                                    eprintln!("[pm-scan]   first diff at #{idx}: scanned={a:?} host={b:?}");
+                                    break;
+                                }
+                            }
+                        }
+                        Err("the proc-macro host lists other macros than its build".into())
+                    }
                     _ => Ok(h),
                 }
             });
@@ -1186,6 +1198,107 @@ mod tests {
             scan::scan_crate(cfg_attr_src, &[], &[]),
             Some(vec![(DERIVE, "DeriveWhere".into(), vec!["derive_where".into()])])
         );
+
+        // Local `macro_rules!` expansion (like `derive_more-impl`, `zerocopy-derive`, `time-macros`) preserves
+        // round-0 < macro-expanded arena order and evaluates `#[cfg(...)]` inside expansions.
+        let local_mac_src = r#"
+            macro_rules! create_derive(
+                ($feat:literal, $tr:ident, $fn_name:ident $(,$attr:ident)* $(,)?) => {
+                    #[cfg(feature = $feat)]
+                    #[proc_macro_derive($tr, attributes($($attr),*))]
+                    #[doc = include_str!(concat!("../doc/", $feat, ".md"))]
+                    pub fn $fn_name(i: T) -> T { i }
+                }
+            );
+            macro_rules! impl_bangs {
+                ($($n:ident)*) => { $(#[proc_macro] pub fn $n(i: T) -> T { i })* };
+            }
+            create_derive!("full", Add, add_derive, add);
+            create_derive!("disabled", Sub, sub_derive, sub);
+            create_derive!("full", Constructor, ctor_derive);
+            impl_bangs![date time];
+            #[proc_macro_derive(Legacy)]
+            pub fn derive_legacy(i: T) -> T { i }
+        "#;
+        assert_eq!(
+            scan::scan_crate(local_mac_src, &cfgs, &[]),
+            Some(vec![
+                (DERIVE, "Legacy".into(), vec![]),
+                (DERIVE, "Add".into(), vec!["add".into()]),
+                (DERIVE, "Constructor".into(), vec![]),
+                (BANG, "date".into(), vec![]),
+                (BANG, "time".into(), vec![]),
+            ])
+        );
+
+        // Dep-gated `unsynn!`, `#[attribute(...)]`, `#[proc_macro_error]`, and `#[manyhow(impl_fn)]` (PM-wrapped fns
+        // sort after round-0 fns to match `concorde-expand`'s PM-turn arena order).
+        let unsynn_src = "unsynn! { struct Helper { x: Ident } } #[proc_macro] pub fn all_tuples(i: T) -> T { i }";
+        assert_eq!(scan::scan_crate(unsynn_src, &cfgs, &[]), None);
+        assert_eq!(scan::scan_crate(unsynn_src, &cfgs, &["unsynn"]), Some(vec![(BANG, "all_tuples".into(), vec![])]));
+
+        let attr_derive_src = "#[derive(FromAttr)] #[attribute(ident = get_size)] struct Opts; #[proc_macro_derive(GetSize)] pub fn gs(i: T) -> T { i }";
+        assert_eq!(scan::scan_crate(attr_derive_src, &cfgs, &[]), None);
+        assert_eq!(
+            scan::scan_crate(attr_derive_src, &cfgs, &["attribute_derive"]),
+            Some(vec![(DERIVE, "GetSize".into(), vec![])])
+        );
+
+        let pm_wrap_src = r#"
+            #[proc_macro_attribute]
+            pub fn first_attr(a: T, i: T) -> T { i }
+            #[proc_macro]
+            #[proc_macro_error]
+            pub fn wrapped_bang(i: T) -> T { i }
+            #[proc_macro_derive(SecondDerive)]
+            pub fn second(i: T) -> T { i }
+        "#;
+        assert_eq!(scan::scan_crate(pm_wrap_src, &cfgs, &[]), None);
+        assert_eq!(
+            scan::scan_crate(pm_wrap_src, &cfgs, &["proc_macro_error2"]),
+            Some(vec![
+                (ATTR, "first_attr".into(), vec![]),
+                (DERIVE, "SecondDerive".into(), vec![]),
+                (BANG, "wrapped_bang".into(), vec![]),
+            ])
+        );
+        let manyhow_src = "#[manyhow(impl_fn)] #[proc_macro_derive(FromAttr, attributes(attr))] pub fn f(i: T) -> T { i }";
+        assert_eq!(scan::scan_crate(manyhow_src, &cfgs, &["manyhow"]), None);
+        assert_eq!(scan::scan_crate("#[manyhow] pub fn solo(i: T) -> T { i }", &cfgs, &["manyhow"]), None);
+
+        // Immediate-dep `#[macro_export] macro_rules!` resolution (like `encase_derive_impl::implement!`).
+        let tmp = std::env::temp_dir().join(format!("concorde-scan-dep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dep_root = tmp.join("dep.rs");
+        let pm_root = tmp.join("pm.rs");
+        std::fs::write(
+            &dep_root,
+            r#"
+            #[macro_export]
+            macro_rules! implement {
+                ($p:expr) => {
+                    #[proc_macro_derive(ShaderType, attributes(shader))]
+                    pub fn derive_shader_type(i: T) -> T { i }
+                };
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(&pm_root, "implement!(my_path());").unwrap();
+        let dep_graph = Graph {
+            libs: vec![
+                Manifest { name: "encase_derive_impl".into(), crate_type: "lib".into(), root: dep_root, edition: 2021, ..Default::default() },
+                Manifest { name: "bevy_encase_derive".into(), crate_type: "proc-macro".into(), root: pm_root, edition: 2021, ..Default::default() },
+            ],
+            deps: vec![vec![], vec![("encase_derive_impl".into(), 0)]],
+            paths: vec![PathBuf::new(); 2],
+            user: vec![],
+        };
+        let dep_decls = scan::scan_decls(&dep_graph, &[1]).unwrap();
+        assert_eq!(dep_decls.len(), 1);
+        assert_eq!((dep_decls[0].1.kind, dep_decls[0].1.name.as_str(), dep_decls[0].1.attrs.as_slice()), (DERIVE, "ShaderType", &["shader".to_string()][..]));
+        let _ = std::fs::remove_dir_all(&tmp);
 
         // Must conservatively bail out (`None`) on top-level macro invocations, unknown attr macros, or unknown `cfg`.
         for dynamic in [

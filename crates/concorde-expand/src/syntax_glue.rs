@@ -18,9 +18,9 @@ pub struct Syn {
     program: &'static concorde_syntax::program::Program,
     /// Big parses run here: a pool of its own, or the process-wide one the expander also uses.
     pool: PoolRef,
-    /// One thread, for small parses.
-    small: Pool,
-    /// Reusable zero-`PageBuf` parser for tiny single-body / tail-round parses (`<= 4096` tokens).
+    /// One thread, lazily created only on the rare syntax-error fallback for parses `<= SMALL_PARSE`.
+    small: Option<Pool>,
+    /// Reusable zero-`PageBuf` parser for single-thread parses (`<= SMALL_PARSE` tokens).
     fast: Option<concorde_syntax::cpu::FileParser>,
     opts: CpuOptions,
 }
@@ -50,19 +50,17 @@ impl Syn {
         let mut opts = CpuOptions::exact();
         opts.need_rec = false;
         opts.need_bodies = false;
-        Ok(Syn { parser: CpuParser::new(program)?, program, pool, small: Pool::new(1), fast: None, opts })
+        Ok(Syn { parser: CpuParser::new(program)?, program, pool, small: None, fast: None, opts })
     }
 
     /// A job that faults in, on `threads` threads of a pool of its own, the memory a parse of about `tokens` tokens in
-    /// `pieces` pieces takes (`CpuParser::prefault`: the parse's buffers then come from those pages), to run on
+    /// `pieces` pieces takes (`CpuParser::prefault_plan`: the parse's buffers then come from those pages), to run on
     /// another thread while the expansion before that parse runs. An estimate that is too small leaves the rest to
     /// fault during the parse, as without it.
     pub fn prefault_job(&self, tokens: usize, pieces: usize, threads: usize) -> impl FnOnce() + Send + 'static {
-        let (program, opts) = (self.program, self.opts.clone());
+        let opts = self.opts.clone();
         move || {
-            if let Ok(p) = CpuParser::new(program) {
-                let _ = p.prefault(&Pool::new(threads), tokens, pieces, &opts);
-            }
+            let _ = CpuParser::prefault_plan(&Pool::new(threads), tokens, pieces, &opts);
         }
     }
 
@@ -139,7 +137,7 @@ impl Syn {
         deep: bool,
     ) -> Result<Parsed, String> {
         let n = kind.len();
-        if n > 0 && n <= 4096 {
+        if n > 0 && n <= SMALL_PARSE {
             let fast = match self.fast.as_mut() {
                 Some(f) => f,
                 None => self.fast.insert(concorde_syntax::cpu::FileParser::new()?),
@@ -169,7 +167,7 @@ impl Syn {
         fs.extend_from_slice(starts);
         fs.push(n as u32);
         let toks = Tokens { kind, flags, lo: &[], aux, file_start: &fs };
-        let pool = if n <= SMALL_PARSE { &self.small } else { self.pool.get() };
+        let pool = if n <= SMALL_PARSE { self.small.get_or_insert_with(|| Pool::new(1)) } else { self.pool.get() };
         let mut opts = self.opts.clone();
         opts.file_entry = entries.to_vec();
         let out =

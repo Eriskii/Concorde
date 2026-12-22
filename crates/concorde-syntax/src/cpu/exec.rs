@@ -33,6 +33,7 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
     let recs = env.recs.raw();
     let [mut pos, mut end, mut par, w3] = desc;
     let n_tokens = v.n();
+    assert!(aux.len() >= n_tokens as usize);
     end = end.min(n_tokens);
     let mut pc = prog.entry_pc[(w3 & 0xFF) as usize];
     let (mut sp, mut fp, mut maxsp) = (0u32, NONE, 0u32);
@@ -83,13 +84,17 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
             }};
         }
         // Pushes a node frame `[first token, parent record, counter, previous frame]` and makes `rec` current.
+        // Callers checked `sp + 4 <= cap == stk.len()`.
         macro_rules! push_frame {
             ($tok:expr, $rec:expr) => {{
                 let s = sp as usize;
-                stk[s] = $tok;
-                stk[s + 1] = par;
-                stk[s + 2] = 0;
-                stk[s + 3] = fp;
+                // SAFETY: `Open` and `wrap_rec!` verified `sp + 4 <= cap == stk.len()`.
+                unsafe {
+                    *stk.get_unchecked_mut(s) = $tok;
+                    *stk.get_unchecked_mut(s + 1) = par;
+                    *stk.get_unchecked_mut(s + 2) = 0;
+                    *stk.get_unchecked_mut(s + 3) = fp;
+                }
                 fp = sp;
                 sp += 4;
                 par = $rec;
@@ -207,10 +212,15 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
             }
             Op::Close => {
                 let rec = par;
-                let tok = stk[fp as usize];
-                par = stk[fp as usize + 1];
+                let f = fp as usize;
+                debug_assert!(f + 4 <= stk.len());
+                // SAFETY: `fp` was set by `push_frame!`, which verified `fp + 4 <= cap == stk.len()`.
+                let (tok, next_par, next_fp) = unsafe {
+                    (*stk.get_unchecked(f), *stk.get_unchecked(f + 1), *stk.get_unchecked(f + 3))
+                };
+                par = next_par;
                 sp = fp;
-                fp = stk[fp as usize + 3];
+                fp = next_fp;
                 if pos <= tok {
                     fail!(ERR_EMPTY_NODE)
                 }
@@ -225,7 +235,8 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
                     fail!(ERR_EOF_NODE)
                 }
                 let g = glue(v.cls(pos));
-                let pay = if op == Op::Leaf { aux[pos as usize] } else { pos };
+                // SAFETY: `pos < end <= n_tokens <= aux.len()`.
+                let pay = if op == Op::Leaf { unsafe { *aux.get_unchecked(pos as usize) } } else { pos };
                 let rec = new_rec!(a as u32, par, pos, pos + g, pay);
                 lastrec = rec;
                 lasttok = pos;
@@ -259,10 +270,12 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
             }
             Op::PayTok | Op::PayImm | Op::PayPos | Op::PayCnt => {
                 let val = match op {
-                    Op::PayTok => if pos < end { aux[pos as usize] } else { NONE },
+                    // SAFETY: `pos < end <= n_tokens <= aux.len()`.
+                    Op::PayTok => if pos < end { unsafe { *aux.get_unchecked(pos as usize) } } else { NONE },
                     Op::PayImm => t,
                     Op::PayPos => pos.wrapping_sub(a as u32),
-                    _ => stk[fp as usize + 2],
+                    // SAFETY: `fp + 4 <= cap == stk.len()` for an open node frame.
+                    _ => unsafe { *stk.get_unchecked(fp as usize + 2) },
                 };
                 if SINGLE {
                     // SAFETY: `SINGLE` guarantees exclusive access to `par`.
@@ -273,7 +286,11 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
                 pc += 1;
             }
             Op::CntInc => {
-                stk[fp as usize + 2] = stk[fp as usize + 2].wrapping_add(1);
+                // SAFETY: `fp + 4 <= cap == stk.len()` for an open node frame.
+                unsafe {
+                    let slot = stk.get_unchecked_mut(fp as usize + 2);
+                    *slot = (*slot).wrapping_add(1);
+                }
                 pc += 1;
             }
             Op::SkipG => {
@@ -302,7 +319,8 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
                 if sp + 1 > cap {
                     fail!(ERR_STACK)
                 }
-                stk[sp as usize] = end;
+                // SAFETY: `sp + 1 <= cap == stk.len()` was just checked.
+                unsafe { *stk.get_unchecked_mut(sp as usize) = end };
                 sp += 1;
                 end = v.tm(pos).min(n_tokens);
                 pos += 1;
@@ -313,7 +331,8 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
                     fail!(ERR_EXIT)
                 }
                 sp -= 1;
-                (pos, end, pc) = (pos + 1, stk[sp as usize].min(n_tokens), pc + 1);
+                // SAFETY: `sp < cap == stk.len()` (invariant `sp <= cap` before decrement).
+                (pos, end, pc) = (pos + 1, unsafe { *stk.get_unchecked(sp as usize) }.min(n_tokens), pc + 1);
             }
             Op::ToEnd => {
                 (pos, pc) = (end, pc + 1);
@@ -371,7 +390,9 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
                 let node = new_rec!(head, par, pos, path.end, NONE);
                 let mut s = path.first;
                 for _ in 0..path.nseg {
-                    new_rec!(PATH_SEG as u32, node, s, s + 1, aux[s as usize]);
+                    // SAFETY: `plain_path` verified every segment token `s < end <= n_tokens <= aux.len()`.
+                    let seg_aux = unsafe { *aux.get_unchecked(s as usize) };
+                    new_rec!(PATH_SEG as u32, node, s, s + 1, seg_aux);
                     s += 3;
                 }
                 lastrec = node;
@@ -392,7 +413,8 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
                 } else if o.kind == K_E_RANGE {
                     pc = b as u32;
                 } else {
-                    stk[sp as usize] = (pc + 1) | ctx << 12;
+                    // SAFETY: `wrap_rec!(.., 5)` verified `sp + 5 <= cap`, and `push_frame!` advanced `sp` by 4.
+                    unsafe { *stk.get_unchecked_mut(sp as usize) = (pc + 1) | ctx << 12 };
                     sp += 1;
                     ctx = (ctx & !(CTX_MINP_MASK as u32 | CTX_STMT as u32)) | o.rp;
                     pc = c3 as u32;

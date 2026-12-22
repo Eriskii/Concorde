@@ -125,8 +125,8 @@ pub struct Shared {
     pub layouts: OnceLock<std::sync::Arc<concorde_layout::ty::LayoutTable>>,
     /// Per base type (`t < shared_below`): `0` = unknown, `1` = `fix_shapes` made no edits, `2` = needed fix.
     pub clean_shapes: OnceLock<Box<[AtomicU8]>>,
-    /// Per base type (`t < shared_below`): bit-packed `AtomicU8` flags (`ty.rs`):
-    /// bits 0..2 = `needs_drop`, bits 2..4 = `is_copy`, bits 4..6 = `freeze` (`KNOWN` + `VAL` each).
+    /// Per base type (`t < shared_below`): bit-packed `AtomicU8` flags (`ty.rs`, `ceval.rs`):
+    /// bits 0..2 = `needs_drop`, bits 2..4 = `is_copy`, bits 4..6 = `freeze`, bits 6..8 = `has_uneval` (`KNOWN` + `VAL`).
     pub needs_drop: OnceLock<Box<[AtomicU8]>>,
     /// 64-stripe shared layout cache for shard-local monomorphized types (`t >= shared_below`) keyed by canonical form.
     pub canon_layouts: Stripes<concorde_layout::L>,
@@ -384,9 +384,28 @@ impl crate::cx::Cx<'_> {
             self.inst_cache_1.insert(k, inst.clone());
             return inst;
         }
-        let Some(p) = self.shares().filter(|&p| crate::ceval_share::old_args(p, args)) else {
-            return self.resolve_instance_uncached(item, args);
-        };
+        if args.len() == 2 {
+            let k = (item, args[0], args[1]);
+            if let Some(inst) = self.inst_cache_2.get(&k) {
+                return inst.clone();
+            }
+            let shared_p = self.shares().filter(|&p| crate::ceval_share::old_args(p, args));
+            let key = [item, args[0], args[1]];
+            if shared_p.is_some()
+                && let Some(inst) = self.sh.instances.get(&key)
+            {
+                self.inst_cache_2.insert(k, inst.clone());
+                return inst;
+            }
+            let inst = self.resolve_instance_uncached(item, args);
+            if let Some(p) = shared_p
+                && inst_shareable(p, &inst)
+            {
+                self.sh.instances.put(&key, inst.clone());
+            }
+            self.inst_cache_2.insert(k, inst.clone());
+            return inst;
+        }
         let mut stack = [0u32; 9];
         let heap;
         let key: &[u32] = if args.len() < stack.len() {
@@ -400,13 +419,23 @@ impl crate::cx::Cx<'_> {
             heap = v;
             &heap
         };
-        if let Some(inst) = self.sh.instances.get(key) {
+        if let Some(inst) = self.inst_cache_n.get(key) {
+            return inst.clone();
+        }
+        let shared_p = self.shares().filter(|&p| crate::ceval_share::old_args(p, args));
+        if shared_p.is_some()
+            && let Some(inst) = self.sh.instances.get(key)
+        {
+            self.inst_cache_n.insert(key.into(), inst.clone());
             return inst;
         }
         let inst = self.resolve_instance_uncached(item, args);
-        if inst_shareable(p, &inst) {
+        if let Some(p) = shared_p
+            && inst_shareable(p, &inst)
+        {
             self.sh.instances.put(key, inst.clone());
         }
+        self.inst_cache_n.insert(key.into(), inst.clone());
         inst
     }
 }
@@ -465,6 +494,13 @@ impl Shared {
                 })
             })
             .clone()
+    }
+
+    /// Lock-free read of def `d`'s cached bits when group `done` is already populated (`None` if not yet computed).
+    #[inline]
+    pub fn attr_bits_if_known(&self, d: u32, done: u32) -> Option<u32> {
+        let v = self.attrs.get(d as usize)?.load(Ordering::Acquire);
+        (v & done != 0).then_some(v)
     }
 
     /// The bits of def `d` that `done` says are set, made with `make` (all of that group's bits, and `done`) when they

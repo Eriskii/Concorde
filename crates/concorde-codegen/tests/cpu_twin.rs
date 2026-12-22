@@ -3106,16 +3106,17 @@ fn wave53b_x9_base_patch_rd_const0_copy_and_16b_copyn_exec_and_match_cpu_twin() 
         b.op(OP_RET, TY_I8, 1, 0, 0, 0);
     });
     // - `OP_CONST 0` (`1w` `str zr`), direct-reg `OP_COPY` `ra->stack` (`1w` `str r{ra}`), `CAN_PATCH_RD` `OP_COPY`
-    //   `stack->rd` (`1w` `ldr r{rd}`), `skip_x9_base_reg` `OP_LOAD` (`2w` `ldr r0,[x{ra}]; str`) & `OP_STORE` (`2w`),
-    //   multi-`OP_NOP` fallthrough `OP_BR` (`0w`), + `OP_PARAM` (`1w`) + `OP_RET` (`1w`) = `9w` total!
-    exact_leaf(&t, "w53b_density_bundle", 9, (None, 4, 0), |b| {
+    //   `stack->rd` (`1w` `ldr r{rd}`), `skip_x9_base_reg` `OP_LOAD` (`2w` `ldr r0,[x{ra}]; str`) & `OP_STORE` (`1w`
+    //   `str x0,[x{rb},#16]` via Wave 54B `skip=2` `r0` forwarding), multi-`OP_NOP` fallthrough `OP_BR` (`0w`), +
+    //   `OP_PARAM` (`1w`) + `OP_RET` (`1w`) = `8w` total!
+    exact_leaf(&t, "w53b_density_bundle", 8, (None, 4, 0), |b| {
         let (p, s0, s1, s2, blk) = (b.slot(TY_PTR), b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64), b.new_block());
         b.op(OP_PARAM, TY_PTR, ro(1), p, 0, 0);           // 1w: mov x12, x0
         b.op(OP_CONST, TY_I64, 0, s0, 0, 0);              // 1w: str xzr, [sp, #s0]
         b.op(OP_COPY, TY_I64, pack_ca(1), s1, p, 0);      // 1w: str x12, [sp, #s1]
         b.op(OP_COPY, TY_I64, ro(2), s2, s0, 0);          // 1w: ldr x13, [sp, #s0]
         b.op(OP_LOAD, TY_I64, pack_ca(1), s2, p, 8);      // 2w: ldr x0, [x12, #8]; str x0, [sp, #s2]
-        b.op(OP_STORE, TY_I64, pack_cb(1), p, s2, 16);    // 2w: ldr x0, [sp, #s2]; str x0, [x12, #16]
+        b.op(OP_STORE, TY_I64, pack_cb(1), p, s2, 16);    // 1w: str x0, [x12, #16] (skip=2!)
         b.br(blk);                                        // 0w: fallthrough across OP_NOP
         b.op(OP_NOP, TY_I8, 0, 0, 0, 0);                  // 0w
         b.op(OP_NOP, TY_I8, 0, 0, 0, 0);                  // 0w
@@ -3205,4 +3206,121 @@ fn wave53b_x9_base_patch_rd_const0_copy_and_16b_copyn_exec_and_match_cpu_twin() 
         set_pro(&mut m, start, None, 5, 32);
     }
     t.exec_both(&m, "w53b_all_wins", "ok\n");
+}
+
+#[test]
+fn wave54b_cached_non_reg_only_direct_const_patch_rd_and_store_fwd_match_cpu_twin() {
+    let t = Twin::new();
+    // 1. Exact word-count verification for all 4 Wave 54B Round-3 ARM64 wins:
+    //    - Cached `!reg_only` `OP_CONST` (`2w`: `mov rd,#; str rd,[sp]`, was `3w`),
+    //    - Cached `!reg_only` direct-reg `OP_ADD` (`2w`: `add rd,ra,rb; str rd,[sp]`, was `5w`),
+    //      `OP_COPY` (`ra==rd` -> `1w` `str rd,[sp]`, `ra!=rd` -> `2w`, was `3w`),
+    //      `OP_ICMP_EQ` (`3w`: `cmp; cset; strb`, was `5w`),
+    //    - `CAN_PATCH_RD` without `FLAG_REG_ONLY_D` (`OP_COPY` stack->rd `2w`: `ldr rd; str rd`, was `3w`),
+    //    - `OP_STORE` with `skip_x9_base_reg` + `r0` forwarding + `FLAG_DEAD_D` (`OP_CONST` `1w` + `OP_STORE` `1w` = `2w`, was `4w`),
+    //    - + `OP_PARAM` (`1w`) + `OP_RET` (`1w`) = `16w` total (was `27w`, -41%!).
+    exact_leaf(&t, "w54b_density_bundle", 16, (None, 4, 0), |b| {
+        let (p, a, b_s, c, d, cmp_s, tmp) = (
+            b.slot(TY_PTR),
+            b.slot(TY_I64),
+            b.slot(TY_I64),
+            b.slot(TY_I64),
+            b.slot(TY_I64),
+            b.slot(TY_I8),
+            b.slot(TY_I64),
+        );
+        b.op(OP_PARAM, TY_PTR, ro(1), p, 0, 0);                                   // 1w: mov x12, x0
+        b.op(OP_CONST, TY_I64, pack_fd(2), a, 7, 0);                              // 2w: mov x13, #7; str x13, [sp, #a]
+        b.op(OP_CONST, TY_I64, pack_fd(3), b_s, 35, 0);                           // 2w: mov x14, #35; str x14, [sp, #b_s]
+        b.op(OP_ADD, TY_I64, pack_ca(2) | pack_cb(3) | pack_fd(2), a, a, b_s);    // 2w: add x13, x13, x14; str x13, [sp, #a]
+        b.op(OP_COPY, TY_I64, pack_ca(2) | pack_fd(2), c, a, 0);                  // 1w: str x13, [sp, #c] (ra == rd!)
+        b.op(OP_COPY, TY_I64, pack_fd(3), d, c, 0);                               // 2w: ldr x14, [sp, #c]; str x14, [sp, #d] (CAN_PATCH_RD !reg_only)
+        b.op(OP_ICMP_EQ, TY_I64, pack_ca(2) | pack_cb(3) | pack_fd(13), cmp_s, a, d); // 3w: cmp; cset w15, eq; strb w15, [sp, #cmp_s]
+        b.op(OP_CONST, TY_I64, FLAG_DEAD_D, tmp, 99, 0);                          // 1w: mov x0, #99 (store elided!)
+        b.op(OP_STORE, TY_I64, pack_cb(1), p, tmp, 0);                            // 1w: str x0, [x12] (skip=2!)
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0);                                          // 1w: ret
+    });
+
+    // 2. End-to-end execution verifying BOTH cached registers AND mirrored stack slots (GPU==CPU bit-exact).
+    let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 2048, funcs: 4, blocks: 64 }).unwrap();
+    let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
+    let f = m.declare_func();
+    m.entry_func = f.0;
+    let start = m.n_ops;
+    let mut b = FuncBuilder::new(&mut m, f, 0);
+    let trap = b.new_block();
+    let buf = b.slot_bytes(64, 16);
+    let p_buf = b.slot(TY_PTR);
+    // Win 3: direct-reg `!reg_only` `OP_FRAMEADDR` -> both `x19` and `[sp, #p_buf]`.
+    b.op(OP_FRAMEADDR, TY_PTR, pack_fd(4), p_buf, buf, 0);
+
+    // Win 2: cached `!reg_only` `OP_CONST` across I8/I16/I32/I64 -> verify stack slot AND register!
+    let (s8, s32, s64a, s64b) = (b.slot(TY_I8), b.slot(TY_I32), b.slot(TY_I64), b.slot(TY_I64));
+    b.op(OP_CONST, TY_I8, pack_fd(1), s8, 0xAB, 0);
+    b.op(OP_CONST, TY_I32, pack_fd(2), s32, 0x1234_5678, 0);
+    b.op(OP_CONST, TY_I64, pack_fd(5), s64a, 100, 0);
+    b.op(OP_CONST, TY_I64, pack_fd(6), s64b, 23, 0);
+    eq_const(&mut b, TY_I8, s8, 0xAB, trap);
+    eq_const(&mut b, TY_I32, s32, 0x1234_5678, trap);
+    eq_const(&mut b, TY_I64, s64a, 100, trap);
+    eq_const(&mut b, TY_I64, s64b, 23, trap);
+
+    // Win 3: direct-reg `!reg_only` ALU (`OP_ADD`, `OP_SUB`, `OP_ADDI`, `OP_SHLI`, `OP_COPY` ra==rd & ra!=rd, `OP_ICMP_EQ`).
+    let (sum, diff, cp_same, cp_diff, eq_res) =
+        (b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I8));
+    b.op(OP_ADD, TY_I64, pack_ca(5) | pack_cb(6) | pack_fd(5), sum, s64a, s64b); // x20 & [sp,#sum] = 123
+    eq_const(&mut b, TY_I64, sum, 123, trap);
+    b.op(OP_SUB, TY_I64, pack_ca(5) | pack_cb(6) | pack_fd(6), diff, sum, s64b); // x21 & [sp,#diff] = 100
+    eq_const(&mut b, TY_I64, diff, 100, trap);
+    b.op(OP_COPY, TY_I64, pack_ca(5) | pack_fd(5), cp_same, sum, 0);            // 1w: str x20, [sp,#cp_same] = 123
+    b.op(OP_COPY, TY_I64, pack_ca(5) | pack_fd(3), cp_diff, sum, 0);            // 2w: mov x14, x20; str x14, [sp,#cp_diff] = 123
+    eq_const(&mut b, TY_I64, cp_same, 123, trap);
+    eq_const(&mut b, TY_I64, cp_diff, 123, trap);
+    b.op(OP_ICMP_EQ, TY_I64, pack_ca(5) | pack_cb(3) | pack_fd(1), eq_res, cp_same, cp_diff);
+    eq_const(&mut b, TY_I8, eq_res, 1, trap);
+
+    // Win 1: `CAN_PATCH_RD` without `FLAG_REG_ONLY_D` (`OP_UDIV` stack+reg -> rd + [sp], plus forwarded `OP_COPY` fallback!).
+    let (div_q, fwd_a, fwd_b) = (b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64));
+    b.op(OP_UDIV, TY_I64, pack_fd(2), div_q, cp_same, diff); // 123 / 100 = 1 -> both x13 and [sp,#div_q]
+    eq_const(&mut b, TY_I64, div_q, 1, trap);
+    // Forwarded `OP_COPY` (`skip == 1, skip_st == 0, body_len == 1` -> must NOT patch_rd; emits `str r0; mov rd, r0`!):
+    b.op(OP_ADDI, TY_I64, 0, fwd_a, cp_same, 7);             // x0 & [sp,#fwd_a] = 130
+    b.op(OP_COPY, TY_I64, pack_fd(3), fwd_b, fwd_a, 0);      // x14 & [sp,#fwd_b] = 130
+    let fwd_chk = b.slot(TY_I64);
+    b.op(OP_COPY, TY_I64, pack_ca(3), fwd_chk, fwd_b, 0);    // reads x14 directly
+    eq_const(&mut b, TY_I64, fwd_b, 130, trap);
+    eq_const(&mut b, TY_I64, fwd_chk, 130, trap);
+
+    // Win 4: `OP_STORE` with `skip_x9_base_reg` + `skip=2` `r0` forwarding + `FLAG_DEAD_D` across I8, I64, F64!
+    let (st_i8, st_i64, st_f64, ld_i8, ld_i64, ld_f64) =
+        (b.slot(TY_I8), b.slot(TY_I64), b.slot(TY_F64), b.slot(TY_I8), b.slot(TY_I64), b.slot(TY_F64));
+    b.op(OP_CONST, TY_I8, FLAG_DEAD_D, st_i8, 0x5E, 0);
+    b.op(OP_STORE, TY_I8, pack_cb(4), p_buf, st_i8, 0);
+    b.op(OP_CONST, TY_I64, FLAG_DEAD_D, st_i64, 0xDEAD_BEEF, 0xCAFE_BABE);
+    b.op(OP_STORE, TY_I64, pack_cb(4), p_buf, st_i64, 8);
+    let f1_bits = 1.5f64.to_bits();
+    let f2_bits = 2.0f64.to_bits();
+    let fsum_bits = 3.5f64.to_bits();
+    let f1 = b.konst_new(TY_F64, f1_bits);
+    let f2 = b.konst_new(TY_F64, f2_bits);
+    b.op(OP_FADD, TY_F64, FLAG_DEAD_D, st_f64, f1, f2);
+    b.op(OP_STORE, TY_F64, pack_cb(4), p_buf, st_f64, 16);
+    // Also test non-`FLAG_DEAD_D` `OP_ADD` -> `OP_STORE` (both `[sp, #st_i64]` AND `[x19, #24]` written!):
+    let live_add = b.slot(TY_I64);
+    b.op(OP_ADD, TY_I64, 0, live_add, cp_same, diff); // 223 -> x0 & [sp,#live_add]
+    b.op(OP_STORE, TY_I64, pack_cb(4), p_buf, live_add, 24);
+    b.op(OP_LOAD, TY_I8, pack_ca(4), ld_i8, p_buf, 0);
+    b.op(OP_LOAD, TY_I64, pack_ca(4), ld_i64, p_buf, 8);
+    b.op(OP_LOAD, TY_F64, pack_ca(4), ld_f64, p_buf, 16);
+    let ld_live = b.slot(TY_I64);
+    b.op(OP_LOAD, TY_I64, pack_ca(4), ld_live, p_buf, 24);
+    eq_const(&mut b, TY_I8, ld_i8, 0x5E, trap);
+    eq_const(&mut b, TY_I64, ld_i64, 0xCAFE_BABE_DEAD_BEEF, trap);
+    eq_const(&mut b, TY_I64, ld_f64, fsum_bits, trap);
+    eq_const(&mut b, TY_I64, live_add, 223, trap);
+    eq_const(&mut b, TY_I64, ld_live, 223, trap);
+
+    write_ret(b, write, msg, 3, 3, Some(trap));
+    set_pro(&mut m, start, None, 6, 48);
+    t.exec_both(&m, "w54b_all_wins", "ok\n");
 }

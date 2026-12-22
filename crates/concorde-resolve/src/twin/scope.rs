@@ -5,8 +5,8 @@
 use super::bodies::kk;
 use super::look::{LK_FOUND, Tab};
 use super::paths::{
-    Arena, PATH_MAX_SEGS, PathOut, def_of_node0, first_named, qself_finish, resolve_qself, resolve_segs, resolve_tail,
-    seg_word,
+    Arena, ModCache, PATH_MAX_SEGS, PathOut, def_of_node0, first_named_cached, qself_finish, resolve_qself,
+    resolve_segs, resolve_tail, seg_word,
 };
 use super::{Meter, class};
 use crate::consts::{ABSENT, NONE, NS_TYPE, NS_VALUE, fuel, ovf, pf, res, seg};
@@ -582,24 +582,25 @@ pub const NAME_CACHE: usize = 16;
 /// `use`s, the generics of the def in scope, the module scope) is a function of the name, the namespaces, that def and
 /// the innermost block with items (whose ancestors with items are the rest of the stack); module and crate are the
 /// body's.
-pub struct NameCache {
-    key: [[u32; 4]; NAME_CACHE],
-    val: [[u32; 2]; NAME_CACHE],
+pub struct NameCache<const N: usize = NAME_CACHE> {
+    key: [[u32; 4]; N],
+    val: [[u32; 2]; N],
 }
 
-impl NameCache {
+impl<const N: usize> NameCache<N> {
     pub fn new() -> Self {
-        NameCache { key: [[NONE; 4]; NAME_CACHE], val: [[0; 2]; NAME_CACHE] }
+        NameCache { key: [[NONE; 4]; N], val: [[0; 2]; N] }
     }
 }
 
 /// `scope_first`: block items and `use`s (innermost first; a const used as a generic argument as a value), then
 /// `first_named`, through the cache.
-fn scope_first(
+#[allow(clippy::too_many_arguments)]
+fn scope_first<const N: usize>(
     t: &Tab<'_>,
     a: &Arena<'_>,
     d0: &[[u32; 4]],
-    nc: &mut NameCache,
+    nc: &mut NameCache<N>,
     blocks: &[(u32, u32)],
     d: u32,
     dd: u32,
@@ -613,11 +614,13 @@ fn scope_first(
     flags: &mut u32,
     o: &mut u32,
     m: &mut Meter,
+    d_no_generics: bool,
+    mc: Option<&mut ModCache>,
 ) -> u32 {
     let single_ty = n == 1 && ns_last == NS_TYPE;
     let x = ns0 | (single_ty as u32) << 2;
     let top = blocks.last().map_or(NONE, |b| b.0);
-    let slot = (w0 ^ dd.wrapping_mul(7) ^ top.wrapping_mul(13)) as usize & (NAME_CACHE - 1);
+    let slot = (w0 ^ dd.wrapping_mul(7) ^ top.wrapping_mul(13)) as usize & (N - 1);
     if nc.key[slot] == [w0, x, dd, top] {
         *flags |= nc.val[slot][1];
         return nc.val[slot][0];
@@ -654,7 +657,7 @@ fn scope_first(
         }
     }
     if first == 0 {
-        first = first_named(t, a, d0, dd, mm, cr, w0, ns0, ns_last, n, &mut fl, o, m);
+        first = first_named_cached(t, a, d0, dd, mm, cr, w0, ns0, ns_last, n, &mut fl, o, m, d_no_generics, mc);
     }
     nc.key[slot] = [w0, x, dd, top];
     nc.val[slot] = [first, fl];
@@ -669,7 +672,7 @@ pub(super) fn resolve_words(
     a: &Arena<'_>,
     d0: &[[u32; 4]],
     wd: &Words,
-    mut first: u32,
+    first: u32,
     nc: &mut NameCache,
     blocks: &[(u32, u32)],
     d: u32,
@@ -680,13 +683,56 @@ pub(super) fn resolve_words(
     o: &mut u32,
     m: &mut Meter,
 ) -> PathOut {
+    resolve_words_fast(t, a, d0, wd, first, nc, blocks, d, dd, mm, cr, ed, o, m, false, None)
+}
+
+/// Like [`resolve_words`], parameterized over `NameCache` size, generic-free owner fast-path, and worker [`ModCache`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_words_fast<const N: usize>(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    wd: &Words,
+    mut first: u32,
+    nc: &mut NameCache<N>,
+    blocks: &[(u32, u32)],
+    d: u32,
+    dd: u32,
+    mm: u32,
+    cr: u32,
+    ed: u32,
+    o: &mut u32,
+    m: &mut Meter,
+    d_no_generics: bool,
+    mut mc: Option<&mut ModCache>,
+) -> PathOut {
     let mut p = PathOut::default();
     let n = wd.cnt as u32;
     let w0 = if wd.cnt > 0 { wd.sw[0] } else { NONE };
     if !wd.qself && wd.cnt > 0 && w0 < seg::SPECIAL {
         let ns0 = if wd.cnt == 1 { wd.ns_last } else { NS_TYPE };
         if first == 0 {
-            first = scope_first(t, a, d0, nc, blocks, d, dd, mm, cr, ed, w0, ns0, wd.ns_last, n, &mut p.flags, o, m);
+            first = scope_first(
+                t,
+                a,
+                d0,
+                nc,
+                blocks,
+                d,
+                dd,
+                mm,
+                cr,
+                ed,
+                w0,
+                ns0,
+                wd.ns_last,
+                n,
+                &mut p.flags,
+                o,
+                m,
+                d_no_generics,
+                mc.as_deref_mut(),
+            );
         }
         if first != 0 {
             return resolve_tail(t, d0, &wd.sw, n, 1, first, NONE, mm, wd.ns_last, p.flags, o, m);
@@ -696,7 +742,27 @@ pub(super) fn resolve_words(
     if wd.qself && !blocks.is_empty() && nt != 0 && nt <= n && w0 < seg::SPECIAL {
         // The trait path of `<T as Trait>::Name` sees the items and `use`s of the blocks too (`use core::ptr::Pointee;`
         // before `size_of::<<T as Pointee>::Metadata>()` in core_simd's `cast`).
-        let f = scope_first(t, a, d0, nc, blocks, d, dd, mm, cr, ed, w0, NS_TYPE, NS_TYPE, nt, &mut p.flags, o, m);
+        let f = scope_first(
+            t,
+            a,
+            d0,
+            nc,
+            blocks,
+            d,
+            dd,
+            mm,
+            cr,
+            ed,
+            w0,
+            NS_TYPE,
+            NS_TYPE,
+            nt,
+            &mut p.flags,
+            o,
+            m,
+            d_no_generics,
+            mc,
+        );
         if f != 0 {
             let tp = resolve_tail(t, d0, &wd.sw, nt, 1, f, NONE, mm, NS_TYPE, p.flags, o, m);
             return qself_finish(t, tp, &wd.sw, n, nt, wd.ns_last, mm, o, m);

@@ -270,14 +270,18 @@ pub fn check_all_qos(
     use concorde_cpu::Qos;
     use std::sync::atomic::Ordering;
     let threads = threads.max(1);
-    const CHUNK: usize = 64;
+    const CHUNK: usize = 16;
+    let mut shared_template: Option<Arc<build::SharedCache>> = None;
+    if !bodies.is_empty() {
+        build::SharedCache::ensure_slot(cx, &mut shared_template);
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let run_worker = || {
         let mut promoted = promote_qos.is_none_or(|f| f.load(Ordering::Acquire));
         if promote_qos.is_some() {
             if promoted { Qos::UserInitiated } else { Qos::Default }.set_current();
         }
-        let mut sc = Scratch::default();
+        let mut sc = Scratch { shared: shared_template.clone(), ..Scratch::default() };
         let mut st = Stats::default();
         let mut out = vec![];
         loop {

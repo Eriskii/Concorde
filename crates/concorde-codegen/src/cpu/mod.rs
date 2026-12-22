@@ -397,20 +397,21 @@ fn measure_op_at(
     start: usize,
     end: usize,
     far_calls: bool,
-) -> (u32, u32, bool, bool, u32, bool) {
+) -> (u32, u32, u32, bool, u32, bool) {
     let raw = ops[idx];
     if is_fallthrough_br(ops, &raw, idx, end, block_first, |_| true) {
-        return (tables::NO_STENCIL, 0, false, false, 0, true);
+        return (tables::NO_STENCIL, 0, 0, false, 0, true);
     }
     let op_i = with_far_call(with_short_branch(raw, idx, start, end, block_first), far_calls);
     let (id, mut w) = tab.op_id_words(&op_i);
     let can_next = idx + 1 < end && !is_bit(bh, idx + 1);
     if op_i.code == OP_CONST {
         if tables::const_zero_store(&op_i) {
-            return (id, 1, false, false, 0, false);
+            return (id, 1, 0, false, 0, false);
         }
         if tables::const_direct_reg(&op_i) != 0 {
-            return (id, w - 1, false, true, 0, false);
+            let reg_only = (op_i.flags & FLAG_REG_ONLY_D) != 0;
+            return (id, if reg_only { w - 1 } else { w }, 0, reg_only, 0, false);
         }
         let mov_d = tab.fill_d_mov(&op_i);
         let skip_st = (mov_d != 0 && (op_i.flags & FLAG_REG_ONLY_D) != 0)
@@ -421,23 +422,30 @@ fn measure_op_at(
         if skip_st {
             w -= 1;
         }
-        return (id, w, false, skip_st, mov_d, false);
+        return (id, w, 0, skip_st, mov_d, false);
     }
     if op_i.code == OP_COPYN || op_i.code == OP_MEMCPY || id == tables::NO_STENCIL {
-        return (id, w, false, false, 0, false);
+        return (id, w, 0, false, 0, false);
     }
     let drw = tables::direct_reg_words(&op_i, id);
     if drw != tables::NO_DIRECT {
-        return (id, drw, false, false, 0, false);
+        return (id, drw, 0, false, 0, false);
     }
     let info1 = tab.info(id).1;
-    let skip = tables::skip_x9_base_reg(&op_i) != 0
-        || (idx > start && !is_bit(bh, idx) && tab.can_forward(&ops[idx - 1], &op_i, id));
+    let can_prev = idx > start && !is_bit(bh, idx);
+    let x9_reg = tables::skip_x9_base_reg(&op_i);
+    let skip: u32 = if x9_reg != 0 {
+        if can_prev && tab.can_forward_store_val(&ops[idx - 1], &op_i) { 2 } else { 1 }
+    } else if can_prev && tab.can_forward(&ops[idx - 1], &op_i, id) {
+        1
+    } else {
+        0
+    };
     let mov_d = tab.fill_d_mov(&op_i);
     let skip_st = (mov_d != 0 && (op_i.flags & FLAG_REG_ONLY_D) != 0)
         || (can_next && tab.can_skip_store(&op_i, &ops[idx + 1]));
-    let body_len = w - u32::from(skip_st) - u32::from(skip);
-    let patch_rd = mov_d != 0 && (op_i.flags & FLAG_REG_ONLY_D) != 0 && ((info1 >> 29) & 1) != 0 && body_len >= 1;
+    let body_len = w - u32::from(skip_st) - skip;
+    let patch_rd = mov_d != 0 && ((info1 >> 29) & 1) != 0 && (if skip_st { body_len >= 1 } else { body_len >= 2 });
     let out_w = body_len + u32::from(mov_d != 0 && !patch_rd);
     (id, out_w, skip, skip_st, mov_d, false)
 }
@@ -972,14 +980,14 @@ impl CpuBackend {
                         w0: usize,
                         live: bool,
                         far: bool,
-                        (id, skip, skip_st, mov_d, fallthrough): (u32, bool, bool, u32, bool),
+                        (id, skip, skip_st, mov_d, fallthrough): (u32, u32, bool, u32, bool),
                         words: &mut [u32],
                         bad: &mut Vec<(u32, &'static str, bool)>| {
             if fallthrough {
                 return;
             }
             let op_i = with_far_call(with_short_branch(ops[i], i, s_lo, s_hi, block_first), far);
-            let can_prev = !skip && i > s_lo && !is_bit(bh, i);
+            let can_prev = skip == 0 && i > s_lo && !is_bit(bh, i);
             let mov_b = if can_prev { tab.forward_b_mov(&ops[i - 1], &op_i, id) } else { 0 };
             let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[i - 1], &op_i, id);
             let st = emit::emit_op_id(ectx, &op_i, id, skip, skip_st, mov_b, fwd_x9, mov_d, words, text_vm + 4 * w0 as u64);
@@ -995,7 +1003,7 @@ impl CpuBackend {
                 let ko = KeptOff(kept_off.as_mut_ptr());
                 par_chunks(pool, fs.starts.len() + 1, 32, &|lo, hi| {
                     let (mut bad, mut scratch) = (vec![], Vec::<u32>::new());
-                    let (mut ids, mut offs) = (Vec::<(u32, bool, bool, u32, bool)>::new(), Vec::<u32>::new());
+                    let (mut ids, mut offs) = (Vec::<(u32, u32, bool, u32, bool)>::new(), Vec::<u32>::new());
                     for u in lo..hi {
                         let (s, e, live, b0) = match u.checked_sub(1) {
                             None => (0, p.pre, true, 0),

@@ -105,6 +105,11 @@ impl<'p> CpuParser<'p> {
     /// `pool`, so the parse itself does not pay the page faults. Call it as soon as the source size is known (in the
     /// device-boot window, say) and parse afterwards; see [`prefault`](super::prefault).
     pub fn prefault(&self, pool: &Pool, est_tokens: usize, est_files: usize, opts: &CpuOptions) -> Result<(), String> {
+        Self::prefault_plan(pool, est_tokens, est_files, opts)
+    }
+
+    /// Like [`CpuParser::prefault`] without requiring an already-decoded [`CpuParser`].
+    pub fn prefault_plan(pool: &Pool, est_tokens: usize, est_files: usize, opts: &CpuOptions) -> Result<(), String> {
         let cuts = opts.resolve(est_tokens, est_files);
         concorde_cpu::prefault(
             pool,

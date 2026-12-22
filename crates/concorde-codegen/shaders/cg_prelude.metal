@@ -104,25 +104,39 @@ inline uint skip_x9_base_reg(Op op) {
 }
 
 // Cache register `rd` (`12..=15` / `19..=26`) when `OP_CONST` writes directly into `w/x{rd}` via `movz`/`movn`/`movk`
-// with zero stack store and zero `mov rd, r0` (omitting `r0` entirely), else `0`. Twin: `const_direct_reg`.
+// (with zero `mov rd, r0`, and zero stack store when `FLAG_REG_ONLY_D` is set), else `0`. Twin: `const_direct_reg`.
 inline uint const_direct_reg(Op op) {
-    if (op.code == OP_CONST && (uint(op.flags) & 0x1000u) != 0u && (op.ty <= 3u || op.ty == 7u)) {
+    if (op.code == OP_CONST && (op.ty <= 3u || op.ty == 7u)) {
         return cache_reg(unpack_fd(uint(op.flags)));
     }
     return 0u;
 }
 
+inline bool direct_store_ok(Op op) {
+    uint s = (op.code >= OP_ICMP_EQ && op.code <= OP_ICMP_SLE) ? 0u : ((op.ty == 7u) ? 3u : uint(op.ty));
+    return s <= 3u && (op.d & ((1u << s) - 1u)) == 0u && (op.d >> s) < 4096u;
+}
+
+inline uint direct_reg_store(Op op) {
+    uint rd = cache_reg(unpack_fd(uint(op.flags)));
+    uint s = (op.code >= OP_ICMP_EQ && op.code <= OP_ICMP_SLE) ? 0u : ((op.ty == 7u) ? 3u : uint(op.ty));
+    return 0x390003E0u | (s << 30u) | ((op.d >> s) << 10u) | rd;
+}
+
 // Direct register-patched ARM64 instruction count (`0`, `1`, `2`, `3`, or `4` words, else `NO_DIRECT`) when all
 // operands of `op` (with valid `id != NO_STENCIL`) already live in cached registers (`x12..x15` / `x19..x26`) and any
-// scalar output is register-only (`FLAG_REG_ONLY_D = 0x1000`). Twin: `direct_reg_words` in `cpu/tables.rs`.
+// scalar output either is register-only (`FLAG_REG_ONLY_D = 0x1000`) or mirrors cleanly to `[sp, #op.d]`.
+// Twin: `direct_reg_words` in `cpu/tables.rs`.
 inline uint direct_reg_words(Op op, uint id) {
     if (id == NO_STENCIL) return NO_DIRECT;
     uint flags = uint(op.flags);
     uint rd = cache_reg(unpack_fd(flags));
     bool reg_only = (flags & 0x1000u) != 0u;
+    bool d_ok = rd != 0u && (reg_only || direct_store_ok(op));
+    uint st_w = reg_only ? 0u : 1u;
     uint ty = uint(op.ty);
     if (op.code == OP_FRAMEADDR) {
-        return ((flags & 7u) == 0u && op.a < 4096u && ty == 7u && rd != 0u && reg_only) ? 1u : NO_DIRECT;
+        return ((flags & 7u) == 0u && op.a < 4096u && ty == 7u && d_ok) ? (1u + st_w) : NO_DIRECT;
     }
     uint ra = cache_reg(unpack_ca(flags));
     if (ra == 0u) return NO_DIRECT;
@@ -130,8 +144,8 @@ inline uint direct_reg_words(Op op, uint id) {
     switch (uint(op.code)) {
         case OP_COPY:
             if (ty <= 3u || ty == 7u) {
-                if (rd != 0u && reg_only) {
-                    return (ra == rd) ? 0u : 1u;
+                if (d_ok) {
+                    return ((ra == rd) ? 0u : 1u) + st_w;
                 }
                 if (rd == 0u && !has_dead_d(flags)) {
                     uint s = (ty == 7u) ? 3u : ty;
@@ -141,43 +155,43 @@ inline uint direct_reg_words(Op op, uint id) {
             return NO_DIRECT;
         case OP_ADD: case OP_SUB: case OP_MUL:
         case OP_SHL: case OP_LSHR: case OP_ASHR:
-            return (rb != 0u && rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u)) ? 1u : NO_DIRECT;
+            return (rb != 0u && d_ok && (ty == 2u || ty == 3u || ty == 7u)) ? (1u + st_w) : NO_DIRECT;
         case OP_AND: case OP_OR: case OP_XOR:
-            return (rb != 0u && rd != 0u && reg_only && (ty <= 3u || ty == 7u)) ? 1u : NO_DIRECT;
+            return (rb != 0u && d_ok && (ty <= 3u || ty == 7u)) ? (1u + st_w) : NO_DIRECT;
         case OP_ADDI: case OP_SUBI:
-            return (rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < 4096u) ? 1u : NO_DIRECT;
+            return (d_ok && (ty == 2u || ty == 3u || ty == 7u) && op.b < 4096u) ? (1u + st_w) : NO_DIRECT;
         case OP_ANDI: case OP_ORI: case OP_XORI: {
             uint b = op.b;
             uint max_b = (ty == 0u) ? 256u : 65536u;
             bool imm_ok = b < max_b && (b == 0u || (b & (b + 1u)) == 0u || (b & (b - 1u)) == 0u);
-            if (rd != 0u && reg_only && (ty <= 3u || ty == 7u) && imm_ok) {
-                return ((op.code == OP_ORI || op.code == OP_XORI) && b == 0u && ra == rd) ? 0u : 1u;
+            if (d_ok && (ty <= 3u || ty == 7u) && imm_ok) {
+                return ((op.code == OP_ORI || op.code == OP_XORI) && b == 0u && ra == rd) ? st_w : (1u + st_w);
             }
             return NO_DIRECT;
         }
         case OP_SHLI: case OP_ASHRI: {
             uint width = (ty == 3u || ty == 7u) ? 64u : 32u;
-            return (rd != 0u && reg_only && (ty == 2u || ty == 3u || ty == 7u) && op.b < width) ? 1u : NO_DIRECT;
+            return (d_ok && (ty == 2u || ty == 3u || ty == 7u) && op.b < width) ? (1u + st_w) : NO_DIRECT;
         }
         case OP_LSHRI: {
             uint max_sh = (ty == 0u) ? 8u : (ty == 1u) ? 16u : (ty == 2u) ? 32u : (ty == 3u || ty == 7u) ? 64u : 0u;
-            return (rd != 0u && reg_only && max_sh != 0u && op.b < max_sh) ? 1u : NO_DIRECT;
+            return (d_ok && max_sh != 0u && op.b < max_sh) ? (1u + st_w) : NO_DIRECT;
         }
         case OP_NEG: case OP_NOT:
-            return (rd != 0u && reg_only && (ty == 2u || ty == 3u)) ? 1u : NO_DIRECT;
+            return (d_ok && (ty == 2u || ty == 3u)) ? (1u + st_w) : NO_DIRECT;
         case OP_ZEXT:
-            return (rd != 0u && reg_only && ty >= 1u && ty <= 3u) ? 1u : NO_DIRECT;
+            return (d_ok && ty >= 1u && ty <= 3u) ? (1u + st_w) : NO_DIRECT;
         case OP_SEXT:
-            return (rd != 0u && reg_only && (ty == 2u || ty == 3u)) ? 1u : NO_DIRECT;
+            return (d_ok && (ty == 2u || ty == 3u)) ? (1u + st_w) : NO_DIRECT;
         case OP_TRUNC:
-            if (rd != 0u && reg_only && ty <= 3u) {
-                return (ty == 3u && ra == rd) ? 0u : 1u;
+            if (d_ok && ty <= 3u) {
+                return (ty == 3u && ra == rd) ? st_w : (1u + st_w);
             }
             return NO_DIRECT;
         case OP_LOAD:
-            if (rd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
+            if (d_ok && (ty <= 3u || ty == 7u)) {
                 uint s = (ty == 7u) ? 3u : ty;
-                return ((op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u) ? 1u : NO_DIRECT;
+                return ((op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u) ? (1u + st_w) : NO_DIRECT;
             }
             return NO_DIRECT;
         case OP_STORE:
@@ -187,10 +201,10 @@ inline uint direct_reg_words(Op op, uint id) {
             }
             return NO_DIRECT;
         case OP_LOAD_IDX:
-            if (rb != 0u && rd != 0u && reg_only && (ty <= 3u || ty == 7u)) {
+            if (rb != 0u && d_ok && (ty <= 3u || ty == 7u)) {
                 uint s = (ty == 7u) ? 3u : ty;
                 uint sub = flags & 7u;
-                return (sub == 0u || sub == s) ? 1u : NO_DIRECT;
+                return (sub == 0u || sub == s) ? (1u + st_w) : NO_DIRECT;
             }
             return NO_DIRECT;
         case OP_STORE_IDX:
@@ -201,13 +215,13 @@ inline uint direct_reg_words(Op op, uint id) {
             }
             return NO_DIRECT;
         case OP_PTRIDX:
-            return (rb != 0u && rd != 0u && reg_only && ty == 3u && (flags & 7u) <= 4u) ? 1u : NO_DIRECT;
+            return (rb != 0u && d_ok && ty == 3u && (flags & 7u) <= 4u) ? (1u + st_w) : NO_DIRECT;
         case OP_ICMP_EQ: case OP_ICMP_NE: case OP_ICMP_ULT:
         case OP_ICMP_ULE: case OP_ICMP_SLT: case OP_ICMP_SLE: {
             bool is_signed = uint(op.code) >= OP_ICMP_SLT;
             bool ty_ok = is_signed ? (ty == 2u || ty == 3u) : (ty <= 3u || ty == 7u);
             uint sub = flags & 7u;
-            return (rd != 0u && reg_only && ty_ok && ((sub == 0u && rb != 0u) || (sub == 1u && op.b < 4096u))) ? 2u : NO_DIRECT;
+            return (d_ok && ty_ok && ((sub == 0u && rb != 0u) || (sub == 1u && op.b < 4096u))) ? (2u + st_w) : NO_DIRECT;
         }
         case OP_JMPNZ: case OP_JMPZ: {
             uint sub = flags & 7u;
@@ -232,10 +246,10 @@ inline uint direct_reg_words(Op op, uint id) {
                     return (rb != 0u && (op.d & ((1u << s) - 1u)) == 0u && op.d < 4096u - (1u << s)) ? 4u : NO_DIRECT;
                 }
                 if (sub == 2u) {
-                    return (rb != 0u && rd != 0u && reg_only) ? 1u : NO_DIRECT;
+                    return (rb != 0u && d_ok) ? (1u + st_w) : NO_DIRECT;
                 }
                 if (sub == 3u) {
-                    return (rd != 0u && reg_only && op.b < 4096u) ? 1u : NO_DIRECT;
+                    return (d_ok && op.b < 4096u) ? (1u + st_w) : NO_DIRECT;
                 }
             }
             return NO_DIRECT;
@@ -512,7 +526,7 @@ inline uint op_prod_kind_ex(device const uint* blob, Op op, bool for_fwd) {
     uint id = stencil_id(blob, op);
     if (id == NO_STENCIL || direct_reg_words(op, id) != NO_DIRECT) return 0u;
     uint info1 = blob[blob[3] + 2u * id + 1u];
-    if (for_fwd && (uint(op.flags) & 0x1000u) != 0u && cache_reg(unpack_fd(uint(op.flags))) != 0u && ((info1 >> 29u) & 1u) != 0u) {
+    if (for_fwd && cache_reg(unpack_fd(uint(op.flags))) != 0u && ((info1 >> 29u) & 1u) != 0u) {
         return 0u;
     }
     return (info1 >> 16) & 7u;
@@ -569,10 +583,30 @@ inline bool can_forward_x9(device const uint* blob, Op prev, Op curr, uint curr_
     return can_forward_x9_p(op_prod_kind(blob, prev), blob[blob[3] + 2u * curr_id + 1u], prev, curr);
 }
 
+inline uint store_val_kind(uchar ty) {
+    if (ty == 0u) return 1u;
+    if (ty == 1u) return 2u;
+    if (ty == 2u || ty == 5u) return 3u;
+    if (ty == 3u || ty == 6u || ty == 7u) return 4u;
+    return 0u;
+}
+
+inline bool can_forward_store_val_p(uint prod, Op prev, Op curr) {
+    if (curr.code != OP_STORE || skip_x9_base_reg(curr) == 0u) return false;
+    uint vk = store_val_kind(curr.ty);
+    if (vk == 0u || prod != vk || prev.d != curr.a) return false;
+    uint s = fwd_scale(vk);
+    return (curr.a & ((1u << s) - 1u)) == 0u && (curr.a >> s) < 4096u;
+}
+
+inline bool can_forward_store_val(device const uint* blob, Op prev, Op curr) {
+    return can_forward_store_val_p(op_prod_kind(blob, prev), prev, curr);
+}
+
 // Trailing dead-store elision: whether `curr` can omit its final `str r0, [sp, #d]` because `next` immediately
 // consumes `r0` via `can_forward` (and either tears down the frame `ow == 3`, overwrites `[sp, #d]` with >= width,
 // or `curr` carries `FLAG_DEAD_D = 0x8000`), OR `curr` carries `FLAG_DEAD_D` and `next` consumes `r0` via
-// `forward_b_mov` or `can_forward_x9` without reading `[sp, #d]` elsewhere (twin: `Tables::can_skip_store`).
+// `forward_b_mov`, `can_forward_x9`, or `can_forward_store_val` without reading `[sp, #d]` elsewhere (twin: `Tables::can_skip_store`).
 inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
     if (next.code == OP_CONST || next.code == OP_COPYN || next.code == OP_MEMCPY) return false;
     uint next_id = stencil_id(blob, next);
@@ -600,6 +634,7 @@ inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
         return nb + sz <= cd || nb >= cd + sz;
     }
     if (!dead_d) return false;
+    if (can_forward_store_val_p(prod, curr, next)) return true;
     if (forward_b_mov_p(prod, info1, curr, next) != 0u) {
         uint cons_b = (info1 >> 22) & 7u;
         ulong sz = 1ul << fwd_scale(cons_b);

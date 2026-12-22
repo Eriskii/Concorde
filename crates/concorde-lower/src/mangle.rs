@@ -75,6 +75,8 @@ pub struct SymCx<'c, 'a> {
     pub sym_prefix: &'static str,
     /// The user crate and the libraries compiled with it (`Env::libs`): their disambiguators.
     pub libs: &'c [crate::inst::LibKrate],
+    /// Build-wide shared caches (used lock-free for `ab::HEADER` fast-exit in `fixed_symbol_uncached`).
+    pub sh: &'c crate::shared::Shared,
 }
 
 impl Cx<'_> {
@@ -97,6 +99,7 @@ impl Cx<'_> {
             self.sess.on_demand.clone(),
         );
         let libs = self.libs.clone();
+        let sh = self.sh.clone();
         let sym_prefix = self.sym_prefix();
         let mut s = SymCx {
             tcx: &mut self.lc.tcx.solver.tcx,
@@ -113,6 +116,7 @@ impl Cx<'_> {
             user_krate: self.user_krate,
             sym_prefix,
             libs: &libs,
+            sh: &sh,
         };
         f(&mut s)
     }
@@ -223,6 +227,17 @@ impl<'a> SymCx<'_, 'a> {
         let name = self.def_name(def);
         if name == "rust_eh_personality" {
             return Some(crate::cx::obj_symbol(pfx, name).into_boxed_str());
+        }
+        // Fast-exit when `Shared::attrs` already cached this def's header attributes (populated during `Shard::finish`)
+        // and none of the fixed-symbol attributes are present, avoiding a redundant AST child walk per kept fn.
+        {
+            use crate::shared::ab;
+            const FIXED_MASK: u32 = ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_UNSAFE | ab::H_STD_INTERNAL;
+            if let Some(bits) = self.sh.attr_bits_if_known(def, ab::HEADER)
+                && bits & FIXED_MASK == 0
+            {
+                return None;
+            }
         }
         // The item's outer attributes, in one pass (`item_attr_node`'s walk).
         let ast = &self.prov.refs.corpus.parsed.ast;

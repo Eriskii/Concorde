@@ -475,7 +475,13 @@ impl Chk<'_> {
         }
         let p = self.w.parent(d);
         let gp = if p != NONE { self.w.parent(p) } else { NONE };
-        if name(p) != Some("method_family") || name(gp) != Some("__macro_helpers") {
+        let cr = if gp != NONE { self.w.parent(gp) } else { NONE };
+        if name(p) != Some("method_family")
+            || name(gp) != Some("__macro_helpers")
+            || cr == NONE
+            || self.w.parent(cr) != NONE
+            || name(cr) != Some("objc2")
+        {
             return None;
         }
         let arg = b.unparen(kids[1]);

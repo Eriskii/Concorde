@@ -48,6 +48,9 @@ impl Fx<'_, '_, '_> {
         self.tb.body.kid_list(n)
     }
     pub fn mono(&mut self, t: u32) -> R<u32> {
+        if t <= ty::UNIT {
+            return Ok(t);
+        }
         if let Some(&r) = self.tmemo.get(&t) {
             return Ok(r);
         }

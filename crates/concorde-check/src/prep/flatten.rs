@@ -96,16 +96,16 @@ impl<'a> Flattener<'a> {
             lit::BOOL => (t.aux[tok as usize] == concorde_lex::sym::KW_TRUE || text == b"true") as u64,
             lit::FLOAT => parse_float_lit(text),
             lit::CHAR | lit::BYTE => {
-                let inner = &text[if c == lit::BYTE { 2 } else { 1 }..];
+                let inner = text.get(if c == lit::BYTE { 2 } else { 1 }..).unwrap_or_default();
                 let (v, _) = unescape_one(inner);
                 v as u64
             }
             lit::STR | lit::BYTESTR | lit::CSTR => {
                 let raw = text.first() == Some(&b'r') || text.starts_with(b"br") || text.starts_with(b"cr");
                 let q = text.iter().position(|&b| b == b'"').unwrap_or(0);
-                let hashes = if raw { q - text.iter().position(|&b| b == b'r').unwrap_or(0) - 1 } else { 0 };
-                let end = text.len().saturating_sub(1 + hashes).max(q + 1);
-                let inner = &text[q + 1..end];
+                let hashes = if raw { q.saturating_sub(text.iter().position(|&b| b == b'r').unwrap_or(0) + 1) } else { 0 };
+                let end = text.len().saturating_sub(1 + hashes).max(q + 1).min(text.len());
+                let inner = text.get(q + 1..end).unwrap_or_default();
                 let off = self.b.lits.len() as u64;
                 // rustc reads source files with `\r\n` line endings normalized to `\n`: a literal spanning lines has
                 // `\n` there, raw or not.
@@ -770,11 +770,15 @@ fn unescape_one(b: &[u8]) -> (u32, usize) {
         Some(b't') => (9, 2),
         Some(b'0') => (0, 2),
         Some(b'x') => {
-            let h = std::str::from_utf8(&b[2..4]).unwrap_or("0");
+            let Some(hex) = b.get(2..4) else { return (0, b.len().max(1)) };
+            let h = std::str::from_utf8(hex).unwrap_or("0");
             (u32::from_str_radix(h, 16).unwrap_or(0), 4)
         }
         Some(b'u') => {
-            let close = b.iter().position(|&x| x == b'}').unwrap_or(b.len() - 1);
+            let close = b.iter().position(|&x| x == b'}').unwrap_or(b.len().saturating_sub(1));
+            if close < 3 || b.get(2) != Some(&b'{') {
+                return (0, (close + 1).min(b.len()).max(1));
+            }
             let h: String = String::from_utf8_lossy(&b[3..close]).replace('_', "");
             (u32::from_str_radix(&h, 16).unwrap_or(0), close + 1)
         }
@@ -952,6 +956,12 @@ mod tests {
         assert_eq!(unescape_one(b"\\n"), (10, 2));
         assert_eq!(unescape_one(b"\\x7f"), (0x7f, 4));
         assert_eq!(unescape_one(b"\\u{1_F600}"), (0x1F600, 10));
+        // Malformed / truncated escapes must never panic.
+        assert_eq!(unescape_one(b"\\x"), (0, 2));
+        assert_eq!(unescape_one(b"\\x4"), (0, 3));
+        assert_eq!(unescape_one(b"\\u"), (0, 2));
+        assert_eq!(unescape_one(b"\\u{"), (0, 3));
+        assert_eq!(unescape_one(b"\\u}"), (0, 3));
     }
 
     /// Regression: flattening must never drop `if check_language_ub()` / `if s == "check_library_ub"` statements or

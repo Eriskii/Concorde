@@ -153,13 +153,17 @@ pub fn defs(f: &Facts, w: &World) -> [u32; N_WK] {
     let pin = by_path("core::pin::Pin");
     let name = f.syms.iter().position(|s| s == "new_unchecked").map_or(NONE, |s| s as u32);
     if pin != NONE && name != NONE {
-        for im in w.impls.iter().filter(|im| im.trait_def == NONE && im.def != NONE) {
-            if let Some(&m) = w.assoc.get(&(im.def, NS_VALUE | name))
-                && w.kind(m) == dk::ASSOC_FN
-                && f.paths.get(m as usize).is_some_and(|p| p.starts_with("core::pin::"))
-            {
-                out[WK_NEW_UNCHECKED as usize] = m;
-                break;
+        let pin_simp = (14 << 24) | (pin & 0xFF_FFFF);
+        if let Some(impls) = f.inherent.get(&pin_simp) {
+            for &ii in impls {
+                let im = w.impls[ii as usize];
+                if im.def != NONE
+                    && let Some(&m) = w.assoc.get(&(im.def, NS_VALUE | name))
+                    && w.kind(m) == dk::ASSOC_FN
+                {
+                    out[WK_NEW_UNCHECKED as usize] = m;
+                    break;
+                }
             }
         }
     }

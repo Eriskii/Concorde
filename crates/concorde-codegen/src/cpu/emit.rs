@@ -2,8 +2,8 @@
 
 use super::tables::{
     NO_DIRECT, NO_STENCIL, Tables, cache_reg, const_direct_reg, const_plan, const_value, const_zero_store,
-    direct_reg_icmp_cset, direct_reg_jmp_bcond, direct_reg_jmp_bcond_short, direct_reg_ovf_cset, direct_reg_word0,
-    direct_reg_words, skip_x9_base_reg,
+    direct_reg_icmp_cset, direct_reg_jmp_bcond, direct_reg_jmp_bcond_short, direct_reg_ovf_cset, direct_reg_store,
+    direct_reg_word0, direct_reg_words, skip_x9_base_reg,
 };
 use crate::ir::{Op, is_copyn_16_fast};
 use crate::opcodes::*;
@@ -156,7 +156,7 @@ pub fn emit_op_id(
     x: &EmitCtx,
     op: &Op,
     id: u32,
-    skip_first: bool,
+    skip_first: u32,
     skip_store: bool,
     mov_b: u32,
     fwd_x9: bool,
@@ -209,7 +209,20 @@ pub fn emit_op_id(
             }) | direct_rd;
             n = 1;
         }
-        if direct_rd == 0 {
+        if direct_rd != 0 {
+            if (op.flags & FLAG_REG_ONLY_D) == 0 {
+                let s = match op.ty {
+                    0 => 0,
+                    1 => 1,
+                    2 | 5 => 2,
+                    _ => 3,
+                };
+                if (op.d & ((1 << s) - 1)) != 0 || (op.d >> s) >= 4096 {
+                    bad = true;
+                }
+                out[n] = 0x3900_03E0 | (s << 30) | ((op.d >> s) << 10) | direct_rd;
+            }
+        } else {
             if !skip_store {
                 let s = match op.ty {
                     0 => 0,
@@ -293,6 +306,9 @@ pub fn emit_op_id(
         }
         let drw = direct_reg_words(op, id);
         if drw != NO_DIRECT {
+            let need_store = cache_reg(unpack_fd(op.flags)) != 0
+                && (op.flags & FLAG_REG_ONLY_D) == 0
+                && op.code != OP_STORE_IDX;
             if drw == 1 {
                 if op.code == OP_JMPNZ || op.code == OP_JMPZ {
                     let v = x.src_value(S_BLOCK_B as u32, op, pc0).unwrap_or_else(|| {
@@ -300,6 +316,8 @@ pub fn emit_op_id(
                         0
                     });
                     out[0] = patch_word(direct_reg_word0(op), K_B19 as u32, v, pc0, &mut bad);
+                } else if need_store {
+                    out[0] = direct_reg_store(op);
                 } else {
                     out[0] = direct_reg_word0(op);
                 }
@@ -318,18 +336,27 @@ pub fn emit_op_id(
                     });
                     out[0] = direct_reg_word0(op);
                     out[1] = patch_word(direct_reg_jmp_bcond_short(op.code), K_B19 as u32, v, pc0 + 4, &mut bad);
+                } else if (OP_ICMP_EQ..=OP_ICMP_SLE).contains(&op.code) {
+                    out[0] = direct_reg_word0(op);
+                    out[1] = direct_reg_icmp_cset(op);
+                } else {
+                    out[0] = direct_reg_word0(op);
+                    out[1] = direct_reg_store(op);
+                }
+            } else if drw == 3 {
+                if (OP_JMP_EQ..=OP_JMP_SLE).contains(&op.code) {
+                    let v = x.src_value(S_BLOCK_D as u32, op, pc0).unwrap_or_else(|| {
+                        bad_id = true;
+                        0
+                    });
+                    out[0] = direct_reg_word0(op);
+                    out[1] = direct_reg_jmp_bcond(op.code);
+                    out[2] = patch_word(0x1400_0000, K_B26 as u32, v, pc0 + 8, &mut bad);
                 } else {
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_icmp_cset(op);
+                    out[2] = direct_reg_store(op);
                 }
-            } else if drw == 3 {
-                let v = x.src_value(S_BLOCK_D as u32, op, pc0).unwrap_or_else(|| {
-                    bad_id = true;
-                    0
-                });
-                out[0] = direct_reg_word0(op);
-                out[1] = direct_reg_jmp_bcond(op.code);
-                out[2] = patch_word(0x1400_0000, K_B26 as u32, v, pc0 + 8, &mut bad);
             } else if drw == 4 {
                 let s = op.ty as u32;
                 out[0] = direct_reg_word0(op);
@@ -339,7 +366,7 @@ pub fn emit_op_id(
             }
             return OpStatus { no_stencil: false, bad, bad_id };
         }
-        let skip = usize::from(skip_first);
+        let skip = skip_first as usize;
         let skip_st = usize::from(skip_store);
         let b = &x.t.blob;
         let (info0, info1) = x.t.info(id);
@@ -378,7 +405,7 @@ pub fn emit_op_id(
                 if rep_w2 != 0 && end_w >= 3 {
                     out[2] = rep_w2;
                 }
-            } else {
+            } else if skip == 1 {
                 if rep_w1 != 0 && end_w >= 2 {
                     out[0] = rep_w1;
                 }
@@ -445,7 +472,7 @@ pub fn emit_op_id(
                         out[2] = (out[2] & rn_mask) | rn_bits;
                         out[3] = (out[3] & rn_mask) | rn_bits;
                     } else {
-                        out[1] = (out[1] & rn_mask) | rn_bits;
+                        out[2 - skip] = (out[2 - skip] & rn_mask) | rn_bits;
                     }
                 }
                 OP_STORE_IDX => out[2] = (out[2] & rn_mask) | rn_bits,
@@ -453,11 +480,14 @@ pub fn emit_op_id(
             }
         }
         let patch_rd = mov_d != 0
-            && (op.flags & FLAG_REG_ONLY_D) != 0
             && ((info1 >> 29) & 1) != 0
-            && body_len >= 1;
+            && (if skip_st != 0 { body_len >= 1 } else { body_len >= 2 });
         if patch_rd {
-            out[body_len - 1] |= cache_reg(unpack_fd(op.flags));
+            let rd = cache_reg(unpack_fd(op.flags));
+            out[body_len - 1] |= rd;
+            if skip_st == 0 {
+                out[body_len - 2] |= rd;
+            }
         } else if mov_d != 0 {
             out[body_len] = mov_d;
         }

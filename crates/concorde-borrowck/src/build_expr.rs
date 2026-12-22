@@ -509,12 +509,20 @@ impl B<'_, '_> {
                 let v = self.val_node(c)?;
                 if self.is_split_future_val(v) {
                     // Summarized `async { ... }` block, `PollFn` wrapping a summarized closure, or pass-through
-                    // combinator (`race`/`or`/`zip`) over split futures: `v.TOP` holds 100% of `Output` loans,
-                    // while `v.INNER` holds capture loans live only until `.await` completes (`use_val(v, n)`).
+                    // combinator (`race`/`or`/`zip`/`join_all`) over split futures: `v.TOP` holds 100% of `Output`
+                    // loans, while `v.INNER` holds capture loans live only until `.await` completes (`use_val(v, n)`).
                     let r = self.val_for(ty);
                     self.def_val(r, n);
                     self.use_val(v, n);
                     self.flow(v, TOP, r, ALL);
+                    Op::val(r, ty)
+                } else if let Some(orig_fut) = self.split_fut_ref_val(v) {
+                    // `Pin<&mut Fut>` / `&mut Fut` (`pin_mut!(fut); fut.await;` or `fut.as_mut().await`):
+                    // `use_val(v, n)` keeps `'pin` and `fut.INNER` live through `.await`; only `orig_fut.TOP` (`Output`) escapes.
+                    let r = self.val_for(ty);
+                    self.def_val(r, n);
+                    self.use_val(v, n);
+                    self.flow(orig_fut, TOP, r, ALL);
                     Op::val(r, ty)
                 } else if self.is_fn_mut_future(self.nty(c)) {
                     // Unsummarized `PollFn<F>` where `F: FnMut(&mut Context) -> Poll<T>` cannot return its own
@@ -654,6 +662,24 @@ impl B<'_, '_> {
                 r != NONE && inputs.len() == 1 && self.is_summarized_val(inputs[0]) && self.is_fn_mut_future(ty);
             let ret_is_output_only_future =
                 r != NONE && inputs_all_split_future_iter && self.shared.future_adt_output_only_assoc(self.cx, ty);
+            let single_split_fut_ref = (r != NONE && inputs.len() == 1)
+                .then(|| self.split_fut_ref_val(inputs[0]))
+                .flatten();
+            let pin_as_mut_split_fut = (r != NONE && is_method && self.shared.is_pin_as_ref(self.cx, d))
+                .then(|| {
+                    let &k0 = kids.first()?;
+                    if self.tb.body.kind[k0 as usize] != k::E_PATH {
+                        return None;
+                    }
+                    let res = self.tb.body.res[k0 as usize];
+                    if res::class(res) != res::LOCAL {
+                        return None;
+                    }
+                    let root = crate::build::alias_root_in(&self.tb.body.alias, res::payload(res));
+                    let &l = self.k.local_of.get(root as usize)?;
+                    (l != NONE).then(|| self.split_fut_ref_val(self.ir.locals[l as usize].val)).flatten()
+                })
+                .flatten();
             let ed = self.fn_edition(d);
             let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
             if r != NONE {
@@ -674,6 +700,9 @@ impl B<'_, '_> {
                     flags |= VF_SPLIT_FUTURE;
                 } else if sig.is_passthrough && inputs_all_split_future_iter {
                     flags |= VF_SPLIT_FUTURE_ITER;
+                }
+                if let Some(fv) = pin_as_mut_split_fut.or_else(|| sig.is_passthrough.then_some(single_split_fut_ref).flatten()) {
+                    self.k.split_fut_refs.push((r, fv));
                 }
                 if flags != 0 {
                     let i = r as usize;
@@ -723,7 +752,15 @@ impl B<'_, '_> {
                 // Split-bucket iterator adapters (`Filter`, `TakeWhile`, `SkipWhile`, `Inspect`,
                 // `Map`, `FilterMap`, `FlatMap`, `MapWhile`, `Cloned`, `Copied`): keep item-producing loans in
                 // `TOP` and adapter/closure-only loans in `INNER`.
-                if is_option_map_ref
+                if is_method
+                    && r != NONE
+                    && !inputs.is_empty()
+                    && shared.is_future_poll(cx, d)
+                    && let Some(&(_, orig_fut)) = self.k.split_fut_refs.iter().find(|&&(x, _)| x == inputs[0])
+                {
+                    // `Pin<&mut SplitFut>::poll(&mut cx) -> Poll<Output>`: only `orig_fut.TOP` escapes into `Poll<Output>`.
+                    push_flow(&mut self.ir.edges, orig_fut, TOP, r, ALL);
+                } else if is_option_map_ref
                     && let Some(&cb_arg) = kids.get(2)
                     && tb.body.kind[cb_arg as usize] == k::E_CLOSURE
                     && let Some(&ci) = self.k.closures.get(&cb_arg)
@@ -980,6 +1017,14 @@ impl B<'_, '_> {
                             }
                         } else {
                             push_flow(&mut self.ir.edges, flow_src, flow_sb, target, db);
+                        }
+                        if dst != OUT
+                            && !self.k.split_fut_refs.is_empty()
+                            && let Some(&(_, fv)) = self.k.split_fut_refs.iter().find(|&&(x, _)| x == target)
+                        {
+                            // Any write-back into a `split_fut_ref` (`Pin::set`, `mem::swap`, etc.) may replace
+                            // the underlying future: flow into `fv.ALL` so `fv.TOP` stays sound.
+                            push_flow(&mut self.ir.edges, flow_src, flow_sb, fv, ALL);
                         }
                     }
                 }
@@ -1299,7 +1344,14 @@ impl B<'_, '_> {
             let first = p.projs.iter().position(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. })));
             match first {
                 None => self.flow_same(v, root),
-                Some(0) => self.flow(v, ALL, root, INNER),
+                Some(0) => {
+                    self.flow(v, ALL, root, INNER);
+                    if matches!(p.projs.first(), Some(Proj::Deref(Ptr::Mut)))
+                        && let Some(fv) = self.split_fut_ref_val(root)
+                    {
+                        self.flow(v, ALL, fv, ALL);
+                    }
+                }
                 Some(_) => self.flow(v, ALL, root, ALL),
             }
         }
@@ -1977,8 +2029,9 @@ impl B<'_, '_> {
                     t = self.cx.tys.pointee(t).unwrap_or(0);
                 }
                 PK::Field(i, var) => {
-                    p = p.with(Proj::Field(i));
                     let e = self.cx.tys.ent(t);
+                    let key = if e[0] == tk::ADT && self.cx.w.kind(e[1]) == dk::UNION { UNION_FIELD } else { i };
+                    p = p.with(Proj::Field(key));
                     t = match e[0] {
                         tk::TUPLE => self.cx.tys.list(e[1]).get(i as usize).copied().unwrap_or(0),
                         tk::ADT => {

@@ -1277,6 +1277,113 @@ pub async fn invalid_async_fn_mutate_before_await() -> i32 {
     tick.mutate();
     f.await
 }
+
+// 55. Valid (`pin_mut!` pattern): `Pin::new_unchecked(&mut fut).await` releases both `&mut fut` and `&tick`
+//     captures while returning unrelated `&'a i32`.
+pub async fn valid_pin_mut_await_releases_local<'a>(out_ref: &'a i32) -> &'a i32 {
+    let mut tick = Tick { val: 1 };
+    let res = {
+        let mut fut = async {
+            let _ = tick.read();
+            out_ref
+        };
+        let fut = unsafe { Pin::new_unchecked(&mut fut) };
+        fut.await
+    };
+    tick.mutate();
+    res
+}
+
+// 56. Valid (`tokio::pin!` + `as_mut().await`): `fut.as_mut().await` releases `&mut fut` and `&tick`.
+pub async fn valid_pin_as_mut_await_releases_local<'a>(out_ref: &'a i32) -> &'a i32 {
+    let mut tick = Tick { val: 1 };
+    let res = {
+        let mut fut = async {
+            let _ = tick.read();
+            out_ref
+        };
+        let mut fut = unsafe { Pin::new_unchecked(&mut fut) };
+        fut.as_mut().await
+    };
+    tick.mutate();
+    res
+}
+
+// 57. Unsound: `Pin::new_unchecked(&mut fut).await` where `async` returns `&tick` -> E0515.
+pub async fn invalid_pin_mut_await_returns_local<'a>() -> &'a i32 {
+    let tick = Tick { val: 1 };
+    let mut fut = async { &tick.val };
+    let fut = unsafe { Pin::new_unchecked(&mut fut) };
+    fut.await
+}
+
+// 58. Unsound: mutating `tick` before `Pin::new_unchecked(&mut fut).await` -> E0502.
+pub async fn invalid_pin_mut_mutate_before_await<'a>(out_ref: &'a i32) -> &'a i32 {
+    let mut tick = Tick { val: 1 };
+    let mut fut = async {
+        let _ = tick.read();
+        out_ref
+    };
+    let fut = unsafe { Pin::new_unchecked(&mut fut) };
+    tick.mutate();
+    fut.await
+}
+
+pub struct Pair2 {
+    pub a: i32,
+    pub b: i32,
+}
+
+#[repr(C)]
+pub union PairUnion {
+    pub a: i32,
+    pub b: i32,
+}
+
+// 59. Valid (Rust 2021 disjoint closure captures): `&mut s.a` in closure while mutating `s.b` outside.
+pub fn valid_disjoint_field_mut_closure_capture() -> i32 {
+    let mut s = Pair2 { a: 1, b: 2 };
+    let mut f = || {
+        s.a += 1;
+    };
+    s.b += 10;
+    f();
+    s.a + s.b
+}
+
+// 60. Unsound: `&mut s.a` in closure while reading `s.a` outside before calling `f()` -> E0503.
+pub fn invalid_same_field_mut_closure_capture() -> i32 {
+    let mut s = Pair2 { a: 1, b: 2 };
+    let mut f = || {
+        s.a += 1;
+    };
+    let x = s.a;
+    f();
+    x
+}
+
+// 61. Unsound: closure captures `u.a` mutably while outside reads `u.b` on the same union -> E0503.
+pub fn invalid_union_field_mut_closure_capture() -> i32 {
+    let mut u = PairUnion { a: 1 };
+    let mut f = || unsafe {
+        u.a += 1;
+    };
+    let x = unsafe { u.b };
+    f();
+    x
+}
+
+// 62. Valid: `Ref::map(cell.borrow(), |p| &p.a)` with non-escaping local read in closure.
+pub fn valid_ref_map_releases_closure_capture() -> i32 {
+    let cell = RefCell::new(Pair2 { a: 7, b: 8 });
+    let local = 10i32;
+    let r = core::cell::Ref::map(cell.borrow(), |p| {
+        let _ = &local;
+        &p.a
+    });
+    drop(local);
+    *r
+}
 "#;
 
     let tmp_dir = std::env::temp_dir().join(format!("concorde_bck_52o_{}", std::process::id()));
@@ -1428,6 +1535,14 @@ pub async fn invalid_async_fn_mutate_before_await() -> i32 {
         ("wave52o_bck_reg::invalid_join_all_iter_map_returns_item", &[502]),
         ("wave52o_bck_reg::invalid_select_all_returns_unawaited_futures", &[502]),
         ("wave52o_bck_reg::invalid_async_fn_mutate_before_await", &[502]),
+        ("wave52o_bck_reg::valid_pin_mut_await_releases_local", &[]),
+        ("wave52o_bck_reg::valid_pin_as_mut_await_releases_local", &[]),
+        ("wave52o_bck_reg::invalid_pin_mut_await_returns_local", &[515]),
+        ("wave52o_bck_reg::invalid_pin_mut_mutate_before_await", &[502]),
+        ("wave52o_bck_reg::valid_disjoint_field_mut_closure_capture", &[]),
+        ("wave52o_bck_reg::invalid_same_field_mut_closure_capture", &[503]),
+        ("wave52o_bck_reg::invalid_union_field_mut_closure_capture", &[503]),
+        ("wave52o_bck_reg::valid_ref_map_releases_closure_capture", &[]),
     ];
     for &(name, want) in expected {
         let actual = got.get(name).map_or(&[][..], Vec::as_slice);

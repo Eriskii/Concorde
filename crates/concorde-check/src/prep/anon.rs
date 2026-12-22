@@ -22,7 +22,16 @@ use concorde_ty::solve_cpu::{Tcx, World};
 const CONST_ITEM: u32 = 1;
 
 fn is_expr(tcx: &Tcx, c: u32) -> bool {
-    tcx.list(c & !CONST_TAG) == [ck::ERROR, err::CONST_EXPR, 0, 0]
+    if c == concorde_ty::consts::UNSET {
+        return false;
+    }
+    let id = c & !CONST_TAG;
+    id != 0 && (id as usize) <= tcx.pool_len() && tcx.list(id) == [ck::ERROR, err::CONST_EXPR, 0, 0]
+}
+
+#[inline]
+fn valid_list(tcx: &Tcx, id: u32) -> bool {
+    id != 0 && id != concorde_ty::consts::UNSET && (id as usize) <= tcx.pool_len()
 }
 
 fn is_type(kind: u16) -> bool {
@@ -33,7 +42,7 @@ fn is_type(kind: u16) -> bool {
 fn ty_kids_have_candidate(tcx: &Tcx, kd: u32, a: u32, b: u32, mut check: impl FnMut(u32) -> bool) -> bool {
     match kd {
         tk::ERROR => true,
-        tk::TUPLE => tcx.list(a).iter().any(|&c| check(c)),
+        tk::TUPLE => valid_list(tcx, a) && tcx.list(a).iter().any(|&c| check(c)),
         tk::ARRAY => check(a) || is_expr(tcx, CONST_TAG | b),
         tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => check(a),
         tk::FN_DEF
@@ -42,9 +51,12 @@ fn ty_kids_have_candidate(tcx: &Tcx, kd: u32, a: u32, b: u32, mut check: impl Fn
         | tk::ALIAS_PROJ
         | tk::ALIAS_OPAQUE
         | tk::ALIAS_INHERENT
-        | tk::ALIAS_FREE => b != 0 && b != concorde_ty::consts::UNSET && tcx.list(b).iter().any(|&c| check(c)),
-        tk::FN_PTR => tcx.list(a)[1..].iter().any(|&c| check(c)),
+        | tk::ALIAS_FREE => valid_list(tcx, b) && tcx.list(b).iter().any(|&c| check(c)),
+        tk::FN_PTR => valid_list(tcx, a) && tcx.list(a).get(1..).is_some_and(|s| s.iter().any(|&c| check(c))),
         tk::DYN => {
+            if !valid_list(tcx, a) {
+                return false;
+            }
             let l = tcx.list(a);
             let p = concorde_ty::solve_cpu::tcx::dyn_parts(l);
             l[p.args].iter().any(|&c| check(c)) || l[p.binds].chunks(2).any(|pair| check(pair[1]))
@@ -56,6 +68,20 @@ fn ty_kids_have_candidate(tcx: &Tcx, kd: u32, a: u32, b: u32, mut check: impl Fn
 #[inline]
 fn is_cand_arg(tcx: &Tcx, x: u32) -> bool {
     if x & CONST_TAG != 0 { is_expr(tcx, x) } else { has_candidate(tcx, x) }
+}
+
+#[inline]
+fn has_candidate_with_memo(tcx: &Tcx, t: u32, memo: &[u8]) -> bool {
+    if let Some(&m) = memo.get(t as usize) {
+        m == 2
+    } else {
+        has_candidate(tcx, t)
+    }
+}
+
+#[inline]
+fn is_cand_arg_memo(tcx: &Tcx, x: u32, memo: &[u8]) -> bool {
+    if x & CONST_TAG != 0 { is_expr(tcx, x) } else { has_candidate_with_memo(tcx, x, memo) }
 }
 
 /// Whether `t` has a const of the header lowering's `ERROR(const-expr)` or an error type (a candidate for `Rw`),
@@ -101,6 +127,8 @@ struct Rw<'a, 'b> {
     /// The self types of the impls rewritten so far, `impl -> (before, after)`: `Self` in their items' signatures.
     impl_self: &'a concorde_cpu::FxMap<u32, (u32, u32)>,
     facts: &'a crate::facts::Facts,
+    /// Precomputed per-type candidate memo (`1` = no candidate, `2` = has candidate) for `t < memo.len()`.
+    memo: &'a [u8],
 }
 
 /// Collects token text for `[t0..t1)` with invisible paren groups mapped to `(` / `)`, stripping outer `{ ... }`.
@@ -160,8 +188,8 @@ fn prim_layout(name: &str) -> Option<(u64, u64)> {
     Some((s, s))
 }
 
-/// `toks` with every `size_of::<T>()` and `align_of::<T>()` of a primitive `T` (also as `mem::`, `core::mem::`,
-/// `std::mem::`, with a leading `::`, and `T` in a group) replaced by its value: zerovec's
+/// `toks` with every `size_of::<T>()` and `align_of::<T>()` of a primitive `T` (bare, `mem::`, `core::mem::`,
+/// `std::mem::`, or with a leading `::`, and `T` in a group) replaced by its value: zerovec's
 /// `impl RawBytesULE<{ size_of::<$unsigned>() }>`, a header that has no body to evaluate an anonymous const in.
 fn fold_prim_layout(toks: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(toks.len());
@@ -176,18 +204,32 @@ fn fold_prim_layout(toks: &[String]) -> Vec<String> {
                 _ => ("", 0),
             };
             if let Some((size, align)) = prim_layout(ty) {
-                // The path before the name: `mem::`, `core::mem::`, `::std::mem::`.
-                while out.len() >= 2 && out[out.len() - 1] == ":" && out[out.len() - 2] == ":" {
-                    out.truncate(out.len() - 2);
-                    if out.last().is_some_and(|s| matches!(s.as_str(), "mem" | "core" | "std")) {
-                        out.pop();
-                    } else {
-                        break;
+                // Only fold bare `size_of`/`align_of`, `mem::`, `[::]core::mem::`, or `[::]std::mem::` (never
+                // arbitrary user paths like `my_mod::size_of::<u32>()` or method calls `x.size_of::<u32>()`).
+                let is_sep = |s: &str| s == ":" || s == ".";
+                let n = out.len();
+                let tail: Vec<&str> = out[n.saturating_sub(9)..].iter().map(String::as_str).collect();
+                let strip = match tail.as_slice() {
+                    [.., p, ":", ":", "core" | "std", ":", ":", "mem", ":", ":"]
+                        if !is_sep(p) && !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                    {
+                        Some(8)
                     }
+                    [":", ":", "core" | "std", ":", ":", "mem", ":", ":"] => Some(8),
+                    [.., p, "core" | "std", ":", ":", "mem", ":", ":"] if !is_sep(p) => Some(6),
+                    ["core" | "std", ":", ":", "mem", ":", ":"] => Some(6),
+                    [.., p, "mem", ":", ":"] if !is_sep(p) => Some(3),
+                    ["mem", ":", ":"] => Some(3),
+                    [.., p] if !is_sep(p) => Some(0),
+                    [] => Some(0),
+                    _ => None,
+                };
+                if let Some(k) = strip {
+                    out.truncate(n - k);
+                    out.push((if f == "size_of" { size } else { align }).to_string());
+                    i += 1 + len;
+                    continue;
                 }
-                out.push((if f == "size_of" { size } else { align }).to_string());
-                i += 1 + len;
-                continue;
             }
         }
         out.push(toks[i].clone());
@@ -835,6 +877,9 @@ impl Rw<'_, '_> {
         if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.n_ents() {
             return t;
         }
+        if self.memo.get(t as usize) == Some(&1) {
+            return t;
+        }
         let d = self.d;
         let mut n = n;
         while d.kind(n) == k::TY_PAREN {
@@ -860,7 +905,7 @@ impl Rw<'_, '_> {
                 res::DEF if self.w.kind(res::payload(rs)) == dk::TY_ALIAS => {
                     let alias = res::payload(rs);
                     let at = self.w.ty_of[alias as usize];
-                    if at != 0 && !has_candidate(tcx, at) {
+                    if at != 0 && !has_candidate_with_memo(tcx, at, self.memo) {
                         let ng = self.w.gen_total[alias as usize] as usize;
                         if ng == 0 {
                             if at != t {
@@ -868,7 +913,7 @@ impl Rw<'_, '_> {
                             }
                         } else if let Some(sub) = self.subst_alias_node(tcx, alias, at, n, ng)
                             && sub != t
-                            && !has_candidate(tcx, sub)
+                            && !has_candidate_with_memo(tcx, sub, self.memo)
                         {
                             return sub;
                         }
@@ -1139,16 +1184,30 @@ pub(super) fn anon_consts(
     let sp = concorde_cpu::trace::span("anon consts: candidates");
     let n_ents = tcx.n_ents();
     let mut cand_memo = vec![0u8; n_ents];
-    for t in 1..n_ents as u32 {
-        if cand_memo[t as usize] == 0 {
-            has_candidate_memo(tcx, t, &mut cand_memo);
+    for t in 1..n_ents {
+        if cand_memo[t] != 0 {
+            continue;
         }
+        let [kd, a, b, _] = tcx.ent(t as u32);
+        let hit = ty_kids_have_candidate(tcx, kd, a, b, |c| {
+            if c & CONST_TAG != 0 {
+                is_expr(tcx, c)
+            } else if (c as usize) < t {
+                cand_memo[c as usize] == 2
+            } else {
+                has_candidate_memo(tcx, c, &mut cand_memo)
+            }
+        });
+        cand_memo[t] = if hit { 2 } else { 1 };
     }
     let memo = cand_memo.as_slice();
     let tcx_ref: &Tcx = &*tcx;
     let ty_of = w.ty_of.as_slice();
     let impls_slice = w.impls.as_slice();
     let defs_slice = dump.defs.as_slice();
+    let pred_first = w.pred_first.as_slice();
+    let pred_count = w.pred_count.as_slice();
+    let preds = w.preds.as_slice();
     let scan_impls = || {
         let mut tref_recs: concorde_cpu::FxMap<u32, Vec<usize>> = concorde_cpu::FxMap::default();
         let mut self_recs: concorde_cpu::FxMap<u32, Vec<usize>> = concorde_cpu::FxMap::default();
@@ -1170,28 +1229,59 @@ pub(super) fn anon_consts(
         }
         (tref_recs, self_recs)
     };
+    #[allow(clippy::too_many_arguments)]
     fn filter_defs<'a>(
         slice: &'a [concorde_resolve::output::Def],
         kinds: &[u32; 9],
         ty_of: &[u32],
+        pred_first: &[u32],
+        pred_count: &[u32],
+        preds: &[concorde_ty::solve_cpu::world::Pred],
         tcx_ref: &Tcx,
         memo: &[u8],
-    ) -> Vec<&'a concorde_resolve::output::Def> {
-        slice
-            .iter()
-            .filter(|def| {
-                if !kinds.contains(&def.kind) || def.node == u32::MAX {
-                    return false;
+    ) -> (Vec<&'a concorde_resolve::output::Def>, Vec<&'a concorde_resolve::output::Def>) {
+        let mut cands = Vec::new();
+        let mut pred_cands = Vec::new();
+        for def in slice {
+            if def.node == u32::MAX {
+                continue;
+            }
+            let id = def.id as usize;
+            if kinds.contains(&def.kind) && id < ty_of.len() {
+                let t = ty_of[id];
+                if t != 0
+                    && (t as usize) < tcx_ref.n_ents()
+                    && (!matches!(def.kind, dk::FN | dk::ASSOC_FN) || tcx_ref.kind(t) == tk::FN_PTR)
+                    && memo.get(t as usize) == Some(&2)
+                {
+                    cands.push(def);
                 }
-                let t = ty_of[def.id as usize];
-                if t == 0 || (matches!(def.kind, dk::FN | dk::ASSOC_FN) && tcx_ref.kind(t) != tk::FN_PTR) {
-                    return false;
+            }
+            if id < pred_count.len() && id < pred_first.len() {
+                let n = pred_count[id] as usize;
+                let first = pred_first[id] as usize;
+                if n > 0 && first.saturating_add(n) <= preds.len() {
+                    let any = (first..first + n).any(|i| {
+                        let p = preds[i];
+                        match p.kind {
+                            concorde_ty::consts::pk::TRAIT if valid_list(tcx_ref, p.a) => {
+                                tcx_ref.list(p.a).iter().any(|&x| is_cand_arg_memo(tcx_ref, x, memo))
+                            }
+                            concorde_ty::consts::pk::PROJ => {
+                                is_cand_arg_memo(tcx_ref, p.a, memo) || is_cand_arg_memo(tcx_ref, p.b, memo)
+                            }
+                            _ => false,
+                        }
+                    });
+                    if any {
+                        pred_cands.push(def);
+                    }
                 }
-                memo.get(t as usize) == Some(&2)
-            })
-            .collect()
+            }
+        }
+        (cands, pred_cands)
     }
-    let ((tref_recs, self_recs), mut cands) = if threads > 1 && defs_slice.len() >= 32_768 {
+    let ((tref_recs, self_recs), (mut cands, pred_cands)) = if threads > 1 && defs_slice.len() >= 32_768 {
         let parts = threads.min(8);
         let per = defs_slice.len().div_ceil(parts);
         let kinds_ref = &kinds;
@@ -1199,17 +1289,25 @@ pub(super) fn anon_consts(
             let th_impls = sc.spawn(scan_impls);
             let mut it = defs_slice.chunks(per);
             let first = it.next().unwrap();
-            let hs: Vec<_> =
-                it.map(|ch| sc.spawn(move || filter_defs(ch, kinds_ref, ty_of, tcx_ref, memo))).collect();
-            let mut cands = filter_defs(first, kinds_ref, ty_of, tcx_ref, memo);
+            let hs: Vec<_> = it
+                .map(|ch| {
+                    sc.spawn(move || {
+                        filter_defs(ch, kinds_ref, ty_of, pred_first, pred_count, preds, tcx_ref, memo)
+                    })
+                })
+                .collect();
+            let (mut cands, mut pred_cands) =
+                filter_defs(first, kinds_ref, ty_of, pred_first, pred_count, preds, tcx_ref, memo);
             for h in hs {
-                cands.extend(h.join().expect("anon cands chunk"));
+                let (c, pc) = h.join().expect("anon cands chunk");
+                cands.extend(c);
+                pred_cands.extend(pc);
             }
             let impl_maps = th_impls.join().expect("anon impl_maps");
-            (impl_maps, cands)
+            (impl_maps, (cands, pred_cands))
         })
     } else {
-        (scan_impls(), filter_defs(defs_slice, &kinds, ty_of, tcx_ref, memo))
+        (scan_impls(), filter_defs(defs_slice, &kinds, ty_of, pred_first, pred_count, preds, tcx_ref, memo))
     };
     if !tref_recs.is_empty() {
         let mut extra_impls: Vec<&concorde_resolve::output::Def> = Vec::new();
@@ -1244,15 +1342,14 @@ pub(super) fn anon_consts(
     let mut impl_cands: Vec<&concorde_resolve::output::Def> =
         cands.iter().copied().filter(|d| d.kind == dk::IMPL).collect();
     impl_cands.sort_unstable_by_key(|d| d.id);
-    let order = (0..4)
-        .flat_map(|_| aliases.iter().copied())
-        .chain(impl_cands)
-        .chain(cands.iter().copied().filter(|d| !matches!(d.kind, dk::TY_ALIAS | dk::IMPL)));
     let mut impl_self = concorde_cpu::FxMap::default();
-    for def in order {
-        if def.kind == dk::TY_ALIAS && !has_candidate(tcx, w.ty_of[def.id as usize]) {
-            continue;
-        }
+    let rewrite_one = |def: &concorde_resolve::output::Def,
+                           w: &mut World,
+                           tcx: &mut Tcx,
+                           impl_self: &mut concorde_cpu::FxMap<u32, (u32, u32)>,
+                           sites: &mut Vec<(u32, u32)>,
+                           trefs: &mut Vec<(usize, u32)>|
+     -> bool {
         let t = w.ty_of[def.id as usize];
         let fnlike = matches!(def.kind, dk::FN | dk::ASSOC_FN);
         let comps = components(dump, tcx, def.kind, def.node, t);
@@ -1278,8 +1375,9 @@ pub(super) fn anon_consts(
             sites: vec![],
             values_only,
             args,
-            impl_self: &impl_self,
+            impl_self,
             facts,
+            memo,
         };
         // `self`, `&self`, `&mut self` of an item of a rewritten impl (no type node to walk).
         let self_ty = (def.kind == dk::ASSOC_FN).then(|| impl_self.get(&w.parent(def.id)).copied()).flatten();
@@ -1313,7 +1411,7 @@ pub(super) fn anon_consts(
         for (ri, l) in trefs.drain(..) {
             let rec = &mut w.impls[ri];
             rec.tref = l;
-            if tcx.list(l).iter().all(|&x| !is_cand_arg(tcx, x)) {
+            if tcx.list(l).iter().all(|&x| !is_cand_arg_memo(tcx, x, memo)) {
                 rec.flags &= !concorde_ty::index::iflag::ERROR;
             }
         }
@@ -1334,10 +1432,10 @@ pub(super) fn anon_consts(
                             l[0] = nt;
                             rec.tref = tcx.intern_list(&l);
                         }
-                        if tcx.list(rec.tref).iter().all(|&x| !is_cand_arg(tcx, x)) {
+                        if tcx.list(rec.tref).iter().all(|&x| !is_cand_arg_memo(tcx, x, memo)) {
                             rec.flags &= !concorde_ty::index::iflag::ERROR;
                         }
-                    } else if !has_candidate(tcx, nt) {
+                    } else if !has_candidate_with_memo(tcx, nt, memo) {
                         rec.flags &= !concorde_ty::index::iflag::ERROR;
                     }
                 };
@@ -1351,10 +1449,32 @@ pub(super) fn anon_consts(
                     }
                 }
             }
+            return true;
+        }
+        false
+    };
+    for _ in 0..4 {
+        let mut changed = false;
+        for &def in &aliases {
+            if !has_candidate_with_memo(tcx, w.ty_of[def.id as usize], memo) {
+                continue;
+            }
+            if rewrite_one(def, w, tcx, &mut impl_self, &mut sites, &mut trefs) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
-    pred_bound_consts(dump, &paths, facts, w, tcx, &impl_self, &mut sites);
-    opaque_bound_consts(dump, &paths, facts, w, tcx, &mut sites);
+    for &def in &impl_cands {
+        rewrite_one(def, w, tcx, &mut impl_self, &mut sites, &mut trefs);
+    }
+    for &def in cands.iter().filter(|d| !matches!(d.kind, dk::TY_ALIAS | dk::IMPL)) {
+        rewrite_one(def, w, tcx, &mut impl_self, &mut sites, &mut trefs);
+    }
+    pred_bound_consts(dump, &paths, facts, w, tcx, &impl_self, memo, &pred_cands, &mut sites);
+    opaque_bound_consts(dump, &paths, facts, w, tcx, memo, &mut sites);
     drop(sp);
     sites.extend_from_slice(discr_sites);
     sites
@@ -1519,6 +1639,7 @@ fn find_matching_proj_bound(
 /// Rewrites `ERROR(const-expr)` and const-item `ERROR` arguments inside item predicates (`where` clauses, generic
 /// parameter bounds, supertraits, and argument-position `impl Trait` bounds such as `jiff`'s
 /// `seconds: impl RInto<t::SpanZoneOffset>`).
+#[allow(clippy::too_many_arguments)]
 fn pred_bound_consts(
     dump: &Dump<'_>,
     paths: &PathRes<'_>,
@@ -1526,27 +1647,12 @@ fn pred_bound_consts(
     w: &mut World,
     tcx: &mut Tcx,
     impl_self: &concorde_cpu::FxMap<u32, (u32, u32)>,
+    memo: &[u8],
+    pred_cands: &[&concorde_resolve::output::Def],
     sites: &mut Vec<(u32, u32)>,
 ) {
-    for def in &dump.defs {
-        if def.node == u32::MAX || (def.id as usize) >= w.pred_count.len() {
-            continue;
-        }
+    for &def in pred_cands {
         let (first, n) = (w.pred_first[def.id as usize] as usize, w.pred_count[def.id as usize] as usize);
-        if n == 0 {
-            continue;
-        }
-        let any = (first..first + n).any(|i| {
-            let p = w.preds[i];
-            match p.kind {
-                concorde_ty::consts::pk::TRAIT => tcx.list(p.a).iter().any(|&x| is_cand_arg(tcx, x)),
-                concorde_ty::consts::pk::PROJ => is_cand_arg(tcx, p.a) || is_cand_arg(tcx, p.b),
-                _ => false,
-            }
-        });
-        if !any {
-            continue;
-        }
         let is_fn = matches!(def.kind, dk::FN | dk::ASSOC_FN);
         let bounds = header_trait_bounds(dump, def.node, is_fn);
         if bounds.is_empty() {
@@ -1563,14 +1669,15 @@ fn pred_bound_consts(
             values_only: def.kind == dk::IMPL,
             args,
             impl_self,
+            memo,
         };
         let mut new_rows = vec![];
         for i in first..first + n {
             let p = rw.w.preds[i];
             match p.kind {
-                concorde_ty::consts::pk::TRAIT => {
+                concorde_ty::consts::pk::TRAIT if valid_list(tcx, p.a) => {
                     let l = tcx.list(p.a).to_vec();
-                    if !l.iter().any(|&x| is_cand_arg(tcx, x)) {
+                    if !l.iter().any(|&x| is_cand_arg_memo(tcx, x, memo)) {
                         continue;
                     }
                     let Some((b, ws)) = find_matching_trait_bound(dump, paths, tcx, &bounds, p.b, &l) else {
@@ -1582,7 +1689,7 @@ fn pred_bound_consts(
                     }
                 }
                 concorde_ty::consts::pk::PROJ if tcx.kind(p.a) == tk::ALIAS_PROJ => {
-                    if !is_cand_arg(tcx, p.a) && !is_cand_arg(tcx, p.b) {
+                    if !is_cand_arg_memo(tcx, p.a, memo) && !is_cand_arg_memo(tcx, p.b, memo) {
                         continue;
                     }
                     let item = tcx.ent(p.a)[1];
@@ -1596,11 +1703,11 @@ fn pred_bound_consts(
                     let mut na = p.a;
                     let mut nb = p.b;
                     if let Some(tn) = term_node
-                        && is_cand_arg(tcx, nb)
+                        && is_cand_arg_memo(tcx, nb, memo)
                     {
                         nb = rw.walk_kid(tcx, nb, tn);
                     }
-                    if is_cand_arg(tcx, na) {
+                    if is_cand_arg_memo(tcx, na, memo) {
                         let new_a = rw.walk_bound_args(tcx, &alias_args, b, ws);
                         if new_a != alias_args {
                             na = tcx.alias(item, &new_a);
@@ -1627,6 +1734,7 @@ fn opaque_bound_consts(
     facts: &crate::facts::Facts,
     w: &mut World,
     tcx: &mut Tcx,
+    memo: &[u8],
     sites: &mut Vec<(u32, u32)>,
 ) {
     for od in dump.defs.len()..w.defs.len() {
@@ -1642,8 +1750,10 @@ fn opaque_bound_consts(
         let any = (first..first + n).any(|i| {
             let p = w.preds[i];
             match p.kind {
-                concorde_ty::consts::pk::TRAIT => tcx.list(p.a).iter().skip(1).any(|&x| is_cand_arg(tcx, x)),
-                concorde_ty::consts::pk::PROJ => is_cand_arg(tcx, p.b),
+                concorde_ty::consts::pk::TRAIT if valid_list(tcx, p.a) => {
+                    tcx.list(p.a).iter().skip(1).any(|&x| is_cand_arg_memo(tcx, x, memo))
+                }
+                concorde_ty::consts::pk::PROJ => is_cand_arg_memo(tcx, p.b, memo),
                 _ => false,
             }
         });
@@ -1664,12 +1774,13 @@ fn opaque_bound_consts(
             values_only: false,
             args,
             impl_self: &no_impls,
+            memo,
         };
         let mut new_rows = vec![];
         for i in first..first + n {
             let p = rw.w.preds[i];
             match p.kind {
-                concorde_ty::consts::pk::TRAIT => {
+                concorde_ty::consts::pk::TRAIT if valid_list(tcx, p.a) => {
                     let Some(&b) = bounds
                         .iter()
                         .find(|&&b| paths.get(b).is_some_and(|r| res::class(r) == res::DEF && res::payload(r) == p.b))
@@ -1884,5 +1995,30 @@ pub fn caller_expr() -> usize {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fold_prim_layout_only_folds_std_core_mem_paths() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(fold_prim_layout(&s(&["size_of", ":", ":", "<", "u32", ">", "(", ")"])), s(&["4"]));
+        assert_eq!(
+            fold_prim_layout(&s(&["mem", ":", ":", "align_of", ":", ":", "<", "u64", ">", "(", ")"])),
+            s(&["8"])
+        );
+        assert_eq!(
+            fold_prim_layout(&s(&[":", ":", "core", ":", ":", "mem", ":", ":", "size_of", ":", ":", "<", "u16", ">", "(", ")"])),
+            s(&["2"])
+        );
+        assert_eq!(
+            fold_prim_layout(&s(&["1", "+", "std", ":", ":", "mem", ":", ":", "size_of", ":", ":", "<", "u128", ">", "(", ")"])),
+            s(&["1", "+", "16"])
+        );
+        // Arbitrary user module paths and method calls must NOT be folded or stripped.
+        let user_mod = s(&["my_mod", ":", ":", "size_of", ":", ":", "<", "u32", ">", "(", ")"]);
+        assert_eq!(fold_prim_layout(&user_mod), user_mod);
+        let user_mem = s(&["my_crate", ":", ":", "mem", ":", ":", "size_of", ":", ":", "<", "u32", ">", "(", ")"]);
+        assert_eq!(fold_prim_layout(&user_mem), user_mem);
+        let method_call = s(&["x", ".", "size_of", ":", ":", "<", "u32", ">", "(", ")"]);
+        assert_eq!(fold_prim_layout(&method_call), method_call);
     }
 }

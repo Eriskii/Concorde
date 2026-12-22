@@ -65,8 +65,19 @@ impl Cx<'_> {
 
     /// Substitutes `args` into `t`, normalizes the projections that appear and evaluates const lengths.
     pub fn mono(&mut self, t: u32, args: &[u32]) -> R<u32> {
-        let s = self.tcx().subst(t, args);
-        let s = self.norm(s)?;
+        if t <= ty::UNIT {
+            return Ok(t);
+        }
+        let s = if args.is_empty() || (t & CONST_TAG == 0 && self.tcx().arg_flags(t) & tf::HAS_PARAM == 0) {
+            t
+        } else {
+            self.tcx().subst(t, args)
+        };
+        let s = if s != 0 && s & CONST_TAG == 0 && self.tcx().arg_flags(s) & (tf::HAS_PROJ | tf::HAS_OPAQUE) != 0 {
+            self.norm(s)?
+        } else {
+            s
+        };
         self.eval_consts(s, args)
     }
 
@@ -745,12 +756,20 @@ impl Cx<'_> {
             _ => None,
         };
         let x = Rc::new(TL { ty: t, size: l.size as u32, align: l.align as u32, l, sc });
-        self.tls.insert(t, x.clone());
+        if t <= ty::UNIT {
+            self.prim_tls[t as usize] = Some(x.clone());
+        } else {
+            self.tls.insert(t, x.clone());
+        }
         x
     }
 
     pub fn tl(&mut self, t: u32) -> R<Rc<TL>> {
-        if let Some(x) = self.tls.get(&t) {
+        if t <= ty::UNIT {
+            if let Some(x) = &self.prim_tls[t as usize] {
+                return Ok(x.clone());
+            }
+        } else if let Some(x) = self.tls.get(&t) {
             return Ok(x.clone());
         }
         let k = self.tkind(t);
@@ -862,25 +881,45 @@ impl Cx<'_> {
     }
 
     #[inline]
-    fn shared_flag(&self, sh_idx: Option<usize>, known: u8, val: u8) -> Option<bool> {
+    pub(crate) fn shared_flag(&self, sh_idx: Option<usize>, known: u8, val: u8) -> Option<bool> {
         let v = self.sh.needs_drop.get()?.get(sh_idx?)?.load(std::sync::atomic::Ordering::Relaxed);
         (v & known != 0).then(|| v & val != 0)
     }
 
     #[inline]
-    fn set_shared_flag(&self, sh_idx: Option<usize>, known: u8, val: u8, r: bool) {
+    pub(crate) fn set_shared_flag(&self, sh_idx: Option<usize>, known: u8, val: u8, r: bool) {
         if let Some(slot) = sh_idx.and_then(|i| self.sh.needs_drop.get()?.get(i)) {
             slot.fetch_or(known | if r { val } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    /// Whether `t` is `Freeze` (contains no `UnsafeCell`), lock-free cached for frozen base types on `Shared`.
+    #[inline]
+    pub(crate) fn local_flag(&self, t: u32, known: u8, val: u8) -> Option<bool> {
+        let &v = self.nd.get(&t)?;
+        (v & known != 0).then(|| v & val != 0)
+    }
+
+    #[inline]
+    pub(crate) fn set_local_flag(&mut self, t: u32, known: u8, val: u8, r: bool) {
+        let bits = known | if r { val } else { 0 };
+        self.nd.entry(t).and_modify(|v| *v = (*v & !val) | bits).or_insert(bits);
+    }
+
+    /// Whether `t` is `Freeze` (contains no `UnsafeCell`), cached lock-free for frozen base types on `Shared` and
+    /// per-shard in `self.nd` for shard-local monomorphized types.
     pub fn freeze(&mut self, t: u32) -> bool {
         if is_inert_prim_tk(self.tkind(t)) {
             return true;
         }
+        const KNOWN: u8 = 1 << 4;
+        const VAL: u8 = 1 << 5;
         let sh_idx = self.lc.tcx.shared_index(t);
-        if let Some(r) = self.shared_flag(sh_idx, 1 << 4, 1 << 5) {
+        if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
+            return r;
+        }
+        if sh_idx.is_none()
+            && let Some(r) = self.local_flag(t, KNOWN, VAL)
+        {
             return r;
         }
         let r = match self.kind_of(t) {
@@ -889,7 +928,11 @@ impl Cx<'_> {
             Kind::Array(e, _) => self.freeze(e),
             _ => true,
         };
-        self.set_shared_flag(sh_idx, 1 << 4, 1 << 5, r);
+        if sh_idx.is_some() {
+            self.set_shared_flag(sh_idx, KNOWN, VAL, r);
+        } else {
+            self.set_local_flag(t, KNOWN, VAL, r);
+        }
         r
     }
 
@@ -956,7 +999,8 @@ impl Cx<'_> {
         }
     }
 
-    /// Whether `t` is `Copy`, lock-free cached across all shards for frozen base types on `Shared`.
+    /// Whether `t` is `Copy`, cached lock-free across all shards for frozen base types on `Shared` and per-shard in
+    /// `self.nd` for shard-local monomorphized types.
     pub fn is_copy(&mut self, t: u32) -> bool {
         let k = self.tkind(t);
         if matches!(k, tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN) {
@@ -965,13 +1009,24 @@ impl Cx<'_> {
         if is_inert_prim_tk(k) {
             return true;
         }
+        const KNOWN: u8 = 1 << 2;
+        const VAL: u8 = 1 << 3;
         let sh_idx = self.lc.tcx.shared_index(t);
-        if let Some(r) = self.shared_flag(sh_idx, 1 << 2, 1 << 3) {
+        if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
+            return r;
+        }
+        if sh_idx.is_none()
+            && let Some(r) = self.local_flag(t, KNOWN, VAL)
+        {
             return r;
         }
         let copy = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1];
         let r = self.lc.tcx.solver.eval(copy, &[t], 0).ans.status == Status::Ok;
-        self.set_shared_flag(sh_idx, 1 << 2, 1 << 3, r);
+        if sh_idx.is_some() {
+            self.set_shared_flag(sh_idx, KNOWN, VAL, r);
+        } else {
+            self.set_local_flag(t, KNOWN, VAL, r);
+        }
         r
     }
 
@@ -984,14 +1039,16 @@ impl Cx<'_> {
         if k == tk::DYN {
             return true;
         }
+        const KNOWN: u8 = 1 << 0;
+        const VAL: u8 = 1 << 1;
         let sh_idx = self.lc.tcx.shared_index(t);
-        if let Some(r) = self.shared_flag(sh_idx, 1 << 0, 1 << 1) {
+        if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
             return r;
         }
-        if let Some(&r) = self.nd.get(&t) {
+        if let Some(r) = self.local_flag(t, KNOWN, VAL) {
             return r;
         }
-        self.nd.insert(t, false);
+        self.set_local_flag(t, KNOWN, VAL, false);
         let r = match self.kind_of(t) {
             Kind::Dyn => true,
             Kind::Array(e, n) => n != Some(0) && self.needs_drop(e),
@@ -1008,8 +1065,8 @@ impl Cx<'_> {
             }
             _ => false,
         };
-        self.nd.insert(t, r);
-        self.set_shared_flag(sh_idx, 1 << 0, 1 << 1, r);
+        self.set_local_flag(t, KNOWN, VAL, r);
+        self.set_shared_flag(sh_idx, KNOWN, VAL, r);
         r
     }
 

@@ -2,10 +2,10 @@
 
 use super::locals::{Locals, binding_scope, name_ctx, same_local_ctx, status_of};
 use super::look::Tab;
-use super::paths::{PathOut, def_attrs_of, def_kind_of, def_of_node0, find_child};
+use super::paths::{ModCache, PathOut, def_attrs_of, def_has_generics, def_kind_of, def_of_node0, find_child};
 use super::scope::{
-    NameCache, block_scope_mask, def_site_retry, module_scope, node_words, param_pattern, resolve_words,
-    use_leaf_res,
+    NAME_CACHE, NameCache, block_scope_mask, def_site_retry, module_scope, node_words, param_pattern,
+    resolve_words_fast, use_leaf_res,
 };
 use super::{Meter, class};
 use crate::consts::{NONE, NS_TYPE, NS_VALUE, bst, da, dk, fuel, ovf, pf, res, seg};
@@ -274,6 +274,46 @@ pub(crate) fn body_paths_with(
     out: &mut Vec<[u32; 3]>,
     m: &mut Meter,
 ) -> u32 {
+    body_paths_core::<false, NAME_CACHE>(t, a, d0, crates, b, cnt_max, locals_cap, locals_buf, out, m, None)
+        .expect("two-pass body_paths_core always returns Some")
+}
+
+/// Single-pass byte-exact fast path for `resolve_bodies_no_meters`: avoids the preliminary `body_count` walk,
+/// uses a 64-entry per-body [`NameCache`], skips generic-chain walks for non-generic owners, and consults a
+/// worker-persistent 256-entry module-scope [`ModCache`]. Returns `None` on rare edge cases (`size > fuel::WALK`,
+/// missing owner def, or fuel overflow) so the caller falls back to exact two-pass `body_count` + `body_paths_with`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn body_paths_single_pass(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    crates: &[[u32; 4]],
+    b: u32,
+    locals_buf: &mut Vec<[u32; 4]>,
+    out: &mut Vec<[u32; 3]>,
+    mc: &mut ModCache,
+) -> Option<u32> {
+    if a.size(b) > fuel::WALK {
+        return None;
+    }
+    let mut m = Meter::default();
+    body_paths_core::<true, 64>(t, a, d0, crates, b, 0, 0, locals_buf, out, &mut m, Some(mc))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn body_paths_core<const SINGLE: bool, const NC: usize>(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    crates: &[[u32; 4]],
+    b: u32,
+    cnt_max: u32,
+    locals_cap: usize,
+    locals_buf: &mut Vec<[u32; 4]>,
+    out: &mut Vec<[u32; 3]>,
+    m: &mut Meter,
+    mut mc: Option<&mut ModCache>,
+) -> Option<u32> {
     let first_out = out.len();
     let mut o = 0u32;
     let mut st = 0u32;
@@ -281,21 +321,61 @@ pub(crate) fn body_paths_with(
     let d = if up == NONE { NONE } else { def_of_node0(d0, up, m) };
     let end = b.wrapping_add(a.size(b));
     if d == NONE {
+        if SINGLE {
+            return None;
+        }
         out.resize(first_out + cnt_max as usize, [0; 3]);
-        return st | bst::OWNER | status_of(o);
+        return Some(st | bst::OWNER | status_of(o));
+    }
+    if SINGLE && (o & ovf::FUEL) != 0 {
+        return None;
     }
     let (mm, cr, ed) = def_scope(t, crates, d);
-    if locals_buf.len() < locals_cap {
+    let d_no_generics = SINGLE && !def_has_generics(a, d0, d, &mut o, m);
+    if SINGLE && (o & ovf::FUEL) != 0 {
+        return None;
+    }
+    if !SINGLE && locals_buf.len() < locals_cap {
         locals_buf.resize(locals_cap, [0; 4]);
     }
-    let mut lc = Locals { l: &mut locals_buf[..locals_cap], nl: 0 };
+    let mut nl = 0usize;
+    macro_rules! add_local {
+        ($name:expr, $node:expr, $vf:expr, $se:expr, $now:expr, $o:expr, $m:expr) => {{
+            if SINGLE {
+                let entry = [$name, $node, $vf, $se];
+                if nl == locals_buf.len() {
+                    locals_buf.push(entry);
+                } else {
+                    locals_buf[nl] = entry;
+                }
+                nl += 1;
+                true
+            } else {
+                let mut lc = Locals { l: &mut locals_buf[..locals_cap], nl };
+                let ok = lc.add($name, $node, $vf, $se, $now, $o, $m);
+                nl = lc.nl;
+                ok
+            }
+        }};
+    }
+    macro_rules! emit_rec {
+        ($i:expr, $p:expr) => {{
+            if SINGLE {
+                let mut p = $p;
+                p.rest = p.rest.min(pf::REST_MASK);
+                out.push([$i, p.res, p.flags | p.rest]);
+            } else {
+                emit(out, first_out + cnt_max as usize, $i, $p, &mut st);
+            }
+        }};
+    }
     // Items and `use`s of the blocks around the owner (a nested fn sees them, not the locals).
     let mut blocks = [(0u32, 0u32); BODY_BLOCKS];
     let mut nb = outer_blocks(a, up, &mut blocks, &mut st, &mut o, m);
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
     let mut nested_binds = true;
-    let mut nc = NameCache::new();
+    let mut nc = NameCache::<NC>::new();
 
     // The patterns of the owner fn's parameters: their bindings are visible in the whole body, their paths resolve in
     // the owner's scope.
@@ -303,7 +383,7 @@ pub(crate) fn body_paths_with(
         let p = if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {
             let name = a.payload[i as usize];
             if name != NONE && name != sym::UNDERSCORE {
-                if !lc.add(name, i, 0, end, 0, o, m) {
+                if !add_local!(name, i, 0, end, 0, o, m) {
                     st |= bst::LOCALS;
                 }
                 PathOut { res: res::make(res::LOCAL, i), rest: 0, flags: 0 }
@@ -312,10 +392,31 @@ pub(crate) fn body_paths_with(
             }
         } else {
             let wd = node_words(t, a, i, x, cr, o, m);
-            resolve_words(t, a, d0, &wd, 0, &mut nc, &blocks[..nb], d, d, mm, cr, ed, o, m)
+            resolve_words_fast(
+                t,
+                a,
+                d0,
+                &wd,
+                0,
+                &mut nc,
+                &blocks[..nb],
+                d,
+                d,
+                mm,
+                cr,
+                ed,
+                o,
+                m,
+                d_no_generics,
+                mc.as_deref_mut(),
+            )
         };
-        emit(out, first_out + cnt_max as usize, i, p, &mut st);
+        emit_rec!(i, p);
     });
+    if SINGLE && (o & ovf::FUEL) != 0 {
+        out.truncate(first_out);
+        return None;
+    }
 
     let mut fw = 0u32;
     let mut i = b + 1;
@@ -336,13 +437,13 @@ pub(crate) fn body_paths_with(
         }
         // Locals whose scope ended are never found again: off the top of the slice (fewer steps for every scan).
         let mut f = 0;
-        while lc.nl > 0 && lc.l[lc.nl - 1][3] <= i {
+        while nl > 0 && locals_buf[nl - 1][3] <= i {
             f += 1;
             if f > fuel::LOCALS {
                 o |= ovf::FUEL;
                 break;
             }
-            lc.nl -= 1;
+            nl -= 1;
         }
         m.note(class::LOCALS, f);
         if starts_nested_item(x) {
@@ -378,7 +479,7 @@ pub(crate) fn body_paths_with(
             } else {
                 use_leaf_res(t, a, d0, i, &blocks[..nb], d, mm, cr, ed, &mut o, m)
             };
-            emit(out, first_out + cnt_max as usize, i, p, &mut st);
+            emit_rec!(i, p);
             i += 1;
             continue;
         }
@@ -395,7 +496,7 @@ pub(crate) fn body_paths_with(
             if !wd.qself && wd.cnt > 0 && w0 < seg::SPECIAL {
                 let ns0 = if wd.cnt == 1 { wd.ns_last } else { NS_TYPE };
                 if ns0 == NS_VALUE && !nested && !(x == kk(k::PAT_IDENT) && !pbc) {
-                    let mut r = lc.nl;
+                    let mut r = nl;
                     let mut f = 0;
                     while r > 0 && first == 0 {
                         f += 1;
@@ -403,7 +504,7 @@ pub(crate) fn body_paths_with(
                             o |= ovf::FUEL;
                             break;
                         }
-                        let l = lc.l[r - 1];
+                        let l = locals_buf[r - 1];
                         if l[0] == w0 && l[2] <= i && i < l[3] && same_local_ctx(a, l[1], l[2], i) {
                             first = res::make(res::LOCAL, l[1]);
                         }
@@ -417,7 +518,24 @@ pub(crate) fn body_paths_with(
                 Some(dm) => (0, dm),
                 None => (nb, mm),
             };
-            p = resolve_words(t, a, d0, &wd, first, &mut nc, &blocks[..nbd], d, dd, mmd, cr, ed, &mut o, m);
+            p = resolve_words_fast(
+                t,
+                a,
+                d0,
+                &wd,
+                first,
+                &mut nc,
+                &blocks[..nbd],
+                d,
+                dd,
+                mmd,
+                cr,
+                ed,
+                &mut o,
+                m,
+                d_no_generics && dd == d,
+                mc.as_deref_mut(),
+            );
             p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mmd, p, &mut o, m);
         }
         // 2. Bindings: an identifier pattern is a fresh binding unless it names a constant or a unit constructor.
@@ -441,31 +559,38 @@ pub(crate) fn body_paths_with(
                 // two `x`s of different macros in one pattern are two bindings).
                 let mut dup = false;
                 let mut f = 0;
-                let nc = name_ctx(a, i);
-                for r in (1..=lc.nl).rev() {
+                let nc_ctx = name_ctx(a, i);
+                for r in (1..=nl).rev() {
                     f += 1;
                     if f > fuel::LOCALS {
                         o |= ovf::FUEL;
                         break;
                     }
-                    let l = lc.l[r - 1];
-                    if l[0] == name && l[2] == vf && l[3] == se && name_ctx(a, l[1]) == nc {
+                    let l = locals_buf[r - 1];
+                    if l[0] == name && l[2] == vf && l[3] == se && name_ctx(a, l[1]) == nc_ctx {
                         dup = true;
                         p.res = res::make(res::LOCAL, l[1]);
                         break;
                     }
                 }
                 m.note(class::LOCALS, f);
-                if !dup && !lc.add(name, i, vf, se, i, &mut o, m) {
+                if !dup && !add_local!(name, i, vf, se, i, &mut o, m) {
                     st |= bst::LOCALS;
                 }
             }
         }
-        emit(out, first_out + cnt_max as usize, i, p, &mut st);
+        emit_rec!(i, p);
         i += 1;
     }
     m.note(class::WALK, fw);
+    if SINGLE {
+        if (o & ovf::FUEL) != 0 {
+            out.truncate(first_out);
+            return None;
+        }
+        return Some(st | status_of(o));
+    }
     // The kernel's output slots of records it did not write stay zero.
     out.resize(first_out + cnt_max as usize, [0; 3]);
-    st | status_of(o)
+    Some(st | status_of(o))
 }

@@ -10,8 +10,9 @@ use crate::interp::{Interp, Outcome, State};
 use concorde_check::ast::k;
 use concorde_check::typed::TypedBody;
 use concorde_codegen::ir::{Caps, ModuleBuf, Op};
+use concorde_layout::TyCx;
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, ty};
+use concorde_ty::consts::{CONST_TAG, UNSET, ck, tf, tk, ty};
 use concorde_ty::solve_cpu::Instance;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::rc::Rc;
@@ -899,22 +900,66 @@ impl Cx<'_> {
         Ok(r)
     }
 
-    fn has_uneval(&mut self, t: u32) -> bool {
-        if t == 0 || t == u32::MAX {
+    fn list_has_uneval(&mut self, l: u32, start: usize) -> bool {
+        if l == 0 || l == UNSET {
             return false;
         }
-        if let Some(&b) = self.uneval.get(&t) {
+        let len = self.tcx().list(l).len();
+        for i in start..len {
+            let k = self.tcx().list(l)[i];
+            if self.has_uneval(k) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_uneval(&mut self, t: u32) -> bool {
+        if t < ty::N_PRESEEDED || t == u32::MAX {
+            return false;
+        }
+        const KNOWN: u8 = 1 << 6;
+        const VAL: u8 = 1 << 7;
+        let is_const = t & CONST_TAG != 0;
+        let sh_idx = if is_const { None } else { self.lc.tcx.shared_index(t) };
+        if let Some(b) = self.shared_flag(sh_idx, KNOWN, VAL) {
             return b;
         }
-        let b = if t & CONST_TAG != 0 {
+        if sh_idx.is_none()
+            && let Some(b) = self.local_flag(t, KNOWN, VAL)
+        {
+            return b;
+        }
+        let b = if is_const {
             let c = t & !CONST_TAG;
             c != 0 && self.tcx().list(c).first() == Some(&ck::UNEVAL)
         } else {
-            let mut kids = vec![];
-            self.tcx().kids(t, &mut kids);
-            kids.into_iter().any(|k| self.has_uneval(k))
+            let e = self.tcx().ent(t);
+            match e[0] {
+                tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => self.has_uneval(e[1]),
+                tk::ARRAY => self.has_uneval(e[1]) || self.has_uneval(CONST_TAG | e[2]),
+                tk::TUPLE => self.list_has_uneval(e[1], 0),
+                tk::FN_PTR => self.list_has_uneval(e[1], 1),
+                tk::FN_DEF
+                | tk::CLOSURE
+                | tk::ADT
+                | tk::ALIAS_PROJ
+                | tk::ALIAS_OPAQUE
+                | tk::ALIAS_INHERENT
+                | tk::ALIAS_FREE => self.list_has_uneval(e[2], 0),
+                tk::DYN => {
+                    let mut kids = vec![];
+                    self.tcx().kids(t, &mut kids);
+                    kids.into_iter().any(|k| self.has_uneval(k))
+                }
+                _ => false,
+            }
         };
-        self.uneval.insert(t, b);
+        if sh_idx.is_some() {
+            self.set_shared_flag(sh_idx, KNOWN, VAL, b);
+        } else {
+            self.set_local_flag(t, KNOWN, VAL, b);
+        }
         b
     }
 

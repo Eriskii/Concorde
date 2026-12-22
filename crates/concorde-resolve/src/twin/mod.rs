@@ -93,8 +93,11 @@ pub fn resolve_bodies(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: 
 }
 
 /// Like [`resolve_bodies`], omitting per-body [`Meter`] storage when the caller only needs the records and status.
+/// Uses the single-pass fast path (`body_paths_single_pass`) with a worker-persistent 256-entry module [`ModCache`]
+/// and largest-first (LPT) task scheduling, falling back per body to the exact two-pass twin on any fuel overflow or
+/// missing owner so the output is 100% byte-identical to [`resolve_bodies`] and the GPU kernels.
 pub fn resolve_bodies_no_meters(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
-    resolve_bodies_inner(r, arena, bodies, threads, false)
+    run_bodies_fast(r, arena, bodies, threads)
 }
 
 fn resolve_bodies_inner(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize, keep_meters: bool) -> TwinOut {
@@ -102,6 +105,132 @@ fn resolve_bodies_inner(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads
         let (cnt, nloc) = body_count(arena, b, m, o);
         bodies::body_paths_with(tab, arena, d0, crates, b, cnt, nloc as usize, locals, out, m)
     })
+}
+
+/// Fast single-pass body resolver for [`resolve_bodies_no_meters`]: splits oversized bodies (`size >= LARGE_BODY`)
+/// into dedicated 1-body tasks, packs consecutive small bodies into blocks of up to `BLOCK`, schedules tasks largest
+/// total node count first (LPT) across `shared_pool()`, and reuses one `ModCache` per worker thread.
+fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
+    const BLOCK: usize = 64;
+    const LARGE_BODY: u32 = 512;
+    let tab = Tab::of(r);
+    let n_defs = r.n(crate::consts::slot::DEFS);
+    let (d0, crates) = (&r.d0.as_slice()[..n_defs], r.crates.as_slice());
+    let nb = bodies.len();
+    let resolve_one = |b: u32,
+                       locals: &mut Vec<[u32; 4]>,
+                       out: &mut Vec<[u32; 3]>,
+                       mc: &mut paths::ModCache,
+                       count_status: &mut u32|
+     -> u32 {
+        if let Some(st) = bodies::body_paths_single_pass(&tab, arena, d0, crates, b, locals, out, mc) {
+            return st;
+        }
+        let (mut m, mut o) = (Meter::default(), 0u32);
+        let (cnt, nloc) = body_count(arena, b, &mut m, &mut o);
+        let st = bodies::body_paths_with(&tab, arena, d0, crates, b, cnt, nloc as usize, locals, out, &mut m);
+        if o & crate::consts::ovf::FUEL != 0 {
+            *count_status |= crate::consts::bst::FUEL;
+        }
+        st
+    };
+    if threads <= 1 || nb <= BLOCK {
+        let mut out = TwinOut {
+            recs: Vec::new(),
+            off: Vec::with_capacity(nb + 1),
+            status: Vec::with_capacity(nb),
+            count_status: 0,
+            meters: Vec::new(),
+        };
+        let mut locals = Vec::new();
+        let mut mc = paths::ModCache::new();
+        for &b in bodies {
+            out.off.push(out.recs.len() as u32);
+            let st = resolve_one(b, &mut locals, &mut out.recs, &mut mc, &mut out.count_status);
+            out.status.push(st);
+        }
+        out.off.push(out.recs.len() as u32);
+        return out;
+    }
+
+    // Partition `bodies` into contiguous ranges `(lo, hi, weight)` in original order, isolating large bodies so they
+    // start immediately on their own worker instead of straggling inside a 64-body tail block.
+    let mut tasks: Vec<(usize, usize, u64)> = Vec::with_capacity(nb.div_ceil(BLOCK) + 16);
+    let mut i = 0usize;
+    while i < nb {
+        let sz = arena.size(bodies[i]);
+        if sz >= LARGE_BODY {
+            tasks.push((i, i + 1, sz as u64));
+            i += 1;
+            continue;
+        }
+        let lo = i;
+        let mut weight = 0u64;
+        while i < nb && i - lo < BLOCK {
+            let s = arena.size(bodies[i]);
+            if s >= LARGE_BODY {
+                break;
+            }
+            weight += s as u64;
+            i += 1;
+        }
+        tasks.push((lo, i, weight));
+    }
+    let n_tasks = tasks.len();
+    let mut order: Vec<usize> = (0..n_tasks).collect();
+    order.sort_unstable_by(|&a, &b| tasks[b].2.cmp(&tasks[a].2).then_with(|| a.cmp(&b)));
+
+    let mut blocks: Vec<Option<BlockOut>> = (0..n_tasks).map(|_| None).collect();
+    let slot = SyncSlot(blocks.as_mut_ptr());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    concorde_cpu::shared_pool().run(&|_| {
+        let mut locals = Vec::new();
+        let mut mc = paths::ModCache::new();
+        loop {
+            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if k >= n_tasks {
+                break;
+            }
+            let ti = order[k];
+            let (lo, hi, _) = tasks[ti];
+            let len = hi - lo;
+            let mut recs = Vec::with_capacity(len * 8);
+            let mut lens = Vec::with_capacity(len);
+            let mut status = Vec::with_capacity(len);
+            let mut count_status = 0u32;
+            for &b in &bodies[lo..hi] {
+                let before = recs.len();
+                let st = resolve_one(b, &mut locals, &mut recs, &mut mc, &mut count_status);
+                lens.push((recs.len() - before) as u32);
+                status.push(st);
+            }
+            // SAFETY: `order` is a permutation of `0..n_tasks` and each `k` is claimed once via `fetch_add`.
+            unsafe {
+                slot.write(ti, Some(BlockOut { recs, lens, status, count_status, meters: Vec::new() }));
+            }
+        }
+    });
+
+    let blocks: Vec<BlockOut> = blocks.into_iter().map(Option::unwrap).collect();
+    let mut off = Vec::with_capacity(nb + 1);
+    let mut status = Vec::with_capacity(nb);
+    let mut count_status = 0u32;
+    let mut total_recs = 0usize;
+    for blk in &blocks {
+        count_status |= blk.count_status;
+        for &l in &blk.lens {
+            off.push(total_recs as u32);
+            total_recs += l as usize;
+        }
+        status.extend_from_slice(&blk.status);
+    }
+    off.push(total_recs as u32);
+
+    let mut recs: Vec<[u32; 3]> = Vec::with_capacity(total_recs);
+    for blk in &blocks {
+        recs.extend_from_slice(&blk.recs);
+    }
+    TwinOut { recs, off, status, count_status, meters: Vec::new() }
 }
 
 /// Runs the twin of the header pass (`res_head_count`, `res_head_paths`) over `bodies`; `flags` are the splice's node
@@ -278,4 +407,155 @@ fn ctx_table<'a>(hyg: Option<crate::input::Hygiene<'a>>, k: usize) -> &'a [u32] 
         let (n, s) = (h.n_ctx as usize, h.ctx_crate.as_slice());
         if n > 0 && s.len() >= (k + 1) * n { &s[k * n..(k + 1) * n] } else { &[][..] }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consts::{NONE, NS_TYPE, NS_VALUE, PUBLIC, dk, res};
+    use concorde_syntax::ast as k;
+
+    #[test]
+    fn single_pass_with_mod_cache_matches_two_pass_bit_for_bit() {
+        // Symbols: 100 = Foo (struct in mod 0), 101 = f1, 102 = f2, 103 = T (generic param of f2), 104 = x (local).
+        const SYM_FOO: u32 = 100;
+        const SYM_F1: u32 = 101;
+        const SYM_F2: u32 = 102;
+        const SYM_T: u32 = 103;
+        const SYM_X: u32 = 104;
+
+        // Arena layout:
+        // 0: FILE (root, size 16)
+        // 1: FN f1 (non-generic, size 7)
+        //   2: FN_BODY (size 6)
+        //     3: PAT_IDENT x (size 1)
+        //     4: E_PATH -> PATH_SEG x (size 2)
+        //       5: PATH_SEG x (size 1)
+        //     6: TY_PATH -> PATH_SEG Foo (size 2)
+        //       7: PATH_SEG Foo (size 1)
+        // 8: FN f2<T> (generic, size 8)
+        //   9: GENERICS (size 2)
+        //     10: TYPE_PARAM T (size 1)
+        //   11: FN_BODY (size 5)
+        //     12: TY_PATH -> PATH_SEG Foo (size 2)  (hits ModCache populated by f1!)
+        //       13: PATH_SEG Foo (size 1)
+        //     14: TY_PATH -> PATH_SEG T (size 2)    (hits f2's generic param T, must not be shadowed by ModCache)
+        //       15: PATH_SEG T (size 1)
+        let head = vec![
+            k::FILE as u32,
+            k::FN as u32,
+            k::FN_BODY as u32,
+            k::PAT_IDENT as u32,
+            k::E_PATH as u32,
+            k::PATH_SEG as u32,
+            k::TY_PATH as u32,
+            k::PATH_SEG as u32,
+            k::FN as u32,
+            k::GENERICS as u32,
+            k::TYPE_PARAM as u32,
+            k::FN_BODY as u32,
+            k::TY_PATH as u32,
+            k::PATH_SEG as u32,
+            k::TY_PATH as u32,
+            k::PATH_SEG as u32,
+        ];
+        let parent = vec![NONE, 0, 1, 2, 2, 4, 2, 6, 0, 8, 9, 8, 11, 12, 11, 14];
+        let size = vec![16, 7, 6, 1, 2, 1, 2, 1, 8, 2, 1, 5, 2, 1, 2, 1];
+        let tok_lo = vec![0; 16];
+        let payload = vec![
+            0, SYM_F1, 0, SYM_X, 0, SYM_X, 0, SYM_FOO, SYM_F2, 0, SYM_T, 0, 0, SYM_FOO, 0, SYM_T,
+        ];
+        let arena = Arena {
+            head: &head,
+            parent: &parent,
+            size: &size,
+            tok_lo: &tok_lo,
+            payload: &payload,
+            tok_ctx: &[],
+            ctx_crate: &[],
+            ctx_site: &[],
+            ctx_strip: &[],
+            ctx_def: &[],
+        };
+        // Defs sorted by node:
+        // d=0: mod root (node 0), d=1: fn f1 (node 1), d=2: fn f2 (node 8), d=3: TYPE_PARAM T (node 10), d=4: struct Foo (node 100)
+        let d0 = vec![
+            [0, dk::MOD, 0, NONE],
+            [1, dk::FN, SYM_F1, 0],
+            [8, dk::FN, SYM_F2, 0],
+            [10, dk::TY_PARAM, SYM_T, 2],
+            [100, dk::STRUCT, SYM_FOO, 0],
+        ];
+        let d1 = vec![
+            [0, 0, 0, 0],
+            [0, NONE, 0, 0],
+            [0, NONE, 0, 0],
+            [0, NONE, 0, 0],
+            [0, NONE, 0, 0],
+        ];
+        let cinfo = vec![[0, NONE, dk::MOD, 0]];
+        let sb = 16u32;
+        let key_foo = ((NS_TYPE as u64) << sb) | SYM_FOO as u64;
+        let key_t_mod = ((NS_TYPE as u64) << sb) | SYM_T as u64;
+        let key_x_val = ((NS_VALUE as u64) << sb) | SYM_X as u64;
+        let ekey = vec![key_foo, key_t_mod, key_x_val];
+        let eval = vec![res::make(res::DEF, 4), res::make(res::DEF, 4), res::make(res::DEF, 1)];
+        let evis = vec![PUBLIC, PUBLIC, PUBLIC];
+        let seg_tab = vec![[0u32, ekey.len() as u32]];
+        let gseg = vec![[0u32, 0u32]];
+        let cprelude = vec![NONE];
+        let croot = vec![0u32];
+        let croot_def = vec![0u32];
+        let wk_tab = vec![NONE; 32];
+        let crates = vec![[0u32, 0, 0, 2]];
+        let tab = Tab {
+            d1: &d1,
+            cinfo: &cinfo,
+            ekey: &ekey,
+            eval: &eval,
+            evis: &evis,
+            seg: &seg_tab,
+            glob0: &[],
+            gtarget: &[],
+            gseg: &gseg,
+            cprelude: &cprelude,
+            croot: &croot,
+            croot_def: &croot_def,
+            ext_key: &[],
+            ext_val: &[],
+            wk: &wk_tab,
+            dyn_ext: &[],
+            dyn_n: 0,
+            dyn_cap: 0,
+            sb,
+            n_ext: 0,
+        };
+
+        let mut mc = paths::ModCache::new();
+        let mut locals_fast = Vec::new();
+        let mut locals_ref = Vec::new();
+        for &body in &[2u32, 11u32, 2u32] {
+            let mut out_fast = Vec::new();
+            let st_fast = bodies::body_paths_single_pass(
+                &tab,
+                &arena,
+                &d0,
+                &crates,
+                body,
+                &mut locals_fast,
+                &mut out_fast,
+                &mut mc,
+            )
+            .expect("single pass succeeds on valid body");
+
+            let (mut m, mut o) = (Meter::default(), 0u32);
+            let (cnt, nloc) = body_count(&arena, body, &mut m, &mut o);
+            let mut out_ref = Vec::new();
+            let st_ref =
+                bodies::body_paths_with(&tab, &arena, &d0, &crates, body, cnt, nloc as usize, &mut locals_ref, &mut out_ref, &mut m);
+
+            assert_eq!(st_fast, st_ref, "status mismatch for body {body}");
+            assert_eq!(out_fast, out_ref, "records mismatch for body {body}");
+        }
+    }
 }

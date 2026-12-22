@@ -3038,3 +3038,34 @@ int main(int argc, char **argv) {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(run.status.success(), "linear_drop_tuple harness failed: {}", String::from_utf8_lossy(&run.stderr));
 }
+
+#[test]
+fn linux_cbrt_resolves_to_compiler_builtins_not_glibc_libm() {
+    let src = r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn probe_cbrt(x: f64, y: f32) -> f64 {
+    x.cbrt() + (y.cbrt() as f64)
+}
+fn main() {
+    let r = probe_cbrt(std::hint::black_box(-27.0f64), std::hint::black_box(-27.0f32));
+    assert_eq!(r.to_bits(), (-6.0f64).to_bits());
+}
+"#;
+    for (triple, tag) in [
+        ("aarch64-unknown-linux-gnu", "linux_arm64_cbrt"),
+        ("x86_64-unknown-linux-gnu", "linux_x86_cbrt"),
+    ] {
+        let target = TargetSpec::from_triple(triple).expect("linux target");
+        let res = lower_source_inner(target, src, tag, true);
+        assert_zero_reachable_stubs(target, &res.st);
+        let imports: Vec<&str> = res.m.imports.iter().map(|s| s.as_str()).collect();
+        assert!(
+            !imports.iter().any(|&s| s == "cbrt" || s == "cbrtf"),
+            "{triple}: cbrt/cbrtf must resolve to compiler_builtins (core-math) instead of glibc libm imports: {imports:?}"
+        );
+        assert!(
+            res.m.names.iter().any(|n| n.contains("cbrt")),
+            "{triple}: expected lowered compiler_builtins::math::full_availability::cbrt in module names"
+        );
+    }
+}

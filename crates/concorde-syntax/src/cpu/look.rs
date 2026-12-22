@@ -81,8 +81,11 @@ impl<'a> View<'a> {
     #[inline(always)]
     pub fn cond(&self, a: u16, b: u16, c: u16, pos: u32, end: u32) -> bool {
         let c0 = self.at(pos, end);
-        if !self.in_set(a, c0) || b == 0 {
-            return self.in_set(a, c0);
+        if !self.in_set(a, c0) {
+            return false;
+        }
+        if b == 0 {
+            return true;
         }
         let p1 = pos.wrapping_add(glue(c0));
         let c1 = self.at(p1, end);

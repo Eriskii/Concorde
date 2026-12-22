@@ -195,9 +195,25 @@ fn pm_stage_text(
     (lo, hi)
 }
 
+/// Fast 64-slot direct-mapped hash for L1 symbol caching across repetitive proc-macro outputs.
+#[inline(always)]
+fn sym_cache_slot(b: &[u8]) -> usize {
+    let n = b.len();
+    if n == 0 {
+        return 0;
+    }
+    let h = (b[0] as usize)
+        .wrapping_mul(31)
+        .wrapping_add(b[n - 1] as usize)
+        .wrapping_mul(17)
+        .wrapping_add(b[n >> 1] as usize)
+        .wrapping_add(n.wrapping_mul(13));
+    h & 63
+}
+
 impl Expander {
     /// Stages all eligible `Ok` proc-macro outputs in parallel across `self.pool` (symbol `peek`, text/span
-    /// staging, `ext_pos` coalescing, delimiter matching, and `mark_edition`) when total output tokens >= 4096.
+    /// staging, `ext_pos` coalescing, delimiter matching, and `mark_edition`) when total output tokens >= 2048.
     pub(crate) fn pm_stage_outputs(
         &mut self,
         jobs: &[PmJob],
@@ -215,7 +231,7 @@ impl Expander {
                 work.push((j, toks.len()));
             }
         }
-        if total < 4096 || work.len() < 2 {
+        if total < 2048 || work.len() < 2 {
             return Vec::new();
         }
         let _span = concorde_cpu::trace::span("pm_turn: stage outputs (parallel)");
@@ -241,7 +257,7 @@ impl Expander {
         out
     }
 
-    fn pm_stage_one(&self, toks: &[PmTok], krate: u16, local_base: u32) -> Result<StagedPmOut, String> {
+    fn pm_stage_one<'a>(&self, toks: &'a [PmTok], krate: u16, local_base: u32) -> Result<StagedPmOut, String> {
         let mut add = 0usize;
         for t in toks {
             add += match t.tag {
@@ -262,8 +278,15 @@ impl Expander {
         let src = &self.src;
         let pm = self.pm.as_deref();
         let syms = &self.syms;
-        let mut push_sym = |tok_off: usize, bytes: &[u8]| -> u32 {
+        let mut sym_cache: [(&'a [u8], u32); 64] = [(&[], NO_SYM); 64];
+        let mut push_sym = |tok_off: usize, bytes: &'a [u8]| -> u32 {
+            let slot = sym_cache_slot(bytes);
+            let cached = sym_cache[slot];
+            if cached.1 != NO_SYM && cached.0 == bytes {
+                return cached.1;
+            }
             if let Some(id) = syms.peek(src, bytes) {
+                sym_cache[slot] = (bytes, id);
                 id
             } else {
                 let slo = new_sym_buf.len() as u32;
@@ -562,7 +585,7 @@ impl Expander {
     }
 
     /// Appends a macro's output `toks` for a call in crate `krate`; returns the first and end token.
-    pub(crate) fn pm_append(&mut self, toks: &[PmTok], krate: u16) -> Result<(usize, usize), String> {
+    pub(crate) fn pm_append<'a>(&mut self, toks: &'a [PmTok], krate: u16) -> Result<(usize, usize), String> {
         let mut add = 0usize;
         for t in toks {
             add += match t.tag {
@@ -605,7 +628,17 @@ impl Expander {
         let mut open: Vec<(u8, bool)> = Vec::with_capacity(16);
         let mut scratch = String::with_capacity(64);
         let mut last_ext: (u32, Option<PmSpan>) = (u32::MAX, None);
-        let intern_sym = |syms: &mut Symbols, src: &mut Source, _j: usize, bytes: &[u8]| syms.intern(src, bytes);
+        let mut sym_cache: [(&'a [u8], u32); 64] = [(&[], NO_SYM); 64];
+        let mut intern_sym = |syms: &mut Symbols, src: &mut Source, _j: usize, bytes: &'a [u8]| -> u32 {
+            let slot = sym_cache_slot(bytes);
+            let cached = sym_cache[slot];
+            if cached.1 != NO_SYM && cached.0 == bytes {
+                return cached.1;
+            }
+            let id = syms.intern(src, bytes);
+            sym_cache[slot] = (bytes, id);
+            id
+        };
         for (j, t) in toks.iter().enumerate() {
             let ctx = t.span.ctx;
             let next_op = toks.get(j + 1).is_some_and(|n| n.tag == tag::OP);

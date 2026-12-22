@@ -874,6 +874,9 @@ impl Fx<'_, '_, '_> {
             if let Some(f) = self.cx.exported_fn(def) {
                 return self.call_def(f, args, vals, ret);
             }
+            if let Some(f) = self.cx.compiler_builtin_fn(def) {
+                return self.call_def(f, args, vals, ret);
+            }
             return self.extern_call(def, &vals, ret);
         }
         let path = self.cx.path_str(def);

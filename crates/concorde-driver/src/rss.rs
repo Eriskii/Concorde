@@ -74,9 +74,13 @@ fn configured_limit_mb(env: Option<&str>) -> u64 {
     env.and_then(|v| v.parse().ok()).unwrap_or_else(default_limit_mb)
 }
 
+fn configured_limit_bytes(env: Option<&str>) -> u64 {
+    configured_limit_mb(env).saturating_mul(1 << 20)
+}
+
 pub fn watchdog() {
     let env = std::env::var("CONCORDE_MAX_RSS_MB").ok();
-    let limit: u64 = configured_limit_mb(env.as_deref()) << 20;
+    let limit: u64 = configured_limit_bytes(env.as_deref());
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -101,5 +105,7 @@ mod tests {
         assert_eq!(configured_limit_mb(Some("4096")), 4096);
         assert_eq!(configured_limit_mb(Some("20480")), 20480);
         assert_eq!(configured_limit_mb(Some("not-a-number")), def);
+        assert_eq!(configured_limit_bytes(Some("4096")), 4096u64 << 20);
+        assert_eq!(configured_limit_bytes(Some("18446744073709551615")), u64::MAX);
     }
 }

@@ -347,7 +347,7 @@ impl B<'_, '_> {
     pub fn if_expr(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
         let kids = self.kids(n);
         let has_else = self.fl(n) & k::F_HAS_ELSE != 0;
-        let pairs = if has_else { (kids.len() - 1) / 2 } else { kids.len() / 2 };
+        let pairs = if has_else { kids.len().saturating_sub(1) / 2 } else { kids.len() / 2 };
         let r = self.val_for(ty);
         let join = self.new_block();
         for i in 0..pairs {

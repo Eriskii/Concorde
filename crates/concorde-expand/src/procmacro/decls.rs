@@ -36,7 +36,7 @@ impl Expander {
         let scan_range = |lo: usize, hi: usize| -> Vec<(u32, PmFnRec)> {
             let mut found = vec![];
             for item in lo..hi {
-                if a.kind(item) != k::FN || self.dead[item] != 0 {
+                if a.kind(item) != k::FN || self.dead[item] != 0 || self.exp_of.contains_key(&(item as u32)) {
                     continue;
                 }
                 // Check that `item` is in its crate's root module (no enclosing `MOD`, `IMPL`, `TRAIT`, body, etc.)

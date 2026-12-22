@@ -318,7 +318,7 @@ fn expand_round(
         if let Some(r) = nodes_room {
             r.join();
         }
-        ex.attach_bodies(&st, &parsed);
+        ex.attach_bodies_owned(&st, parsed);
         bs.attach_ms = ms(t);
     }
     let _span = concorde_cpu::trace::span("bodies: expand macro calls");

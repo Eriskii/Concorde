@@ -127,7 +127,11 @@ impl Tables {
         if curr_id == NO_STENCIL {
             return false;
         }
-        let cons = (self.info(curr_id).1 >> 19) & 7;
+        let info1 = self.info(curr_id).1;
+        if patch_ra_reg(curr, info1) != 0 {
+            return false;
+        }
+        let cons = (info1 >> 19) & 7;
         if cons == 0 {
             return false;
         }
@@ -147,7 +151,11 @@ impl Tables {
         if curr_id == NO_STENCIL || skip_x9_base_reg(curr) != 0 {
             return 0;
         }
-        let cons_b = (self.info(curr_id).1 >> 22) & 7;
+        let info1 = self.info(curr_id).1;
+        if patch_ra_reg(curr, info1) != 0 || patch_rb_reg(curr, info1) != 0 {
+            return 0;
+        }
+        let cons_b = (info1 >> 22) & 7;
         if cons_b == 0 {
             return 0;
         }
@@ -204,7 +212,11 @@ impl Tables {
     /// `can_skip_store` in `cg_prelude.metal`).
     #[inline]
     pub fn can_skip_store(&self, curr: &Op, next: &Op) -> bool {
-        if matches!(next.code, OP_CONST | OP_COPYN | OP_MEMCPY) {
+        if next.code == OP_MEMCPY {
+            return has_dead_d(curr.flags)
+                && can_forward_memcpy_mask(self.op_prod_kind(curr), curr, next) != 0;
+        }
+        if matches!(next.code, OP_CONST | OP_COPYN) {
             return false;
         }
         let next_id = self.stencil_id(next);
@@ -409,6 +421,75 @@ pub fn const_zero_store(op: &Op) -> bool {
         && const_direct_reg(op) == 0
         && cache_reg(unpack_fd(op.flags)) == 0
         && !has_dead_d(op.flags)
+}
+
+/// Cached register `ra` (`12..=15` / `19..=26`) when word 0 (`ldr r0, [sp, #a]`) of a `CAN_PATCH_RA` (`info1[30]`)
+/// stencil can be skipped and `Rn = 0` patched directly to `ra` in `sw[op_wi]`. Twin of `patch_ra_reg` in `cg_prelude.metal`.
+#[inline]
+pub fn patch_ra_reg(op: &Op, info1: u32) -> u32 {
+    if ((info1 >> 30) & 1) == 0 {
+        return 0;
+    }
+    let ra = cache_reg(unpack_ca(op.flags));
+    if ra == 0 {
+        return 0;
+    }
+    let cons = (info1 >> 19) & 7;
+    if !(1..=4).contains(&cons) {
+        return 0;
+    }
+    let s = fwd_scale(cons);
+    if (op.a & ((1u32 << s) - 1)) == 0 && (op.a >> s) < 4096 { ra } else { 0 }
+}
+
+/// Cached register `rb` (`12..=15` / `19..=26`) when word 1 (`ldr r1, [sp, #b]`) of a `CAN_PATCH_RB` (`info1[31]`)
+/// stencil can be skipped and `Rm = 1` patched directly to `rb` in `sw[2]`. Twin of `patch_rb_reg` in `cg_prelude.metal`.
+#[inline]
+pub fn patch_rb_reg(op: &Op, info1: u32) -> u32 {
+    if ((info1 >> 31) & 1) == 0 {
+        return 0;
+    }
+    let rb = cache_reg(unpack_cb(op.flags));
+    if rb == 0 {
+        return 0;
+    }
+    let cons_b = (info1 >> 22) & 7;
+    if !(1..=4).contains(&cons_b) {
+        return 0;
+    }
+    let s = fwd_scale(cons_b);
+    if (op.b & ((1u32 << s) - 1)) == 0 && (op.b >> s) < 4096 { rb } else { 0 }
+}
+
+/// Whether `curr` (`OP_JMPNZ`/`OP_JMPZ` on `TY_I8` with uncached `a`) can skip `ldrb w0, [sp, #a]` and branch
+/// directly on `w3` because `prev` (`OP_ADDOVF_*`/`OP_SUBOVF_*`/`OP_MULOVF_*`, `sub == 0`) just stored its overflow
+/// flag from `w3` into `prev.d + (1 << prev.ty) == curr.a`. Twin of `can_forward_ovf_w3` in `cg_prelude.metal`.
+#[inline]
+pub fn can_forward_ovf_w3(prev: &Op, curr: &Op) -> bool {
+    (OP_ADDOVF_U..=OP_MULOVF_S).contains(&prev.code)
+        && (prev.flags & 7) == 0
+        && prev.ty <= TY_I64
+        && matches!(curr.code, OP_JMPNZ | OP_JMPZ)
+        && curr.ty == TY_I8
+        && cache_reg(unpack_ca(curr.flags)) == 0
+        && curr.a < 4096
+        && curr.a == prev.d.wrapping_add(1u32 << prev.ty)
+}
+
+/// Bitmask (`1` = `x9 <- x0` for `curr.d`, `2` = `x10 <- x0` for `curr.a`) for `OP_MEMCPY` pointer forwarding from
+/// `prev`'s 64-bit `x0` result. Twin of `can_forward_memcpy_mask` in `cg_prelude.metal`.
+#[inline]
+pub fn can_forward_memcpy_mask(prod: u32, prev: &Op, curr: &Op) -> u32 {
+    if curr.code != OP_MEMCPY
+        || prod != 4
+        || (curr.d & 7) != 0
+        || (curr.a & 7) != 0
+        || curr.d >= 32768
+        || curr.a >= 32768
+    {
+        return 0;
+    }
+    u32::from(prev.d == curr.d) | (u32::from(prev.d == curr.a) << 1)
 }
 
 /// Producer kind expected in `r0` by `OP_STORE` for scalar types (`OP_STORE` loads/stores `F32`/`F64` through

@@ -49,6 +49,75 @@ fn writes_w0_zero_ext(w: u32) -> bool {
     (w >> 31) == 0 && matches!(op0, 0b1000 | 0b1001 | 0b0101 | 0b1101)
 }
 
+/// Whether ARM64 instruction `w` is a pure GPR immediate or register data-processing instruction reading `Rn == 0`
+/// (bits `[9:5] == 0`) with `r0` not also read via `Rm`/`Rd`/`Ra`, so `(w | (ra << 5))` directly substitutes `ra`.
+fn reads_rn0_only(w: u32) -> bool {
+    if ((w >> 5) & 31) != 0 {
+        return false;
+    }
+    // Immediate DP: add/adds/sub/subs/cmp/cmn imm, logical imm, sbfm/ubfm (excluding bfm which reads Rd).
+    let imm_op = w & 0x1F80_0000;
+    if imm_op == 0x1100_0000
+        || imm_op == 0x1200_0000
+        || (imm_op == 0x1300_0000 && (w & 0x6000_0000) != 0x2000_0000)
+    {
+        return true;
+    }
+    // Register DP: logical shifted reg, add/sub shifted reg, 2-src DP (div/shifts), `mul` (`madd ..., xzr`).
+    let is_reg_dp = (w & 0x1F00_0000) == 0x0A00_0000
+        || (w & 0x1F20_0000) == 0x0B00_0000
+        || (w & 0x5FE0_0000) == 0x1AC0_0000
+        || (w & 0x7FE0_FC00) == 0x1B00_7C00;
+    is_reg_dp && ((w >> 16) & 31) != 0
+}
+
+/// Whether ARM64 instruction `w` is a pure GPR register data-processing instruction reading `Rm == 1`
+/// (bits `[20:16] == 1`) with `r1` not also read via `Rn`/`Ra`, so replacing `[20:16]` with `rb` directly substitutes `rb`.
+fn reads_rm1_only(w: u32) -> bool {
+    if ((w >> 16) & 31) != 1 || ((w >> 5) & 31) == 1 {
+        return false;
+    }
+    (w & 0x1F00_0000) == 0x0A00_0000
+        || (w & 0x1F20_0000) == 0x0B00_0000
+        || (w & 0x5FE0_0000) == 0x1AC0_0000
+        || (w & 0x7FE0_FC00) == 0x1B00_7C00
+}
+
+/// Whether words after `sw[op_wi]` never read `r1` and (unless `sw[op_wi]` overwrites `r0`) never read `r0`.
+fn tail_safe_for_reg_patch(s: &super::Stencil, op_wi: usize) -> bool {
+    let nw = s.words.len();
+    if nw <= op_wi + 1 {
+        return false;
+    }
+    let w = s.words[op_wi];
+    let rd = w & 31;
+    // Shape 1: `<op> r0, ...; str{b,h,} r0, [sp, #d]` (any 1..=8 B GPR scalar store, including I8/I16 ALU).
+    if nw == op_wi + 2
+        && rd == 0
+        && matches!(s.words[op_wi + 1], 0x3900_03E0 | 0x7900_03E0 | 0xB900_03E0 | 0xF900_03E0)
+    {
+        return true;
+    }
+    // Shape 2: `cmp ...; cset w0, cond; strb w0, [sp, #d]` (`OP_ICMP_*`).
+    if nw == op_wi + 3
+        && rd == 31
+        && (s.words[op_wi + 1] & 0xFFFF_0FFF) == 0x1A9F_07E0
+        && s.words[op_wi + 2] == 0x3900_03E0
+    {
+        return true;
+    }
+    // Shape 3: `cmp ...; <branches only>` (`OP_JMP_*`).
+    if rd == 31 && s.words[op_wi + 1..].iter().all(|&x| is_branch_word(x)) {
+        return true;
+    }
+    // Shape 4: `adds/subs r0, r0, r1; cset w3, cond; str r0, [sp, #d]; strb w3, [sp, #d+sz]` (`OP_ADDOVF_*`/`OP_SUBOVF_*`).
+    nw == op_wi + 4
+        && rd == 0
+        && (s.words[op_wi + 1] & 0xFFFF_0FFF) == 0x1A9F_07E3
+        && matches!(s.words[op_wi + 2], 0xB900_03E0 | 0xF900_03E0)
+        && s.words[op_wi + 3] == 0x3900_03E3
+}
+
 /// Whether ARM64 instruction `w` writes its scalar result purely to `Rd`/`Rt = r0` (bits `[4:0] == 0`) with
 /// bits `[4:0]` unused as an input register, so `w | rd` redirects its output directly into cache register `rd`.
 fn writes_r0_patchable(w: u32) -> bool {
@@ -245,7 +314,31 @@ fn peephole_flags(s: &super::Stencil) -> u32 {
             && writes_r0_patchable(s.words[nw - 2])
             && !s.holes.iter().any(|h| h.word as usize == nw - 2 && matches!(h.kind, K_WORD | K_B26)),
     );
-    (prod << 16) | (cons << 19) | (cons_b << 22) | (cons_x9 << 25) | (ow << 27) | (can_patch_rd << 29)
+    let op_wi = if cons_b != 0 { 2 } else { 1 };
+    let op_word_clean = nw > op_wi
+        && tail_safe_for_reg_patch(s, op_wi)
+        && !s.holes.iter().any(|h| {
+            h.word as usize == op_wi
+                && matches!(h.kind, K_WORD | K_B26 | K_B19 | K_ADRP | K_MOVW0..=K_MOVW3 | K_MOVW0_CHK)
+        });
+    let can_patch_ra = u32::from(
+        (1..=4).contains(&cons) && cons_x9 == 0 && op_word_clean && reads_rn0_only(s.words[op_wi]),
+    );
+    let can_patch_rb = u32::from(
+        (1..=4).contains(&cons_b)
+            && cons_x9 == 0
+            && op_word_clean
+            && reads_rm1_only(s.words[op_wi])
+            && !s.holes.iter().any(|h| h.word as usize == op_wi),
+    );
+    (prod << 16)
+        | (cons << 19)
+        | (cons_b << 22)
+        | (cons_x9 << 25)
+        | (ow << 27)
+        | (can_patch_rd << 29)
+        | (can_patch_ra << 30)
+        | (can_patch_rb << 31)
 }
 
 /// Layout (all `u32` words): header | lut (u16 packed) | info (2 words each) | code words | holes | rules (u8 packed).
@@ -340,6 +433,8 @@ pub fn metal_defines() -> String {
         ("OP_ADDOVF_S", OP_ADDOVF_S),
         ("OP_SUBOVF_U", OP_SUBOVF_U),
         ("OP_SUBOVF_S", OP_SUBOVF_S),
+        ("OP_MULOVF_U", OP_MULOVF_U),
+        ("OP_MULOVF_S", OP_MULOVF_S),
         ("OP_ICMP_EQ", OP_ICMP_EQ),
         ("OP_ICMP_NE", OP_ICMP_NE),
         ("OP_ICMP_ULT", OP_ICMP_ULT),

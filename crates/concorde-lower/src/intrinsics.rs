@@ -314,6 +314,9 @@ impl Fx<'_, '_, '_> {
             }
             "copy_nonoverlapping" | "copy" | "volatile_copy_memory" | "volatile_copy_nonoverlapping_memory" => {
                 let tl = self.tl(targs[0])?;
+                if tl.size == 0 {
+                    return Ok(V::Zst);
+                }
                 let (a, b, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
                 let (s, d) = if name.starts_with("volatile") { (b, a) } else { (a, b) };
                 let sz = self.konst(TY_I64, tl.size as u64);
@@ -340,6 +343,9 @@ impl Fx<'_, '_, '_> {
             }
             "write_bytes" | "volatile_set_memory" => {
                 let tl = self.tl(targs[0])?;
+                if tl.size == 0 {
+                    return Ok(V::Zst);
+                }
                 let (d, v, n) = (sc(self, 0)?, sc(self, 1)?, sc(self, 2)?);
                 let sz = self.konst(TY_I64, tl.size as u64);
                 let bytes = self.b.bin_new(OP_MUL, TY_I64, n, sz);

@@ -1878,3 +1878,221 @@ unsafe fn decode_direct_bits_aarch64(
         ]
     );
 }
+
+#[test]
+fn include_eager_macro_path_and_empty_args_error() {
+    let dir = std::env::temp_dir().join(format!("concorde-inc-eager-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("inc_item.rs"), "pub const INCLUDED_VAL: u32 = 42;").unwrap();
+
+    // 1. `include!(my_path!())` in item position exercises `builtins_planned` eager fallback.
+    let code = r#"
+        #[rustc_builtin_macro] macro_rules! include { () => {} }
+        #[rustc_builtin_macro] macro_rules! concat { () => {} }
+        macro_rules! stem { () => { "inc_item" }; }
+        include!(concat!(stem!(), ".rs"));
+    "#;
+    let bytes = code.as_bytes().to_vec();
+    let fs = [0u32, bytes.len() as u32];
+    let out = CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let mut syn = Syn::new(1).unwrap();
+    let parsed = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+    assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: Source::new(bytes),
+        syms,
+        arena: parsed.arena.into_arena(),
+        crates: vec![CrateInfo {
+            name: "testcrate".into(),
+            edition: 2024,
+            root: 0,
+            cfg: Default::default(),
+            env: vec![],
+            deps: vec![],
+        }],
+    });
+    ex.files = vec![concorde_expand::driver::FileMeta { path: dir.join("main.rs"), start: 0 }];
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let found_const = (0..ex.arena.len()).any(|i| {
+        ex.arena.kind(i) == k::CONST
+            && !ex.is_dead(i)
+            && ex.syms.text(&ex.src, ex.arena.payload[i]) == b"INCLUDED_VAL"
+    });
+    assert!(found_const, "expected INCLUDED_VAL from eager include!(concat!(stem!(), \".rs\"))");
+
+    // 2. `include!()` with zero arguments must report a diagnostic instead of panicking.
+    let bad = r#"
+        #[rustc_builtin_macro] macro_rules! include { () => {} }
+        include!();
+    "#;
+    let bbytes = bad.as_bytes().to_vec();
+    let bfs = [0u32, bbytes.len() as u32];
+    let bout = CpuLexer::new(1).lex_blocking(&bbytes, &bfs).unwrap();
+    let btoks = Toks::from_slices(bout.kind(), bout.flags(), bout.lo(), bout.hi(), bout.aux());
+    let bsyms = Symbols::new(bout.sym_lo().to_vec(), bout.sym_hi().to_vec());
+    let bparsed = syn.parse(&btoks, 0, btoks.len(), &[0]).unwrap();
+    let mut ex_bad = Expander::new(ExpandInput {
+        toks: btoks,
+        src: Source::new(bbytes),
+        syms: bsyms,
+        arena: bparsed.arena.into_arena(),
+        crates: vec![CrateInfo {
+            name: "testcrate".into(),
+            edition: 2024,
+            root: 0,
+            cfg: Default::default(),
+            env: vec![],
+            deps: vec![],
+        }],
+    });
+    ex_bad.start();
+    ex_bad.run(&mut syn, 32).unwrap();
+    assert!(
+        ex_bad.diags.iter().any(|d| d.msg.contains("include! takes 1 argument")),
+        "expected clean diagnostic for empty include!(), got: {:?}",
+        ex_bad.diags
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn raw_idents_through_macro_rules_and_concat_rejects_raw_bool() {
+    let code = r#"
+        macro_rules! make_fns {
+            ($($name:ident),+) => {
+                $(pub fn $name() -> u32 { 1 })+
+            };
+        }
+        make_fns!(r#type, r#match, r#gen);
+    "#;
+    let (ex, _) = expand_snippet(code, 2024, false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let fn_names: Vec<String> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN && !ex.is_dead(i))
+        .map(|i| String::from_utf8_lossy(ex.syms.text(&ex.src, ex.arena.payload[i])).into_owned())
+        .collect();
+    assert_eq!(fn_names, vec!["type", "match", "gen"]);
+
+    // `concat!(r#true)` must reject the raw identifier instead of treating it as boolean literal `true`.
+    let bad = r#"
+        #[rustc_builtin_macro] macro_rules! concat { () => {} }
+        const S: &str = concat!(r#true);
+    "#;
+    let (mut ex_bad, mut syn) = expand_snippet(bad, 2024, false);
+    let leaves: Vec<u32> = (0..ex_bad.arena.len())
+        .filter(|&i| ex_bad.arena.kind(i) == 91 && ex_bad.arena.size[i] == 1 && !ex_bad.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex_bad.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(
+        ex_bad.diags.iter().any(|d| d.msg.contains("expected a literal")),
+        "expected concat!(r#true) to fail with literal error, got: {:?}",
+        ex_bad.diags
+    );
+}
+
+#[test]
+fn nested_macro_rules_dollar_escape_and_hygiene() {
+    let code = r#"
+        macro_rules! def_adder {
+            ($mac:ident, $k:expr) => {
+                macro_rules! $mac {
+                    ($$x:expr) => {{
+                        let tmp = $$x;
+                        tmp + $k
+                    }};
+                }
+            };
+        }
+        def_adder!(add_ten, 10);
+        fn f() -> u32 {
+            let tmp = 5;
+            add_ten!(tmp)
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(code, 2024, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    // The `tmp` introduced by `add_ten!` must carry a distinct non-zero hygiene context from the caller's `tmp`.
+    let mut pat_ctxs = Vec::new();
+    for i in 0..ex.arena.len() {
+        if ex.arena.kind(i) == concorde_syntax::ast::PAT_IDENT && !ex.is_dead(i) && ex.syms.text(&ex.src, ex.arena.payload[i]) == b"tmp" {
+            pat_ctxs.push(ex.toks.ctx[ex.arena.tok_lo[i] as usize]);
+        }
+    }
+    assert_eq!(pat_ctxs.len(), 2, "expected outer + macro-hygienic `tmp` bindings, got {pat_ctxs:?}");
+    assert_eq!(pat_ctxs[0], 0, "caller `tmp` should have root hygiene context 0");
+    assert_ne!(pat_ctxs[1], 0, "macro-introduced `tmp` must have non-zero hygiene context");
+}
+
+#[test]
+fn reexported_macro_dollar_crate_resolves_to_defining_crate() {
+    let src_a = r#"
+        pub const FROM_A: u32 = 7;
+        #[macro_export]
+        macro_rules! orig {
+            () => { pub const OUT: u32 = $crate::FROM_A; };
+        }
+    "#;
+    let src_b = r#"
+        pub use crate_a::orig as aliased;
+    "#;
+    let src_c = r#"
+        crate_b::aliased!();
+    "#;
+    let mut bytes = Vec::new();
+    let mut fs = vec![0u32];
+    for s in [src_a, src_b, src_c] {
+        bytes.extend_from_slice(s.as_bytes());
+        fs.push(bytes.len() as u32);
+    }
+    let out = CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let mut syn = Syn::new(1).unwrap();
+    let starts: Vec<u32> = out.file_token_start[..3].to_vec();
+    let parsed = syn.parse(&toks, 0, toks.len(), &starts).unwrap();
+    assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+    let arena = parsed.arena.into_arena();
+    let roots: Vec<u32> = (0..arena.len())
+        .filter(|&i| arena.kind(i) == k::FILE && arena.parent[i] == concorde_expand::arena::NONE)
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(roots.len(), 3);
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: Source::new(bytes),
+        syms,
+        arena,
+        crates: vec![
+            CrateInfo { name: "crate_a".into(), edition: 2024, root: roots[0], cfg: Default::default(), env: vec![], deps: vec![] },
+            CrateInfo { name: "crate_b".into(), edition: 2024, root: roots[1], cfg: Default::default(), env: vec![], deps: vec![("crate_a".into(), 0)] },
+            CrateInfo { name: "crate_c".into(), edition: 2024, root: roots[2], cfg: Default::default(), env: vec![], deps: vec![("crate_b".into(), 1)] },
+        ],
+    });
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(ex.expansions.len(), 1, "expected crate_b::aliased!() to expand");
+    // Locate the emitted `$crate` token and confirm its hygiene resolves to crate 0 (`crate_a`), not `crate_b` or `crate_c`.
+    let dc_tok = (0..ex.toks.len())
+        .find(|&i| ex.toks.kind[i] == concorde_expand::tok::kind::IDENT && ex.toks.aux[i] == concorde_expand::tok::DOLLAR_CRATE)
+        .expect("expected emitted DOLLAR_CRATE token");
+    let m = ex.hyg.dollar_crate_macro(ex.toks.ctx[dc_tok]).expect("dollar_crate_macro");
+    assert_eq!(ex.macros[m as usize].crate_id, 0, "$crate in re-exported macro must resolve to defining crate_a (0)");
+}

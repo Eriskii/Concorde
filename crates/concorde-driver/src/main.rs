@@ -85,30 +85,46 @@ fn is_help_request(args: &[String]) -> bool {
     }
 }
 
+/// Process CLI arguments with `@response-file` expansion cached once across `__mod_init_func` (`wants_gpu`,
+/// `boot_specs`) and `main()` (skipping `@` expansion for `concorde cargo` and `--chip-test` passthroughs).
+fn cached_args() -> &'static Result<Vec<String>, String> {
+    static ARGS: std::sync::OnceLock<Result<Vec<String>, String>> = std::sync::OnceLock::new();
+    ARGS.get_or_init(|| {
+        let raw: Vec<String> = std::env::args().collect();
+        if raw.len() <= 1
+            || raw.get(1).is_some_and(|a| a == "cargo")
+            || chip_test::is_requested(&raw)
+            || is_help_request(&raw)
+        {
+            return Ok(raw);
+        }
+        rustc::expand_response_files(&raw)
+    })
+}
+
 /// Whether this run builds a program (the boot constructor asks before `main`; nothing else uses the GPU): versions,
 /// help, prints, `concorde cargo`, libraries (whose builds write a manifest and compile nothing), and CPU-only unit
 /// specs do not.
 fn wants_gpu() -> bool {
-    let raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.len() <= 1
-        || raw_args.get(1).is_some_and(|a| a == "cargo")
-        || chip_test::is_requested(&raw_args)
-        || is_help_request(&raw_args)
+    let Ok(args) = cached_args() else {
+        return false;
+    };
+    if args.len() <= 1
+        || args.get(1).is_some_and(|a| a == "cargo")
+        || chip_test::is_requested(args)
+        || is_help_request(args)
+        || is_rustdoc_test(args)
     {
         return false;
     }
-    let args = rustc::expand_response_files(&raw_args).unwrap_or(raw_args);
-    if is_help_request(&args) || is_rustdoc_test(&args) {
-        return false;
-    }
-    if rustc::wanted(&args) {
-        let rargs = rustc::args_of(&args);
-        if !rustc::builds_program(&rargs) {
+    if rustc::wanted(args) {
+        let rargs = rustc::args_of(args);
+        if !rustc::builds_program(rargs) {
             return false;
         }
-        let bs = is_cargo_build_script(&rargs);
-        apply_units(&args);
-        apply_strip_symbols(&rargs, bs);
+        let bs = is_cargo_build_script(rargs);
+        apply_units(args);
+        apply_strip_symbols(rargs, bs);
         let caps = concorde_cpu::Capabilities::global();
         if bs {
             // Cap global `cpu_threads` before any pool (`shared_pool`, `Loader::shared`, `Syn::shared`) spawns so
@@ -144,14 +160,14 @@ fn wants_gpu() -> bool {
         return true;
     }
     let library = args.get(1).is_some_and(|a| a == "build")
-        && long_values(&args, "--crate-type")
+        && long_values(args, "--crate-type")
             .last()
             .is_some_and(|t| !matches!(t.as_str(), "bin" | "cdylib" | "staticlib") && !args.iter().any(|a| a == "--test"));
     if library {
         return false;
     }
-    apply_units(&args);
-    apply_strip_symbols(&args, false);
+    apply_units(args);
+    apply_strip_symbols(args, false);
     concorde_cpu::Capabilities::global().has_gpu()
 }
 
@@ -160,7 +176,7 @@ fn is_check_only_invocation(args: &[String]) -> bool {
     if args.get(1).is_some_and(|a| a == "check") {
         return true;
     }
-    rustc::wanted(args) && rustc::is_check_only(&rustc::args_of(args))
+    rustc::wanted(args) && rustc::is_check_only(rustc::args_of(args))
 }
 
 /// The front half's libraries plus only the optional GPU stages enabled for this build, compiled on boot threads.
@@ -168,8 +184,7 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     if !concorde_cpu::Capabilities::global().has_gpu() {
         return vec![];
     }
-    let args: Vec<String> = std::env::args().collect();
-    let check_only = is_check_only_invocation(&args);
+    let check_only = cached_args().as_ref().is_ok_and(|a| is_check_only_invocation(a));
     let mut v = concorde_front::specs();
     if !v.is_empty() {
         if std::env::var_os("CONCORDE_LOAD_LEX").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
@@ -546,7 +561,7 @@ Concorde — GPU-accelerated Rust compiler
 Usage:
   concorde build <file.rs> [OPTIONS]
   concorde check <file.rs> [OPTIONS]
-  concorde cargo <cargo-args...>
+  concorde cargo [--fast] <cargo-args...>
   concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]
   concorde scoreboard [file.rs] [-o out]
   concorde [rustc] <rustc-args...>
@@ -722,17 +737,102 @@ fn handle_rustdoc_test(args: &[String]) -> ! {
     exit_rustc(0);
 }
 
-/// `concorde cargo <args...>`: sets `RUSTC=<current_exe>` (and `RUSTDOC=<current_exe>` for `cargo test` when `RUSTDOC`
-/// is unset so Cargo's trailing `Doc-tests` step doesn't fail with `E0786` on Concorde `.rlib`s) and `exec`s `cargo`.
+#[derive(Debug, PartialEq, Eq)]
+struct CargoExec {
+    args: Vec<String>,
+    /// Optional `(env_var, value)` override for forwarding `--fast` via `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS`.
+    rustflags_env: Option<(&'static str, String)>,
+    /// `Some(explicit_doc)` when invoking `cargo test` / `cargo t`.
+    test_mode: Option<bool>,
+}
+
+/// Prepares `concorde cargo [--fast] <cargo-args...>`: strips Concorde's `--fast` flag (only before `--`, never as
+/// the value of a Cargo option), forwards `--fast` into `CARGO_ENCODED_RUSTFLAGS` (if set, preserving `\x1f` encoding)
+/// or `RUSTFLAGS` (preserving user flags), and detects `cargo test` doc-test handling.
+fn prepare_cargo_invocation(
+    cargo_args: &[String],
+    rustflags: Option<&str>,
+    encoded_rustflags: Option<&str>,
+) -> CargoExec {
+    const CARGO_TAKES_VAL: &[&str] = &[
+        "-C", "-Z", "-p", "-j", "-F", "--color", "--config", "--explain", "--manifest-path", "--target-dir",
+        "--target", "--profile", "--features", "--package", "--jobs", "--message-format", "--bin", "--example",
+        "--test", "--bench", "--artifact-dir", "--lockfile-path",
+    ];
+    let mut args = Vec::with_capacity(cargo_args.len());
+    let mut fast = false;
+    let mut after_sep = false;
+    let mut i = 0;
+    while i < cargo_args.len() {
+        let a = cargo_args[i].as_str();
+        if !after_sep {
+            if a == "--" {
+                after_sep = true;
+                args.push(cargo_args[i].clone());
+                i += 1;
+                continue;
+            }
+            if a == "--fast" {
+                fast = true;
+                i += 1;
+                continue;
+            }
+            if CARGO_TAKES_VAL.contains(&a) && i + 1 < cargo_args.len() {
+                args.push(cargo_args[i].clone());
+                args.push(cargo_args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+        }
+        args.push(cargo_args[i].clone());
+        i += 1;
+    }
+    let rustflags_env = if fast {
+        if let Some(enc) = encoded_rustflags {
+            let val = if enc.split('\x1f').any(|f| f == "--fast") {
+                enc.to_string()
+            } else if enc.is_empty() {
+                "--fast".to_string()
+            } else {
+                format!("{enc}\x1f--fast")
+            };
+            Some(("CARGO_ENCODED_RUSTFLAGS", val))
+        } else {
+            let rf = rustflags.unwrap_or("");
+            let val = if rf.split_whitespace().any(|f| f == "--fast") {
+                rf.to_string()
+            } else if rf.trim().is_empty() {
+                "--fast".to_string()
+            } else {
+                format!("{rf} --fast")
+            };
+            Some(("RUSTFLAGS", val))
+        }
+    } else {
+        None
+    };
+    let test_mode = cargo_test_mode(&args);
+    CargoExec { args, rustflags_env, test_mode }
+}
+
+/// `concorde cargo [--fast] <args...>`: sets `RUSTC=<current_exe>` (forwarding `--fast` through `RUSTFLAGS` /
+/// `CARGO_ENCODED_RUSTFLAGS` when passed, and setting `RUSTDOC=<current_exe>` for `cargo test` when `RUSTDOC` is unset
+/// so Cargo's trailing `Doc-tests` step doesn't fail with `E0786` on Concorde `.rlib`s) and `exec`s `cargo`.
 fn exec_cargo(cargo_args: &[String]) -> ! {
     let exe = std::env::current_exe().unwrap_or_else(|e| {
         eprintln!("concorde: error: cannot locate concorde executable: {e}");
         std::process::exit(1);
     });
+    let rf = std::env::var("RUSTFLAGS").ok();
+    let enc = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    let prep = prepare_cargo_invocation(cargo_args, rf.as_deref(), enc.as_deref());
     let cargo = find_cargo();
     let mut cmd = std::process::Command::new(&cargo);
-    cmd.args(cargo_args).env("RUSTC", &exe);
-    if let Some(explicit_doc) = cargo_test_mode(cargo_args)
+    cmd.args(&prep.args).env("RUSTC", &exe);
+    if let Some((k, v)) = &prep.rustflags_env {
+        cmd.env(k, v);
+    }
+    if let Some(explicit_doc) = prep.test_mode
         && std::env::var_os("RUSTDOC").is_none()
     {
         cmd.env("RUSTDOC", &exe);
@@ -786,59 +886,53 @@ fn dispatch_rustc(rargs: &[String]) -> (pipeline::Cfg, rustc::Outputs) {
 }
 
 fn main() {
-    let raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.get(1).is_some_and(|a| a == "cargo") {
-        exec_cargo(&raw_args[2..]);
-    }
-    if chip_test::is_requested(&raw_args) {
-        chip_test::run(&raw_args);
-    }
-    if is_help_request(&raw_args) {
-        let sub = raw_args.get(1).map(String::as_str).filter(|s| matches!(*s, "build" | "check" | "scoreboard" | "rustc"));
-        println!("{}", usage_for(sub));
-        std::process::exit(0);
-    }
-    if raw_args.len() <= 1 {
-        usage();
-    }
-    let args = match rustc::expand_response_files(&raw_args) {
-        Ok(a) => a,
+    let args = match cached_args() {
+        Ok(a) => a.as_slice(),
         Err(e) => {
             eprintln!("concorde: error: {e}");
             std::process::exit(1);
         }
     };
-    if is_help_request(&args) {
+    if args.get(1).is_some_and(|a| a == "cargo") {
+        exec_cargo(&args[2..]);
+    }
+    if chip_test::is_requested(args) {
+        chip_test::run(args);
+    }
+    if is_help_request(args) {
         let sub = args.get(1).map(String::as_str).filter(|s| matches!(*s, "build" | "check" | "scoreboard" | "rustc"));
         println!("{}", usage_for(sub));
         std::process::exit(0);
     }
-    if is_rustdoc_test(&args) {
-        handle_rustdoc_test(&args);
+    if args.len() <= 1 {
+        usage();
+    }
+    if is_rustdoc_test(args) {
+        handle_rustdoc_test(args);
     }
     // Fast path for non-program rustc invocations (manifests, `--print`, `-vV`): skips GPU boot & trace sampler.
-    let rustc_args = rustc::wanted(&args).then(|| rustc::args_of(&args));
-    if let Some(rargs) = rustc_args.as_deref()
+    let rustc_args = rustc::wanted(args).then(|| rustc::args_of(args));
+    if let Some(rargs) = rustc_args
         && !rustc::builds_program(rargs)
     {
         let (cfg, out) = dispatch_rustc(rargs);
         let t0 = std::time::Instant::now();
-        apply_units(&args);
+        apply_units(args);
         apply_strip_symbols(rargs, is_cargo_build_script(rargs));
         concorde_gpu::boot::main_entered();
         concorde_cpu::crash::install();
         let report = out.report;
         return run(cfg, None, Some(out), report, t0);
     }
-    apply_units(&args);
-    let strip_args = rustc_args.as_deref().unwrap_or(&args);
+    apply_units(args);
+    let strip_args = rustc_args.unwrap_or(args);
     apply_strip_symbols(strip_args, rustc_args.is_some() && is_cargo_build_script(strip_args));
     concorde_gpu::boot::main_entered();
     let t0 = std::time::Instant::now();
     concorde_cpu::crash::install();
     concorde_cpu::trace::mark("main");
     concorde_cpu::trace::start_sampler();
-    if let Some(rargs) = rustc_args.as_deref() {
+    if let Some(rargs) = rustc_args {
         let (cfg, out) = dispatch_rustc(rargs);
         let report = out.report;
         return run(cfg, None, Some(out), report, t0);
@@ -924,6 +1018,7 @@ fn main() {
                     return;
                 }
             }
+            cfg.user_src = Some(src);
         }
         "check" => {
             cfg.file = file_arg.unwrap_or_else(|| usage());
@@ -932,6 +1027,7 @@ fn main() {
             if let Err(e) = rustc::feature_gate(&src, &name, &cfg) {
                 fail(&e);
             }
+            cfg.user_src = Some(src);
             cfg.check_only = true;
         }
         "scoreboard" => {
@@ -1174,5 +1270,43 @@ mod tests {
         assert!(is_rustdoc_test(&args(&["concorde", "--test", "--test-args=--nocapture", "src/lib.rs"])));
         assert!(!is_rustdoc_test(&args(&["concorde", "--crate-name", "resona", "--test", "src/lib.rs", "--emit=link"])));
         assert!(!is_rustdoc_test(&args(&["concorde", "build", "--test", "src/lib.rs"])));
+    }
+
+    #[test]
+    fn prepares_cargo_subcommands_with_fast_and_rustflags_forwarding() {
+        // Plain `concorde cargo build` leaves RUSTFLAGS untouched.
+        let plain = prepare_cargo_invocation(&args(&["build", "--release"]), Some("-C strip=symbols"), None);
+        assert_eq!(plain.args, args(&["build", "--release"]));
+        assert_eq!(plain.rustflags_env, None);
+        assert_eq!(plain.test_mode, None);
+
+        // `concorde cargo --fast build` and `concorde cargo build --fast` both strip `--fast` and forward via RUSTFLAGS.
+        let before = prepare_cargo_invocation(&args(&["--fast", "build", "--timings"]), None, None);
+        assert_eq!(before.args, args(&["build", "--timings"]));
+        assert_eq!(before.rustflags_env, Some(("RUSTFLAGS", "--fast".into())));
+
+        let after = prepare_cargo_invocation(&args(&["build", "--fast"]), Some("-C strip=none"), None);
+        assert_eq!(after.args, args(&["build"]));
+        assert_eq!(after.rustflags_env, Some(("RUSTFLAGS", "-C strip=none --fast".into())));
+
+        // Preserves existing `CARGO_ENCODED_RUSTFLAGS` (`\x1f`-separated) without duplicating `--fast`.
+        let enc = prepare_cargo_invocation(&args(&["check", "--fast"]), Some("ignored"), Some("-C\x1fstrip=symbols"));
+        assert_eq!(enc.args, args(&["check"]));
+        assert_eq!(enc.rustflags_env, Some(("CARGO_ENCODED_RUSTFLAGS", "-C\x1fstrip=symbols\x1f--fast".into())));
+
+        let enc_dup = prepare_cargo_invocation(&args(&["--fast", "bench"]), None, Some("--fast\x1f-C\x1fstrip=none"));
+        assert_eq!(enc_dup.args, args(&["bench"]));
+        assert_eq!(enc_dup.rustflags_env, Some(("CARGO_ENCODED_RUSTFLAGS", "--fast\x1f-C\x1fstrip=none".into())));
+
+        // `--fast` after `--` belongs to the user binary/test harness and is NOT stripped.
+        let run_sep = prepare_cargo_invocation(&args(&["run", "--", "--fast", "arg"]), None, None);
+        assert_eq!(run_sep.args, args(&["run", "--", "--fast", "arg"]));
+        assert_eq!(run_sep.rustflags_env, None);
+
+        // `concorde cargo --fast test --doc` detects explicit `--doc` after stripping `--fast`.
+        let test_doc = prepare_cargo_invocation(&args(&["--fast", "test", "--doc"]), None, None);
+        assert_eq!(test_doc.args, args(&["test", "--doc"]));
+        assert_eq!(test_doc.rustflags_env, Some(("RUSTFLAGS", "--fast".into())));
+        assert_eq!(test_doc.test_mode, Some(true));
     }
 }

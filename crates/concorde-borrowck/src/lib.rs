@@ -7,11 +7,15 @@ pub mod build;
 mod build_ctl;
 mod build_expr;
 mod build_pat;
+mod build_prom;
+mod cache;
 pub mod check;
 pub mod flow;
 pub mod ir;
 pub mod show;
 pub mod sig;
+mod sig_adt;
+mod trivial;
 pub mod tyq;
 
 use concorde_check::facts::Facts;

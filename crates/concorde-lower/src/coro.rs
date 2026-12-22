@@ -39,6 +39,8 @@ pub struct CoroCx {
     pub verifying: Option<u32>,
     /// What the coroutine body lowered last saves (`coro_finish`).
     pub last: Option<Rc<CoroShape>>,
+    /// True while inside `Cx::scratch_lower` measuring a coroutine's shape (`coro_finish` skips `coro_patch`).
+    pub measuring: bool,
 }
 
 impl Cx<'_> {
@@ -46,6 +48,12 @@ impl Cx<'_> {
     /// yet: its body is lowered into a scratch module (`kind::CORO`), which records them. Does not follow pointers or
     /// references (`Pin<Box<Self>>` in recursive `async fn`s does not depend on `Self`'s layout).
     pub fn measure_coros(&mut self, t: u32) -> R<()> {
+        if self.coro.seen.contains_key(&t)
+            && (t == 0 || t == u32::MAX || t & CONST_TAG != 0 || self.tcx().coro_of(t).is_none()
+                || self.lc.tcx.coro_body.contains_key(&t))
+        {
+            return Ok(());
+        }
         let mut stack = vec![t];
         let mut found = vec![];
         while let Some(x) = stack.pop() {

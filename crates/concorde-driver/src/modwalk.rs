@@ -296,6 +296,63 @@ pub fn crate_files_with_data(root: &Path, root_src: Option<&str>, include_tests:
     (files.into_iter().map(|(p, _)| p).collect(), data)
 }
 
+/// Scans the crate rooted at `root` (reusing already-read `root_src`) for `extern crate test` and
+/// `extern crate proc_macro`, stopping early once all requested flags (`want_test`, `want_pm`) are found and avoiding
+/// keeping every module's source text resident in memory.
+pub fn scan_sysroot_externs(
+    root: &Path,
+    root_src: &str,
+    include_tests: bool,
+    want_test: bool,
+    want_pm: bool,
+) -> (bool, bool) {
+    let (mut found_test, mut found_pm) = (false, false);
+    let check = |src: &str, ft: &mut bool, fp: &mut bool| {
+        if (!want_test || *ft) && (!want_pm || *fp) {
+            return;
+        }
+        let (t, pm) = crate::libs::sysroot_extern_flags(src);
+        if want_test {
+            *ft |= t;
+        }
+        if want_pm {
+            *fp |= pm;
+        }
+    };
+    check(root_src, &mut found_test, &mut found_pm);
+    if (!want_test || found_test) && (!want_pm || found_pm) {
+        return (found_test, found_pm);
+    }
+    if !root_src.contains("mod") && !root_src.contains("include") {
+        return (found_test, found_pm);
+    }
+    let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let (next, _) = children(&dir, &dir, root_src, include_tests);
+    let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
+    seen.insert(root.to_path_buf());
+    let mut queue: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (f, d) in next {
+        if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+            queue.push((f, d));
+        }
+    }
+    while let Some((file, mod_dir)) = queue.pop() {
+        let Ok(src) = std::fs::read_to_string(&file) else { continue };
+        check(&src, &mut found_test, &mut found_pm);
+        if (!want_test || found_test) && (!want_pm || found_pm) {
+            return (found_test, found_pm);
+        }
+        let file_dir = file.parent().unwrap_or(Path::new("."));
+        let (next, _) = children(file_dir, &mod_dir, &src, include_tests);
+        for (f, d) in next {
+            if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+                queue.push((f, d));
+            }
+        }
+    }
+    (found_test, found_pm)
+}
+
 fn walk_crate(root: &Path, root_src: String, include_tests: bool) -> (Vec<(PathBuf, String)>, Vec<PathBuf>) {
     let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
     let mut out = vec![(root.to_path_buf(), root_src)];
@@ -403,6 +460,29 @@ mod tests {
         let (files, data) = crate_files_with_data(&d.join("lib.rs"), Some(root_src), false);
         assert_eq!(rel_sorted(&d, files.iter()), ["from_inc.rs", "inc.rs", "lib.rs", "sub.rs", "sub/leaf.rs"]);
         assert_eq!(rel_sorted(&d, data.iter()), ["blob.bin", "hello.txt"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scans_sysroot_externs_skipping_cfg_test_when_not_testing() {
+        let d = std::env::temp_dir().join(format!("concorde-modwalk-sysext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let root_src = "mod sub;\n#[cfg(test)]\nmod benches;\nfn main() {}\n";
+        std::fs::write(d.join("main.rs"), root_src).unwrap();
+        std::fs::write(d.join("sub.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(d.join("benches.rs"), "extern crate test;\n").unwrap();
+        let root = d.join("main.rs");
+
+        // Non-test build skips `#[cfg(test)] mod benches;` -> does not pull in `library/test`.
+        assert_eq!(scan_sysroot_externs(&root, root_src, false, true, true), (false, false));
+        // Test build visits `benches.rs` -> finds `extern crate test`.
+        assert_eq!(scan_sysroot_externs(&root, root_src, true, true, true), (true, false));
+        // Submodule `extern crate proc_macro` is detected even in non-test builds.
+        std::fs::write(d.join("sub.rs"), "extern crate proc_macro;\n").unwrap();
+        assert_eq!(scan_sysroot_externs(&root, root_src, false, true, true), (false, true));
+        // Single-file fast path avoids walking disk.
+        assert_eq!(scan_sysroot_externs(&root, "fn main() {}", false, true, true), (false, false));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

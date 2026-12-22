@@ -1384,6 +1384,270 @@ pub fn valid_ref_map_releases_closure_capture() -> i32 {
     drop(local);
     *r
 }
+
+pub struct BorrowGuard<'a>(pub &'a String);
+impl Drop for BorrowGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.len();
+    }
+}
+
+// 63. Valid: two-phase borrow `v.push(v.len())`.
+pub fn valid_two_phase_vec_push_len() -> usize {
+    let mut v = Vec::new();
+    v.push(v.len());
+    v.len()
+}
+
+// 64. Unsound: nested `&mut` inside two-phase call `v.push({ v.push(1); 2 })` -> E0499.
+pub fn invalid_two_phase_nested_mut() -> usize {
+    let mut v = Vec::new();
+    v.push({
+        v.push(1);
+        2
+    });
+    v.len()
+}
+
+// 65. Valid: `slice::split_at_mut` splits outer `'a` (`TOP`) from inner `&'tcx` (`INNER`).
+pub fn valid_split_at_mut_releases_slice<'a>(outer: &'a i32) -> &'a i32 {
+    let mut arr = [outer, outer];
+    let (l, r) = arr.split_at_mut(1);
+    let _ = r[0];
+    let out = l[0];
+    arr[0] = outer;
+    out
+}
+
+// 66. Unsound: `slice::split_at_mut` returning `&local` read through `l[0]` -> E0515.
+pub fn invalid_split_at_mut_returns_local<'a>() -> &'a i32 {
+    let local = 42i32;
+    let mut arr = [&local, &local];
+    let (l, _) = arr.split_at_mut(1);
+    l[0]
+}
+
+// 67. Valid: `RefMut::map_split` allows independent mutable access to disjoint fields.
+pub fn valid_ref_mut_map_split_disjoint() -> i32 {
+    let cell = RefCell::new(Pair2 { a: 1, b: 2 });
+    let (mut a, mut b) = core::cell::RefMut::map_split(cell.borrow_mut(), |p| (&mut p.a, &mut p.b));
+    *a += 10;
+    *b += 20;
+    *a + *b
+}
+
+// 68. Unsound: `RefMut::map_split` leaking `&local` stored in `RefCell` -> E0515.
+pub fn invalid_ref_mut_map_split_returns_local<'a>() -> &'a i32 {
+    let local = 42i32;
+    let cell = RefCell::new((&local, &local));
+    let (a, _) = core::cell::RefMut::map_split(cell.borrow_mut(), |p| (&mut p.0, &mut p.1));
+    *a
+}
+
+// 69. Unsound: `Option::map` forwarding `&local` through its parameter -> E0515.
+pub fn invalid_option_map_returns_local_param<'a>() -> Option<&'a i32> {
+    let local = 42i32;
+    Some(&local).map(|x| x)
+}
+
+// 70. Valid: `Option::map` whose closure ignores its `&local` parameter (`param_mask == 0`).
+pub fn valid_option_map_ignores_local_param<'a>(outer: &'a i32) -> Option<&'a i32> {
+    let local = 42i32;
+    let out = Some(&local).map(|_| outer);
+    drop(local);
+    out
+}
+
+// 71. Unsound: `Result::map` returning captured `&local` -> E0515.
+pub fn invalid_result_map_returns_local_capture<'a>() -> Result<&'a i32, ()> {
+    let local = 42i32;
+    Result::<i32, ()>::Ok(1).map(|_| &local)
+}
+
+// 72. Unsound: `Ref::map` forwarding `&local` stored in `RefCell` -> E0515.
+pub fn invalid_ref_map_returns_local<'a>() -> &'a i32 {
+    let local = 42i32;
+    let cell = RefCell::new(&local);
+    let r = core::cell::Ref::map(cell.borrow(), |x| x);
+    *r
+}
+
+// 73. Valid: match guard reading `&opt` while arm binds `ref mut v`.
+pub fn valid_match_guard_borrows_scrutinee(mut opt: Option<i32>) -> i32 {
+    match opt {
+        Some(ref mut v) if opt.is_some() => {
+            *v += 1;
+            *v
+        }
+        _ => 0,
+    }
+}
+
+// 74. Unsound: match guard mutating scrutinee `opt = None` while `opt` is matched -> E0506.
+pub fn invalid_match_guard_mutates_scrutinee(mut opt: Option<i32>) -> i32 {
+    match opt {
+        Some(ref v) if {
+            opt = None;
+            true
+        } => *v,
+        _ => 0,
+    }
+}
+
+// 75. Unsound: `Option<BorrowGuard<'_>>` drops `BorrowGuard` at scope exit after `drop(s)` -> E0505.
+pub fn invalid_option_drop_guard_borrows_moved() {
+    let s = String::new();
+    let _g = Some(BorrowGuard(&s));
+    drop(s);
+}
+
+// 76. Valid: `ManuallyDrop<BorrowGuard<'_>>` does not run `Drop`, so `drop(s)` is legal.
+pub fn valid_manually_drop_guard_allows_move() {
+    let s = String::new();
+    let _g = core::mem::ManuallyDrop::new(BorrowGuard(&s));
+    drop(s);
+}
+
+// 77. Valid: `async` + `let-else` releasing local borrow before mutating.
+pub async fn valid_async_let_else_releases_local(opt: Option<i32>) -> i32 {
+    let mut tick = Tick { val: 1 };
+    let v = {
+        let base = &tick;
+        let Some(x) = opt else { return 0 };
+        async move { x + base.read() }.await
+    };
+    tick.mutate();
+    v + tick.val
+}
+
+// 78. Valid: nested `FnMut` closures mutating disjoint struct fields.
+pub fn valid_nested_fn_mut_disjoint_fields() -> i32 {
+    let mut s = Pair2 { a: 1, b: 2 };
+    let mut f = || {
+        s.a += 1;
+    };
+    let mut g = || {
+        s.b += 2;
+    };
+    f();
+    g();
+    s.a + s.b
+}
+
+pub struct VersionTable<'data>(pub &'data [u8]);
+pub struct VersionEntry<'svt, 'data> {
+    pub _table: &'svt VersionTable<'data>,
+    pub file: Option<&'data [u8]>,
+}
+impl<'data> VersionTable<'data> {
+    pub fn version<'svt>(&'svt self) -> Option<VersionEntry<'svt, 'data>> {
+        Some(VersionEntry { _table: self, file: Some(self.0) })
+    }
+}
+impl<'data> VersionEntry<'_, 'data> {
+    pub fn file(&self) -> Option<&'data [u8]> {
+        self.file
+    }
+}
+
+// 79. Valid (`object::read::elf::file::imports` pattern): `svt.version().and_then(|v| v.file())`
+//     extracts `'data` (`INNER`) only without keeping local `versions` (`TOP`) borrowed.
+pub fn valid_option_and_then_inner_only<'data>(data: &'data [u8]) -> Option<&'data [u8]> {
+    let versions = Some(VersionTable(data));
+    if let Some(svt) = versions.as_ref() {
+        svt.version().and_then(|v| v.file())
+    } else {
+        None
+    }
+}
+
+// 80. Unsound: `svt.version().and_then(|v| Some(v))` returns `VersionEntry` borrowing local `versions` -> E0515.
+pub fn invalid_option_and_then_returns_outer<'data>(data: &'data [u8]) -> Option<VersionEntry<'data, 'data>> {
+    let versions = Some(VersionTable(data));
+    if let Some(svt) = versions.as_ref() {
+        svt.version().and_then(|v| Some(v))
+    } else {
+        None
+    }
+}
+
+// 81. Unsound: `async` + `let-else` returning reference to local in `else` branch -> E0515.
+pub async fn invalid_async_let_else_returns_local<'a>(opt: Option<&'a i32>) -> &'a i32 {
+    let local = 7i32;
+    let Some(x) = opt else { return &local };
+    x
+}
+
+// 82. Valid (`tokio::select!`-style loop): borrowing `tick` across `.await`, then mutating `tick` each iteration.
+pub async fn valid_loop_await_releases_mut_borrow() -> i32 {
+    let mut tick = Tick { val: 0 };
+    let mut i = 0;
+    while i < 3 {
+        let v = helper_async_work(i, &tick).await;
+        tick.mutate();
+        i = v + 1;
+    }
+    tick.val
+}
+
+// 83. Unsound: holding an unawaited future borrowing `tick` across a loop mutation -> E0502.
+pub async fn invalid_loop_held_future_mutates_across_iter() -> i32 {
+    let mut tick = Tick { val: 0 };
+    let pending = helper_async_work(1, &tick);
+    for _ in 0..2 {
+        tick.mutate();
+    }
+    pending.await
+}
+
+pub struct DropCtxt<'tcx>(pub &'tcx i32);
+impl Drop for DropCtxt<'_> {
+    fn drop(&mut self) {
+        let _ = *self.0;
+    }
+}
+pub struct NormFolder<'a, Ctx, F> {
+    pub ctx: &'a Ctx,
+    pub universes: Vec<Option<u32>>,
+    pub normalize: F,
+}
+impl<'a, Ctx, F: FnMut(i32)> NormFolder<'a, Ctx, F> {
+    pub fn new(ctx: &'a Ctx, universes: Vec<Option<u32>>, normalize: F) -> Self {
+        Self { ctx, universes, normalize }
+    }
+    pub fn run(&mut self, x: i32) {
+        (self.normalize)(x);
+    }
+}
+pub struct OwningFolder<G, F> {
+    pub guard: Option<G>,
+    pub normalize: F,
+}
+
+// 84. Valid (`rustc_trait_selection::solve::normalize` `NormalizationFolder` pattern): `NormFolder<'a, DropCtxt<'tcx>, F>`
+//     holds `&'a DropCtxt<'tcx>` by reference (not owned), a `Vec<Option<u32>>`, and a closure capturing `&mut stalled_goals`;
+//     dropping `folder` runs no borrowing `Drop`, so `stalled_goals` can be moved right after `folder.run(...)`.
+pub fn valid_ref_drop_adt_folder_releases_closure_capture<'tcx>(ctx: &DropCtxt<'tcx>) -> Vec<i32> {
+    let mut stalled_goals = vec![];
+    let mut folder = NormFolder::new(ctx, vec![None], |x| {
+        stalled_goals.push(x + *ctx.0);
+    });
+    folder.run(1);
+    stalled_goals.into_iter().collect()
+}
+
+// 85. Unsound: `OwningFolder<BorrowGuard<'s>, F>` owns `Option<BorrowGuard<'s>>` in a struct field, so
+//     dropping `f` at scope exit accesses `&s` -> E0505 on moving `s`.
+pub fn invalid_owned_drop_guard_folder_blocks_move() -> String {
+    let s = String::from("hello");
+    let mut out = vec![];
+    let mut f = OwningFolder {
+        guard: Some(BorrowGuard(&s)),
+        normalize: |x: i32| out.push(x),
+    };
+    (f.normalize)(1);
+    s
+}
 "#;
 
     let tmp_dir = std::env::temp_dir().join(format!("concorde_bck_52o_{}", std::process::id()));
@@ -1543,6 +1807,29 @@ pub fn valid_ref_map_releases_closure_capture() -> i32 {
         ("wave52o_bck_reg::invalid_same_field_mut_closure_capture", &[503]),
         ("wave52o_bck_reg::invalid_union_field_mut_closure_capture", &[503]),
         ("wave52o_bck_reg::valid_ref_map_releases_closure_capture", &[]),
+        ("wave52o_bck_reg::valid_two_phase_vec_push_len", &[]),
+        ("wave52o_bck_reg::invalid_two_phase_nested_mut", &[499, 499]),
+        ("wave52o_bck_reg::valid_split_at_mut_releases_slice", &[]),
+        ("wave52o_bck_reg::invalid_split_at_mut_returns_local", &[515]),
+        ("wave52o_bck_reg::valid_ref_mut_map_split_disjoint", &[]),
+        ("wave52o_bck_reg::invalid_ref_mut_map_split_returns_local", &[515]),
+        ("wave52o_bck_reg::invalid_option_map_returns_local_param", &[515]),
+        ("wave52o_bck_reg::valid_option_map_ignores_local_param", &[]),
+        ("wave52o_bck_reg::invalid_result_map_returns_local_capture", &[515]),
+        ("wave52o_bck_reg::invalid_ref_map_returns_local", &[515]),
+        ("wave52o_bck_reg::valid_match_guard_borrows_scrutinee", &[]),
+        ("wave52o_bck_reg::invalid_match_guard_mutates_scrutinee", &[506]),
+        ("wave52o_bck_reg::invalid_option_drop_guard_borrows_moved", &[505]),
+        ("wave52o_bck_reg::valid_manually_drop_guard_allows_move", &[]),
+        ("wave52o_bck_reg::valid_async_let_else_releases_local", &[]),
+        ("wave52o_bck_reg::valid_nested_fn_mut_disjoint_fields", &[]),
+        ("wave52o_bck_reg::valid_option_and_then_inner_only", &[]),
+        ("wave52o_bck_reg::invalid_option_and_then_returns_outer", &[515]),
+        ("wave52o_bck_reg::invalid_async_let_else_returns_local", &[515]),
+        ("wave52o_bck_reg::valid_loop_await_releases_mut_borrow", &[]),
+        ("wave52o_bck_reg::invalid_loop_held_future_mutates_across_iter", &[502]),
+        ("wave52o_bck_reg::valid_ref_drop_adt_folder_releases_closure_capture", &[]),
+        ("wave52o_bck_reg::invalid_owned_drop_guard_folder_blocks_move", &[505]),
     ];
     for &(name, want) in expected {
         let actual = got.get(name).map_or(&[][..], Vec::as_slice);

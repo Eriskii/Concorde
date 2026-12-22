@@ -186,8 +186,8 @@ pub fn legalize(m: &mut ModuleBuf, prologue: usize, first_block: usize, scratch:
         // `CopyN` reaches 4 KiB on both sides.
         let c = old[i];
         if c.code == OP_COPYN && (c.d >= 4096 || c.a >= 4096) {
-            m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: p0, a: c.d, b: 0 });
-            m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: p1, a: c.a, b: 0 });
+            m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: u16::from(c.d >= (1 << 24)), d: p0, a: c.d, b: 0 });
+            m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: u16::from(c.a >= (1 << 24)), d: p1, a: c.a, b: 0 });
             m.push(Op { code: OP_MEMCPY, ty: TY_I8, flags: 0, d: p0, a: p1, b: c.b });
             i = j;
             continue;
@@ -224,7 +224,7 @@ pub fn legalize(m: &mut ModuleBuf, prologue: usize, first_block: usize, scratch:
         }
         for &(off, n, tmp, read, _) in &copies {
             if read {
-                m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: p0, a: off, b: 0 });
+                m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: u16::from(off >= (1 << 24)), d: p0, a: off, b: 0 });
                 for (k, ty) in pieces(n) {
                     m.push(Op { code: OP_LOAD, ty, flags: 0, d: tmp + k, a: p0, b: k });
                 }
@@ -238,7 +238,7 @@ pub fn legalize(m: &mut ModuleBuf, prologue: usize, first_block: usize, scratch:
         }
         for &(off, n, tmp, _, written) in &copies {
             if written {
-                m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: p0, a: off, b: 0 });
+                m.push(Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: u16::from(off >= (1 << 24)), d: p0, a: off, b: 0 });
                 for (k, ty) in pieces(n) {
                     m.push(Op { code: OP_STORE, ty, flags: 0, d: p0, a: tmp + k, b: k });
                 }
@@ -305,5 +305,28 @@ mod tests {
         assert!(b.needs_far());
         b.finish();
         assert!(!has_far_op(m.ops()), "far::legalize must rewrite all far OP_JMPNZ/OP_JMPZ operands");
+    }
+
+    #[test]
+    fn far_frame_over_16mib_sets_sub1_on_synthesized_frameaddr() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+        let f = m.declare_func();
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        b.allow_far();
+        let _huge = b.slot_bytes((16 << 20) + 64, 16);
+        let far_slot = b.slot(TY_I64);
+        assert!(far_slot >= (1 << 24));
+        let dst = b.slot(TY_I64);
+        b.copy(TY_I64, dst, far_slot);
+        b.ret();
+        b.finish();
+        assert!(!has_far_op(m.ops()));
+        let fa_ops: Vec<Op> = m.ops().iter().copied().filter(|op| op.code == OP_FRAMEADDR).collect();
+        assert!(!fa_ops.is_empty(), "expected synthesized OP_FRAMEADDR for >= 16 MiB slot");
+        assert!(
+            fa_ops.iter().all(|op| op.a < (1 << 24) || (op.flags & 7) == 1),
+            "OP_FRAMEADDR with offset >= 16 MiB must set sub=1: {fa_ops:?}"
+        );
     }
 }

@@ -3069,3 +3069,109 @@ fn main() {
         );
     }
 }
+
+#[test]
+fn wave55a_f128_sat_cast_zst_copy_and_const_packing_execute_exact() {
+    let src = r#"
+#![feature(f128)]
+#[derive(Copy, Clone)]
+struct Pair { a: i32, b: u16 }
+#[derive(Copy, Clone)]
+struct Wrap(i16, u8);
+
+const NEG_I8: i8 = -128;
+const NEG_I64: i64 = -42;
+const NEG_F64: f64 = -2.5;
+const MSG: &str = "concorde";
+const EMPTY: &str = "";
+const BYTES: &[u8; 4] = b"w55a";
+static PAIRS: [Pair; 4] = [
+    Pair { b: 10, a: -1 },
+    Pair { a: 2, b: 20 },
+    Pair { a: -3, b: 30 },
+    Pair { a: 4, b: 40 },
+];
+static WRAPS: [Wrap; 3] = [Wrap(-5, 1), Wrap(10, 2), Wrap(-15, 3)];
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_wave55a() -> u64 {
+    // 1. Saturating `f128 as i8/u8/i16/u16` (previously truncated via `int_conv`!).
+    let hi = std::hint::black_box(300.0f128);
+    let neg = std::hint::black_box(-200.0f128);
+    let inf = std::hint::black_box(f128::INFINITY);
+    let ninf = std::hint::black_box(f128::NEG_INFINITY);
+    let nan = std::hint::black_box(f128::NAN);
+    assert_eq!(hi as u8, 255);
+    assert_eq!(neg as i8, -128);
+    assert_eq!(inf as i8, 127);
+    assert_eq!(ninf as i8, -128);
+    assert_eq!(inf as u8, 255);
+    assert_eq!(ninf as u8, 0);
+    assert_eq!(nan as i8, 0);
+    assert_eq!(nan as u8, 0);
+    assert_eq!(std::hint::black_box(100_000.0f128) as u16, 65535);
+    assert_eq!(std::hint::black_box(-50_000.0f128) as i16, -32768);
+    assert_eq!(inf as i16, 32767);
+    assert_eq!(ninf as i16, -32768);
+
+    // 2. ZST `ptr::copy` / `ptr::copy_nonoverlapping` / `ptr::write_bytes` (must be no-ops).
+    let mut z = [(); 4];
+    unsafe {
+        std::ptr::copy_nonoverlapping(std::ptr::NonNull::<()>::dangling().as_ptr(), z.as_mut_ptr(), 4);
+        std::ptr::copy(z.as_ptr(), z.as_mut_ptr(), 4);
+        std::ptr::write_bytes(z.as_mut_ptr(), 0xAA, 4);
+    }
+
+    // 3. `literal_const` (negative int, float, `&str`, empty `&str`, `&[u8; 4]`) and struct/tuple-struct packing.
+    assert_eq!(NEG_I8, -128);
+    assert_eq!(NEG_I64, -42);
+    assert_eq!(NEG_F64.to_bits(), (-2.5f64).to_bits());
+    assert_eq!(MSG.len(), 8);
+    assert_eq!(EMPTY.len(), 0);
+    assert_eq!(BYTES, b"w55a");
+    let mut sum: i64 = 0;
+    for p in PAIRS {
+        sum += p.a as i64 + p.b as i64;
+    }
+    for w in WRAPS {
+        sum += w.0 as i64 + w.1 as i64;
+    }
+    // PAIRS: (-1+10)+(2+20)+(-3+30)+(4+40) = 9+22+27+44 = 102; WRAPS: (-5+1)+(10+2)+(-15+3) = -4+12-12 = -4 => 98
+    assert_eq!(sum, 98);
+    sum as u64
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "wave55a_semantics", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+
+    let dir = std::env::temp_dir().join(format!("concorde-wave55a-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libwave55a.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit wave55a cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_wave55a");
+    uint64_t got = f();
+    if (got != 98ULL) { fprintf(stderr, "got %llu expected 98\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "wave55a harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}

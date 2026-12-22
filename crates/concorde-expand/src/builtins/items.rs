@@ -54,7 +54,10 @@ pub(crate) fn eval_cfg_select(ex: &Expander, call: &Call) -> Result<Option<std::
             };
             (j + 2..end, (end + 1).min(hi))
         };
-        let wildcard = j == i + 1 && t.kind[i] == kind::IDENT && t.aux[i] == concorde_lex::sym::UNDERSCORE;
+        let wildcard = j == i + 1
+            && t.kind[i] == kind::IDENT
+            && t.flags[i] & F_RAW == 0
+            && t.aux[i] == concorde_lex::sym::UNDERSCORE;
         let cx = CfgCx { t, src: &ex.src, syms: &ex.syms };
         let holds = wildcard || cx.eval(&ex.crates[cr].cfg, i, j).map_err(|e| e.0)?;
         if holds {
@@ -87,6 +90,9 @@ pub(crate) fn plan_naked_asm(ex: &Expander, p: &mut BuiltinPlan, call: &Call) ->
 pub(crate) fn read_include(ex: &Expander, call: &Call) -> Result<(std::path::PathBuf, Vec<u8>), String> {
     let (lo, hi) = call.args;
     let parts = split_commas(&ex.toks, lo, hi);
+    if parts.is_empty() {
+        return Err("include! takes 1 argument".into());
+    }
     let rel = lit::arg_string(ex, call, parts[0].0, parts[0].1)?;
     ex.read_relative(call.path_tok as usize, &rel)
 }

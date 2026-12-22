@@ -80,29 +80,30 @@ impl NextTail {
     /// `(cap, touch)` for nodes, tokens, and source bytes after the host's world `ex`: generous virtual capacity
     /// covering proc-macro expansion outputs and `pm_dependent_crates` bodies so `world_of` never discards and
     /// cold-reallocates pre-faulted resident buffers, while only prefaulting `touch` pages.
-    pub(crate) fn size_after(ex: &Expander, ld: &Loaded) -> ((usize, usize, usize), (usize, usize, usize)) {
+    pub(crate) fn size_after(ex: &Expander, ld: &Loaded) -> ((usize, usize, usize, usize), (usize, usize, usize)) {
         let n_now = ex.arena.len();
         let nt_now = ex.toks.len();
         let ns_now = ex.src.base.len() + ex.src.ext.len();
-        let n_cap = (n_now + n_now / 2 + (1 << 16)).max(ld.n_nodes * 4 + (1 << 16));
-        let nt_cap = (nt_now + nt_now / 2 + (1 << 16)).max(ld.n_tokens * 25 / 10 + (1 << 16));
-        let ns_cap = (ns_now + ns_now / 2 + (4 << 20)).max(ld.src_len * 3 / 2 + (4 << 20));
-        let n_touch = (n_now + n_now / 4 + (1 << 16)).min(n_cap);
-        let nt_touch = (nt_now + nt_now / 4 + (1 << 16)).min(nt_cap);
-        let ns_touch = (ns_now + ns_now / 4 + (1 << 20)).min(ns_cap);
-        ((n_cap, nt_cap, ns_cap), (n_touch, nt_touch, ns_touch))
+        let n_cap = (n_now * 2 + (1 << 17)).max(ld.n_nodes * 6 + (1 << 17));
+        let nt_cap = (nt_now * 2 + (1 << 17)).max(ld.n_tokens * 5 + (1 << 17));
+        let ns_cap = (ns_now * 2 + (8 << 20)).max(ld.src_len * 4 + (8 << 20));
+        let res_cap = (n_now + n_now / 2 + (1 << 16)).max(ld.n_nodes * 4 + (1 << 16));
+        let n_touch = (n_now + n_now / 2 + (1 << 16)).max(ld.n_nodes * 3 + (1 << 16)).min(n_cap);
+        let nt_touch = (nt_now + nt_now / 2 + (1 << 16)).max(ld.n_tokens * 2 + (1 << 16)).min(nt_cap);
+        let ns_touch = (ns_now + ns_now / 2 + (2 << 20)).max(ld.src_len * 3 / 2 + (2 << 20)).min(ns_cap);
+        ((n_cap, nt_cap, ns_cap, res_cap), (n_touch, nt_touch, ns_touch))
     }
 
     /// Starts making the buffers for `(cap, touch)` (`size_after`).
-    pub(crate) fn start(size: ((usize, usize, usize), (usize, usize, usize))) -> NextTail {
-        let ((n_cap, nt_cap, ns_cap), (n_touch, nt_touch, ns_touch)) = size;
+    pub(crate) fn start(size: ((usize, usize, usize, usize), (usize, usize, usize))) -> NextTail {
+        let ((n_cap, nt_cap, ns_cap, res_cap), (n_touch, nt_touch, ns_touch)) = size;
         NextTail(std::thread::spawn(move || {
             let _span = trace::span("front: the whole world's buffers (beside the host's back end)");
             // A context of this thread's own (the device's, from the boot) to allocate with.
             let ctx = MetalContext::empty()?;
             let cols = splice::Cols::alloc(&ctx, n_cap)?.prefault_async(n_touch);
             let tb = upload::TokBufs::alloc_cap(&ctx, nt_cap, ns_cap)?.prefault_async(nt_touch, ns_touch);
-            let reserve = concorde_ty::Reserve::new(&ctx, n_cap)?;
+            let reserve = concorde_ty::Reserve::new(&ctx, res_cap)?;
             let t = SendTail(cols.join(), tb.join(), reserve);
             Ok(t)
         }))

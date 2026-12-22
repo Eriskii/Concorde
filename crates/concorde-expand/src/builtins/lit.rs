@@ -39,7 +39,10 @@ pub fn arg_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<St
                 let end = s.find(|c: char| c == 'f' && s[s.find(c).unwrap()..].starts_with(['f'])).unwrap_or(s.len());
                 Ok(s[..end].replace('_', ""))
             }
-            kind::IDENT if ex.sym_text(t.aux[lo]) == "true" || ex.sym_text(t.aux[lo]) == "false" => {
+            kind::IDENT
+                if t.flags[lo] & F_RAW == 0
+                    && (ex.sym_text(t.aux[lo]) == "true" || ex.sym_text(t.aux[lo]) == "false") =>
+            {
                 Ok(ex.sym_text(t.aux[lo]))
             }
             _ => Err("expected a literal".into()),

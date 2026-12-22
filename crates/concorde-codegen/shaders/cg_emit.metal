@@ -181,8 +181,11 @@ kernel void cg_emit(
                 out[1] = 0x910003E0u | (op.a << 10) | 10u;  // add x10, sp, #a
             } else {
                 if ((op.d & 7u) != 0u || (op.a & 7u) != 0u || op.d >= 32768u || op.a >= 32768u) bad = true;
-                out[0] = 0xF9400000u | ((op.d >> 3) << 10) | (31u << 5) | 9u;   // ldr x9, [sp, #d]
-                out[1] = 0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u;  // ldr x10, [sp, #a]
+                bool can_prev_mc = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
+                    && (!strip || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
+                uint mc_mask = can_prev_mc ? can_forward_memcpy_mask(op_prod_kind(blob, ops[gid - 1u]), ops[gid - 1u], op) : 0u;
+                out[0] = ((mc_mask & 1u) != 0u) ? 0xAA0003E9u : (0xF9400000u | ((op.d >> 3) << 10) | (31u << 5) | 9u);
+                out[1] = ((mc_mask & 2u) != 0u) ? 0xAA0003EAu : (0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u);
             }
             uint k = 2u, o = 0u;
             uint q32 = n >> 5;
@@ -277,14 +280,23 @@ kernel void cg_emit(
                 && (!strip || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
             uint prev_prod = can_prev ? op_prod_kind(blob, ops[gid - 1u]) : 0u;
             uint x9_reg = skip_x9_base_reg(op);
-            uint skip = (x9_reg != 0u)
-                ? ((prev_prod != 0u && can_forward_store_val_p(prev_prod, ops[gid - 1u], op)) ? 2u : 1u)
-                : ((prev_prod != 0u && can_forward_p(prev_prod, info1, ops[gid - 1u], op)) ? 1u : 0u);
+            uint ra_p = (x9_reg == 0u) ? patch_ra_reg(op, info1) : 0u;
+            uint rb_p = (x9_reg == 0u) ? patch_rb_reg(op, info1) : 0u;
+            bool fwd_w3 = (x9_reg == 0u) && (ra_p == 0u) && can_prev && can_forward_ovf_w3(ops[gid - 1u], op);
+            uint skip_w0, skip_w1;
+            if (x9_reg != 0u) {
+                skip_w0 = 1u;
+                skip_w1 = (prev_prod != 0u && can_forward_store_val_p(prev_prod, ops[gid - 1u], op)) ? 1u : 0u;
+            } else {
+                skip_w0 = ((ra_p != 0u) || fwd_w3 || (prev_prod != 0u && can_forward_p(prev_prod, info1, ops[gid - 1u], op))) ? 1u : 0u;
+                skip_w1 = (rb_p != 0u) ? 1u : 0u;
+            }
+            uint n_skip = skip_w0 + skip_w1;
             uint mov_d = fill_d_mov(blob, op);
             uint skip_st = ((mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
                 || (can_next && can_skip_store(blob, op, ops[gid + 1u]))) ? 1u : 0u;
-            uint mov_b = (skip == 0u && prev_prod != 0u) ? forward_b_mov_p(prev_prod, info1, ops[gid - 1u], op) : 0u;
-            bool fwd_x9 = (skip == 0u && mov_b == 0u && prev_prod != 0u) && can_forward_x9_p(prev_prod, info1, ops[gid - 1u], op);
+            uint mov_b = (n_skip == 0u && prev_prod != 0u) ? forward_b_mov_p(prev_prod, info1, ops[gid - 1u], op) : 0u;
+            bool fwd_x9 = (n_skip == 0u && mov_b == 0u && prev_prod != 0u) && can_forward_x9_p(prev_prod, info1, ops[gid - 1u], op);
             uint3 reps = cache_replacements(op, info1);
             uint rep_w0 = reps.x;
             uint rep_w1 = reps.y;
@@ -313,16 +325,14 @@ kernel void cg_emit(
                 for (uint i = 3u; i < end_w; i++) out[i] = sw[i];
                 body_len = end_w;
             } else {
-                for (uint i = skip; i < end_w; i++) out[i - skip] = sw[i];
-                if (skip == 0u) {
-                    if (rep_w0 != 0u && end_w >= 1u) out[0] = rep_w0;
-                    if (rep_w1 != 0u && end_w >= 2u) out[1] = rep_w1;
-                    if (rep_w2 != 0u && end_w >= 3u) out[2] = rep_w2;
-                } else if (skip == 1u) {
-                    if (rep_w1 != 0u && end_w >= 2u) out[0] = rep_w1;
-                    if (rep_w2 != 0u && end_w >= 3u) out[1] = rep_w2;
+                uint out_i = 0u;
+                for (uint wi = 0u; wi < end_w; wi++) {
+                    if ((wi == 0u && skip_w0 != 0u) || (wi == 1u && skip_w1 != 0u)) continue;
+                    out[out_i++] = (wi == 0u && rep_w0 != 0u) ? rep_w0
+                                 : (wi == 1u && rep_w1 != 0u) ? rep_w1
+                                 : (wi == 2u && rep_w2 != 0u) ? rep_w2 : sw[wi];
                 }
-                body_len = end_w - skip;
+                body_len = out_i;
             }
             device const uint* hs = blob + blob[5] + (info1 & 0xFFFFu);
             for (uint i = 0; i < nh; i++) {
@@ -337,11 +347,10 @@ kernel void cg_emit(
                     if (wi == 0u || (wi == 1u && rep_w1 != 0u) || (wi == 2u && rep_w2 != 0u)) continue;
                     dst_i = wi;
                 } else {
-                    if (wi < skip) continue;
-                    if (wi == 0u && rep_w0 != 0u) continue;
-                    if (wi == 1u && rep_w1 != 0u) continue;
-                    if (wi == 2u && rep_w2 != 0u) continue;
-                    dst_i = wi - skip;
+                    if ((wi == 0u && (skip_w0 != 0u || rep_w0 != 0u))
+                        || (wi == 1u && (skip_w1 != 0u || rep_w1 != 0u))
+                        || (wi == 2u && rep_w2 != 0u)) continue;
+                    dst_i = wi - ((wi > 0u) ? skip_w0 : 0u) - ((wi > 1u) ? skip_w1 : 0u);
                 }
                 uint kind = (h >> 8) & 0xFFu;
                 uint src = (h >> 16) & 0xFFu;
@@ -361,11 +370,18 @@ kernel void cg_emit(
                         out[2] = (out[2] & rn_mask) | rn_bits;
                         out[3] = (out[3] & rn_mask) | rn_bits;
                     } else {
-                        out[2u - skip] = (out[2u - skip] & rn_mask) | rn_bits;
+                        out[2u - n_skip] = (out[2u - n_skip] & rn_mask) | rn_bits;
                     }
                 } else if (op.code == OP_STORE_IDX) {
                     out[2] = (out[2] & rn_mask) | rn_bits;
                 }
+            } else if (ra_p != 0u || rb_p != 0u) {
+                uint op_wi = (((info1 >> 22u) & 7u) != 0u) ? 2u : 1u;
+                uint op_dst = op_wi - skip_w0 - ((op_wi > 1u) ? skip_w1 : 0u);
+                if (ra_p != 0u) out[op_dst] |= (ra_p << 5u);
+                if (rb_p != 0u) out[op_dst] = (out[op_dst] & ~(31u << 16u)) | (rb_p << 16u);
+            } else if (fwd_w3) {
+                out[0] |= 3u;
             }
             bool patch_rd = (mov_d != 0u) && (((info1 >> 29u) & 1u) != 0u)
                 && ((skip_st != 0u) ? (body_len >= 1u) : (body_len >= 2u));

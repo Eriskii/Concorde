@@ -46,7 +46,58 @@ pub struct CrateEnvs {
     ctx_file: FxMap<u32, u32>,
 }
 
+/// Lightweight owned snapshot of crate roots and Cargo env vars needed to construct [`CrateEnvs`] off the critical path
+/// (moving `std::fs::canonicalize` and `Cargo.toml` ancestor probes onto the host-build thread).
+pub struct CrateEnvInputs {
+    user_root: PathBuf,
+    user_env: Vec<(String, String)>,
+    user_extra: Vec<(String, String)>,
+    libs: Vec<(PathBuf, Vec<(String, String)>)>,
+}
+
 impl CrateEnvs {
+    /// Captures per-crate roots and filtered Cargo env vars in memory without performing any filesystem syscalls.
+    pub fn snapshot_graph(cfg: &Cfg, user_root: &Path, graph: &Graph) -> CrateEnvInputs {
+        let user_env = std::env::vars().filter(|(k, _)| is_crate_env_key(k)).collect();
+        let libs = graph
+            .libs
+            .iter()
+            .filter(|m| cfg.pm_host || !super::is_pm(m))
+            .map(|m| {
+                let env = m.env.iter().filter(|(k, _)| is_crate_env_key(k)).cloned().collect();
+                (m.root.clone(), env)
+            })
+            .collect();
+        CrateEnvInputs {
+            user_root: user_root.to_path_buf(),
+            user_env,
+            user_extra: cfg.env_set.clone(),
+            libs,
+        }
+    }
+
+    /// Resolves canonical crate directories from a [`CrateEnvInputs`] snapshot.
+    pub fn from_inputs(inputs: CrateEnvInputs) -> CrateEnvs {
+        let cap = inputs.libs.len() + 1;
+        let mut canon_cache: FxMap<PathBuf, PathBuf> = FxMap::with_capacity_and_hasher(cap, Default::default());
+        let user_entry = Self::build_entry(&inputs.user_root, &inputs.user_env, &inputs.user_extra, &mut canon_cache);
+        let user_dir = user_entry.dir.clone();
+        let mut seen_dirs: FxSet<PathBuf> = FxSet::with_capacity_and_hasher(cap, Default::default());
+        seen_dirs.insert(user_dir.clone());
+        let mut entries = Vec::with_capacity(cap);
+        entries.push(user_entry);
+        for (root, env) in &inputs.libs {
+            let e = Self::build_entry(root, env, &[], &mut canon_cache);
+            if seen_dirs.insert(e.dir.clone()) {
+                entries.push(e);
+            }
+        }
+        // Longest directory prefix first so workspace member crates match before their parent workspace root.
+        entries.sort_by(|a, b| b.dir.as_os_str().len().cmp(&a.dir.as_os_str().len()));
+        let default_idx = entries.iter().position(|e| e.dir == user_dir).unwrap_or(0);
+        CrateEnvs { entries, default_idx, file_crate: FxMap::default(), ctx_file: FxMap::default() }
+    }
+
     fn build_entry(
         root: &Path,
         raw_env: &[(String, String)],
@@ -82,29 +133,7 @@ impl CrateEnvs {
 
     /// Builds the per-crate environment table for the user crate (`user_root`) and every library in `graph`.
     pub fn from_graph(cfg: &Cfg, user_root: &Path, graph: &Graph) -> CrateEnvs {
-        let mut canon_cache: FxMap<PathBuf, PathBuf> =
-            FxMap::with_capacity_and_hasher(graph.libs.len() + 1, Default::default());
-        let user_env: Vec<(String, String)> = std::env::vars().collect();
-        let user_entry = Self::build_entry(user_root, &user_env, &cfg.env_set, &mut canon_cache);
-        let user_dir = user_entry.dir.clone();
-        let mut seen_dirs: FxSet<PathBuf> =
-            FxSet::with_capacity_and_hasher(graph.libs.len() + 1, Default::default());
-        seen_dirs.insert(user_dir.clone());
-        let mut entries = Vec::with_capacity(graph.libs.len() + 1);
-        entries.push(user_entry);
-        for m in &graph.libs {
-            if !cfg.pm_host && super::is_pm(m) {
-                continue;
-            }
-            let e = Self::build_entry(&m.root, &m.env, &[], &mut canon_cache);
-            if seen_dirs.insert(e.dir.clone()) {
-                entries.push(e);
-            }
-        }
-        // Longest directory prefix first so workspace member crates match before their parent workspace root.
-        entries.sort_by(|a, b| b.dir.as_os_str().len().cmp(&a.dir.as_os_str().len()));
-        let default_idx = entries.iter().position(|e| e.dir == user_dir).unwrap_or(0);
-        CrateEnvs { entries, default_idx, file_crate: FxMap::default(), ctx_file: FxMap::default() }
+        Self::from_inputs(Self::snapshot_graph(cfg, user_root, graph))
     }
 
     /// Resolves the crate entry index for a proc-macro invocation's `call_site` span (walking out of `macro_rules!`

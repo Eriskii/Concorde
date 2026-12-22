@@ -338,6 +338,9 @@ impl Fx<'_, '_, '_> {
             }
         }
         self.cx.coro.last = Some(shape.clone());
+        if self.cx.coro.measuring {
+            return Ok(());
+        }
         let ups = self.cx.coro_upvars(cty);
         let mut ul = Vec::with_capacity(ups.len());
         for &u in &ups {
@@ -698,12 +701,56 @@ impl Analysis {
         let nb = flow.blocks.len();
         let mut tg = vec![];
 
-        // 1. Constant propagation of 1-byte non-escaped slots (drop flags): compact tracked slots to dense `0..n_tr`
-        // and precompute per-op tracked-slot indices once so `walk_bb` performs zero `unit_at` binary searches.
+        // 1. Constant propagation of 1-byte non-escaped slots (drop flags): compact tracked slots strictly to those
+        // transitively feeding `OP_JMPZ`/`OP_JMPNZ` (backward closure over `OP_COPY(TY_I8)`), and iterate in flat
+        // `nb * n_tr` RPO order (eliminating per-block `Vec<Val>` churn and O(K^2) FIFO visits on async ladders).
+        let mut need_tr = vec![false; nu];
+        let mut copy_from: Vec<Vec<u32>> = Vec::new();
+        let mut has_cand = false;
+        for op in ops {
+            match op.code {
+                OP_JMPZ | OP_JMPNZ => {
+                    if let Some(u) = unit_at(op.a)
+                        && units[u].size == 1
+                        && !escaped[u]
+                    {
+                        need_tr[u] = true;
+                        has_cand = true;
+                    }
+                }
+                OP_COPY if op.ty == TY_I8 => {
+                    if let (Some(ud), Some(ua)) = (unit_at(op.d), unit_at(op.a))
+                        && ud != ua
+                        && units[ud].size == 1
+                        && units[ua].size == 1
+                        && !escaped[ud]
+                        && !escaped[ua]
+                    {
+                        if copy_from.is_empty() {
+                            copy_from.resize(nu, Vec::new());
+                        }
+                        copy_from[ud].push(ua as u32);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if has_cand && !copy_from.is_empty() {
+            let mut stack: Vec<usize> = (0..nu).filter(|&u| need_tr[u]).collect();
+            while let Some(u) = stack.pop() {
+                for &src in &copy_from[u] {
+                    let s = src as usize;
+                    if !need_tr[s] {
+                        need_tr[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+        }
         let mut unit_to_tr = vec![u32::MAX; nu];
         let mut n_tr = 0usize;
         for u in 0..nu {
-            if units[u].size == 1 && !escaped[u] {
+            if need_tr[u] {
                 unit_to_tr[u] = n_tr as u32;
                 n_tr += 1;
             }
@@ -752,11 +799,29 @@ impl Analysis {
             }
             seen
         } else {
-            let mut sin: Vec<Option<Vec<Val>>> = vec![None; nb];
-            sin[entry] = Some(vec![Val::Top; n_tr]);
-            let mut work = std::collections::VecDeque::from([entry]);
-            let mut queued = vec![false; nb];
-            queued[entry] = true;
+            // Precompute conservative raw CFG RPO so Step 1 settles acyclic drop-flag diamond ladders in 1 pass.
+            let mut raw_edges: Vec<Vec<(usize, usize)>> = vec![vec![]; nb];
+            for b in 0..nb {
+                let (s, e) = flow.blocks[b];
+                for i in s..e {
+                    let (to, term) = Flow::exit(&ops[i]);
+                    if let Some(id) = to {
+                        flow.targets(id, &mut tg);
+                        for &t in &tg {
+                            raw_edges[b].push((i, t));
+                        }
+                    }
+                    if term {
+                        break;
+                    }
+                }
+            }
+            let rpo_raw = compute_rpo(nb, entry, &raw_edges);
+            let mut sin: Vec<Val> = vec![Val::Top; nb * n_tr];
+            let mut sin_set = vec![false; nb];
+            sin_set[entry] = true;
+            let mut dirty = vec![false; nb];
+            dirty[entry] = true;
             let mut visits = vec![0usize; nb];
             let mut walk_bb =
                 |b: usize, st: &mut [Val], on_op: &mut dyn FnMut(usize, Option<Fold>, &[usize], &[Val])| -> usize {
@@ -822,41 +887,48 @@ impl Analysis {
                     e
                 };
             let mut st_buf = vec![Val::Top; n_tr];
-            while let Some(b) = work.pop_front() {
-                queued[b] = false;
-                visits[b] += 1;
-                if visits[b] > MAX_VISITS * 4 {
-                    return Err("coroutine analysis: constant propagation does not settle".into());
-                }
-                st_buf.copy_from_slice(sin[b].as_ref().unwrap());
-                walk_bb(b, &mut st_buf, &mut |_, _, targets, st| {
-                    for &t in targets {
-                        let ch = match &mut sin[t] {
-                            None => {
-                                sin[t] = Some(st.to_vec());
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &b in &rpo_raw {
+                    if !dirty[b] {
+                        continue;
+                    }
+                    dirty[b] = false;
+                    visits[b] += 1;
+                    if visits[b] > MAX_VISITS * 4 {
+                        return Err("coroutine analysis: constant propagation does not settle".into());
+                    }
+                    st_buf.copy_from_slice(&sin[b * n_tr..(b + 1) * n_tr]);
+                    walk_bb(b, &mut st_buf, &mut |_, _, targets, st| {
+                        for &t in targets {
+                            let ch = if !sin_set[t] {
+                                sin_set[t] = true;
+                                sin[t * n_tr..(t + 1) * n_tr].copy_from_slice(st);
                                 true
-                            }
-                            Some(x) => {
+                            } else {
                                 let mut c = false;
-                                for (a, &bv) in x.iter_mut().zip(st) {
+                                for (a, &bv) in sin[t * n_tr..(t + 1) * n_tr].iter_mut().zip(st) {
                                     if *a != bv && *a != Val::Top {
                                         *a = Val::Top;
                                         c = true;
                                     }
                                 }
                                 c
+                            };
+                            if ch {
+                                dirty[t] = true;
+                                changed = true;
                             }
-                        };
-                        if ch && !queued[t] {
-                            queued[t] = true;
-                            work.push_back(t);
                         }
-                    }
-                });
+                    });
+                }
             }
             for b in 0..nb {
-                let Some(ref sb) = sin[b] else { continue };
-                st_buf.copy_from_slice(sb);
+                if !sin_set[b] {
+                    continue;
+                }
+                st_buf.copy_from_slice(&sin[b * n_tr..(b + 1) * n_tr]);
                 stop[b] = walk_bb(b, &mut st_buf, &mut |i, fold, targets, _| {
                     if let Some(f) = fold {
                         folds.insert(i, f);
@@ -867,7 +939,7 @@ impl Analysis {
                     }
                 });
             }
-            sin.iter().map(Option::is_some).collect()
+            sin_set
         };
         let rpo = compute_rpo(nb, entry, &edges);
 

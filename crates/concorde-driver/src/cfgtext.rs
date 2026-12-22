@@ -125,25 +125,45 @@ fn parse(s: &str) -> Option<Meta> {
     Parser { t: lex(s), i: 0 }.meta(0)
 }
 
-/// Whether the cfg predicate `m` holds for a crate with `cfgs` (`key` / `key=value`) on `target`.
-fn holds(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) -> bool {
+/// Evaluates cfg predicate `m` for `cfgs` on `target`: when `strict` is true, unrecognized forms return `None`
+/// (for conservative static scanners); when false, they evaluate to `false`.
+fn holds_eval(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32, strict: bool) -> Option<bool> {
     if depth > 32 {
-        return false;
+        return (!strict).then_some(false);
     }
     let items = m.list.as_deref().unwrap_or(&[]);
     match (m.name.as_str(), &m.value, m.list.is_some()) {
-        ("all", None, true) => items.iter().all(|x| holds(x, cfgs, target, depth + 1)),
-        ("any", None, true) => items.iter().any(|x| holds(x, cfgs, target, depth + 1)),
-        ("not", None, true) => items.len() == 1 && !holds(&items[0], cfgs, target, depth + 1),
-        ("true", None, false) => true,
-        ("false", None, false) => false,
-        (_, _, true) => false,
+        ("all", None, true) => {
+            for x in items {
+                if !holds_eval(x, cfgs, target, depth + 1, strict)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        ("any", None, true) => {
+            for x in items {
+                if holds_eval(x, cfgs, target, depth + 1, strict)? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        ("not", None, true) => {
+            if items.len() != 1 {
+                return (!strict).then_some(false);
+            }
+            Some(!holds_eval(&items[0], cfgs, target, depth + 1, strict)?)
+        }
+        ("true", None, false) => Some(true),
+        ("false", None, false) => Some(false),
+        (_, _, true) => (!strict).then_some(false),
         (k, v, false) => {
             let want = match v {
                 Some(v) => format!("{k}={v}"),
                 None => k.to_string(),
             };
-            cfgs.contains(&want) || target.target_cfg().contains(&want.as_str())
+            Some(cfgs.contains(&want) || target.target_cfg().contains(&want.as_str()))
         }
     }
 }
@@ -153,48 +173,10 @@ fn holds(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) -> bool {
 fn enables_feature(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) -> bool {
     match (m.name.as_str(), m.list.as_deref()) {
         ("feature", Some(_)) => true,
-        ("cfg_attr", Some([pred, attrs @ ..])) if depth < 32 && holds(pred, cfgs, target, 0) => {
+        ("cfg_attr", Some([pred, attrs @ ..])) if depth < 32 && holds_eval(pred, cfgs, target, 0, false) == Some(true) => {
             attrs.iter().any(|a| enables_feature(a, cfgs, target, depth + 1))
         }
         _ => false,
-    }
-}
-
-/// Strict cfg predicate evaluation: returns `None` on any unrecognized predicate form (so static scanners can fall
-/// back conservatively instead of mis-evaluating).
-fn holds_strict(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) -> Option<bool> {
-    if depth > 32 {
-        return None;
-    }
-    let items = m.list.as_deref().unwrap_or(&[]);
-    match (m.name.as_str(), &m.value, m.list.is_some()) {
-        ("all", None, true) => {
-            for x in items {
-                if !holds_strict(x, cfgs, target, depth + 1)? {
-                    return Some(false);
-                }
-            }
-            Some(true)
-        }
-        ("any", None, true) => {
-            for x in items {
-                if holds_strict(x, cfgs, target, depth + 1)? {
-                    return Some(true);
-                }
-            }
-            Some(false)
-        }
-        ("not", None, true) => (items.len() == 1).then(|| holds_strict(&items[0], cfgs, target, depth + 1)).flatten().map(|b| !b),
-        ("true", None, false) => Some(true),
-        ("false", None, false) => Some(false),
-        (_, _, true) => None,
-        (k, v, false) => {
-            let want = match v {
-                Some(v) => format!("{k}={v}"),
-                None => k.to_string(),
-            };
-            Some(cfgs.contains(&want) || target.target_cfg().contains(&want.as_str()))
-        }
     }
 }
 
@@ -206,7 +188,7 @@ pub fn eval_cfg(pred: &str, cfgs: &[String], target: TargetSpec) -> Option<bool>
     if p.i != p.t.len() {
         return None;
     }
-    holds_strict(&m, cfgs, target, 0)
+    holds_eval(&m, cfgs, target, 0, true)
 }
 
 /// Whether the inner attribute with text `attr` (inside `#![..]`) enables a feature for a crate with `cfgs` on `target`.

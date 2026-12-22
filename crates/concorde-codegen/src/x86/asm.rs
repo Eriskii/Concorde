@@ -68,6 +68,7 @@ pub const CC_NE: u8 = 0x5; // ZF=0
 pub const CC_BE: u8 = 0x6; // CF=1 || ZF=1 (unsigned <=)
 pub const CC_A: u8 = 0x7; // CF=0 && ZF=0 (unsigned >)
 pub const CC_S: u8 = 0x8; // SF=1
+pub const CC_NS: u8 = 0x9; // SF=0
 pub const CC_P: u8 = 0xA; // PF=1 (parity / NaN)
 pub const CC_NP: u8 = 0xB; // PF=0
 pub const CC_L: u8 = 0xC; // signed <

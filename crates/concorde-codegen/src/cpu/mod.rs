@@ -424,7 +424,16 @@ fn measure_op_at(
         }
         return (id, w, 0, skip_st, mov_d, false);
     }
-    if op_i.code == OP_COPYN || op_i.code == OP_MEMCPY || id == tables::NO_STENCIL {
+    if op_i.code == OP_MEMCPY {
+        let can_prev = idx > start && !is_bit(bh, idx);
+        let mc_mask = if can_prev {
+            tables::can_forward_memcpy_mask(tab.op_prod_kind(&ops[idx - 1]), &ops[idx - 1], &op_i)
+        } else {
+            0
+        };
+        return (id, w, mc_mask, false, 0, false);
+    }
+    if op_i.code == OP_COPYN || id == tables::NO_STENCIL {
         return (id, w, 0, false, 0, false);
     }
     let drw = tables::direct_reg_words(&op_i, id);
@@ -434,20 +443,24 @@ fn measure_op_at(
     let info1 = tab.info(id).1;
     let can_prev = idx > start && !is_bit(bh, idx);
     let x9_reg = tables::skip_x9_base_reg(&op_i);
-    let skip: u32 = if x9_reg != 0 {
-        if can_prev && tab.can_forward_store_val(&ops[idx - 1], &op_i) { 2 } else { 1 }
-    } else if can_prev && tab.can_forward(&ops[idx - 1], &op_i, id) {
-        1
+    let skip_mask: u32 = if x9_reg != 0 {
+        if can_prev && tab.can_forward_store_val(&ops[idx - 1], &op_i) { 3 } else { 1 }
     } else {
-        0
+        let ra_p = tables::patch_ra_reg(&op_i, info1);
+        let rb_p = tables::patch_rb_reg(&op_i, info1);
+        let fwd_w3 = ra_p == 0 && can_prev && tables::can_forward_ovf_w3(&ops[idx - 1], &op_i);
+        let skip_w0 = ra_p != 0 || fwd_w3 || (can_prev && tab.can_forward(&ops[idx - 1], &op_i, id));
+        let skip_w1 = rb_p != 0;
+        u32::from(skip_w0) | (u32::from(skip_w1) << 1) | (u32::from(fwd_w3) << 2)
     };
+    let n_skip = (skip_mask & 1) + ((skip_mask >> 1) & 1);
     let mov_d = tab.fill_d_mov(&op_i);
     let skip_st = (mov_d != 0 && (op_i.flags & FLAG_REG_ONLY_D) != 0)
         || (can_next && tab.can_skip_store(&op_i, &ops[idx + 1]));
-    let body_len = w - u32::from(skip_st) - skip;
+    let body_len = w - u32::from(skip_st) - n_skip;
     let patch_rd = mov_d != 0 && ((info1 >> 29) & 1) != 0 && (if skip_st { body_len >= 1 } else { body_len >= 2 });
     let out_w = body_len + u32::from(mov_d != 0 && !patch_rd);
-    (id, out_w, skip, skip_st, mov_d, false)
+    (id, out_w, skip_mask, skip_st, mov_d, false)
 }
 
 impl CpuBackend {

@@ -80,6 +80,19 @@ pub struct Call {
 /// Expands a bang builtin of macro `m`: appends the result tokens to `ex.toks`.
 pub fn expand_builtin(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
     if is_item(id) {
+        if id == BI_INCLUDE {
+            let mut call = *call;
+            let scratch = ex.toks.len();
+            if let Some(args) = eager_args(ex, &call)? {
+                call.args = args;
+            }
+            let out = ex.toks.len();
+            let r = items::expand(ex, m, id, &call);
+            if out > scratch {
+                ex.toks.move_down(out, scratch);
+            }
+            return r.map_err(|e| e.strip_prefix(EAGER).map(str::to_string).unwrap_or(e));
+        }
         return items::expand(ex, m, id, call);
     }
     let mut call = *call;

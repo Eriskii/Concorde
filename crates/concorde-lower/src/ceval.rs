@@ -365,7 +365,8 @@ impl Cx<'_> {
     /// Lowers instance `key` alone into a scratch module and discards it (measuring a coroutine's body area).
     pub(crate) fn scratch_lower(&mut self, key: Key) -> R<()> {
         let has_eh = self.f.def("std::sys::personality::gcc::rust_eh_personality").is_some();
-        let (deferred, cur_fn) = (self.deferred.take(), self.cur_fn);
+        let (deferred, cur_fn, prev_meas) =
+            (self.deferred.take(), self.cur_fn, std::mem::replace(&mut self.coro.measuring, true));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.with_scratch_mod(|cx, m| {
                 if has_eh {
@@ -375,7 +376,7 @@ impl Cx<'_> {
                 Fx::lower_key(cx, m, &key, f)
             })
         }));
-        (self.deferred, self.cur_fn) = (deferred, cur_fn);
+        (self.deferred, self.cur_fn, self.coro.measuring) = (deferred, cur_fn, prev_meas);
         match r {
             Ok(res) => res,
             Err(p) => std::panic::resume_unwind(p),
@@ -435,6 +436,7 @@ impl Cx<'_> {
         let Ok(tb) = self.body_of(k.def) else { return vec![] };
         let b = &tb.body;
         let mut out: Vec<(Key, u32)> = vec![];
+        let mut seen_defs: concorde_cpu::FxSet<u32> = Default::default();
         for n in 0..b.kind.len() {
             if b.kind[n] != k::E_PATH {
                 continue;
@@ -445,7 +447,7 @@ impl Cx<'_> {
                 None if res::class(b.res[n]) == res::DEF => res::payload(b.res[n]),
                 None => continue,
             };
-            if !matches!(self.w.kind(d), dk::CONST | dk::STATIC) || out.iter().any(|(x, _)| x.def == d) {
+            if !matches!(self.w.kind(d), dk::CONST | dk::STATIC) || !seen_defs.insert(d) {
                 continue;
             }
             let ck = (crate::inst::kind::ITEM as u32, d, vec![]);

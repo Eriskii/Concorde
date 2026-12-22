@@ -478,9 +478,18 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
 
     // The splice destination columns, token columns, and sources the GPU stages read, faulted in during the expansion.
     // Started after `adapt` so background page faults never contend with `adapt`'s column copies on XNU's `vm_map` lock.
-    let prefault = splice::Cols::alloc(&ctx, est)?.prefault_async(ld.n_nodes * g.nodes.1 / 10);
+    // Generous virtual capacities prevent `world_of` from discarding pre-faulted resident buffers on macro-heavy
+    // graphs while only faulting `touch` pages (zero extra RSS on small targets).
     let (nt, ns) = (ld.n_tokens, ld.src_len);
-    let prefault_toks = upload::TokBufs::alloc_cap(&ctx, nt * g.toks.0 / 10 + (1 << 16), ns + ns / 4 + (1 << 20))?
+    let cols_cap = if opts.bodies { est.max(ld.n_nodes * 45 / 10 + (1 << 16)) } else { est };
+    let tok_cap = if opts.bodies {
+        (nt * 4 + (1 << 16)).max(nt * g.toks.0 / 10 + (1 << 16))
+    } else {
+        nt * g.toks.0 / 10 + (1 << 16)
+    };
+    let src_cap = if opts.bodies { ns * 2 + (2 << 20) } else { ns + ns / 4 + (1 << 20) };
+    let prefault = splice::Cols::alloc(&ctx, cols_cap)?.prefault_async(ld.n_nodes * g.nodes.1 / 10);
+    let prefault_toks = upload::TokBufs::alloc_cap(&ctx, tok_cap, src_cap)?
         .prefault_async(nt * g.toks.1 / 10, ns + ns / 8);
 
     // The type stage's tables, allocated now for an upper bound of the node count (expansion adds about 0.55x the

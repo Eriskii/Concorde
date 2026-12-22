@@ -117,19 +117,22 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
-    /// The value of a non-generic const or static whose initializer is a lone integer, `bool`, `char` or byte literal of
-    /// its own integer, `bool` or `char` type, without lowering and running it (about a fifth of std's evaluations):
-    /// the literal's bits as the lowerer's `Const` would hold them, cut to the type's size. `None` for anything else.
+    /// The value of a non-generic const or static whose initializer is a lone scalar literal (positive or negated
+    /// int/float, `bool`, `char`, byte) or string / byte-string literal (`&str`, `&[u8; N]`) of its exact type,
+    /// without lowering and running a scratch module. `None` for anything else.
     pub(crate) fn literal_const(&mut self, key: &Key, t: u32) -> Option<CVal> {
         use concorde_check::ast::{k, lit};
         use concorde_codegen::opcodes::*;
         use concorde_resolve::consts::dk;
-        use concorde_ty::consts::tk;
+        use concorde_ty::consts::{tk, ty};
         if key.kind != crate::inst::kind::ITEM
             || !key.args.is_empty()
             || !matches!(self.w.kind(key.def), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD)
-            || !matches!(self.tkind(t), tk::INT | tk::UINT | tk::BOOL | tk::CHAR)
         {
+            return None;
+        }
+        let tk_t = self.tkind(t);
+        if !matches!(tk_t, tk::INT | tk::UINT | tk::BOOL | tk::CHAR | tk::FLOAT | tk::REF) {
             return None;
         }
         let tb = self.body_or_check(key.def)?;
@@ -139,21 +142,86 @@ impl Cx<'_> {
         let b = &tb.body;
         let block = b.kid_list(0).iter().rev().copied().find(|&c| b.kind[c as usize] == k::E_BLOCK)?;
         let [stmt] = b.kid_list(block)[..] else { return None };
-        let [n] = b.kid_list(stmt)[..] else { return None };
+        let [expr] = b.kid_list(stmt)[..] else { return None };
         if b.kind[stmt as usize] != k::STMT_EXPR
-            || b.kind[n as usize] != k::E_LIT
             || b.flags[block as usize] != 0
-            || [block, stmt, n].iter().any(|x| tb.adj.contains_key(x))
-            || !matches!(b.lit[n as usize], lit::INT | lit::CHAR | lit::BYTE | lit::BOOL)
-            || self.mono(tb.ty[n as usize], &[]).ok()? != t
+            || [block, stmt, expr].iter().any(|x| tb.adj.contains_key(x) || tb.coerce_to.contains_key(x))
         {
             return None;
         }
-        let tl = self.tl(t).ok()?;
-        if !matches!(tl.sc?, TY_I8 | TY_I16 | TY_I32 | TY_I64) || self.tkind(t) == concorde_ty::consts::tk::FLOAT {
+        let (n, neg) = if b.kind[expr as usize] == k::E_UNARY && (b.flags[expr as usize] & k::F_OP_MASK) == k::U_NEG {
+            let [inner] = b.kid_list(expr)[..] else { return None };
+            if tb.adj.contains_key(&inner) || tb.coerce_to.contains_key(&inner) {
+                return None;
+            }
+            (inner, true)
+        } else {
+            (expr, false)
+        };
+        if b.kind[n as usize] != k::E_LIT || self.mono(tb.ty[expr as usize], &[]).ok()? != t {
             return None;
         }
-        let bytes = b.litval[n as usize].to_le_bytes()[..tl.size as usize].to_vec();
+        let (class, val) = (b.lit[n as usize], b.litval[n as usize]);
+        if tk_t == tk::REF {
+            if neg {
+                return None;
+            }
+            let pt = self.pointee(t)?;
+            if class == lit::STR && pt == ty::STR {
+                let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);
+                let raw = b.lits.get(off..off + len)?;
+                let ro = if raw.is_empty() { vec![0u8] } else { raw.to_vec() };
+                let mut bytes = vec![0u8; 16];
+                bytes[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+                return Some(CVal { bytes, align: 8, ptrs: vec![(0, CTarget::Ro(Rc::new(ro)), 0)] });
+            }
+            if class == lit::BYTESTR && self.tkind(pt) == tk::ARRAY {
+                let (off, len) = ((val >> 32) as usize, (val & 0xFFFF_FFFF) as usize);
+                let raw = b.lits.get(off..off + len)?;
+                let ro = if raw.is_empty() { vec![0u8] } else { raw.to_vec() };
+                return Some(CVal { bytes: vec![0u8; 8], align: 8, ptrs: vec![(0, CTarget::Ro(Rc::new(ro)), 0)] });
+            }
+            return None;
+        }
+        let tl = self.tl(t).ok()?;
+        let sc = tl.sc?;
+        if tk_t == tk::FLOAT {
+            if !matches!(sc, TY_F32 | TY_F64) {
+                return None;
+            }
+            let bits: u64 = match class {
+                lit::FLOAT => {
+                    let f = f64::from_bits(val);
+                    if sc == TY_F32 { crate::aggr::lit_f32_bits(self, &tb, n, f) } else { f.to_bits() }
+                }
+                lit::INT => {
+                    let f = val as f64;
+                    if sc == TY_F32 { crate::aggr::lit_f32_bits(self, &tb, n, f) } else { crate::aggr::lit_f64_bits(self, &tb, n, f) }
+                }
+                _ => return None,
+            };
+            let bits = if neg { bits ^ if sc == TY_F32 { 1 << 31 } else { 1 << 63 } } else { bits };
+            let bytes = bits.to_le_bytes()[..tl.size as usize].to_vec();
+            return Some(CVal { bytes, align: tl.align, ptrs: vec![] });
+        }
+        if !matches!(sc, TY_I8 | TY_I16 | TY_I32 | TY_I64)
+            || !matches!(class, lit::INT | lit::CHAR | lit::BYTE | lit::BOOL)
+        {
+            return None;
+        }
+        let bits = if neg {
+            if tk_t != tk::INT {
+                return None;
+            }
+            let max_neg = 1u64 << (tl.size * 8 - 1);
+            if val > max_neg {
+                return None;
+            }
+            0u64.wrapping_sub(val)
+        } else {
+            val
+        };
+        let bytes = bits.to_le_bytes()[..tl.size as usize].to_vec();
         Some(CVal { bytes, align: tl.align, ptrs: vec![] })
     }
 }

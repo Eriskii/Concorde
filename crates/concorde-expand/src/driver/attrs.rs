@@ -44,7 +44,7 @@ pub(crate) enum Custom {
 
 impl Expander {
     /// Whether an attribute whose path ends in `name` may invoke an attribute macro.
-    fn attr_name(&self, name: u32) -> bool {
+    pub(super) fn attr_name(&self, name: u32) -> bool {
         self.attr_rule_names.contains(&name) || self.pm.as_ref().is_some_and(|p| p.attr_names.contains(&name))
     }
 
@@ -53,7 +53,7 @@ impl Expander {
         self.derive_rule_names.contains(&name) || self.pm.as_ref().is_some_and(|p| p.derive_names.contains(&name))
     }
 
-    fn any_attr_names(&self) -> bool {
+    pub(super) fn any_attr_names(&self) -> bool {
         !self.attr_rule_names.is_empty() || self.pm.as_ref().is_some_and(|p| !p.attr_names.is_empty())
     }
 
@@ -64,7 +64,7 @@ impl Expander {
     /// Fast pre-filter for `k::ATTR` node `c`: rejects single-segment outer attributes (`#[inline]`, `#[doc = ..]`,
     /// `#[allow(..)]`, `#[derive(..)]`) in 2 instructions before scanning all tokens inside the attribute.
     #[inline]
-    fn attr_maybe_matches(&self, c: usize, pred: impl Fn(u32) -> bool) -> bool {
+    pub(super) fn attr_maybe_matches(&self, c: usize, pred: impl Fn(u32) -> bool) -> bool {
         let a = &self.arena;
         let (tlo, thi) = (a.tok_lo[c] as usize, (a.tok_hi[c] as usize).min(self.toks.len()));
         if a.flags(c) & 1 == 0
@@ -303,6 +303,70 @@ impl Expander {
             found.extend(f);
             targets.extend(t);
         }
+        self.commit_attr_scan(found, targets);
+    }
+
+    /// Fast path of [`attr_scan`](Self::attr_scan) when `scan_chunk` already collected every live `k::ATTR` node in
+    /// the scanned ranges passing `attr_maybe_matches` (and no new `macro_attr` rules were compiled in this wave):
+    /// checks only those candidate attributes instead of rescanning millions of arena nodes.
+    pub(crate) fn attr_scan_cands(&mut self, cands: &[u32]) {
+        if !self.any_attr_names() || cands.is_empty() {
+            return;
+        }
+        let a = &self.arena;
+        let pm_attrs = self.pm.as_ref().filter(|p| !p.attr_names.is_empty()).map(|p| &p.attr_names);
+        let mut item_cands: Vec<u32> = vec![];
+        let mut body_cands: Vec<u32> = vec![];
+        let mut last_item: Option<u32> = None;
+        for &c in cands {
+            let ci = c as usize;
+            if self.dead[ci] != 0 {
+                continue;
+            }
+            let p = a.parent[ci];
+            if a.flags(ci) & 1 == 0 && p != NONE && is_item_kind(a.kind(p as usize)) && self.dead[p as usize] == 0 {
+                if last_item != Some(p) {
+                    item_cands.push(p);
+                    last_item = Some(p);
+                }
+            }
+            if let Some(attr_names) = pm_attrs
+                && self.attr_maybe_matches(ci, |s| attr_names.contains(&s))
+            {
+                body_cands.push(c);
+            }
+        }
+        if item_cands.is_empty() && body_cands.is_empty() {
+            return;
+        }
+        let use_memo = item_cands.len() + body_cands.len() >= 4;
+        if use_memo {
+            self.prescan_uses();
+        }
+        let mut memo = super::scope::ResolveCtxMemo::default();
+        let mut found: Vec<u32> = vec![];
+        for n in item_cands {
+            let m = if use_memo {
+                self.attr_macro_of_with(n as usize, Some(&mut memo))
+            } else {
+                self.attr_macro_of_with(n as usize, None)
+            };
+            if m.is_some() {
+                found.push(n);
+            }
+        }
+        let mut targets: Vec<u32> = vec![];
+        for c in body_cands {
+            if let Some(t) = self.pm_attr_target(c as usize)
+                && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == c)
+            {
+                targets.push(t);
+            }
+        }
+        self.commit_attr_scan(found, targets);
+    }
+
+    fn commit_attr_scan(&mut self, found: Vec<u32>, targets: Vec<u32>) {
         if !found.is_empty() {
             let held_from = self.pm.as_ref().map_or(u16::MAX, |p| p.held_from);
             if held_from != u16::MAX {

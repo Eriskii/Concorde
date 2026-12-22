@@ -67,14 +67,14 @@ pub fn expand_response_files(args: &[String]) -> Result<Vec<String>, String> {
 
 const KNOWN_CODEGEN_OPTS: &[&str] = &[
     "ar", "code-model", "codegen-units", "collapse-macro-debuginfo", "control-flow-guard", "debug-assertions",
-    "debuginfo", "default-linker-libraries", "dlltool", "embed-bitcode", "extra-filename", "force-frame-pointers",
-    "force-unwind-tables", "incremental", "inline-threshold", "instrument-coverage", "jump-tables", "link-arg",
-    "link-args", "link-dead-code", "link-self-contained", "linker", "linker-features", "linker-flavor",
-    "linker-plugin-lto", "llvm-args", "lto", "metadata", "no-prepopulate-passes", "no-redzone", "no-stack-check",
-    "no-vectorize-loops", "no-vectorize-slp", "opt-level", "overflow-checks", "panic", "passes", "prefer-dynamic",
-    "profile-generate", "profile-use", "relocation-model", "relro-level", "remark", "rpath", "save-temps",
-    "soft-float", "split-debuginfo", "strip", "symbol-mangling-version", "target-cpu", "target-feature",
-    "use-sync-unwind",
+    "debuginfo", "default-linker-libraries", "dlltool", "dwarf-version", "embed-bitcode", "extra-filename",
+    "force-frame-pointers", "force-unwind-tables", "incremental", "inline-threshold", "instrument-coverage",
+    "jump-tables", "link-arg", "link-args", "link-dead-code", "link-self-contained", "linker", "linker-features",
+    "linker-flavor", "linker-plugin-lto", "llvm-args", "lto", "metadata", "no-prepopulate-passes", "no-redzone",
+    "no-stack-check", "no-vectorize-loops", "no-vectorize-slp", "opt-level", "overflow-checks", "panic", "passes",
+    "prefer-dynamic", "profile-generate", "profile-use", "relocation-model", "relro-level", "remark", "rpath",
+    "save-temps", "soft-float", "split-debuginfo", "strip", "symbol-mangling-version", "target-cpu", "target-feature",
+    "unsafe-allow-abi-mismatch", "use-sync-unwind",
 ];
 
 const KNOWN_UNSTABLE_OPTS: &[&str] = &[
@@ -212,9 +212,9 @@ fn prints_end_run(prints: &[String]) -> bool {
 }
 
 /// The arguments after the program name (and after `rustc`, if given).
-pub fn args_of(args: &[String]) -> Vec<String> {
+pub fn args_of(args: &[String]) -> &[String] {
     let skip = if args.get(1).is_some_and(|a| a == "rustc") { 2 } else { 1 };
-    args.iter().skip(skip).cloned().collect()
+    args.get(skip..).unwrap_or(&[])
 }
 
 /// The input file: the one argument that is neither an option nor an option's value (`-` is standard input).
@@ -666,12 +666,16 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
                 extra_manifests.push((meta_path(), "metadata", text.clone()));
             }
             for ty in types.iter().filter(|t| matches!(t.as_str(), "lib" | "rlib")) {
-                extra_manifests.push((named(file_name(ty, &name, &extra, cfg.target), ""), "link", text.clone()));
+                let p = named(file_name(ty, &name, &extra, cfg.target), "");
+                if !extra_manifests.iter().any(|(ep, _, _)| *ep == p) {
+                    extra_manifests.push((p, "link", text.clone()));
+                }
             }
         }
         (exe, "link")
     };
     cfg.out = exe.to_string_lossy().into_owned();
+    cfg.user_src = Some(src);
     Ok(Job::Build(Box::new(cfg), Outputs { report, dep_info, exe, emit_kind, extra_manifests }))
 }
 
@@ -878,7 +882,7 @@ mod tests {
 
     #[test]
     fn validates_flags_crate_types_response_files_and_error_codes() {
-        assert!(validate_args(&v(&["--edition=2024", "-O2", "-C", "opt-level=3", "-Z", "ub-checks=no", "a.rs"])).is_ok());
+        assert!(validate_args(&v(&["--edition=2024", "-O2", "-C", "opt-level=3", "-C", "dwarf-version=4", "-C", "unsafe-allow-abi-mismatch=fixed-x18", "-Z", "ub-checks=no", "a.rs"])).is_ok());
         assert!(validate_args(&v(&["--typo-flag", "a.rs"])).is_err());
         assert!(validate_args(&v(&["-Z", "bogus", "a.rs"])).is_err());
         assert!(validate_args(&v(&["-C", "bogus=1", "a.rs"])).is_err());

@@ -292,7 +292,7 @@ impl Expander {
             return Ok(0);
         }
         let parsed = syn.parse_fragments(&self.toks, st.lo, st.hi, &st.starts, &st.entries)?;
-        self.attach_bodies(&st, &parsed);
+        self.attach_bodies_owned(&st, parsed);
         Ok(st.order.len())
     }
 
@@ -334,6 +334,19 @@ impl Expander {
     pub fn attach_bodies(&mut self, st: &StagedBodies, parsed: &crate::parse::Parsed) {
         let (base, roots) = self.append_parsed_roots(parsed.arena.seg(), st.lo as u32, NONE);
         self.link_bodies_with_roots(st, base, &parsed.errors, roots);
+    }
+
+    /// Like [`attach_bodies`](Self::attach_bodies), taking ownership of `parsed` so large `CpuSyntax` `PageBuf`s
+    /// (`>= DROP_BESIDE_NODES`) recycle/zero on a background thread in parallel with root linking and `kill_scan`.
+    pub fn attach_bodies_owned(&mut self, st: &StagedBodies, parsed: crate::parse::Parsed) {
+        let (base, roots) = self.append_parsed_roots(parsed.arena.seg(), st.lo as u32, NONE);
+        let crate::parse::Parsed { arena, errors } = parsed;
+        if arena.len() >= super::round::DROP_BESIDE_NODES && !concorde_cpu::is_beside() {
+            self.push_bg_drop(std::thread::spawn(move || drop(arena)));
+        } else {
+            drop(arena);
+        }
+        self.link_bodies_with_roots(st, base, &errors, roots);
     }
 
     /// The rest of `attach_bodies` for nodes appended to the arena from `base` on (global token indices, roots without

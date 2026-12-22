@@ -16,9 +16,9 @@ const CHUNK: usize = 8192;
 /// Fewer chunks than this are scanned on the calling thread.
 const PAR_CHUNKS: usize = 4;
 
-/// Subtrees stripped by `#[cfg]` (node ranges), diagnostics, classified events, and `EXTERN_CRATE`/`USE_TREE`
-/// candidates for one chunk.
-type ScanResult = (Vec<(u32, u32)>, Vec<Diag>, Vec<(u32, Ev)>, Vec<u32>);
+/// Subtrees stripped by `#[cfg]` (node ranges), diagnostics, classified events, `EXTERN_CRATE`/`USE_TREE`
+/// candidates, and attribute-macro `k::ATTR` candidates for one chunk.
+type ScanResult = (Vec<(u32, u32)>, Vec<Diag>, Vec<(u32, Ev)>, Vec<u32>, Vec<u32>);
 
 #[derive(Clone, Copy)]
 enum Ev {
@@ -127,6 +127,8 @@ impl Expander {
     pub(crate) fn kill_scan(&mut self, ranges: Vec<(usize, usize)>) {
         let mut ranges = ranges;
         let mut all_chunks: Vec<(usize, usize)> = vec![];
+        let mut attr_cands: Vec<u32> = vec![];
+        let check_attrs = self.any_attr_names();
         let mut macro_nodes: Vec<u32> = vec![];
         let initial_scan = self.renames_upto_is_zero();
         let mut initial_uses: Vec<u32> = vec![];
@@ -143,18 +145,19 @@ impl Expander {
             }
             let n = chunks.len();
             let total_nodes: usize = ranges.iter().map(|&(lo, hi)| hi - lo).sum();
-            // Fused cfg + classify + use-prescan pass: one memory sweep over the arena chunks. Any events whose nodes
-            // (or derive attributes) are killed by this wave's `#[cfg]` results are filtered after `self.dead` updates.
+            // Fused cfg + classify + use-prescan + attr-candidate pass: one memory sweep over the arena chunks. Any
+            // events whose nodes (or derive attributes) are killed by this wave's `#[cfg]` results are filtered after
+            // `self.dead` updates.
             let collect_uses = initial_scan || (!linked_wave && ranges.len() == 1);
             let results: Vec<ScanResult> = if n < PAR_CHUNKS || total_nodes < PAR_CHUNKS * CHUNK {
-                chunks.iter().map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses)).collect()
+                chunks.iter().map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses, check_attrs)).collect()
             } else {
-                self.par_map_blocks(n, 1, 256, |c| self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses))
+                self.par_map_blocks(n, 1, 256, |c| self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses, check_attrs))
             };
             let mut any_kills = false;
             let mut evs: Vec<(u32, Ev)> = vec![];
             let mut uses: Vec<u32> = vec![];
-            for (ks, ds, es, us) in results {
+            for (ks, ds, es, us, ac) in results {
                 if !ks.is_empty() {
                     any_kills = true;
                     // Clamped: after a parse error (which the front stops at once the round ends) a size may be off,
@@ -169,6 +172,9 @@ impl Expander {
                 evs.extend(es);
                 if collect_uses {
                     uses.extend(us);
+                }
+                if check_attrs {
+                    attr_cands.extend(ac);
                 }
             }
             if initial_scan {
@@ -256,8 +262,13 @@ impl Expander {
             }
         }
         // Scan attribute macros after all reachable submodule files have been linked and cfg-evaluated, so
-        // `resolve_path` / `with_renames` never scans unlinked preloaded files.
-        self.attr_scan(&all_chunks);
+        // `resolve_path` / `with_renames` never scans unlinked preloaded files. When no new `macro_attr` rules were
+        // compiled in this wave, inspect only the matching `k::ATTR` candidates collected during `scan_chunk`.
+        if self.attr_rule_names.len() != self.attr_names_scanned || !check_attrs {
+            self.attr_scan(&all_chunks);
+        } else {
+            self.attr_scan_cands(&attr_cands);
+        }
     }
 
     /// Compiles the definitions, on the pool if there are enough of them.
@@ -269,10 +280,10 @@ impl Expander {
         }
     }
 
-    /// Fused `#[cfg]` evaluation, node classification, and optional `EXTERN_CRATE`/`USE_TREE` collection over `lo..hi`,
-    /// in node order.
-    fn scan_chunk(&self, lo: usize, hi: usize, collect_uses: bool) -> ScanResult {
-        let (mut kills, mut diags, mut evs, mut uses) = (vec![], vec![], vec![], vec![]);
+    /// Fused `#[cfg]` evaluation, node classification, optional `EXTERN_CRATE`/`USE_TREE` collection, and optional
+    /// attribute-macro candidate collection over `lo..hi`, in node order.
+    fn scan_chunk(&self, lo: usize, hi: usize, collect_uses: bool, check_attrs: bool) -> ScanResult {
+        let (mut kills, mut diags, mut evs, mut uses, mut attr_cands) = (vec![], vec![], vec![], vec![], vec![]);
         let a = &self.arena;
         // Consecutive `#[cfg]` attributes in an 8K-node chunk usually share an enclosing `FILE` or `MOD`; cache its
         // crate id to avoid walking to the crate root + hashing `root_crate` on every `#[cfg]`.
@@ -304,6 +315,9 @@ impl Expander {
                     let i = lo + off;
                     if self.dead[i] != 0 {
                         continue;
+                    }
+                    if check_attrs && self.attr_maybe_matches(i, |s| self.attr_name(s)) {
+                        attr_cands.push(i as u32);
                     }
                     // A doc comment a `macro_rules!` call's arguments held, transcribed as the `#[doc = r".."]`
                     // attribute its matcher saw (`round::docs_as_attrs`; its `doc` spans the comment, whether the
@@ -392,7 +406,7 @@ impl Expander {
                 _ => {}
             }
         }
-        (kills, diags, evs, uses)
+        (kills, diags, evs, uses, attr_cands)
     }
 
     /// Whether token `t` is the `doc` of a doc comment written as an attribute (`desugar_docs`: its span is the

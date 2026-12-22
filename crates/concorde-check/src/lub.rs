@@ -341,10 +341,49 @@ impl Chk<'_> {
         if !self.heads_compatible(a, b) || ea[0] == tk::ALIAS_PROJ || eb[0] == tk::ALIAS_PROJ {
             return ea[0] == tk::ALIAS_PROJ || eb[0] == tk::ALIAS_PROJ || ea[0] == tk::ERROR || eb[0] == tk::ERROR;
         }
-        let (mut ka, mut kb) = (vec![], vec![]);
-        self.s.tcx.kids(a, &mut ka);
-        self.s.tcx.kids(b, &mut kb);
-        ka.len() == kb.len() && ka.iter().zip(&kb).all(|(&x, &y)| self.fits(x, y, depth + 1))
+        match ea[0] {
+            tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT => self.fits(ea[1], eb[1], depth + 1),
+            tk::ARRAY => {
+                self.fits(ea[1], eb[1], depth + 1) && self.fits(ea[2] | CONST_TAG, eb[2] | CONST_TAG, depth + 1)
+            }
+            tk::TUPLE => {
+                let (la, lb) = (ea[1], eb[1]);
+                let n = self.s.tcx.list(la).len();
+                if n != self.s.tcx.list(lb).len() {
+                    return false;
+                }
+                for k in 0..n {
+                    let (x, y) = (self.s.tcx.list(la)[k], self.s.tcx.list(lb)[k]);
+                    if !self.fits(x, y, depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            }
+            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
+                let (la, lb) = (ea[2], eb[2]);
+                let n = self.s.tcx.list(la).len();
+                if n != self.s.tcx.list(lb).len() {
+                    return false;
+                }
+                for k in 0..n {
+                    let (x, y) = (self.s.tcx.list(la)[k], self.s.tcx.list(lb)[k]);
+                    if !self.fits(x, y, depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            }
+            tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::STR | tk::NEVER | tk::PARAM | tk::FOREIGN => {
+                true
+            }
+            _ => {
+                let (mut ka, mut kb) = (vec![], vec![]);
+                self.s.tcx.kids(a, &mut ka);
+                self.s.tcx.kids(b, &mut kb);
+                ka.len() == kb.len() && ka.iter().zip(&kb).all(|(&x, &y)| self.fits(x, y, depth + 1))
+            }
+        }
     }
 }
 

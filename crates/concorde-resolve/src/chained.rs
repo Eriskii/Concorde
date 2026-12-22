@@ -53,7 +53,11 @@ impl Resolved {
         // The paths run only if the counting pass did not run out.
         g.arm_from(&bufs.cstat, 1);
         // `Params::n_defs`: the resolver's def count, known on the GPU only; one copy of the parameters per part.
-        let share = body_share(pool::HEAD_PATHS, bufs.nodes) * PATHS_MARGIN / pool::MARGIN;
+        // `pool::HEAD_PATHS` is calibrated against `std` (sparse body-local items); proc-macro crates (`serde_derive`,
+        // `bevy`, `mlua`) can have 10-30x denser header paths per arena node, so also floor the share by `cap` (the
+        // exact `TY_PATH` + `TRAIT_BOUND` upper bound in `head_leaves`).
+        let share = (body_share(pool::HEAD_PATHS, bufs.nodes) * PATHS_MARGIN / pool::MARGIN)
+            .max((cap as u64).saturating_mul(2048));
         let parts = Gpu::parts_for(cap::HEAD_PATHS, share);
         let mut pbufs = Vec::with_capacity(parts as usize);
         for _ in 0..parts {
@@ -188,6 +192,27 @@ impl HeadsBegun {
         Ok(out)
     }
 
+    /// Like [`HeadsBegun::finish`], but when the GPU header pass ran out of fuel and `have_all_bodies` is true (the
+    /// caller already resolved every body leaf on the CPU twin), returns `Ok(None)` without running
+    /// `twin::resolve_heads` so the caller can merge those existing records directly on the CPU.
+    pub fn finish_or_reused(
+        self,
+        r: &Resolved,
+        arena: &ArenaView,
+        hyg: Option<Hygiene>,
+        flags: &GpuBuffer<u32>,
+        have_all_bodies: bool,
+    ) -> Result<Option<BodyRes>, String> {
+        let Some(p) = self.paths else { return Ok(Some(BodyRes { off: vec![0], ..Default::default() })) };
+        let gpu = p.wait(&self.bodies);
+        if have_all_bodies && r.limits.redo && gpu.as_ref().is_err_and(|e| crate::bound::is_fuel(e)) {
+            return Ok(None);
+        }
+        let mut out = r.or_twin(gpu, arena, hyg, &self.bodies, Some(flags))?;
+        out.wall_ms = self.t0.elapsed().as_secs_f64() * 1e3;
+        Ok(Some(out))
+    }
+
     /// Waits for what was committed, for a caller that fails or drops the results.
     pub fn abandon(self) {
         if let Some(p) = self.paths {
@@ -218,6 +243,11 @@ impl BodiesBegun {
     /// The split given to `with_split`, for `BodySplit::run_twin`.
     pub fn split_mut(&mut self) -> Option<&mut BodySplit> {
         self.split.as_mut()
+    }
+
+    /// The pre-resolved body records when constructed via [`Resolved::body_paths_cpu`].
+    pub fn ready_ref(&self) -> Option<&BodyRes> {
+        self.ready.as_ref()
     }
 
     /// Waits; the records as `resolve_bodies` (without the merge) returns them for `bodies`, the leaves given to

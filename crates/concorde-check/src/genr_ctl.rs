@@ -269,6 +269,14 @@ impl Chk<'_> {
             }
             _ => {}
         }
+        // `let pat = init else { diverging_block };`: the `else` block must diverge to `!` (E0308).
+        if b.fl(n) & k::F_LET_ELSE != 0
+            && let Some(&els) = kids.get(i + usize::from(init.is_some()))
+        {
+            let ge = self.g(bi, els);
+            let et = self.ty[ge as usize];
+            self.coerce_site(bi, ge, et, ty::NEVER);
+        }
     }
 
     pub fn gen_if(&mut self, bi: usize, n: u32) {

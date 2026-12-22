@@ -414,9 +414,84 @@ struct Walk<'a> {
     seen: FxMap<PathBuf, usize>,
     /// Raw `--extern` / `-L` path -> its index (avoids repeating `canonicalize` syscalls across DAG edges).
     raw_seen: FxMap<PathBuf, usize>,
+    /// Canonicalized parent directories (avoids repeating multi-component `realpath` walks across `deps/`).
+    canon_dirs: FxMap<PathBuf, PathBuf>,
+    /// Per `-L` search directory: unhashed `lib<name>.{rlib,rmeta,dylib,so}` concorde manifests (`name -> path`),
+    /// indexed once per directory so Cargo `target/debug/deps/` (all hashed) incurs zero `lib.rs` reads or failed opens.
+    dir_manifests: FxMap<String, FxMap<String, PathBuf>>,
 }
 
 impl Walk<'_> {
+    /// Canonicalizes `path`, reusing cached canonical parent directories for non-symlink files.
+    fn canon_path(&mut self, path: &Path) -> PathBuf {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && !parent.as_os_str().is_empty()
+            && !matches!(name.to_str(), Some("." | ".."))
+            && let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+        {
+            let cdir = if let Some(c) = self.canon_dirs.get(parent) {
+                c.clone()
+            } else {
+                let c = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                self.canon_dirs.insert(parent.to_path_buf(), c.clone());
+                c
+            };
+            return cdir.join(name);
+        }
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn is_manifest_file(p: &Path) -> bool {
+        let mut head = [0u8; MAGIC.len()];
+        std::fs::File::open(p)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+            .is_ok()
+            && head == *MAGIC.as_bytes()
+    }
+
+    /// Indexes unhashed `lib<name>.{rlib,rmeta,dylib,so}` concorde manifests in directory `dir` once.
+    fn index_dir(&mut self, dir: &str) -> &FxMap<String, PathBuf> {
+        if !self.dir_manifests.contains_key(dir) {
+            let mut ranked: FxMap<String, (u8, PathBuf)> = FxMap::default();
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let Some(s) = fname.to_str() else { continue };
+                    let Some(rest) = s.strip_prefix("lib") else { continue };
+                    let Some((stem, ext)) = rest.rsplit_once('.') else { continue };
+                    let rank = match ext {
+                        "rlib" => 0u8,
+                        "rmeta" => 1,
+                        "dylib" => 2,
+                        "so" => 3,
+                        _ => continue,
+                    };
+                    // Cargo hashed artifacts (`libfoo-0123456789abcdef.rlib`) contain `-` and can never match
+                    // `lib<crate_ident>.<ext>`.
+                    if stem.is_empty() || stem.contains('-') {
+                        continue;
+                    }
+                    if ranked.get(stem).is_some_and(|(r, _)| *r <= rank) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if Self::is_manifest_file(&path) {
+                        ranked.insert(stem.to_string(), (rank, path));
+                    }
+                }
+            }
+            let map: FxMap<String, PathBuf> = ranked.into_iter().map(|(k, (_, p))| (k, p)).collect();
+            self.dir_manifests.insert(dir.to_string(), map);
+        }
+        &self.dir_manifests[dir]
+    }
+
+    /// Whether any directory in `search` contains at least one unhashed concorde manifest.
+    fn has_searchable(&mut self, search: &[String]) -> bool {
+        search.iter().any(|d| !self.index_dir(d).is_empty())
+    }
+
     /// The manifest at `path`: a manifest file, or a `.rs` source taken as a library with the main crate's settings.
     fn manifest(&self, path: &Path) -> Result<Manifest, String> {
         let text = match std::fs::read_to_string(path) {
@@ -457,14 +532,19 @@ impl Walk<'_> {
     }
 
     /// `lib<name>.rlib` (or `.rmeta`, `.dylib`, `.so`) holding a manifest in one of `search`.
-    fn find(search: &[String], name: &str) -> Option<PathBuf> {
+    fn find(&mut self, search: &[String], name: &str) -> Option<PathBuf> {
+        if !name.contains('-') {
+            for d in search {
+                if let Some(p) = self.index_dir(d).get(name) {
+                    return Some(p.clone());
+                }
+            }
+            return None;
+        }
         for d in search {
             for ext in ["rlib", "rmeta", "dylib", "so"] {
                 let p = Path::new(d).join(format!("lib{name}.{ext}"));
-                // Only its first bytes: a directory may hold rustc's own (large) libraries too.
-                let mut head = [0u8; MAGIC.len()];
-                let ok = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
-                if ok.is_ok() && head == *MAGIC.as_bytes() {
+                if Self::is_manifest_file(&p) {
                     return Some(p);
                 }
             }
@@ -472,33 +552,32 @@ impl Walk<'_> {
         None
     }
 
-    /// The dependencies of a crate with root `root`, `--extern`s `externs` and search directories `search`: its
-    /// `--extern`s, then each `extern crate NAME` of its files that a search directory holds. The files are its root
-    /// and, unless Cargo builds it (`cargo`: Cargo names every dependency with `--extern`), its modules' files
-    /// (`modwalk`).
-    fn deps(
+    /// Collects the raw `(extern_name, path)` edges of one crate from its `--extern`s and (only when a `-L` search
+    /// directory holds unhashed concorde manifests) its `extern crate` items.
+    fn collect_wanted(
         &mut self,
         root: &Path,
+        root_src: Option<&str>,
         externs: &[(String, Option<String>)],
         search: &[String],
         cargo: bool,
-        depth: u32,
-    ) -> Result<Vec<(String, usize)>, String> {
-        if depth > 64 {
-            return Err("library crates nested more than 64 deep (a cycle?)".into());
-        }
-        let mut wanted: Vec<(String, PathBuf)> = vec![];
+    ) -> Result<Vec<(String, PathBuf)>, String> {
+        let mut wanted: Vec<(String, PathBuf)> = Vec::with_capacity(externs.len());
         for (n, p) in externs {
             let path = match p {
                 Some(p) => PathBuf::from(p),
                 None if SYSROOT.contains(&n.as_str()) => continue,
-                None => Self::find(search, n).ok_or_else(|| format!("--extern {n}: no library `{n}` found"))?,
+                None => self.find(search, n).ok_or_else(|| format!("--extern {n}: no library `{n}` found"))?,
             };
             wanted.push((n.clone(), path));
         }
-        if !search.is_empty() {
+        if !search.is_empty() && self.has_searchable(search) {
             let files = if cargo {
-                vec![(root.to_path_buf(), std::fs::read_to_string(root).unwrap_or_default())]
+                let text = match root_src {
+                    Some(s) => s.to_string(),
+                    None => std::fs::read_to_string(root).unwrap_or_default(),
+                };
+                vec![(root.to_path_buf(), text)]
             } else {
                 crate::modwalk::crate_files(root)
             };
@@ -506,59 +585,116 @@ impl Walk<'_> {
                 if SYSROOT.contains(&n.as_str()) || wanted.iter().any(|w| w.0 == n) {
                     continue;
                 }
-                if let Some(p) = Self::find(search, &n) {
+                if let Some(p) = self.find(search, &n) {
                     wanted.push((n, p));
                 }
             }
         }
-        let mut out = Vec::with_capacity(wanted.len());
-        for (n, path) in wanted {
-            let i = if let Some(&i) = self.raw_seen.get(&path) {
-                i
-            } else {
-                // Cargo names a library `lib<name>-H.rmeta` to the libraries that depend on it (pipelining) and
-                // `lib<name>-H.rlib` to the binary: the same manifest, one crate (two made `syn`'s `ToTokens` impls a
-                // different trait from the program's `quote::ToTokens`).
-                let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                let key = match key.extension().and_then(|e| e.to_str()) {
-                    Some("rlib" | "rmeta" | "dylib" | "so") => key.with_extension(""),
-                    _ => key,
-                };
-                match self.seen.get(&key) {
-                    Some(&i) => {
-                        self.raw_seen.insert(path, i);
+        Ok(wanted)
+    }
+
+    /// Walks the crate dependency graph wave-by-wave (deterministic BFS), reading & parsing newly discovered
+    /// manifests in parallel on `concorde_cpu::shared_pool()` when a wave has `>= 4` crates.
+    fn walk_bfs(&mut self, root: &Path, user_src: Option<&str>, search: &[String], cargo: bool) -> Result<(), String> {
+        let user_wanted = self.collect_wanted(root, user_src, &self.cfg.externs, search, cargo)?;
+        // `(parent_idx: None for user crate else Some(i), wanted edges)` for the current BFS wave.
+        let mut wave_edges: Vec<(Option<usize>, Vec<(String, PathBuf)>)> = vec![(None, user_wanted)];
+        for depth in 0u32.. {
+            if wave_edges.is_empty() {
+                break;
+            }
+            if depth > 64 {
+                return Err("library crates nested more than 64 deep (a cycle?)".into());
+            }
+            // Assign deterministic indices to every newly discovered manifest in this wave and record resolved edges.
+            let mut to_load: Vec<PathBuf> = Vec::new();
+            let base = self.g.libs.len();
+            for (parent, wanted) in wave_edges {
+                let mut resolved = Vec::with_capacity(wanted.len());
+                for (n, path) in wanted {
+                    let i = if let Some(&i) = self.raw_seen.get(&path) {
                         i
-                    }
-                    None => {
-                        let m = self.manifest(&path)?;
-                        let i = self.g.libs.len();
-                        self.seen.insert(key, i);
-                        self.raw_seen.insert(path.clone(), i);
-                        let cargo = m.env.iter().any(|e| e.0 == "CARGO_PKG_NAME");
-                        let root = m.root.clone();
-                        let externs = m.externs.clone();
-                        let search = m.search.clone();
-                        self.g.libs.push(m);
-                        self.g.deps.push(vec![]);
-                        self.g.paths.push(path);
-                        let d = self.deps(&root, &externs, &search, cargo, depth + 1)?;
-                        self.g.deps[i] = d;
-                        i
-                    }
+                    } else {
+                        // Cargo names a library `lib<name>-H.rmeta` to the libraries that depend on it (pipelining)
+                        // and `lib<name>-H.rlib` to the binary: the same manifest, one crate (two made `syn`'s
+                        // `ToTokens` impls a different trait from the program's `quote::ToTokens`).
+                        let key = self.canon_path(&path);
+                        let key = match key.extension().and_then(|e| e.to_str()) {
+                            Some("rlib" | "rmeta" | "dylib" | "so") => key.with_extension(""),
+                            _ => key,
+                        };
+                        match self.seen.get(&key) {
+                            Some(&i) => {
+                                self.raw_seen.insert(path, i);
+                                i
+                            }
+                            None => {
+                                let i = base + to_load.len();
+                                self.seen.insert(key, i);
+                                self.raw_seen.insert(path.clone(), i);
+                                to_load.push(path);
+                                i
+                            }
+                        }
+                    };
+                    resolved.push((n, i));
                 }
+                match parent {
+                    None => self.g.user = resolved,
+                    Some(p) => self.g.deps[p] = resolved,
+                }
+            }
+            if to_load.is_empty() {
+                break;
+            }
+            let n_load = to_load.len();
+            let loaded: Vec<Result<Manifest, String>> = if n_load >= 4 && concorde_cpu::Capabilities::global().cpu_threads > 1 {
+                let slots: Vec<std::sync::Mutex<Option<Result<Manifest, String>>>> =
+                    (0..n_load).map(|_| std::sync::Mutex::new(None)).collect();
+                let walk_ref = &*self;
+                let paths_ref = &to_load;
+                concorde_cpu::shared_pool().for_each_claimed(n_load, 2, |k| {
+                    let res = walk_ref.manifest(&paths_ref[k]);
+                    *slots[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                });
+                slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap()).collect()
+            } else {
+                to_load.iter().map(|p| self.manifest(p)).collect()
             };
-            out.push((n, i));
+            let mut next_parents: Vec<(usize, PathBuf, Vec<(String, Option<String>)>, Vec<String>, bool)> =
+                Vec::with_capacity(n_load);
+            for (path, res) in to_load.into_iter().zip(loaded) {
+                let m = res?;
+                let i = self.g.libs.len();
+                let is_cargo = m.env.iter().any(|e| e.0 == "CARGO_PKG_NAME");
+                next_parents.push((i, m.root.clone(), m.externs.clone(), m.search.clone(), is_cargo));
+                self.g.libs.push(m);
+                self.g.deps.push(Vec::new());
+                self.g.paths.push(path);
+            }
+            wave_edges = Vec::with_capacity(next_parents.len());
+            for (i, mroot, externs, msearch, is_cargo) in next_parents {
+                let w = self.collect_wanted(&mroot, None, &externs, &msearch, is_cargo)?;
+                wave_edges.push((Some(i), w));
+            }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
 /// The library graph of a build of `root` (the user crate's root file) with `cfg`'s `--extern`s and `-L`s.
-pub fn graph(root: &Path, cfg: &Cfg) -> Result<Graph, String> {
-    let mut w = Walk { cfg, g: Graph::default(), seen: FxMap::default(), raw_seen: FxMap::default() };
+pub fn graph(root: &Path, user_src: Option<&str>, cfg: &Cfg) -> Result<Graph, String> {
+    let mut w = Walk {
+        cfg,
+        g: Graph::default(),
+        seen: FxMap::default(),
+        raw_seen: FxMap::default(),
+        canon_dirs: FxMap::default(),
+        dir_manifests: FxMap::default(),
+    };
     let search: Vec<String> = cfg.lib_dirs.iter().map(|d| abs(d)).collect();
     let cargo = std::env::var_os("CARGO_PKG_NAME").is_some();
-    w.g.user = w.deps(root, &cfg.externs, &search, cargo, 0)?;
+    w.walk_bfs(root, user_src, &search, cargo)?;
     Ok(w.g)
 }
 
@@ -674,7 +810,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let g = graph(&main_rs, &cfg).unwrap();
+        let g = graph(&main_rs, None, &cfg).unwrap();
         assert_eq!(g.libs.len(), 2);
         let leaf_from_mid = g.deps[0][0].1;
         let leaf_from_user = g.user[1].1;
@@ -703,5 +839,81 @@ mod tests {
             &mut refs,
         );
         assert_eq!(refs, ["CONCORDE_M10_LIB", "MY_CUSTOM_BUILD_VAR", "RAW_KEY"]);
+    }
+
+    #[test]
+    fn dir_index_skips_hashed_cargo_deps_and_ranks_unhashed_manifests() {
+        let dir = std::env::temp_dir().join(format!("concorde-libs-diridx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let deps = dir.join("deps");
+        let manual = dir.join("manual");
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::create_dir_all(&manual).unwrap();
+
+        let foo_rs = dir.join("foo.rs");
+        let main_rs = dir.join("main.rs");
+        std::fs::write(&foo_rs, "pub fn foo() -> i32 { 42 }\n").unwrap();
+        std::fs::write(&main_rs, "extern crate foo;\nfn main() { let _ = foo::foo(); }\n").unwrap();
+        let foo_m = Manifest {
+            name: "foo".into(),
+            crate_type: "lib".into(),
+            edition: 2021,
+            root: std::fs::canonicalize(&foo_rs).unwrap(),
+            given: "foo.rs".into(),
+            ..Default::default()
+        };
+        let txt = foo_m.to_text();
+        // Cargo `deps/` contains only hashed manifests (`libfoo-<hash>.rlib`): `has_searchable` must be false.
+        std::fs::write(deps.join("libfoo-0123456789abcdef.rlib"), &txt).unwrap();
+        // `manual/` has both `.rmeta` and `.rlib` plus a non-manifest `.dylib`: `.rlib` wins over `.rmeta`.
+        std::fs::write(manual.join("libfoo.rmeta"), &txt).unwrap();
+        std::fs::write(manual.join("libfoo.rlib"), &txt).unwrap();
+        std::fs::write(manual.join("libbar.dylib"), b"not a concorde manifest").unwrap();
+
+        let cfg_hashed = Cfg { lib_dirs: vec![deps.to_string_lossy().into_owned()], ..Default::default() };
+        let g_hashed = graph(&main_rs, Some("extern crate foo;"), &cfg_hashed).unwrap();
+        assert!(g_hashed.libs.is_empty(), "hashed Cargo artifacts must not match unhashed -L scan");
+
+        let cfg_manual = Cfg { lib_dirs: vec![manual.to_string_lossy().into_owned()], ..Default::default() };
+        let g_manual = graph(&main_rs, Some("extern crate foo;"), &cfg_manual).unwrap();
+        assert_eq!(g_manual.libs.len(), 1);
+        assert_eq!(g_manual.libs[0].name, "foo");
+        assert_eq!(g_manual.paths[0].extension().and_then(|e| e.to_str()), Some("rlib"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn graph_bfs_parallel_wave_loads_deterministically() {
+        let dir = std::env::temp_dir().join(format!("concorde-libs-bfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_rs = dir.join("main.rs");
+        std::fs::write(&main_rs, "fn main() {}\n").unwrap();
+        let mut externs = Vec::new();
+        for i in 0..8 {
+            let rs = dir.join(format!("c{i}.rs"));
+            std::fs::write(&rs, format!("pub fn f{i}() -> i32 {{ {i} }}\n")).unwrap();
+            let m = Manifest {
+                name: format!("c{i}"),
+                crate_type: "lib".into(),
+                edition: 2021,
+                root: std::fs::canonicalize(&rs).unwrap(),
+                given: format!("c{i}.rs"),
+                env: vec![("CARGO_PKG_NAME".into(), format!("c{i}"))],
+                ..Default::default()
+            };
+            let rlib = dir.join(format!("libc{i}-1234.rlib"));
+            std::fs::write(&rlib, m.to_text()).unwrap();
+            externs.push((format!("c{i}"), Some(rlib.to_string_lossy().into_owned())));
+        }
+        let cfg = Cfg { externs, ..Default::default() };
+        let g = graph(&main_rs, Some("fn main() {}"), &cfg).unwrap();
+        let names: Vec<&str> = g.libs.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"]);
+        assert_eq!(g.user.len(), 8);
+        for i in 0..8 {
+            assert_eq!(g.user[i], (format!("c{i}"), i));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

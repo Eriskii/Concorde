@@ -1,6 +1,6 @@
 //! Control flow: blocks and statements, `if` and `let` chains, `match`, loops, `break` / `continue` / `return`.
 
-use crate::build::{B, Exit, Gave, Op, OpK, SmallU32};
+use crate::build::{B, Exit, Gave, Op, OpK, SmallU32, VF_SPLIT_FUTURE, VF_SPLIT_FUTURE_ITER, VF_SPLIT_ITER};
 use crate::ir::*;
 use concorde_check::ast::k;
 
@@ -23,14 +23,14 @@ impl B<'_, '_> {
     /// Assigns value `v` to the merge value `r` of a construct (a branch's result): `v` is used, `r` written.
     pub(crate) fn merge_into(&mut self, v: u32, r: u32, node: u32) {
         if r == self.ir.ret_val && r != NONE && v != NONE {
-            if self.is_split_future_val(v) {
+            if self.has_val_flag(v, VF_SPLIT_FUTURE) {
                 if self.ret_split_future_state == 0 {
                     self.ret_split_future_state = 1;
                 }
             } else {
                 self.ret_split_future_state = 2;
             }
-            if self.is_split_future_iter_val(v) {
+            if self.has_val_flag(v, VF_SPLIT_FUTURE_ITER) {
                 self.ret_has_split_future_iter = true;
             }
         }
@@ -218,34 +218,31 @@ impl B<'_, '_> {
         {
             let pk = self.kids(pat);
             if pk.iter().all(|&p| self.kind(p) != k::PAT_REST) {
+                let mut tuple_ops = None;
                 if self.kind(init) == k::E_TUPLE && pk.len() == self.kids(init).len() {
                     let ik = self.kids(init);
                     let mut ops = Vec::with_capacity(ik.len());
                     for &e in ik.iter() {
                         ops.push(self.adj(e)?);
                     }
+                    tuple_ops = Some(ops);
+                } else if self.kind(init) == k::E_MATCH && self.can_match_tuple_arms(init, pk.len()) {
+                    let e = self.cx.tys.ent(self.nty(init));
+                    let elem_tys = if e[0] == concorde_ty::consts::tk::TUPLE { self.cx.tys.list(e[1]) } else { &[] };
+                    if elem_tys.len() == pk.len() {
+                        let mut tys = SmallU32::default();
+                        for &t in elem_tys {
+                            tys.push(t);
+                        }
+                        tuple_ops = Some(self.match_tuple_expr(init, tys.as_slice())?);
+                    }
+                }
+                if let Some(ops) = tuple_ops {
                     self.let_init = saved_init;
                     for (&p, o) in pk.iter().zip(ops) {
                         self.bind_pat(p, o, true)?;
                     }
                     return Ok(());
-                }
-                if self.kind(init) == k::E_MATCH && self.can_match_tuple_arms(init, pk.len()) {
-                    let mut elem_tys = SmallU32::default();
-                    let e = self.cx.tys.ent(self.nty(init));
-                    if e[0] == concorde_ty::consts::tk::TUPLE {
-                        for &t in self.cx.tys.list(e[1]) {
-                            elem_tys.push(t);
-                        }
-                    }
-                    if elem_tys.len() == pk.len() {
-                        let ops = self.match_tuple_expr(init, elem_tys.as_slice())?;
-                        self.let_init = saved_init;
-                        for (&p, o) in pk.iter().zip(ops) {
-                            self.bind_pat(p, o, true)?;
-                        }
-                        return Ok(());
-                    }
                 }
             }
         }
@@ -413,31 +410,76 @@ impl B<'_, '_> {
                 }
                 Ok(())
             }
-            k::PAT_OR => {
-                let mut alts = SmallU32::default();
-                for c in self.kids(pat) {
-                    if crate::build::is_pat(self.kind(c)) {
-                        alts.push(c);
-                    }
-                }
-                let join = self.new_block();
-                let head = self.cur;
-                let reach = self.reachable;
-                for (i, &a) in alts.iter().enumerate() {
-                    let b = self.new_block();
-                    self.cur = head;
-                    self.reachable = reach;
-                    self.goto(b);
-                    self.enter(b);
-                    self.bind_tuple_pat(a, ops, declare && i == 0, may_move)?;
-                    self.goto(join);
-                }
-                self.cur = join;
-                self.reachable = reach;
-                Ok(())
-            }
+            k::PAT_OR => self.for_pat_or(pat, |this, a, first| this.bind_tuple_pat(a, ops, declare && first, may_move)),
             _ => Ok(()),
         }
+    }
+
+    fn eval_match_arms(
+        &mut self,
+        arms: &[u32],
+        tuple_ops: Option<&[Op]>,
+        scrut_op: Option<&Op>,
+        mut eval_body: impl FnMut(&mut Self, u32) -> Result<(), Gave>,
+    ) -> Result<(), Gave> {
+        let join = self.new_block();
+        let mut blocks = SmallU32::default();
+        for _ in arms {
+            blocks.push(self.new_block());
+        }
+        for &b in blocks.iter() {
+            self.goto(b);
+        }
+        for (i, &arm) in arms.iter().enumerate() {
+            self.enter(blocks[i]);
+            self.push_scope();
+            let ak = self.kids(arm);
+            let pat = ak[0];
+            let has_guard = self.fl(arm) & k::F_HAS_GUARD != 0 && ak.len() >= 3;
+            let bind = |this: &mut Self, declare: bool, may_move: bool| -> Result<(), Gave> {
+                if let Some(ops) = tuple_ops {
+                    this.bind_tuple_pat(pat, ops, declare, may_move)
+                } else if may_move {
+                    this.bind_pat(pat, scrut_op.unwrap().clone(), declare)
+                } else {
+                    this.bind_pat_guard(pat, scrut_op.unwrap().clone(), declare)
+                }
+            };
+            if has_guard {
+                // Freeze scrutinee place(s) with a shared borrow across the guard (`FakeBorrow` / E0510).
+                let mut guard_borrows = SmallU32::default();
+                let scrut_slice = tuple_ops.unwrap_or_else(|| std::slice::from_ref(scrut_op.unwrap()));
+                for eo in scrut_slice {
+                    if matches!(eo.k, OpK::P(_)) {
+                        guard_borrows.push(self.borrow(eo.clone(), false, None, ak[1], false));
+                    }
+                }
+                bind(self, true, false)?;
+                let else_b = self.cond(ak[1])?;
+                for &gb in guard_borrows.iter() {
+                    self.use_val(gb, ak[1]);
+                }
+                if !guard_borrows.is_empty() {
+                    let (cur, reach) = (self.cur, self.reachable);
+                    self.enter(else_b);
+                    for &gb in guard_borrows.iter() {
+                        self.use_val(gb, ak[1]);
+                    }
+                    (self.cur, self.reachable) = (cur, reach);
+                }
+                if let Some(&next) = blocks.get(i + 1) {
+                    self.goto_from(else_b, next);
+                }
+                bind(self, false, true)?;
+            } else {
+                bind(self, true, true)?;
+            }
+            eval_body(self, *ak.last().unwrap())?;
+            self.pop_scope(arm);
+            self.goto(join);
+        }
+        self.enter(join);
+        Ok(())
     }
 
     pub fn match_expr(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
@@ -448,24 +490,18 @@ impl B<'_, '_> {
                 arms.push(c);
             }
         }
-        // `match (e0, e1, ...) { (p0, p1, ...) => ... }`: keep each tuple element's loans separate instead of
-        // merging them into a single tuple aggregate value (e.g. `match (a.peek(), b.peek()) { (Some(&x), Some(&y)) => ... }`).
         let scrut = kids[0];
         let tuple_ops: Option<Vec<Op>> = if self.kind(scrut) == k::E_TUPLE
             && !self.k.has_adj.get(scrut as usize).copied().unwrap_or(false)
         {
             let ek = self.kids(scrut);
             if !ek.is_empty()
-                && arms.iter().all(|&arm| {
-                    self.kids(arm).first().is_some_and(|&pat| self.can_bind_tuple_pat(pat, ek.len()))
-                })
+                && arms.iter().all(|&arm| self.kids(arm).first().is_some_and(|&pat| self.can_bind_tuple_pat(pat, ek.len())))
             {
                 let mut ops = Vec::with_capacity(ek.len());
                 for &e in &ek {
                     let eo = self.adj(e)?;
                     self.inspect(&eo, n);
-                    // Constructing `(e0, e1)` moves/copies each element into a mutable tuple temporary;
-                    // materialize immutable local places as values so `ref mut` bindings in arms do not trigger E0596.
                     let eo = if let OpK::P(ref p) = eo.k
                         && let Root::Local(l) = p.root
                         && !self.ir.locals[l as usize].mutable
@@ -497,49 +533,11 @@ impl B<'_, '_> {
             self.unreachable();
             return Ok(Op::val(r, ty));
         }
-        let join = self.new_block();
-        let mut blocks = SmallU32::default();
-        for _ in arms.iter() {
-            blocks.push(self.new_block());
-        }
-        for &b in blocks.iter() {
-            self.goto(b);
-        }
-        for (i, &arm) in arms.iter().enumerate() {
-            self.enter(blocks[i]);
-            self.push_scope();
-            let ak = self.kids(arm);
-            let has_guard = self.fl(arm) & k::F_HAS_GUARD != 0;
-            let pat = ak[0];
-            if has_guard && ak.len() >= 3 {
-                // During a guard, pattern bindings read/borrow without moving out of the scrutinee so a false guard
-                // leaves the scrutinee intact for subsequent arms; the real move happens only when the guard succeeds.
-                if let Some(ref ops) = tuple_ops {
-                    self.bind_tuple_pat(pat, ops, true, false)?;
-                } else {
-                    self.bind_pat_guard(pat, o.as_ref().unwrap().clone(), true)?;
-                }
-                let else_b = self.cond(ak[1])?;
-                if let Some(&next) = blocks.get(i + 1) {
-                    self.goto_from(else_b, next);
-                }
-                if let Some(ref ops) = tuple_ops {
-                    self.bind_tuple_pat(pat, ops, false, true)?;
-                } else {
-                    self.bind_pat(pat, o.as_ref().unwrap().clone(), false)?;
-                }
-            } else if let Some(ref ops) = tuple_ops {
-                self.bind_tuple_pat(pat, ops, true, true)?;
-            } else {
-                self.bind_pat(pat, o.as_ref().unwrap().clone(), true)?;
-            }
-            let body = *ak.last().unwrap();
-            let v = self.val_node(body)?;
-            self.merge_into(v, r, body);
-            self.pop_scope(arm);
-            self.goto(join);
-        }
-        self.enter(join);
+        self.eval_match_arms(arms.as_slice(), tuple_ops.as_deref(), o.as_ref(), |this, body| {
+            let v = this.val_node(body)?;
+            this.merge_into(v, r, body);
+            Ok(())
+        })?;
         Ok(Op::val(r, ty))
     }
 
@@ -599,44 +597,16 @@ impl B<'_, '_> {
         }
         let o = self.adj(kids[0])?;
         self.inspect(&o, n);
-        let mut rs = Vec::with_capacity(elem_tys.len());
-        for &et in elem_tys {
-            rs.push(self.val_for(et));
-        }
-        let join = self.new_block();
-        let mut blocks = SmallU32::default();
-        for _ in arms.iter() {
-            blocks.push(self.new_block());
-        }
-        for &b in blocks.iter() {
-            self.goto(b);
-        }
-        for (i, &arm) in arms.iter().enumerate() {
-            self.enter(blocks[i]);
-            self.push_scope();
-            let ak = self.kids(arm);
-            let has_guard = self.fl(arm) & k::F_HAS_GUARD != 0;
-            let pat = ak[0];
-            if has_guard && ak.len() >= 3 {
-                self.bind_pat_guard(pat, o.clone(), true)?;
-                let else_b = self.cond(ak[1])?;
-                if let Some(&next) = blocks.get(i + 1) {
-                    self.goto_from(else_b, next);
-                }
-                self.bind_pat(pat, o.clone(), false)?;
-            } else {
-                self.bind_pat(pat, o.clone(), true)?;
-            }
-            let body = self.unwrap_simple_block(*ak.last().unwrap());
-            let ek = self.kids(body);
+        let rs: Vec<u32> = elem_tys.iter().map(|&et| self.val_for(et)).collect();
+        self.eval_match_arms(arms.as_slice(), None, Some(&o), |this, arm_body| {
+            let body = this.unwrap_simple_block(arm_body);
+            let ek = this.kids(body);
             for (&e, &rv) in ek.iter().zip(rs.iter()) {
-                let v = self.val_node(e)?;
-                self.merge_into(v, rv, e);
+                let v = this.val_node(e)?;
+                this.merge_into(v, rv, e);
             }
-            self.pop_scope(arm);
-            self.goto(join);
-        }
-        self.enter(join);
+            Ok(())
+        })?;
         Ok(rs.into_iter().zip(elem_tys.iter().copied()).map(|(v, t)| Op::val(v, t)).collect())
     }
 
@@ -673,42 +643,34 @@ impl B<'_, '_> {
             _ => {
                 // `for pat in iter { body }`: the iterator lives through the loop (`next(&mut iter)` each time).
                 let (pat, iter, body) = (kids[0], kids[1], kids[2]);
-                if let Some((p0, p1, a, b)) = self.for_zip_pair(pat, iter) {
-                    let (ia, mode_a, ty_a) = self.eval_for_iter(a, p0)?;
-                    let (ib, mode_b, ty_b) = self.eval_for_iter(b, p1)?;
-                    self.goto(header);
-                    self.enter(header);
-                    let item_a = self.yield_for_item(ia, mode_a, ty_a, n);
-                    let item_b = self.yield_for_item(ib, mode_b, ty_b, n);
-                    let body_b = self.new_block();
-                    self.goto(body_b);
-                    self.goto(brk);
-                    self.enter(body_b);
-                    self.k.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
-                    self.push_scope();
-                    self.bind_pat(p0, item_a, true)?;
-                    self.bind_pat(p1, item_b, true)?;
-                    self.effect(body)?;
-                    self.pop_scope(n);
-                    self.goto(header);
-                    self.k.exits.pop();
-                } else {
-                    let (iv, mode, pty) = self.eval_for_iter(iter, pat)?;
-                    self.goto(header);
-                    self.enter(header);
-                    let item = self.yield_for_item(iv, mode, pty, n);
-                    let body_b = self.new_block();
-                    self.goto(body_b);
-                    self.goto(brk);
-                    self.enter(body_b);
-                    self.k.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
-                    self.push_scope();
-                    self.bind_pat(pat, item, true)?;
-                    self.effect(body)?;
-                    self.pop_scope(n);
-                    self.goto(header);
-                    self.k.exits.pop();
+                let zip = self.for_zip_pair(pat, iter);
+                let (pairs_buf, n_pairs) = match zip {
+                    Some((p0, p1, a, b)) => ([(p0, a), (p1, b)], 2usize),
+                    None => ([(pat, iter), (0, 0)], 1usize),
+                };
+                let mut evals = [(0u32, 0u8, 0u32); 2];
+                for i in 0..n_pairs {
+                    evals[i] = self.eval_for_iter(pairs_buf[i].1, pairs_buf[i].0)?;
                 }
+                self.goto(header);
+                self.enter(header);
+                let mut items = [Op::none(), Op::none()];
+                for i in 0..n_pairs {
+                    items[i] = self.yield_for_item(evals[i].0, evals[i].1, evals[i].2, n);
+                }
+                let body_b = self.new_block();
+                self.goto(body_b);
+                self.goto(brk);
+                self.enter(body_b);
+                self.k.exits.push(Exit { label, brk, cont: header, val: r, scope_depth: self.depth() });
+                self.push_scope();
+                for i in 0..n_pairs {
+                    self.bind_pat(pairs_buf[i].0, std::mem::replace(&mut items[i], Op::none()), true)?;
+                }
+                self.effect(body)?;
+                self.pop_scope(n);
+                self.goto(header);
+                self.k.exits.pop();
             }
         }
         self.unreachable();
@@ -730,15 +692,16 @@ impl B<'_, '_> {
             return None;
         }
         let ik = self.kids(iter);
+        let wk = self.shared.well_known(self.cx);
         match self.kind(iter) {
             k::E_CALL if ik.len() == 3 => {
                 let (def, ctor) = self.call_callee(iter, ik[0], true);
-                if !ctor && def.is_some_and(|d| self.shared.is_zip_fn(self.cx, d)) {
+                if !ctor && def.is_some_and(|d| crate::cache::WellKnown::has(&wk.zip_fns, d)) {
                     return Some((pk[0], pk[1], ik[1], ik[2]));
                 }
             }
             k::E_METHOD if ik.len() == 3 => {
-                if self.tb.callee.get(&iter).is_some_and(|&(d, _)| self.shared.is_zip_fn(self.cx, d)) {
+                if self.tb.callee.get(&iter).is_some_and(|&(d, _)| crate::cache::WellKnown::has(&wk.zip_fns, d)) {
                     return Some((pk[0], pk[1], ik[0], ik[2]));
                 }
             }
@@ -753,10 +716,11 @@ impl B<'_, '_> {
         let ref_iter = matches!(self.cx.tys.kind(iter_ty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT)
             && matches!(self.cx.tys.kind(pty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT);
         let it = self.val_node(iter)?;
-        let is_split_fut_iter = self.is_split_future_iter_val(it);
+        let is_split_fut_iter = self.has_val_flag(it, VF_SPLIT_FUTURE_ITER);
         let split_iter = !ref_iter
             && !is_split_fut_iter
-            && (self.shared.is_split_iter_adapter(self.cx, iter_ty) || self.is_split_iter_val(it));
+            && (self.shared.well_known(self.cx).is_split_iter_adapter(self.cx, iter_ty)
+                || self.has_val_flag(it, VF_SPLIT_ITER));
         let inner_only_iter = !ref_iter
             && !split_iter
             && self.cx.tys.kind(iter_ty) == concorde_ty::consts::tk::ADT
@@ -767,23 +731,16 @@ impl B<'_, '_> {
     }
 
     fn yield_for_item(&mut self, iv: u32, mode: u8, pty: u32, n: u32) -> Op {
-        match mode {
-            1 => {
-                let v = self.val_for(pty);
-                self.def_val(v, n);
-                self.use_val(iv, n);
-                self.flow(iv, crate::sig::TOP, v, crate::sig::TOP);
-                Op::val(v, pty)
-            }
-            2 => {
-                let v = self.val_for(pty);
-                self.def_val(v, n);
-                self.use_val(iv, n);
-                self.flow(iv, crate::sig::INNER, v, crate::sig::ALL);
-                Op::val(v, pty)
-            }
-            _ => self.fold_vals(&[iv], pty, n, false),
-        }
+        let (sb, db) = match mode {
+            1 => (crate::sig::TOP, crate::sig::TOP),
+            2 => (crate::sig::INNER, crate::sig::ALL),
+            _ => return self.fold_vals(&[iv], pty, n, false),
+        };
+        let v = self.val_for(pty);
+        self.def_val(v, n);
+        self.use_val(iv, n);
+        self.flow(iv, sb, v, db);
+        Op::val(v, pty)
     }
 
     pub fn jump_expr(&mut self, n: u32) -> Result<(), Gave> {

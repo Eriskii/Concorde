@@ -21,6 +21,8 @@ pub enum OutputKind {
 #[derive(Default)]
 pub struct Cfg {
     pub file: String,
+    /// Pre-read root source text when already read by the CLI front-end (`main.rs` / `rustc.rs`).
+    pub user_src: Option<String>,
     pub out: String,
     pub target: TargetSpec,
     pub output_kind: OutputKind,
@@ -81,6 +83,7 @@ impl Cfg {
             (self.debug_assertions, "debug_assertions"),
             (self.overflow_checks, "overflow_checks"),
             (self.ub_checks, "ub_checks"),
+            (self.crate_type.as_deref() == Some("proc-macro"), "proc_macro"),
         ];
         self.cfgs.iter().cloned().chain(flags.into_iter().filter(|f| f.0).map(|f| f.1.to_string())).collect()
     }
@@ -212,27 +215,31 @@ pub(crate) fn front_options(
         .collect();
     opts.libs_given = libs.iter().map(|(m, _)| m.given.clone()).collect();
     opts.user_externs = user_externs;
-    let mut user_files: Option<Vec<(std::path::PathBuf, String)>> = None;
-    let names = |src: &str, name: &str| crate::libs::extern_crates(src).iter().any(|n| n == name);
-    let mut in_user = |name: &str| {
-        names(user_src, name)
-            || user_files.get_or_insert_with(|| crate::modwalk::crate_files(&cr.abs)).iter().any(|f| names(&f.1, name))
-    };
-    let (mut need_test, mut need_pm) = (cfg.test.is_none() && !in_user("test"), !in_user("proc_macro"));
-    if need_test || need_pm {
+    if cfg.target.no_std_only {
+        opts.test = false;
+        opts.proc_macro = false;
+    } else {
+        let mut has_test = cfg.test.is_some();
+        let mut has_pm = cfg.crate_type.as_deref() == Some("proc-macro");
         for (m, _) in libs {
+            if has_test && has_pm {
+                break;
+            }
             let (t, pm) = m.sysroot_externs.unwrap_or_else(|| {
                 std::fs::read_to_string(&m.root).map_or((false, false), |s| crate::libs::sysroot_extern_flags(&s))
             });
-            need_test &= !t;
-            need_pm &= !pm;
-            if !need_test && !need_pm {
-                break;
-            }
+            has_test |= t;
+            has_pm |= pm;
         }
+        if !has_test || !has_pm {
+            let (ut, upm) =
+                crate::modwalk::scan_sysroot_externs(&cr.abs, user_src, cfg.test.is_some(), !has_test, !has_pm);
+            has_test |= ut;
+            has_pm |= upm;
+        }
+        opts.test = has_test;
+        opts.proc_macro = has_pm;
     }
-    opts.test = !need_test && !cfg.target.no_std_only;
-    opts.proc_macro = !need_pm && !cfg.target.no_std_only;
     opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
     opts
 }
@@ -247,12 +254,19 @@ fn stages(
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it), unless
     // `--crate-name` or `#![crate_name]` says otherwise.
-    let user_src = std::fs::read_to_string(&abs).unwrap_or_default();
-    let name = crate::libs::crate_name(&abs, &user_src, cfg.crate_name.as_deref());
+    let owned_src;
+    let user_src: &str = match cfg.user_src.as_deref() {
+        Some(s) => s,
+        None => {
+            owned_src = std::fs::read_to_string(&abs).unwrap_or_default();
+            &owned_src
+        }
+    };
+    let name = crate::libs::crate_name(&abs, user_src, cfg.crate_name.as_deref());
     // The library crates it names, each compiled from source here like the std graph (`libs.rs`).
     let mut graph = match host_graph {
         Some(g) => g,
-        None => crate::libs::graph(&abs, cfg)?,
+        None => crate::libs::graph(&abs, Some(user_src), cfg)?,
     };
     // Proc-macro crates whose macros this build uses (in a host's build, not the ones it serves): their macro host and
     // this build share one world (`pm/share.rs`), compiled in this process; or (what the shared world does not
@@ -269,13 +283,13 @@ fn stages(
             libs: vec![],
             host_only_libs: vec![],
         };
-        if let Some(files) = crate::pm::share::build(cfg, t0, sc, cr, &user_src, &graph, &used)? {
+        if let Some(files) = crate::pm::share::build(cfg, t0, sc, cr, user_src, &graph, &used)? {
             return Ok(files);
         }
     }
-    let pm = if !used.is_empty() {
+    let mut pm = if !used.is_empty() {
         let span = trace::span("proc-macro host: wait for its macro list");
-        let p = crate::pm::prepare(cfg, &mut graph, &used, t0)?;
+        let p = crate::pm::prepare(cfg, &abs, &mut graph, &used, t0)?;
         drop(span);
         sc.stage("proc-macro host: its build's macro list (then this build starts beside it)", p.list_ms);
         Some(p)
@@ -285,7 +299,7 @@ fn stages(
     let libs: Vec<(&crate::libs::Manifest, Vec<(String, usize)>)> =
         graph.libs.iter().zip(&graph.deps).map(|(m, d)| (m, d.clone())).collect();
     let cr = Crates { abs, shown, name, strip, libs: graph.libs.iter().enumerate().collect(), host_only_libs: vec![] };
-    let mut opts = front_options(cfg, &cr, &user_src, &libs, graph.user.clone());
+    let mut opts = front_options(cfg, &cr, user_src, &libs, graph.user.clone());
     opts.pm = pm.as_ref().map(|p| p.setup.clone());
     // With std bodies checked on demand, the front leaves std's pure-expression fn bodies unparsed (`OnDemand`
     // parses one when lowering first reaches it); `CONCORDE_LAZY_STD_BODIES=0` parses every body up front.
@@ -301,18 +315,28 @@ fn stages(
     let span = trace::span("front");
     let skip_preflat = crate::back::eager_own_only(cfg, false, false);
     let sj = side_job(cfg.threads, !skip_preflat);
-    let (front, side) = run_with(&opts, t0, |ex| sj(ex, None))?;
+    let (mut front, side) = run_with(&opts, t0, |ex| sj(ex, None))?;
     drop(span);
     sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
-    // The program's back end runs once the host is up (its build's error fails this one).
-    if let Some(p) = &pm {
+    // Proc-macro expansion is complete once `front` finishes: check the host build's status, drop the expander's
+    // `PmSetup` handle, and reap all host child processes + remove `/tmp/concorde-pm-*` concurrently beside `back()`.
+    let pm_cleanup = if let Some(p) = pm.take() {
         let (host_ms, waited) = p.wait()?;
         sc.stage("proc-macro host: build (std graph, proc_macro, the macro crates) and start, beside", host_ms);
         sc.stage_sub("of which the front's invocations waited for it", p.front_wait_ms());
         sc.stage_sub("of which this build waited for it after its front", waited);
         sc.stage_sub("the GPU lock's wait (another process held it), in both", concorde_gpu::lock_wait_ms());
+        drop(front.ex.pm.take());
+        drop(opts.pm.take());
+        std::thread::Builder::new().name("pm-cleanup".into()).spawn(move || drop(p)).ok()
+    } else {
+        None
+    };
+    let res = back(cfg, sc, &cr, front, side, None, None).map(|b| b.user_files);
+    if let Some(h) = pm_cleanup {
+        let _ = h.join();
     }
-    back(cfg, sc, &cr, front, side, None, None).map(|b| b.user_files)
+    res
 }
 
 /// What the front's side job makes (`side_job`): the bodies flattened ahead, and the item nodes by token.
@@ -525,5 +549,22 @@ mod tests {
 
         let bevy = lower_caps_for(260_000, 348_951);
         assert_eq!((bevy.ops, bevy.funcs, bevy.blocks), (1 << 27, 1 << 21, 1 << 24));
+    }
+
+    #[test]
+    fn proc_macro_crate_type_sets_cfg_and_sysroot_flag() {
+        let cfg = super::Cfg { crate_type: Some("proc-macro".into()), ..Default::default() };
+        assert!(cfg.user_cfgs().iter().any(|c| c == "proc_macro"));
+        let cr = super::Crates {
+            abs: std::path::PathBuf::from("src/lib.rs"),
+            shown: "src/lib.rs".into(),
+            name: "my_macros".into(),
+            strip: "/sysroot/lib/rustlib/src/rust/".into(),
+            libs: vec![],
+            host_only_libs: vec![],
+        };
+        let opts = super::front_options(&cfg, &cr, "use proc_macro::TokenStream;\n", &[], vec![]);
+        assert!(opts.proc_macro, "Rust 2018+ proc-macro crates must enable proc_macro without `extern crate`");
+        assert!(!opts.test);
     }
 }

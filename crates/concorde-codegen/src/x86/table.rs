@@ -1146,42 +1146,101 @@ fn build_tables() -> X86Tables {
             b.def(OP_UITOFP, fty, ity, ui);
         }
     }
-    // FPTOSI & FPTOUI (`sub = 0` for f32, `sub = 1` for f64)
+    // FPTOSI & FPTOUI (`sub = 0` for f32, `sub = 1` for f64) — Rust saturating `as` semantics (`NaN -> 0`,
+    // out-of-range -> `MIN`/`MAX`), matching ARM64 `fcvtzs`/`fcvtzu`.
     for &(fsub, is_f64) in &[(0u8, false), (1u8, true)] {
         let pfx = if is_f64 { 0xF2u8 } else { 0xF3u8 };
+        let ucomi = |a: &mut XAsm, modrm: u8| {
+            if is_f64 {
+                a.slice(&[0x66, 0x0F, 0x2E, modrm]);
+            } else {
+                a.slice(&[0x0F, 0x2E, modrm]);
+            }
+        };
         for &ity in &INT_TYS {
             let isz = ty_bytes(ity);
+            // FPTOSI: cvtt* -> if rax == i64::MIN, disambiguate NaN (-> 0), +overflow (-> i64::MAX), -overflow (-> i64::MIN);
+            // then clamp narrow widths (i8/i16/i32) to [MIN, MAX].
             let mut si = XAsm::new();
             si.ldf_rsp(0, is_f64, S_A);
             si.slice(&[pfx, 0x48, 0x0F, 0x2C, 0xC0]); // cvttss2si/cvttsd2si rax, xmm0
+            si.rex(true, 0, 0, RCX, false).b(0xB8 | RCX).slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+            alu_rr(&mut si, 0x39, 8, RAX, RCX); // cmp rax, 0x8000_0000_0000_0000
+            let j_inrange = si.jcc_short(CC_NE);
+            ucomi(&mut si, 0xC0); // ucomis* xmm0, xmm0 (PF=1 iff NaN)
+            let j_not_nan = si.jcc_short(CC_NP);
+            si.slice(&[0x31, 0xC0]); // xor eax, eax (NaN -> 0)
+            let j_after_sp1 = si.jmp_short();
+            si.patch_short(j_not_nan);
+            si.slice(&[0x0F, 0x57, 0xC9]); // xorps xmm1, xmm1 (0.0)
+            ucomi(&mut si, 0xC1); // ucomis* xmm0, 0.0
+            let j_neg_ovf = si.jcc_short(CC_B); // < 0.0 -> keep i64::MIN
+            si.slice(&[0x48, 0xFF, 0xC8]); // dec rax (0x8000.. -> i64::MAX)
+            si.patch_short(j_neg_ovf);
+            si.patch_short(j_after_sp1);
+            si.patch_short(j_inrange);
+            if isz < 8 {
+                let (min_v, max_v): (i32, u32) = match isz {
+                    1 => (i8::MIN as i32, i8::MAX as u32),
+                    2 => (i16::MIN as i32, i16::MAX as u32),
+                    _ => (i32::MIN, i32::MAX as u32),
+                };
+                si.b(0xB8 | RCX).u32(max_v); // mov ecx, max_v (zero-ext to rcx)
+                alu_rr(&mut si, 0x39, 8, RAX, RCX); // cmp rax, rcx
+                si.slice(&[0x48, 0x0F, 0x4F, 0xC1]); // cmovg rax, rcx
+                si.slice(&[0x48, 0xC7, 0xC2]).u32(min_v as u32); // mov rdx, sign-ext imm32 (min_v)
+                alu_rr(&mut si, 0x39, 8, RAX, RDX); // cmp rax, rdx
+                si.slice(&[0x48, 0x0F, 0x4C, 0xC2]); // cmovl rax, rdx
+            }
             si.st_rsp(RAX, isz, S_D);
             b.def(OP_FPTOSI, ity, fsub, si);
 
+            // FPTOUI: NaN or <= 0.0 -> 0; narrow (< 8B) clamps unsigned > MAX to MAX; u64 saturates >= 2^64 to u64::MAX.
             let mut ui = XAsm::new();
             ui.ldf_rsp(0, is_f64, S_A);
+            ui.slice(&[0x0F, 0x57, 0xC9]); // xorps xmm1, xmm1 (0.0)
+            ucomi(&mut ui, 0xC1); // ucomis* xmm0, 0.0 (CF=1|ZF=1 iff <= 0.0 or NaN)
+            let j_pos = ui.jcc_short(CC_A); // strictly > 0.0 and ordered
+            ui.slice(&[0x31, 0xC0]); // xor eax, eax
+            let j_zero_done = ui.jmp_short();
+            ui.patch_short(j_pos);
             if isz < 8 {
-                ui.slice(&[pfx, 0x48, 0x0F, 0x2C, 0xC0]); // u8/u16/u32 fit in signed i64!
+                let max_u: u32 = match isz {
+                    1 => u8::MAX as u32,
+                    2 => u16::MAX as u32,
+                    _ => u32::MAX,
+                };
+                ui.slice(&[pfx, 0x48, 0x0F, 0x2C, 0xC0]); // cvttss/sd2si rax, xmm0
+                ui.b(0xB8 | RCX).u32(max_u); // mov ecx, max_u (zero-ext to rcx)
+                alu_rr(&mut ui, 0x39, 8, RAX, RCX); // cmp rax, rcx (unsigned: 0x8000.. > max_u too!)
+                ui.slice(&[0x48, 0x0F, 0x47, 0xC1]); // cmova rax, rcx
             } else {
                 // u64: load 2^63 into xmm1, compare xmm0 >= 2^63
                 if is_f64 {
                     ui.rex(true, 0, 0, RCX, false).b(0xB8 | RCX).slice(&0x43E0_0000_0000_0000u64.to_le_bytes());
                     ui.slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
-                    ui.slice(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
                 } else {
                     ui.b(0xB8 | RCX).u32(0x5F00_0000);
                     ui.slice(&[0x66, 0x0F, 0x6E, 0xC9]); // movd xmm1, ecx
-                    ui.slice(&[0x0F, 0x2E, 0xC1]); // ucomiss xmm0, xmm1
                 }
+                ucomi(&mut ui, 0xC1); // ucomis* xmm0, 2^63
                 let j_big = ui.jcc_short(CC_AE);
                 ui.slice(&[pfx, 0x48, 0x0F, 0x2C, 0xC0]); // cvttss/sd2si rax, xmm0
                 let j_done = ui.jmp_short();
                 ui.patch_short(j_big);
                 ui.slice(&[pfx, 0x0F, 0x5C, 0xC1]); // subss/sd xmm0, xmm1
                 ui.slice(&[pfx, 0x48, 0x0F, 0x2C, 0xC0]); // cvttss/sd2si rax, xmm0
+                ui.rex(true, RAX, 0, RAX, false).b(0x85).modrm_rr(RAX, RAX); // test rax, rax
+                let j_in64 = ui.jcc_short(CC_NS); // >= 0 -> fits in [2^63, 2^64)
+                ui.slice(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1 (u64::MAX)
+                let j_sat_done = ui.jmp_short();
+                ui.patch_short(j_in64);
                 ui.rex(true, 0, 0, RDX, false).b(0xB8 | RDX).slice(&0x8000_0000_0000_0000u64.to_le_bytes());
                 alu_rr(&mut ui, 0x31, 8, RAX, RDX); // xor rax, 1<<63
+                ui.patch_short(j_sat_done);
                 ui.patch_short(j_done);
             }
+            ui.patch_short(j_zero_done);
             ui.st_rsp(RAX, isz, S_D);
             b.def(OP_FPTOUI, ity, fsub, ui);
         }

@@ -80,11 +80,27 @@ impl Fx<'_, '_, '_> {
         Ok(self.load_v(p, &tl))
     }
 
-    /// Whether `t` is a pure scalar, array, or tuple of packable types (`pack_const_into`).
+    /// Whether `t` is a pure scalar, array, tuple, or plain single-variant struct of packable types (`pack_const_into`).
     fn is_packable_const_ty(&mut self, t: u32) -> bool {
+        self.is_packable_const_ty_d(t, 0)
+    }
+
+    fn is_packable_const_ty_d(&mut self, t: u32, depth: u8) -> bool {
+        if depth >= 8 {
+            return false;
+        }
         match self.cx.tkind(t) {
-            tk::ARRAY => self.array_parts(t).is_ok_and(|(et, _)| self.is_packable_const_ty(et)),
-            tk::TUPLE => self.field_tys(t, 0).is_ok_and(|fts| fts.into_iter().all(|ft| self.is_packable_const_ty(ft))),
+            tk::ARRAY => self.array_parts(t).is_ok_and(|(et, _)| self.is_packable_const_ty_d(et, depth + 1)),
+            tk::TUPLE => {
+                self.field_tys(t, 0).is_ok_and(|fts| fts.into_iter().all(|ft| self.is_packable_const_ty_d(ft, depth + 1)))
+            }
+            tk::ADT => {
+                let def = self.cx.ent(t)[1];
+                self.cx.w.kind(def) == dk::STRUCT
+                    && self.field_tys(t, 0).is_ok_and(|fts| {
+                        !fts.is_empty() && fts.into_iter().all(|ft| self.is_packable_const_ty_d(ft, depth + 1))
+                    })
+            }
             _ => {
                 self.tl(t).is_ok_and(|tl| tl.sc.is_some_and(|sc| sc != TY_I128)) && !self.is_f16(t) && !self.is_f128(t)
             }
@@ -142,6 +158,86 @@ impl Fx<'_, '_, '_> {
                     }
                 }
                 return Ok(true);
+            }
+            tk::ADT => {
+                let def = self.cx.ent(t)[1];
+                if self.cx.w.kind(def) != dk::STRUCT {
+                    return Ok(false);
+                }
+                let tl = self.tl(t)?;
+                let fts = self.field_tys(t, 0)?;
+                if tl.size as usize != dst.len() {
+                    return Ok(false);
+                }
+                let kids = self.kids(cur);
+                if kids.len() != 1 + fts.len() {
+                    return Ok(false);
+                }
+                match self.nk(cur) {
+                    k::E_STRUCT => {
+                        if self.fl(cur) & (k::F_HAS_BASE | k::F_STRUCT_REST) != 0 {
+                            return Ok(false);
+                        }
+                        let Some(fields) = self.cx.f.fields.get(&def).cloned() else {
+                            return Ok(false);
+                        };
+                        if fields.len() != fts.len() {
+                            return Ok(false);
+                        }
+                        let mut seen = 0u64;
+                        if fields.len() > 64 {
+                            return Ok(false);
+                        }
+                        for &c in &kids[1..] {
+                            if self.nk(c) != k::E_FIELD_INIT
+                                || self.tb.adj.get(&c).is_some_and(|a| !a.is_empty())
+                                || self.tb.coerce_to.contains_key(&c)
+                            {
+                                return Ok(false);
+                            }
+                            let ckids = self.kids(c);
+                            if ckids.len() != 1 {
+                                return Ok(false);
+                            }
+                            let Some(fi) = self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
+                            else {
+                                return Ok(false);
+                            };
+                            if seen & (1u64 << fi) != 0 {
+                                return Ok(false);
+                            }
+                            seen |= 1u64 << fi;
+                            let off = self.field_off(&tl, 0, fi)? as usize;
+                            let ft = fts[fi];
+                            let fsz = self.tl(ft)?.size as usize;
+                            if !self.pack_const_into(ckids[0], ft, &mut dst[off..off + fsz])? {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(seen.count_ones() as usize == fields.len());
+                    }
+                    k::E_CALL => {
+                        let path = kids[0];
+                        let r = self.tb.body.res[path as usize];
+                        let cdef = match self.tb.callee.get(&path) {
+                            Some(&(d, _)) => d,
+                            None if res::class(r) == res::DEF => res::payload(r),
+                            None => return Ok(false),
+                        };
+                        if cdef != def {
+                            return Ok(false);
+                        }
+                        for (fi, (&c, &ft)) in kids[1..].iter().zip(&fts).enumerate() {
+                            let off = self.field_off(&tl, 0, fi)? as usize;
+                            let fsz = self.tl(ft)?.size as usize;
+                            if !self.pack_const_into(c, ft, &mut dst[off..off + fsz])? {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                    _ => return Ok(false),
+                }
             }
             _ => {}
         }

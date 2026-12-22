@@ -127,7 +127,7 @@ inline uint direct_reg_store(Op op) {
 // operands of `op` (with valid `id != NO_STENCIL`) already live in cached registers (`x12..x15` / `x19..x26`) and any
 // scalar output either is register-only (`FLAG_REG_ONLY_D = 0x1000`) or mirrors cleanly to `[sp, #op.d]`.
 // Twin: `direct_reg_words` in `cpu/tables.rs`.
-inline uint direct_reg_words(Op op, uint id) {
+__attribute__((noinline)) uint direct_reg_words(Op op, uint id) {
     if (id == NO_STENCIL) return NO_DIRECT;
     uint flags = uint(op.flags);
     uint rd = cache_reg(unpack_fd(flags));
@@ -260,7 +260,7 @@ inline uint direct_reg_words(Op op, uint id) {
 
 // Encodes word 0 of a direct-reg op (sole word for `drw == 1`, leading `cmp` for `drw == 2`/`3`, or `adds`/`subs` for `drw == 4`).
 // Twin: `direct_reg_word0` in `cpu/tables.rs`.
-inline uint direct_reg_word0(Op op) {
+__attribute__((noinline)) uint direct_reg_word0(Op op) {
     uint flags = uint(op.flags);
     uint ra = cache_reg(unpack_ca(flags));
     uint rb = cache_reg(unpack_cb(flags));
@@ -511,7 +511,7 @@ inline uint fwd_scale(uint kind) {
     return (kind <= 4u) ? (kind - 1u) : (kind - 3u);
 }
 
-inline uint op_prod_kind_ex(device const uint* blob, Op op, bool for_fwd) {
+__attribute__((noinline)) uint op_prod_kind_ex(device const uint* blob, Op op, bool for_fwd) {
     if (op.code == OP_CONST) {
         if (const_direct_reg(op) != 0u) return 0u;
         if (for_fwd && const_zero_store(op)) return 0u;
@@ -536,22 +536,54 @@ inline uint op_prod_kind(device const uint* blob, Op op) {
     return op_prod_kind_ex(blob, op, true);
 }
 
+inline uint patch_ra_reg(Op op, uint info1) {
+    if (((info1 >> 30u) & 1u) == 0u) return 0u;
+    uint ra = cache_reg(unpack_ca(uint(op.flags)));
+    if (ra == 0u) return 0u;
+    uint cons = (info1 >> 19u) & 7u;
+    if (cons < 1u || cons > 4u) return 0u;
+    uint s = (cons <= 4u) ? (cons - 1u) : (cons - 3u);
+    return ((op.a & ((1u << s) - 1u)) == 0u && (op.a >> s) < 4096u) ? ra : 0u;
+}
+
+inline uint patch_rb_reg(Op op, uint info1) {
+    if (((info1 >> 31u) & 1u) == 0u) return 0u;
+    uint rb = cache_reg(unpack_cb(uint(op.flags)));
+    if (rb == 0u) return 0u;
+    uint cons_b = (info1 >> 22u) & 7u;
+    if (cons_b < 1u || cons_b > 4u) return 0u;
+    uint s = (cons_b <= 4u) ? (cons_b - 1u) : (cons_b - 3u);
+    return ((op.b & ((1u << s) - 1u)) == 0u && (op.b >> s) < 4096u) ? rb : 0u;
+}
+
+inline bool can_forward_ovf_w3(Op prev, Op curr) {
+    return prev.code >= OP_ADDOVF_U && prev.code <= OP_MULOVF_S
+        && (uint(prev.flags) & 7u) == 0u
+        && prev.ty <= 3u
+        && (curr.code == OP_JMPNZ || curr.code == OP_JMPZ)
+        && curr.ty == 0u
+        && cache_reg(unpack_ca(uint(curr.flags))) == 0u
+        && curr.a < 4096u
+        && curr.a == prev.d + (1u << uint(prev.ty));
+}
+
+inline uint can_forward_memcpy_mask(uint prod, Op prev, Op curr) {
+    if (curr.code != OP_MEMCPY || prod != 4u
+        || (curr.d & 7u) != 0u || (curr.a & 7u) != 0u
+        || curr.d >= 32768u || curr.a >= 32768u) return 0u;
+    return ((prev.d == curr.d) ? 1u : 0u) | ((prev.d == curr.a) ? 2u : 0u);
+}
+
 inline bool can_forward_p(uint prod, uint info1, Op prev, Op curr) {
+    if (patch_ra_reg(curr, info1) != 0u) return false;
     uint cons = (info1 >> 19) & 7u;
     if (cons == 0u || prod != cons || prev.d != curr.a) return false;
     uint s = fwd_scale(cons);
     return (curr.a & ((1u << s) - 1u)) == 0u && (curr.a >> s) < 4096u;
 }
 
-// Whether `curr` (stencil `curr_id`) can skip its leading `ldr{b,h,w,x,s,d} r0, [sp, #a]` because `prev` just stored
-// that exact register and width into slot `prev.d == curr.a` (twin: `Tables::can_forward`).
-inline bool can_forward(device const uint* blob, Op prev, Op curr, uint curr_id) {
-    if (curr_id == NO_STENCIL) return false;
-    return can_forward_p(op_prod_kind(blob, prev), blob[blob[3] + 2u * curr_id + 1u], prev, curr);
-}
-
 inline uint forward_b_mov_p(uint prod, uint info1, Op prev, Op curr) {
-    if (skip_x9_base_reg(curr) != 0u) return 0u;
+    if (skip_x9_base_reg(curr) != 0u || patch_ra_reg(curr, info1) != 0u || patch_rb_reg(curr, info1) != 0u) return 0u;
     uint cons_b = (info1 >> 22) & 7u;
     if (cons_b == 0u || prod != cons_b || prev.d != curr.b || curr.a == curr.b) return 0u;
     uint s = fwd_scale(cons_b);
@@ -561,26 +593,12 @@ inline uint forward_b_mov_p(uint prod, uint info1, Op prev, Op curr) {
     return (cons_b == 5u) ? 0x1E204001u : 0x1E604001u;
 }
 
-// Zero-word-delta `S_B` forwarding: returns the `mov r1, r0` / `fmov r1, r0` word to emit at `out[0]` (moving `sw[0]`
-// to `out[1]` and dropping `sw[1]`) when `prev` just stored `curr.b` into `r0`, else `0` (twin: `Tables::forward_b_mov`).
-inline uint forward_b_mov(device const uint* blob, Op prev, Op curr, uint curr_id) {
-    if (curr_id == NO_STENCIL) return 0u;
-    return forward_b_mov_p(op_prod_kind(blob, prev), blob[blob[3] + 2u * curr_id + 1u], prev, curr);
-}
-
 inline bool can_forward_x9_p(uint prod, uint info1, Op prev, Op curr) {
     if (prod != 4u || skip_x9_base_reg(curr) != 0u) return false;
     uint cx9 = (info1 >> 25) & 3u;
     if (cx9 == 0u) return false;
     uint slot = (cx9 == 2u) ? curr.d : curr.a;
     return prev.d == slot && (slot & 7u) == 0u && (slot >> 3) < 4096u;
-}
-
-// Zero-word-delta pointer forwarding into `x9`: replaces leading `ldr x9, [sp, #slot]` with `mov x9, x0`
-// (`0xAA0003E9`) when `prev` just stored 64-bit `x0` into `#slot` (twin: `Tables::can_forward_x9`).
-inline bool can_forward_x9(device const uint* blob, Op prev, Op curr, uint curr_id) {
-    if (curr_id == NO_STENCIL) return false;
-    return can_forward_x9_p(op_prod_kind(blob, prev), blob[blob[3] + 2u * curr_id + 1u], prev, curr);
 }
 
 inline uint store_val_kind(uchar ty) {
@@ -599,20 +617,19 @@ inline bool can_forward_store_val_p(uint prod, Op prev, Op curr) {
     return (curr.a & ((1u << s) - 1u)) == 0u && (curr.a >> s) < 4096u;
 }
 
-inline bool can_forward_store_val(device const uint* blob, Op prev, Op curr) {
-    return can_forward_store_val_p(op_prod_kind(blob, prev), prev, curr);
-}
-
 // Trailing dead-store elision: whether `curr` can omit its final `str r0, [sp, #d]` because `next` immediately
 // consumes `r0` via `can_forward` (and either tears down the frame `ow == 3`, overwrites `[sp, #d]` with >= width,
 // or `curr` carries `FLAG_DEAD_D = 0x8000`), OR `curr` carries `FLAG_DEAD_D` and `next` consumes `r0` via
-// `forward_b_mov`, `can_forward_x9`, or `can_forward_store_val` without reading `[sp, #d]` elsewhere (twin: `Tables::can_skip_store`).
-inline bool can_skip_store(device const uint* blob, Op curr, Op next) {
-    if (next.code == OP_CONST || next.code == OP_COPYN || next.code == OP_MEMCPY) return false;
-    uint next_id = stencil_id(blob, next);
-    if (next_id == NO_STENCIL || direct_reg_words(next, next_id) != NO_DIRECT) return false;
+// `forward_b_mov`, `can_forward_x9`, `can_forward_store_val`, or `can_forward_memcpy_mask` (twin: `Tables::can_skip_store`).
+__attribute__((noinline)) bool can_skip_store(device const uint* blob, Op curr, Op next) {
+    if (next.code == OP_CONST || next.code == OP_COPYN) return false;
     uint prod = op_prod_kind(blob, curr);
     if (prod == 0u) return false;
+    if (next.code == OP_MEMCPY) {
+        return has_dead_d(uint(curr.flags)) && can_forward_memcpy_mask(prod, curr, next) != 0u;
+    }
+    uint next_id = stencil_id(blob, next);
+    if (next_id == NO_STENCIL || direct_reg_words(next, next_id) != NO_DIRECT) return false;
     uint info1 = blob[blob[3] + 2u * next_id + 1u];
     bool dead_d = has_dead_d(uint(curr.flags));
     if (can_forward_p(prod, info1, curr, next)) {

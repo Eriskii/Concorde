@@ -29,7 +29,7 @@ pub struct RoundStats {
 }
 
 /// Parsed nodes from which a round's parse is dropped on a thread of its own.
-const DROP_BESIDE_NODES: usize = 1 << 17;
+pub(super) const DROP_BESIDE_NODES: usize = 1 << 17;
 
 impl Expander {
     /// Applies cfg to and scans the crate roots, queuing everything expansion starts from.

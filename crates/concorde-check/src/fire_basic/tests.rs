@@ -1,0 +1,1900 @@
+use crate::ast::{Body, NONE, k, lit};
+use crate::cx::{Adj, Chk, Lang};
+use crate::exec::Verdict;
+use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig, impl_rec, push};
+use concorde_resolve::consts::{dk, res};
+use concorde_ty::consts::{fnh, tf, tk, ty};
+use concorde_ty::solve_cpu::world::NS_VALUE;
+use concorde_ty::solve_cpu::{Solver, simp_of};
+
+/// Regression for `objc2::declare_class!`: `Self::method as extern "C" fn(_, _, _) -> _` must wait in
+/// `fire_cast` while `Self::method` is pending `pk::PATHREL`, then unify all 4 `_` holes.
+fn assert_coerces(
+    f: &crate::facts::Facts,
+    w: &concorde_ty::solve_cpu::World,
+    tcx: &concorde_ty::solve_cpu::Tcx,
+    lang: &Lang,
+    b: &Body,
+    cases: &[(u32, u32, bool)],
+    init: impl Fn(&mut Chk<'_>),
+) {
+    for &(from, to, expect_ok) in cases {
+        let mut chk = Chk::new(f, w, Solver::new(w, tcx.clone()), lang, vec![b]);
+        init(&mut chk);
+        chk.push(crate::cx::pk::COERCE, 0, 0, from, to, crate::cx::cm::PLAIN);
+        chk.run();
+        let (_, verdicts) = chk.typed_with_verdicts(false);
+        if expect_ok {
+            assert_eq!(verdicts, vec![Verdict::Clean], "expected clean for {from} -> {to}");
+        } else {
+            assert!(matches!(verdicts[0], Verdict::TypeError(_)), "expected TypeError for {from} -> {to}, got {:?}", verdicts[0]);
+        }
+    }
+}
+
+#[test]
+fn pathrel_method_cast_to_fn_ptr_with_infer_holes() {
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let (u8_ty, u16_ty, u32_ty) = (ty::UINT0, ty::UINT0 + 1, ty::UINT0 + 2);
+    let app_ty = tcx.mk(tk::ADT, 1, empty);
+    let method_list = tcx.intern_list(&[1 << fnh::ABI_SHIFT, u8_ty, u16_ty, u32_ty, ty::BOOL]);
+    let method_ty = tcx.mk(tk::FN_PTR, method_list, 0);
+    let reg_ty = fn_sig(&mut tcx, &[], ty::UNIT);
+    tcx.freeze();
+
+    let sym_handler = 0u32;
+    let mut w = empty_world(5);
+    w.defs = vec![def(dk::MOD, NONE, 0), def(dk::STRUCT, 0, 0), def(dk::IMPL, 0, 0), def(dk::ASSOC_FN, 2, sym_handler), def(dk::ASSOC_FN, 2, 1)];
+    (w.ty_of[2], w.ty_of[3], w.ty_of[4]) = (app_ty, method_ty, reg_ty);
+    let simp = simp_of(&tcx, app_ty);
+    w.impls.push(impl_rec(2, NONE, app_ty, simp, 0));
+    w.assoc.insert((2, NS_VALUE | sym_handler), 3);
+
+    let mut f = empty_facts(&w);
+    f.syms = vec!["handler".into(), "register".into()];
+    f.inherent.insert(simp, vec![0]);
+
+    let mut cast_n = 0;
+    let b = Ast::fn_body(4, 1, 0, |a, blk, _| {
+        a.wrap(k::STMT_SEMI, 0, 0, blk, |a, stmt| {
+            cast_n = a.wrap(k::E_CAST, 0, 0, stmt, |a, c| {
+                a.wrap(k::E_PATH, 0, 0, c, |a, p| {
+                    a.0.res[p as usize] = res::make(res::SELF_TY_ALIAS, 2);
+                    a.0.rest[p as usize] = 1;
+                    a.node(k::PATH_SEG, 0, sym_handler, p);
+                });
+                a.wrap(k::TY_FN, k::F_EXTERN | k::F_HAS_RET, NONE, c, |a, fp| {
+                    for _ in 0..4 {
+                        a.node(k::TY_INFER, 0, 0, fp);
+                    }
+                });
+                c
+            });
+        });
+    });
+
+    let lang = Lang::new(&f);
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (typed, verdicts) = chk.typed_with_verdicts(false);
+    assert_eq!(verdicts, vec![Verdict::Clean]);
+    let cast_ty = typed[0].ty[cast_n as usize];
+    assert_eq!(cast_ty, method_ty, "cast must resolve all 4 `_` holes to extern \"C\" fn(u8, u16, u32) -> bool");
+    assert_eq!(chk.s.tcx.flags(cast_ty) & tf::HAS_INFER, 0);
+}
+
+/// Regression for `naga`: `Result<i32, Wrap<?E>>?` inside `fn() -> Result<i32, Wrap<u32>>` must emit
+/// `Wrap<u32>: From<Wrap<?E>>` even though `Wrap<?E>` is an ADT containing an inference variable.
+#[test]
+fn try_result_with_wrapped_infer_err_emits_from_oblig() {
+    let mut tcx = base_tcx();
+    let (i32_ty, u32_ty) = (ty::INT0 + 2, ty::UINT0 + 2);
+    let p0 = tcx.mk(tk::PARAM, 0, 0);
+    let (wrap_p0, wrap_u32) = (tcx.adt(2, &[p0]), tcx.adt(2, &[u32_ty]));
+    let (res_p0, res_u32) = (tcx.adt(1, &[i32_ty, wrap_p0]), tcx.adt(1, &[i32_ty, wrap_u32]));
+    let from_tref = tcx.intern_list(&[p0, p0]);
+    let (make_sig, test_sig) = (fn_sig(&mut tcx, &[], res_p0), fn_sig(&mut tcx, &[], res_u32));
+    tcx.freeze();
+
+    let mut w = empty_world(9);
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::ENUM, 0, 0),
+        def(dk::STRUCT, 0, 0),
+        def(dk::TRAIT, 0, 0),
+        def(dk::IMPL, 0, 0),
+        def(dk::FN, 0, 0),
+        def(dk::FN, 0, 0),
+        def(dk::VARIANT, 1, 0),
+        def(dk::FIELD, 7, 0),
+    ];
+    (w.gen_total[1], w.gen_own[1]) = (2, 2);
+    (w.gen_total[2], w.gen_own[2]) = (1, 1);
+    w.gen_total[3] = 2;
+    (w.gen_total[4], w.gen_own[4], w.impl_trait[4], w.ty_of[4]) = (1, 1, 3, p0);
+    (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (1, 1, make_sig);
+    (w.ty_of[6], w.gen_total[7], w.ty_of[8]) = (test_sig, 2, p0);
+    let simp_blanket = simp_of(&tcx, p0);
+    w.impls.push(impl_rec(4, 3, p0, simp_blanket, from_tref));
+    w.tent = vec![[3, simp_blanket, 0]];
+    w.tseg[3] = [0, 0, 1];
+
+    let mut f = empty_facts(&w);
+    f.ctor[7] = 1;
+    f.fields.insert(7, vec![8]);
+
+    let mut make_call = 0;
+    let b = Ast::fn_body(6, 0, 0, |a, blk, _| {
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+            a.wrap(k::E_CALL, 0, 0, st, |a, ok| {
+                a.def_path(ok, 7);
+                a.wrap(k::E_TRY, 0, 0, ok, |a, tr| {
+                    make_call = a.wrap(k::E_CALL, 0, 0, tr, |a, mc| { a.def_path(mc, 5); mc });
+                });
+            });
+        });
+    });
+
+    let mut lang = Lang::new(&f);
+    (lang.result, lang.from) = (1, 3);
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (typed, verdicts) = chk.typed_with_verdicts(false);
+    assert_eq!(verdicts, vec![Verdict::Clean]);
+    assert_eq!(typed[0].ty[make_call as usize], res_u32, "`make()?` must bind `?E = u32` inside `Wrap<?E>` via `From`");
+}
+
+/// Regressions for fn-item reification through `const { if .. }` and nested diverging tail `E_BLOCK` propagating `never_to`.
+#[test]
+fn const_block_if_reifies_fn_items_and_nested_never_block_propagates() {
+    let mut tcx = base_tcx();
+    let fn_ptr = fn_sig(&mut tcx, &[], ty::UNIT);
+    let div_sig = fn_sig(&mut tcx, &[], ty::NEVER);
+    let test_sig = fn_sig(&mut tcx, &[], fn_ptr);
+    tcx.freeze();
+
+    let mut w = empty_world(5);
+    w.defs[0] = def(dk::MOD, NONE, 0);
+    for d in 1..=4 {
+        w.defs[d] = def(dk::FN, 0, 0);
+    }
+    (w.ty_of[1], w.ty_of[2], w.ty_of[3], w.ty_of[4]) = (fn_ptr, fn_ptr, div_sig, test_sig);
+    let f = empty_facts(&w);
+
+    let (mut outer_div, mut inner_div, mut div_call, mut arm1, mut arm2, mut f1_path, mut f2_path) =
+        (0, 0, 0, 0, 0, 0, 0);
+    let b = Ast::fn_body(4, 0, 0, |a, blk, _| {
+        a.wrap(k::STMT_SEMI, 0, 0, blk, |a, s1| {
+            a.wrap(k::E_IF, k::F_HAS_ELSE, 0, s1, |a, if_d| {
+                a.lit(if_d, lit::BOOL, 0);
+                a.node(k::E_BLOCK, 0, 0, if_d);
+                outer_div = a.wrap(k::E_BLOCK, 0, 0, if_d, |a, ob| {
+                    a.wrap(k::STMT_EXPR, 0, 0, ob, |a, os| {
+                        inner_div = a.wrap(k::E_BLOCK, 0, 0, os, |a, ib| {
+                            a.wrap(k::STMT_EXPR, 0, 0, ib, |a, is| {
+                                div_call = a.wrap(k::E_CALL, 0, 0, is, |a, c| { a.def_path(c, 3); c });
+                            });
+                            ib
+                        });
+                    });
+                    ob
+                });
+            });
+        });
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, ts| {
+            a.wrap(k::E_BLOCK, k::F_CONST, 0, ts, |a, cb| {
+                a.wrap(k::STMT_EXPR, 0, 0, cb, |a, cs| {
+                    a.wrap(k::E_IF, k::F_HAS_ELSE, 0, cs, |a, if_f| {
+                        a.lit(if_f, lit::BOOL, 0);
+                        let arm_fn = |a: &mut Ast, d: u32| {
+                            let mut p = 0;
+                            let arm = a.wrap(k::E_BLOCK, 0, 0, if_f, |a, ab| {
+                                a.wrap(k::STMT_EXPR, 0, 0, ab, |a, st| { p = a.def_path(st, d); });
+                                ab
+                            });
+                            (arm, p)
+                        };
+                        (arm1, f1_path) = arm_fn(a, 1);
+                        (arm2, f2_path) = arm_fn(a, 2);
+                    });
+                });
+            });
+        });
+    });
+
+    let lang = Lang::new(&f);
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (typed, verdicts) = chk.typed_with_verdicts(false);
+    assert_eq!(verdicts, vec![Verdict::Clean]);
+    assert_eq!(typed[0].ty[arm1 as usize], fn_ptr, "arm1 block must have fn() type");
+    assert_eq!(typed[0].ty[arm2 as usize], fn_ptr, "arm2 block must have fn() type");
+    assert_eq!(typed[0].adj.get(&f1_path), Some(&vec![Adj::Reify]));
+    assert_eq!(typed[0].adj.get(&f2_path), Some(&vec![Adj::Reify]));
+    assert_eq!(typed[0].ty[outer_div as usize], ty::UNIT, "outer diverging arm block must coerce to ()");
+    assert_eq!(typed[0].ty[inner_div as usize], ty::UNIT, "nested diverging tail block must coerce to ()");
+    assert_eq!(typed[0].ty[div_call as usize], ty::NEVER, "leaf diverging call must remain !");
+}
+
+/// Passing a non-mutating closure to `struct Deferred<F: FnMut()>(F)` must register `F: FnMut()` -> `FnMut` (1).
+#[test]
+fn tuple_struct_ctor_fn_mut_bound_infers_closure_kind_fn_mut() {
+    use concorde_ty::consts::pk as ppk;
+    use concorde_ty::solve_cpu::consts::lk;
+    use concorde_ty::solve_cpu::world::Pred;
+
+    let mut tcx = base_tcx();
+    let p0 = tcx.mk(tk::PARAM, 0, 0);
+    let fn_mut_args = tcx.intern_list(&[p0, ty::UNIT]);
+    let test_sig = fn_sig(&mut tcx, &[], ty::UNIT);
+    tcx.freeze();
+
+    let mut w = empty_world(5);
+    w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: fn_mut_args, b: 3 });
+    w.defs = vec![def(dk::MOD, NONE, 0), def(dk::STRUCT, 0, 0), def(dk::FIELD, 1, 0), def(dk::TRAIT, 0, 0), def(dk::FN, 0, 0)];
+    (w.gen_total[1], w.gen_own[1], w.pred_first[1], w.pred_count[1]) = (1, 1, 0, 1);
+    (w.ty_of[2], w.gen_total[3], w.lang[3], w.lang_def[lk::FN_MUT as usize - 1], w.ty_of[4]) =
+        (p0, 2, lk::FN_MUT as u8, 3, test_sig);
+
+    let mut f = empty_facts(&w);
+    for name in ["m", "Deferred", "0", "FnMut", "test"] {
+        f.paths.push_child(NONE, name);
+    }
+    f.ctor[1] = 1;
+    f.fields.insert(1, vec![2]);
+
+    let mut cl = 0;
+    let b = Ast::fn_body(4, 0, 0, |a, blk, _| {
+        a.wrap(k::STMT_SEMI, 0, 0, blk, |a, stmt| {
+            a.wrap(k::E_CALL, 0, 0, stmt, |a, call| {
+                a.def_path(call, 1);
+                cl = a.wrap(k::E_CLOSURE, 0, 0, call, |a, c| { a.node(k::E_TUPLE, 0, 0, c); c });
+            });
+        });
+    });
+
+    let mut lang = Lang::new(&f);
+    lang.fn_mut = 3;
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    assert_eq!(chk.cl_info.get(&cl).map(|i| i.kind), Some(1), "Deferred<F: FnMut()>(|| ()) must infer FnMut");
+    assert_eq!(chk.typed_with_verdicts(false).1, vec![Verdict::Clean]);
+}
+
+#[test]
+fn reborrow_fast_path_and_per_body_deref_proj_caches() {
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let u32_ty = ty::UINT0 + 2;
+    let (ref_str, ref_mut_u32, ref_u32) =
+        (tcx.mk(tk::REF, ty::STR, 0), tcx.mk(tk::REF_MUT, u32_ty, 0), tcx.mk(tk::REF, u32_ty, 0));
+    let s_adt = tcx.mk(tk::ADT, 1, empty);
+    let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+    tcx.freeze();
+
+    let mut w = empty_world(5);
+    w.defs = vec![def(dk::MOD, NONE, 0), def(dk::STRUCT, 0, 0), def(dk::FN, 0, 0), def(dk::FN, 0, 0), def(dk::ASSOC_TY, 0, 0)];
+    (w.ty_of[2], w.ty_of[3]) = (sig, sig);
+    let f = empty_facts(&w);
+    let mut lang = Lang::new(&f);
+    lang.deref_target = 4;
+
+    let make_body = |d: u32| {
+        let mut b = Body { def: d, ..Default::default() };
+        for _ in 0..3 {
+            let n = push(&mut b, k::E_TUPLE, 0, 0, NONE);
+            b.size[n as usize] = 1;
+        }
+        b
+    };
+    let (b0, b1) = (make_body(2), make_body(3));
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b0, &b1]);
+
+    for (i, (from, to, mutable)) in [(ref_str, ref_str, false), (ref_mut_u32, ref_mut_u32, true), (ref_mut_u32, ref_u32, false)].into_iter().enumerate() {
+        chk.push(crate::cx::pk::COERCE, 0, i as u32, from, to, crate::cx::cm::PLAIN);
+        assert_eq!(chk.fire_coerce(i), crate::fire::Fire::Done);
+        assert_eq!(chk.coerce_to.get(&(i as u32)).copied(), Some(to));
+        assert_eq!(
+            chk.adj.get(&(i as u32)).map(Vec::as_slice),
+            Some(&[Adj::Deref { overloaded: false }, Adj::Borrow { mutable }][..])
+        );
+    }
+
+    let c0 = chk.stats.solver_calls;
+    assert_eq!(chk.deref_step(0, s_adt), None);
+    let c1 = chk.stats.solver_calls;
+    assert!(c1 > c0);
+    assert_eq!(chk.deref_step(0, s_adt), None);
+    assert_eq!(chk.stats.solver_calls, c1);
+    assert_eq!(chk.deref_step(1, s_adt), None);
+    assert_eq!(chk.stats.solver_calls, c1);
+    chk.bi[1].env = chk.bi[0].env + 1;
+    assert_eq!(chk.deref_step(1, s_adt), None);
+    assert!(chk.stats.solver_calls > c1);
+
+    let alias = chk.s.tcx.alias(4, &[s_adt]);
+    let v_out = chk.fresh();
+    let pk = chk.oblig_ok_key(0, 4, &[s_adt], chk.ent(alias)[2]).unwrap();
+    chk.proj_cache.insert(pk, (u32_ty, false));
+    let idx = chk.pend.len();
+    chk.push(crate::cx::pk::PROJ, 0, NONE, alias, v_out, 0);
+    let calls_before = chk.stats.solver_calls;
+    assert_eq!(chk.fire_proj(idx), crate::fire::Fire::Done);
+    assert_eq!(chk.stats.solver_calls, calls_before);
+    chk.inf.drain(&mut chk.s.tcx);
+    assert_eq!(chk.resolve(v_out), u32_ty);
+}
+
+/// `arm_lub` must promote the merged fn pointer to `unsafe fn` when a safe fn item precedes an `unsafe fn` item.
+#[test]
+fn arm_lub_joins_safe_and_unsafe_fn_items() {
+    let mut tcx = base_tcx();
+    let u32_ty = ty::UINT0 + 2;
+    let safe_fp = fn_sig(&mut tcx, &[u32_ty], u32_ty);
+    let unsafe_list = tcx.intern_list(&[fnh::UNSAFE, u32_ty, u32_ty]);
+    let unsafe_fp = tcx.mk(tk::FN_PTR, unsafe_list, 0);
+    let empty = tcx.intern_list(&[]);
+    let (safe_def, unsafe_def) = (tcx.mk(tk::FN_DEF, 1, empty), tcx.mk(tk::FN_DEF, 2, empty));
+    let test_sig = fn_sig(&mut tcx, &[], unsafe_fp);
+    tcx.freeze();
+
+    let mut w = empty_world(4);
+    w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 1), def(dk::FN, 0, 2), def(dk::FN, 0, 3)];
+    (w.ty_of[1], w.ty_of[2], w.ty_of[3]) = (safe_fp, unsafe_fp, test_sig);
+    let f = empty_facts(&w);
+    let lang = Lang::new(&f);
+    let b = Ast::fn_body(3, 3, 0, |_, _, _| {});
+
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    let target = chk.fresh();
+    let i0 = chk.pend.len();
+    chk.push(crate::cx::pk::COERCE, 0, 0, safe_def, target, crate::cx::cm::ARM);
+    chk.push(crate::cx::pk::COERCE, 0, 1, unsafe_def, target, crate::cx::cm::ARM);
+    assert_eq!(chk.arm_lub(i0), Some(unsafe_fp));
+}
+
+/// `&T -> &mut T` and `&T -> *mut T` must be rejected; `&mut T -> &T` / `&T -> *const T` stay clean.
+#[test]
+fn rejects_ref_to_mut_ref_and_ref_to_mut_ptr_coercion() {
+    let mut tcx = base_tcx();
+    let i32_ty = ty::INT0 + 2;
+    let (r_imm, r_mut) = (tcx.mk(tk::REF, i32_ty, 0), tcx.mk(tk::REF_MUT, i32_ty, 0));
+    let (p_imm, p_mut) = (tcx.mk(tk::PTR_CONST, i32_ty, 0), tcx.mk(tk::PTR_MUT, i32_ty, 0));
+    let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+    tcx.freeze();
+
+    let mut w = empty_world(2);
+    w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0)];
+    w.ty_of[1] = sig;
+    let f = empty_facts(&w);
+    let lang = Lang::new(&f);
+    let b = Ast::fn_body(1, 0, 0, |_, _, _| {});
+
+    assert_coerces(
+        &f,
+        &w,
+        &tcx,
+        &lang,
+        &b,
+        &[
+            (r_imm, r_mut, false),
+            (r_imm, p_mut, false),
+            (r_mut, r_imm, true),
+            (r_imm, p_imm, true),
+            (r_mut, p_mut, true),
+            (r_mut, p_imm, true),
+        ],
+        |_| {},
+    );
+}
+
+/// P0 #4: `pin_coerce` requires `pin_ergonomics`, never upgrades `&` to `&mut`, and requires `T: Unpin` when
+/// wrapping or unwrapping `Pin`.
+#[test]
+fn pin_coerce_rejects_unsound_and_requires_unpin_and_feature() {
+    const LK_UNPIN_IDX: usize = 20;
+
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let not_unpin = tcx.mk(tk::ADT, 2, empty);
+    let is_unpin = tcx.mk(tk::ADT, 3, empty);
+    let r_nu = tcx.mk(tk::REF, not_unpin, 0);
+    let rm_nu = tcx.mk(tk::REF_MUT, not_unpin, 0);
+    let pin_r_nu = tcx.adt(1, &[r_nu]);
+    let pin_rm_nu = tcx.adt(1, &[rm_nu]);
+    let rm_iu = tcx.mk(tk::REF_MUT, is_unpin, 0);
+    let pin_rm_iu = tcx.adt(1, &[rm_iu]);
+    let unpin_args = tcx.intern_list(&[is_unpin]);
+    let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+    tcx.freeze();
+
+    let simp_iu = simp_of(&tcx, is_unpin);
+    let mut w = empty_world(7);
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::STRUCT, 0, 0), // 1: Pin
+        def(dk::STRUCT, 0, 0), // 2: NotUnpin
+        def(dk::STRUCT, 0, 0), // 3: IsUnpin
+        def(dk::TRAIT, 0, 0),  // 4: Unpin
+        def(dk::IMPL, 0, 0),   // 5: impl Unpin for IsUnpin
+        def(dk::FN, 0, 0),     // 6: fn
+    ];
+    (w.gen_total[1], w.gen_own[1]) = (1, 1);
+    w.gen_total[4] = 1;
+    w.lang[4] = (LK_UNPIN_IDX + 1) as u8;
+    w.lang_def[LK_UNPIN_IDX] = 4;
+    (w.impl_trait[5], w.ty_of[5], w.ty_of[6]) = (4, is_unpin, sig);
+    w.impls.push(impl_rec(5, 4, is_unpin, simp_iu, unpin_args));
+    w.tent = vec![[4, simp_iu, 0]];
+    w.tseg[4] = [0, NONE, 1];
+
+    let mut f = empty_facts(&w);
+    f.krate = vec![0; 7];
+    f.crate_features = vec![vec![]];
+    let b = Ast::fn_body(6, 0, 0, |_, _, _| {});
+
+    // Without `pin_ergonomics`, ALL Pin coercions must fail.
+    let mut lang = Lang::new(&f);
+    lang.pin = 1;
+    assert_coerces(&f, &w, &tcx, &lang, &b, &[(pin_rm_nu, pin_r_nu, false), (pin_rm_iu, rm_iu, false), (rm_iu, pin_rm_iu, false)], |_| {});
+
+    // With `pin_ergonomics`: reject `& -> &mut` and `!Unpin` unpinning/pinning; allow `Pin<&mut T> -> Pin<&T>` and `Unpin`.
+    f.crate_features = vec![vec!["pin_ergonomics".into()]];
+    let mut lang = Lang::new(&f);
+    lang.pin = 1;
+    assert_coerces(
+        &f,
+        &w,
+        &tcx,
+        &lang,
+        &b,
+        &[
+            (pin_r_nu, rm_nu, false),     // Pin<&T> -> &mut T (mutability upgrade)
+            (r_nu, pin_rm_nu, false),     // &T -> Pin<&mut T> (mutability upgrade)
+            (pin_r_nu, pin_rm_nu, false), // Pin<&T> -> Pin<&mut T> (mutability upgrade)
+            (pin_rm_nu, rm_nu, false),    // Pin<&mut !Unpin> -> &mut !Unpin (missing Unpin)
+            (rm_nu, pin_rm_nu, false),    // &mut !Unpin -> Pin<&mut !Unpin> (missing Unpin)
+            (pin_rm_nu, pin_r_nu, true),  // Pin<&mut !Unpin> -> Pin<&!Unpin> (ReborrowPin)
+            (pin_rm_iu, rm_iu, true),     // Pin<&mut Unpin> -> &mut Unpin
+            (rm_iu, pin_rm_iu, true),     // &mut Unpin -> Pin<&mut Unpin>
+        ],
+        |_| {},
+    );
+}
+
+/// Fn-item and closure-to-fn-ptr coercions must enforce safety, ABI, variadicity, captures, and arity.
+#[test]
+fn rejects_unsound_fn_item_and_closure_to_fn_ptr_coercions() {
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let u8_ty = ty::UINT0;
+    let safe_fp = fn_sig(&mut tcx, &[], ty::UNIT);
+    let safe_1_fp = fn_sig(&mut tcx, &[u8_ty], ty::UNIT);
+    let unsafe_list = tcx.intern_list(&[fnh::UNSAFE, ty::UNIT]);
+    let unsafe_fp = tcx.mk(tk::FN_PTR, unsafe_list, 0);
+    let c_list = tcx.intern_list(&[1 << fnh::ABI_SHIFT, ty::UNIT]);
+    let c_fp = tcx.mk(tk::FN_PTR, c_list, 0);
+    let c_var_list = tcx.intern_list(&[(1 << fnh::ABI_SHIFT) | fnh::VARIADIC, ty::UNIT]);
+    let c_var_fp = tcx.mk(tk::FN_PTR, c_var_list, 0);
+    let safe_def = tcx.mk(tk::FN_DEF, 1, empty);
+    let unsafe_def = tcx.mk(tk::FN_DEF, 2, empty);
+    let c_def = tcx.mk(tk::FN_DEF, 3, empty);
+    let c_var_def = tcx.mk(tk::FN_DEF, 4, empty);
+    let cl_args = tcx.intern_list(&[ty::INT0, safe_fp, ty::UNIT]);
+    let cl_free = tcx.mk(tk::CLOSURE, 100, cl_args);
+    let cl_cap = tcx.mk(tk::CLOSURE, 101, cl_args);
+    tcx.freeze();
+
+    let mut w = empty_world(6);
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::FN, 0, 0),
+        def(dk::FN, 0, 0),
+        def(dk::FN, 0, 0),
+        def(dk::FN, 0, 0),
+        def(dk::FN, 0, 0),
+    ];
+    (w.ty_of[1], w.ty_of[2], w.ty_of[3], w.ty_of[4], w.ty_of[5]) = (safe_fp, unsafe_fp, c_fp, c_var_fp, safe_fp);
+    let f = empty_facts(&w);
+    let lang = Lang::new(&f);
+    let b = Ast::fn_body(5, 0, 0, |_, _, _| {});
+
+    assert_coerces(
+        &f,
+        &w,
+        &tcx,
+        &lang,
+        &b,
+        &[
+            (unsafe_def, safe_fp, false), // unsafe fn -> safe fn
+            (c_def, safe_fp, false),      // extern "C" fn -> Rust fn
+            (c_var_def, c_fp, false),     // variadic -> non-variadic
+            (safe_def, unsafe_fp, true),  // safe fn -> unsafe fn
+            (c_def, c_fp, true),          // extern "C" fn -> extern "C" fn
+            (cl_cap, safe_fp, false),     // capturing closure -> fn()
+            (cl_free, safe_1_fp, false),  // wrong arity closure -> fn(u8)
+            (cl_free, c_fp, false),       // closure -> extern "C" fn()
+            (cl_free, safe_fp, true),     // non-capturing closure -> fn()
+            (cl_free, unsafe_fp, true),   // non-capturing closure -> unsafe fn()
+        ],
+        |chk| {
+            chk.cl_upvars.insert(100, false);
+            chk.cl_upvars.insert(101, true);
+        },
+    );
+}
+
+/// P0 #6: eager unsatisfied trait bounds (`E0277`), value-to-`!` coercions, invalid casts, and unrelated errors in
+/// bodies touching `{unsupported:}` must NOT be silently accepted.
+#[test]
+fn rejects_eager_oblig_value_to_never_invalid_casts_and_keeps_unrelated_errors() {
+    use concorde_ty::consts::pk as ppk;
+    use concorde_ty::solve_cpu::world::Pred;
+
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let u8_ty = ty::UINT0;
+    let i32_ty = ty::INT0 + 2;
+    let f64_ty = ty::FLOAT0 + 2;
+    let p0 = tcx.mk(tk::PARAM, 0, 0);
+    let no_ty = tcx.mk(tk::ADT, 1, empty);
+    let tr_args = tcx.intern_list(&[p0]);
+    let req_sig = fn_sig(&mut tcx, &[p0], ty::UNIT);
+    let never_sig = fn_sig(&mut tcx, &[], ty::NEVER);
+    let unit_sig = fn_sig(&mut tcx, &[], ty::UNIT);
+    let r_i32 = tcx.mk(tk::REF, i32_ty, 0);
+    let pm_i32 = tcx.mk(tk::PTR_MUT, i32_ty, 0);
+    let pc_i32 = tcx.mk(tk::PTR_CONST, i32_ty, 0);
+    let unsup_ty = tcx.mk(tk::ERROR, 1, 0);
+    tcx.freeze();
+
+    let mut w = empty_world(6);
+    w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: tr_args, b: 2 });
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::STRUCT, 0, 0), // 1: No
+        def(dk::TRAIT, 0, 0),  // 2: MyTrait
+        def(dk::FN, 0, 0),     // 3: fn req<T: MyTrait>(_: T)
+        def(dk::FN, 0, 0),     // 4: fn div() -> !
+        def(dk::FN, 0, 0),     // 5: fn test()
+    ];
+    w.gen_total[2] = 1;
+    (w.gen_total[3], w.gen_own[3], w.pred_first[3], w.pred_count[3], w.ty_of[3]) = (1, 1, 0, 1, req_sig);
+    (w.ty_of[4], w.ty_of[5]) = (never_sig, unit_sig);
+    let mut f = empty_facts(&w);
+    for name in ["m", "No", "MyTrait", "req", "div", "test"] {
+        f.paths.push_child(NONE, name);
+    }
+    let lang = Lang::new(&f);
+
+    // 1. Eager E0277: `No: MyTrait` does not hold -> strict Verdict::TypeError.
+    let b_oblig = Ast::fn_body(5, 0, 0, |_, _, _| {});
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_oblig]);
+    let l = chk.s.tcx.intern_list(&[no_ty]);
+    chk.push(crate::cx::pk::OBLIG, 0, 0, 2, l, 0);
+    chk.run();
+    let (_, v) = chk.typed_with_verdicts(false);
+    assert!(matches!(&v[0], Verdict::TypeError(m) if m.contains("not satisfied")), "expected E0277, got {:?}", v[0]);
+
+    // 2. Value -> `!` coercion (`5u8` where `!` is expected) -> strict Verdict::TypeError.
+    let b_nev = Ast::fn_body(4, 0, 0, |a, blk, _| {
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+            let n = a.lit(st, lit::INT, 5);
+            a.0.suffix[n as usize] = 0;
+        });
+    });
+    f.syms.push("u8".into());
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_nev]);
+    chk.run();
+    let (_, v) = chk.typed_with_verdicts(false);
+    assert!(matches!(v[0], Verdict::TypeError(_)), "expected value->! TypeError, got {:?}", v[0]);
+
+    // 3. Invalid CPU casts (`bool as f64`, `i32 as bool`, `i32 as char`, `&i32 as *mut i32`) rejected; valid accepted.
+    let mut b_cast = Body { def: 5, ..Default::default() };
+    let cast_node = push(&mut b_cast, k::E_CAST, 0, 0, NONE);
+    let op_node = push(&mut b_cast, k::E_TUPLE, 0, 0, cast_node);
+    b_cast.size[cast_node as usize] = 2;
+    b_cast.size[op_node as usize] = 1;
+    for (from, to, expect_ok) in [
+        (ty::BOOL, f64_ty, false),
+        (i32_ty, ty::BOOL, false),
+        (i32_ty, ty::CHAR, false),
+        (r_i32, pm_i32, false),
+        (u8_ty, ty::CHAR, true),
+        (i32_ty, f64_ty, true),
+        (r_i32, pc_i32, true),
+    ] {
+        let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_cast]);
+        chk.ty[op_node as usize] = from;
+        chk.ty[cast_node as usize] = to;
+        let idx = chk.pend.len();
+        chk.push(crate::cx::pk::CAST, 0, cast_node, to, 0, 0);
+        assert_eq!(chk.fire_cast(idx), crate::fire::Fire::Done);
+        let (_, v) = chk.typed_with_verdicts(false);
+        if expect_ok {
+            assert_eq!(v, vec![Verdict::Clean], "expected clean cast {from} as {to}");
+        } else {
+            assert!(matches!(v[0], Verdict::TypeError(_)), "expected invalid cast TypeError for {from} as {to}, got {:?}", v[0]);
+        }
+    }
+
+    // 4. Unrelated real error is NOT silenced when the same body also has an `{unsupported:}` error.
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_oblig]);
+    chk.type_err(0, crate::errors::ek::MISMATCH, 0, unsup_ty, u8_ty);
+    chk.type_err(0, crate::errors::ek::MISMATCH, 0, ty::BOOL, u8_ty);
+    let (_, v) = chk.typed_with_verdicts(false);
+    assert!(matches!(v[0], Verdict::TypeError(_)), "unrelated error must not be silenced, got {:?}", v[0]);
+}
+
+/// `coerce_unsized_holds` must evaluate `where` clauses (not header-only select), so `Pin<&i32> -> Pin<&mut i32>`
+/// cannot bypass checking via `impl<P: CoerceUnsized<U>, U> CoerceUnsized<Pin<U>> for Pin<P>`.
+#[test]
+fn coerce_unsized_evaluates_where_clauses_rejects_pin_ref_to_mut() {
+    use concorde_ty::consts::pk as ppk;
+    use concorde_ty::solve_cpu::consts::lk;
+    use concorde_ty::solve_cpu::world::Pred;
+
+    let mut tcx = base_tcx();
+    let i32_ty = ty::INT0 + 2;
+    let p0 = tcx.mk(tk::PARAM, 0, 0);
+    let p1 = tcx.mk(tk::PARAM, 1, 0);
+    let pin_p0 = tcx.adt(1, &[p0]);
+    let pin_p1 = tcx.adt(1, &[p1]);
+    let cu_pin_args = tcx.intern_list(&[pin_p0, pin_p1]);
+    let cu_where_args = tcx.intern_list(&[p0, p1]);
+    let r_i32 = tcx.mk(tk::REF, i32_ty, 0);
+    let rm_i32 = tcx.mk(tk::REF_MUT, i32_ty, 0);
+    let pin_r = tcx.adt(1, &[r_i32]);
+    let pin_rm = tcx.adt(1, &[rm_i32]);
+    let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+    tcx.freeze();
+
+    let simp_pin = simp_of(&tcx, pin_p0);
+    let mut w = empty_world(5);
+    w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: cu_where_args, b: 2 });
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::STRUCT, 0, 0), // 1: Pin<P>
+        def(dk::TRAIT, 0, 0),  // 2: CoerceUnsized<U>
+        def(dk::IMPL, 0, 0),   // 3: impl<P, U> CoerceUnsized<Pin<U>> for Pin<P> where P: CoerceUnsized<U>
+        def(dk::FN, 0, 0),     // 4: fn test()
+    ];
+    (w.gen_total[1], w.gen_own[1]) = (1, 1);
+    w.gen_total[2] = 2;
+    w.lang[2] = lk::COERCE_UNSIZED as u8;
+    w.lang_def[lk::COERCE_UNSIZED as usize - 1] = 2;
+    (w.gen_total[3], w.gen_own[3], w.impl_trait[3], w.ty_of[3]) = (2, 2, 2, pin_p0);
+    (w.pred_first[3], w.pred_count[3], w.ty_of[4]) = (0, 1, sig);
+    w.impls.push(impl_rec(3, 2, pin_p0, simp_pin, cu_pin_args));
+    w.tent = vec![[2, simp_pin, 0]];
+    w.tseg[2] = [0, NONE, 1];
+
+    let f = empty_facts(&w);
+    let mut lang = Lang::new(&f);
+    lang.pin = 1;
+    let b = Ast::fn_body(4, 0, 0, |_, _, _| {});
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.push(crate::cx::pk::COERCE, 0, 0, pin_r, pin_rm, crate::cx::cm::PLAIN);
+    chk.run();
+    let (_, v) = chk.typed_with_verdicts(false);
+    assert!(matches!(v[0], Verdict::TypeError(_)), "Pin<&i32> -> Pin<&mut i32> must fail, got {:?}", v[0]);
+}
+
+/// Wave 51: `E_FORMAT_ARGS` checks `Display`/`Debug`/etc. obligations and dynamic width `usize`.
+#[test]
+fn format_args_checks_display_debug_and_usize_width() {
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let no_fmt = tcx.mk(tk::ADT, 1, empty);
+    let ok_fmt = tcx.mk(tk::ADT, 2, empty);
+    let args_adt = tcx.mk(tk::ADT, 3, empty);
+    let disp_args = tcx.intern_list(&[ok_fmt]);
+    let sig_bad = fn_sig(&mut tcx, &[no_fmt], args_adt);
+    let sig_ok = fn_sig(&mut tcx, &[ok_fmt, ty::UINT0 + 5], args_adt);
+    tcx.freeze();
+
+    let simp_ok = simp_of(&tcx, ok_fmt);
+    let mut w = empty_world(9);
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::STRUCT, 0, 0), // 1: NoFmt
+        def(dk::STRUCT, 0, 0), // 2: OkFmt
+        def(dk::STRUCT, 0, 0), // 3: Arguments
+        def(dk::TRAIT, 0, 0),  // 4: Display
+        def(dk::TRAIT, 0, 0),  // 5: Debug
+        def(dk::IMPL, 0, 0),   // 6: impl Display for OkFmt
+        def(dk::FN, 0, 0),     // 7: fn bad(x: NoFmt) -> Arguments
+        def(dk::FN, 0, 0),     // 8: fn ok(x: OkFmt, w: usize) -> Arguments
+    ];
+    (w.gen_total[4], w.gen_total[5]) = (1, 1);
+    (w.impl_trait[6], w.ty_of[6], w.ty_of[7], w.ty_of[8]) = (4, ok_fmt, sig_bad, sig_ok);
+    w.impls.push(impl_rec(6, 4, ok_fmt, simp_ok, disp_args));
+    w.tent = vec![[4, simp_ok, 0]];
+    w.tseg[4] = [0, NONE, 1];
+
+    let mut f = empty_facts(&w);
+    for name in ["m", "NoFmt", "OkFmt", "Arguments", "Display", "Debug", "impl_disp", "bad", "ok"] {
+        f.paths.push_child(NONE, name);
+    }
+    let mut lang = Lang::new(&f);
+    lang.arguments = 3;
+    lang.fmt_traits[0] = 4; // Display
+    lang.fmt_traits[1] = 5; // Debug
+
+    // Bad: NoFmt with Display requirement -> strict E0277.
+    let mut fmt_node = 0;
+    let mut b_bad = Ast::fn_body(7, 0, 1, |a, blk, ps| {
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+            fmt_node = a.wrap(k::E_FORMAT_ARGS, 0, 0, st, |a, fa| {
+                a.local(fa, ps[0]);
+                fa
+            });
+        });
+    });
+    b_bad.fmt_reqs.push((fmt_node, 0, 0));
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_bad]);
+    chk.run();
+    let (typed, v) = chk.typed_with_verdicts(false);
+    assert!(matches!(&v[0], Verdict::TypeError(m) if m.contains("not satisfied")), "got {:?}", v[0]);
+    assert_eq!(crate::errors::ek::code(typed[0].errors[0].kind), Some("E0277"));
+
+    // Good: OkFmt with Display + usize dynamic width -> Clean.
+    let mut fmt_node_ok = 0;
+    let mut b_ok = Ast::fn_body(8, 0, 2, |a, blk, ps| {
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, st| {
+            fmt_node_ok = a.wrap(k::E_FORMAT_ARGS, 0, 0, st, |a, fa| {
+                a.local(fa, ps[0]);
+                a.local(fa, ps[1]);
+                fa
+            });
+        });
+    });
+    b_ok.fmt_reqs.push((fmt_node_ok, 0, 0));
+    b_ok.fmt_reqs.push((fmt_node_ok, 1, crate::ast::FMT_USIZE));
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b_ok]);
+    chk.run();
+    assert_eq!(chk.typed_with_verdicts(false).1, vec![Verdict::Clean]);
+}
+
+/// Wave 51: normal user errors (`NO_METHOD`, `UNRESOLVED`, `NO_FIELD`, `NO_STRUCT_FIELD`) drop `unsupported:`,
+/// attach rustc error codes, never leak raw AST kind names, and suppress cascade errors in the same body.
+#[test]
+fn diagnostics_polish_codes_no_unsupported_and_cascade_suppression() {
+    use crate::errors::{ek, human_node_kind};
+
+    assert_eq!(ek::code(ek::MISMATCH), Some("E0308"));
+    assert_eq!(ek::code(ek::OBLIG), Some("E0277"));
+    assert_eq!(ek::code(ek::NO_METHOD), Some("E0599"));
+    assert_eq!(ek::code(ek::UNRESOLVED), Some("E0425"));
+    assert_eq!(ek::code(ek::NO_FIELD), Some("E0609"));
+    assert_eq!(ek::code(ek::NO_STRUCT_FIELD), Some("E0560"));
+    assert_eq!(ek::code(ek::ARGS), Some("E0061"));
+    assert!(!human_node_kind(k::E_TRY).contains("E_"));
+    assert!(!human_node_kind(k::PAT_IDENT).contains("PAT_"));
+    assert!(!human_node_kind(k::E_CALL).contains("E_"));
+
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let s_ty = tcx.mk(tk::ADT, 1, empty);
+    let sig = fn_sig(&mut tcx, &[s_ty], ty::UNIT);
+    tcx.freeze();
+
+    let mut w = empty_world(3);
+    w.defs = vec![def(dk::MOD, NONE, 0), def(dk::STRUCT, 0, 0), def(dk::FN, 0, 0)];
+    w.ty_of[2] = sig;
+    let mut f = empty_facts(&w);
+    for name in ["m", "MyStruct", "test"] {
+        f.paths.push_child(NONE, name);
+    }
+    f.syms = vec!["bogus".into(), "nope".into(), "missing_var".into()];
+    let lang = Lang::new(&f);
+
+    // Chained missing method `x.bogus().nope()` must report ONE clean E0599 without `unsupported:` or cascades.
+    let b_meth = Ast::fn_body(2, 0, 1, |a, blk, ps| {
+        a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+            a.wrap(k::E_METHOD, 0, 0, st, |a, m2| {
+                a.wrap(k::E_METHOD, 0, 0, m2, |a, m1| {
+                    a.local(m1, ps[0]);
+                    a.node(k::PATH_SEG, 0, 0, m1);
+                });
+                a.node(k::PATH_SEG, 0, 1, m2);
+            });
+        });
+    });
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_meth]);
+    chk.run();
+    let (typed, v) = chk.typed_with_verdicts(false);
+    assert!(matches!(v[0], Verdict::TypeError(_)), "expected TypeError, got {:?}", v[0]);
+    assert_eq!(typed[0].errors.len(), 1, "chained missing method must not cascade: {:?}", typed[0].errors);
+    assert_eq!(ek::code(typed[0].errors[0].kind), Some("E0599"));
+    assert!(!typed[0].errors[0].msg.contains("unsupported:"), "{}", typed[0].errors[0].msg);
+    assert!(typed[0].errors[0].msg.contains("no method named `bogus`"), "{}", typed[0].errors[0].msg);
+
+    // Unresolved path must report E0425 without `unsupported:` or `(res ..., words ...)`.
+    let b_unres = Ast::fn_body(2, 0, 1, |a, blk, _| {
+        a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+            a.wrap(k::E_PATH, 0, 0, st, |a, p| {
+                a.node(k::PATH_SEG, 0, 2, p);
+            });
+        });
+    });
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b_unres]);
+    chk.run();
+    let (typed, v) = chk.typed_with_verdicts(false);
+    assert!(matches!(v[0], Verdict::TypeError(_)), "expected TypeError, got {:?}", v[0]);
+    assert_eq!(typed[0].errors.len(), 1, "unresolved path must not cascade: {:?}", typed[0].errors);
+    assert_eq!(ek::code(typed[0].errors[0].kind), Some("E0425"));
+    assert!(typed[0].errors[0].msg.contains("cannot find value `missing_var`"));
+    assert!(!typed[0].errors[0].msg.contains("words"));
+}
+
+/// Wave 51: `unsize_hint` emits auto-trait obligations for `dyn Trait + Send`, and `is_upcast` rejects adding
+/// an unproven `+ Send` auto trait during trait upcasting.
+#[test]
+fn unsize_and_upcast_enforce_dyn_auto_traits() {
+    use concorde_ty::solve_cpu::consts::dyf;
+
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let s_ty = tcx.mk(tk::ADT, 1, empty);
+    let l_sub = tcx.intern_list(&[2, 0, 0, 0]);
+    let l_super_send = tcx.intern_list(&[3, 1, 4, 0, 0]);
+    let l_sub_send = tcx.intern_list(&[2, 1, 4, 0, 0]);
+    let dyn_sub = tcx.mk(tk::DYN, l_sub, 0);
+    let dyn_super_send = tcx.mk(tk::DYN, l_super_send, 0);
+    let dyn_sub_send = tcx.mk(tk::DYN, l_sub_send, 0);
+    let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+    tcx.freeze();
+
+    let mut w = empty_world(6);
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::STRUCT, 0, 0), // 1: S
+        def(dk::TRAIT, 0, 0),  // 2: Sub
+        def(dk::TRAIT, 0, 0),  // 3: Super
+        def(dk::TRAIT, 0, 0),  // 4: Send (auto)
+        def(dk::FN, 0, 0),     // 5: fn test
+    ];
+    w.dflags[4] = dyf::AUTO;
+    w.ty_of[5] = sig;
+    let f = empty_facts(&w);
+    let lang = Lang::new(&f);
+    let b = Ast::fn_body(5, 0, 0, |_, _, _| {});
+
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    let before = chk.pend.len();
+    chk.unsize_hint(0, s_ty, dyn_super_send);
+    let pushed_send = chk.pend[before..].iter().any(|p| p.kind == crate::cx::pk::OBLIG && p.a == 4);
+    assert!(pushed_send, "unsize_hint to `dyn Super + Send` must emit `Send` obligation");
+    assert!(chk.is_upcast(dyn_sub_send, dyn_super_send), "dyn Sub + Send -> dyn Super + Send is valid");
+    assert!(!chk.is_upcast(dyn_sub, dyn_super_send), "dyn Sub -> dyn Super + Send must be rejected");
+}
+
+/// Wave 51: post-`Completer` auto-trait re-check catches a closure capturing a `!Send` local when passed to
+/// `fn req_send<F: Send>(_: F)` (modeling `std::thread::spawn(move || drop(rc))`).
+#[test]
+fn closure_post_capture_auto_trait_recheck_rejects_non_send_capture() {
+    use concorde_ty::consts::pk as ppk;
+    use concorde_ty::solve_cpu::consts::dyf;
+    use concorde_ty::solve_cpu::world::Pred;
+
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let p0 = tcx.mk(tk::PARAM, 0, 0);
+    let not_send = tcx.mk(tk::ADT, 1, empty);
+    let send_p0 = tcx.intern_list(&[p0]);
+    let send_ns = tcx.intern_list(&[not_send]);
+    let req_sig = fn_sig(&mut tcx, &[p0], ty::UNIT);
+    let test_sig = fn_sig(&mut tcx, &[not_send], ty::UNIT);
+    tcx.freeze();
+
+    let simp_ns = simp_of(&tcx, not_send);
+    let mut w = empty_world(6);
+    w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: send_p0, b: 2 });
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::STRUCT, 0, 0), // 1: NotSend
+        def(dk::TRAIT, 0, 0),  // 2: Send (auto)
+        def(dk::IMPL, 0, 0),   // 3: impl !Send for NotSend
+        def(dk::FN, 0, 0),     // 4: fn req_send<F: Send>(_: F)
+        def(dk::FN, 0, 0),     // 5: fn test(x: NotSend)
+    ];
+    w.dflags[2] = dyf::AUTO;
+    w.gen_total[2] = 1;
+    (w.impl_trait[3], w.ty_of[3]) = (2, not_send);
+    let mut neg_im = impl_rec(3, 2, not_send, simp_ns, send_ns);
+    neg_im.flags |= concorde_ty::index::iflag::NEG;
+    w.impls.push(neg_im);
+    w.tent = vec![[2, simp_ns, 0]];
+    w.tseg[2] = [0, NONE, 1];
+    (w.gen_total[4], w.gen_own[4], w.pred_first[4], w.pred_count[4], w.ty_of[4]) = (1, 1, 0, 1, req_sig);
+    w.ty_of[5] = test_sig;
+
+    let mut f = empty_facts(&w);
+    for name in ["m", "NotSend", "Send", "neg_impl", "req_send", "test"] {
+        f.paths.push_child(NONE, name);
+    }
+    let lang = Lang::new(&f);
+
+    let b = Ast::fn_body(5, 0, 1, |a, blk, ps| {
+        a.wrap(k::STMT_SEMI, 0, 0, blk, |a, st| {
+            a.wrap(k::E_CALL, 0, 0, st, |a, call| {
+                a.def_path(call, 4);
+                a.wrap(k::E_CLOSURE, k::F_MOVE, 0, call, |a, cl| {
+                    a.wrap(k::E_BLOCK, 0, 0, cl, |a, cblk| {
+                        a.wrap(k::STMT_SEMI, 0, 0, cblk, |a, cs| {
+                            a.local(cs, ps[0]);
+                        });
+                    });
+                });
+            });
+        });
+    });
+
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (typed, v) = chk.typed_with_verdicts(false);
+    assert!(matches!(&v[0], Verdict::TypeError(m) if m.contains("not satisfied")), "expected !Send E0277, got {:?}", v[0]);
+    assert_eq!(crate::errors::ek::code(typed[0].errors[0].kind), Some("E0277"));
+}
+
+/// Wave 52 (`derive_where`): `deref_step` must autoderef through `dyn Trait` when `Trait: Deref<Target = U>`.
+#[test]
+fn deref_step_autoderefs_through_dyn_trait_with_deref_supertrait() {
+    use concorde_ty::consts::pk as ppk;
+    use concorde_ty::solve_cpu::consts::lk;
+    use concorde_ty::solve_cpu::world::Pred;
+
+    let mut tcx = base_tcx();
+    let empty = tcx.intern_list(&[]);
+    let p0 = tcx.mk(tk::PARAM, 0, 0);
+    let target_ty = tcx.mk(tk::ADT, 1, empty);
+    let deref_self = tcx.intern_list(&[p0]);
+    let deref_alias = tcx.alias(3, &[p0]);
+    let dyn_list = tcx.intern_list(&[4, 0, 0, 0]);
+    let dyn_tr = tcx.mk(tk::DYN, dyn_list, 0);
+    let sig = fn_sig(&mut tcx, &[], ty::UNIT);
+    tcx.freeze();
+
+    let mut w = empty_world(6);
+    w.preds = vec![
+        Pred { kind: ppk::TRAIT, tags: ppk::TAG_SUPER, neg: false, a: deref_self, b: 2 },
+        Pred { kind: ppk::PROJ, tags: ppk::TAG_SUPER, neg: false, a: deref_alias, b: target_ty },
+    ];
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::STRUCT, 0, 0),   // 1: Target
+        def(dk::TRAIT, 0, 0),    // 2: Deref
+        def(dk::ASSOC_TY, 2, 0), // 3: Deref::Target
+        def(dk::TRAIT, 0, 0),    // 4: TraitImpl: Deref<Target = Target>
+        def(dk::FN, 0, 0),       // 5: fn test
+    ];
+    w.gen_total[2] = 1;
+    w.lang[2] = 31; // `LANG[30] == "deref"`
+    w.lang_def[30] = 2;
+    (w.gen_total[4], w.pred_first[4], w.pred_count[4]) = (1, 0, 2);
+    w.ty_of[5] = sig;
+
+    let f = empty_facts(&w);
+    let mut lang = Lang::new(&f);
+    (lang.deref, lang.deref_target) = (2, 3);
+    let b = Ast::fn_body(5, 0, 0, |_, _, _| {});
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    assert_eq!(
+        chk.deref_step(0, dyn_tr),
+        Some((target_ty, true)),
+        "deref_step must resolve `<dyn TraitImpl as Deref>::Target` to `Target` (overloaded)"
+    );
+    let _ = lk::SIZED;
+}
+
+/// Wave 52C (`rustc 1.99.1`): unannotated `try { opt?; }` infers `Option<()>`, `dk::FOREIGN_TY` works in
+/// `rel_prefix`, `open_opaques` preserves nested assoc-type projections, and `Box<[T; 0]>` coerces to `Box<[T]>`.
+#[test]
+fn wave52c_try_block_foreign_prefix_nested_opaque_and_box_lub() {
+    use concorde_ty::consts::{ck, pk as ppk};
+    use concorde_ty::solve_cpu::world::Pred;
+
+    let mut tcx = base_tcx();
+    let (u32_ty, usize_ty) = (ty::UINT0 + 2, ty::UINT0 + 5);
+    let p0 = tcx.mk(tk::PARAM, 0, 0);
+    let opt_u32 = tcx.adt(1, &[u32_ty]);
+    let opt_p0 = tcx.adt(1, &[p0]);
+    let opt_try_args = tcx.intern_list(&[opt_p0]);
+    let box_arr0 = {
+        let z = tcx.intern_list(&[ck::VALUE, usize_ty, 0, 0]);
+        let arr = tcx.mk(tk::ARRAY, u32_ty, z);
+        tcx.adt(6, &[arr])
+    };
+    let box_slice = {
+        let sl = tcx.mk(tk::SLICE, u32_ty, 0);
+        tcx.adt(6, &[sl])
+    };
+    let sig_try = fn_sig(&mut tcx, &[opt_u32], ty::UNIT);
+    // Def 8 = opaque `{opaque#0}` of fn 7 with nested projection `<<O as Iter>::Item as Iter>::Item = u32`.
+    let opq = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 8, &[]);
+    let opq_iter = tcx.intern_list(&[opq]);
+    let opq_item = tcx.alias(10, &[opq]);
+    let opq_item_iter = tcx.intern_list(&[opq_item]);
+    let opq_item_item = tcx.alias(10, &[opq_item]);
+    let sig_opq = fn_sig(&mut tcx, &[], opq);
+    tcx.freeze();
+
+    let mut w = empty_world(12);
+    w.preds = vec![
+        Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: opq_iter, b: 9 },
+        Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: opq_item_iter, b: 9 },
+        Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: opq_item_item, b: u32_ty },
+    ];
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::ENUM, 0, 0),       // 1: Option<T>
+        def(dk::TRAIT, 0, 0),      // 2: Try
+        def(dk::ASSOC_TY, 2, 0),   // 3: Try::Output
+        def(dk::IMPL, 0, 0),       // 4: impl<T> Try for Option<T>
+        def(dk::ASSOC_TY, 4, 0),   // 5: type Output = T
+        def(dk::STRUCT, 0, 0),     // 6: Box<T>
+        def(dk::FN, 0, 0),         // 7: fn with opaque return + try block
+        def(0, 7, NONE),           // 8: {opaque#0}
+        def(dk::TRAIT, 0, 0),      // 9: Iterator
+        def(dk::ASSOC_TY, 9, 0),   // 10: Iterator::Item
+        def(dk::FOREIGN_TY, 0, 0), // 11: extern { type RustString; }
+    ];
+    w.gen_total[1] = 1;
+    w.gen_total[2] = 1;
+    w.gen_total[4] = 1;
+    w.gen_total[6] = 1;
+    w.gen_total[9] = 1;
+    w.ty_of[5] = p0;
+    w.ty_of[7] = sig_opq;
+    (w.pred_first[8], w.pred_count[8]) = (0, 3);
+    w.assoc.insert((4, concorde_ty::solve_cpu::world::NS_TYPE | 0), 5);
+    w.assoc.insert((2, concorde_ty::solve_cpu::world::NS_TYPE | 0), 3);
+    let simp_opt = simp_of(&tcx, opt_p0);
+    w.impl_trait[4] = 2;
+    w.impls.push(impl_rec(4, 2, opt_p0, simp_opt, opt_try_args));
+    w.tent = vec![[2, simp_opt, 0]];
+    w.tseg[2] = [0, NONE, 1];
+
+    // 1. Test `open_opaques` preserves nested `<<?v as Iter>::Item as Iter>::Item = u32` (not `<?v as Iter>::Item`).
+    let f = empty_facts(&w);
+    let mut lang = Lang::new(&f);
+    (lang.option, lang.try_, lang.try_output, lang.boxed) = (1, 2, 3, 6);
+    let b_opq = Ast::fn_body(7, 0, 0, |_, _, _| {});
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_opq]);
+    chk.define_opaque_returns();
+    let projs: Vec<_> = chk.pend.iter().filter(|p| p.kind == crate::cx::pk::PROJ).collect();
+    assert_eq!(
+        projs.len(),
+        2,
+        "nested `<<?v as Iter>::Item as Iter>::Item = u32` must flatten into 2 PROJs, not overwrite `es[0]`"
+    );
+    assert_ne!(projs[0].b, u32_ty, "inner `<?v as Iter>::Item` must bind to fresh var, not `u32`");
+    assert_eq!(projs[1].b, u32_ty, "outer `<?inner as Iter>::Item` must bind to `u32`");
+    let outer_self = chk.s.tcx.list(chk.s.tcx.ent(projs[1].a)[2])[0];
+    assert_eq!(outer_self, projs[0].b, "outer PROJ self must equal inner PROJ result");
+    // 2. Test `coerces_to` unsizes `Box<[u32; 0]>` -> `Box<[u32]>`.
+    assert!(chk.coerces_to(0, box_arr0, box_slice), "Box<[u32; 0]> must coerce to Box<[u32]>");
+    // 3. Test `rel_prefix` on `dk::FOREIGN_TY` returns `tk::FOREIGN`.
+    let mut path_node = 0u32;
+    let b_for = Ast::fn_body(7, 0, 0, |a, blk, _| {
+        path_node = a.node(k::E_PATH, 0, 0, blk);
+        a.0.res[path_node as usize] = res::def(11);
+    });
+    let mut chk_f = Chk::new(&f, &w, Solver::new(&w, tcx.clone()), &lang, vec![&b_for]);
+    let fp = chk_f.rel_prefix(0, path_node, None);
+    assert!(fp.is_some_and(|t| chk_f.kind(t) == tk::FOREIGN), "expected tk::FOREIGN, got {fp:?}");
+
+    // 4. Test unannotated `let _ = try { opt?; };` infers `Option<()>`.
+    w.ty_of[7] = sig_try;
+    let mut try_node = 0u32;
+    let b_try = Ast::fn_body(7, 0, 1, |a, blk, ps| {
+        a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+            a.node(k::PAT_WILD, 0, 0, sl);
+            try_node = a.wrap(k::E_BLOCK, k::F_TRY, 0, sl, |a, tb| {
+                a.wrap(k::STMT_SEMI, 0, 0, tb, |a, se| {
+                    a.wrap(k::E_TRY, 0, 0, se, |a, tr| {
+                        a.local(tr, ps[0]);
+                    });
+                });
+                tb
+            });
+        });
+    });
+    let mut chk_t = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b_try]);
+    chk_t.run();
+    let (typed, v) = chk_t.typed_with_verdicts(false);
+    assert_eq!(v, vec![Verdict::Clean], "expected unannotated `try {{ opt?; }}` to pass, got {:?}", v[0]);
+    let tty = typed[0].ty[try_node as usize];
+    assert_eq!(chk_t.kind(tty), tk::ADT, "expected Option<()> ADT");
+    assert_eq!(chk_t.ent(tty)[1], 1, "expected Option def 1");
+}
+
+/// Regression for `rustc_demangle::v0::demangle` (`#1392` Wave 52C P0):
+/// `let x; x = s; x.as_bytes();` where `s: &str` and `str::as_bytes(&self) -> &[u8]` must resolve without
+/// deadlocking `cm::ASSIGN` against the downstream `pk::METHOD`.
+#[test]
+fn deferred_assign_before_method_call_does_not_deadlock() {
+    let mut tcx = base_tcx();
+    let ref_str = tcx.mk(tk::REF, ty::STR, 0);
+    let slice_u8 = tcx.mk(tk::SLICE, ty::UINT0, 0);
+    let ref_u8 = tcx.mk(tk::REF, slice_u8, 0);
+    let as_bytes_sig = fn_sig(&mut tcx, &[ref_str], ref_u8);
+    let fn_main_sig = fn_sig(&mut tcx, &[ref_str], ref_u8);
+    tcx.freeze();
+
+    // Defs: 0=mod, 1=impl str, 2=as_bytes, 3=fn main(s: &str) -> &[u8]
+    let sym_as_bytes = 0u32;
+    let mut w = empty_world(4);
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::IMPL, 0, 0),
+        def(dk::ASSOC_FN, 1, sym_as_bytes),
+        def(dk::FN, 0, 1),
+    ];
+    w.ty_of[1] = ty::STR;
+    w.ty_of[2] = as_bytes_sig;
+    w.ty_of[3] = fn_main_sig;
+    let simp = simp_of(&tcx, ty::STR);
+    w.impls.push(impl_rec(1, NONE, ty::STR, simp, 0));
+    w.assoc.insert((1, NS_VALUE | sym_as_bytes), 2);
+
+    let mut f = empty_facts(&w);
+    f.syms.push("as_bytes".to_string());
+    f.inherent_methods.insert((simp, sym_as_bytes), vec![(1, 2)]);
+    let lang = Lang::new(&f);
+
+    // fn main(s: &str) -> &[u8] { let x; x = s; x.as_bytes() }
+    let b = Ast::fn_body(3, 0, 1, |a, blk, ps| {
+        let mut pat_x = 0u32;
+        a.wrap(k::STMT_LET, 0, 0, blk, |a, sl| {
+            pat_x = a.node(k::PAT_IDENT, 0, 0, sl);
+        });
+        a.wrap(k::STMT_SEMI, 0, 0, blk, |a, se| {
+            a.wrap(k::E_ASSIGN, 0, 0, se, |a, asgn| {
+                a.local(asgn, pat_x);
+                a.local(asgn, ps[0]);
+            });
+        });
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+            a.wrap(k::E_METHOD, 0, 0, se, |a, mc| {
+                a.local(mc, pat_x);
+                a.node(k::PATH_SEG, 0, sym_as_bytes, mc);
+            });
+        });
+    });
+
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (_, v) = chk.typed_with_verdicts(false);
+    assert_eq!(v, vec![Verdict::Clean], "deferred `let x; x = s; x.as_bytes()` deadlocked: {:?}", v[0]);
+}
+
+/// Regression for `rustc_mir_build/src/builder/matches/mod.rs:885`:
+/// `let visit = |subpat| take_ref(subpat); visit(&bx);` where `bx: Box<u32>` and `take_ref(&u32)` — a local
+/// closure (not an argument of a higher-order call) must let its body bind `subpat: &u32` so calling
+/// `visit(&bx)` deref-coerces `&Box<u32>` to `&u32`.
+#[test]
+fn local_closure_untyped_param_binds_from_body_for_caller_deref_coerce() {
+    let mut tcx = base_tcx();
+    let u32_ty = ty::UINT0 + 2;
+    let ref_u32 = tcx.mk(tk::REF, u32_ty, 0);
+    let box_u32 = tcx.adt(1, &[u32_ty]);
+    let ref_box_u32 = tcx.mk(tk::REF, box_u32, 0);
+    let take_ref_sig = fn_sig(&mut tcx, &[ref_u32], ty::UNIT);
+    let caller_sig = fn_sig(&mut tcx, &[ref_box_u32], ty::UNIT);
+    tcx.freeze();
+
+    // Defs: 0=mod, 1=struct Box<T>, 2=fn take_ref(&u32), 3=fn caller(&Box<u32>)
+    let mut w = empty_world(4);
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::STRUCT, 0, 0),
+        def(dk::FN, 0, 0),
+        def(dk::FN, 0, 1),
+    ];
+    (w.gen_total[1], w.gen_own[1]) = (1, 1);
+    w.ty_of[2] = take_ref_sig;
+    w.ty_of[3] = caller_sig;
+
+    let mut f = empty_facts(&w);
+    for name in ["m", "m::Box", "m::take_ref", "m::caller"] {
+        f.paths.push_child(NONE, name);
+    }
+    let mut lang = Lang::new(&f);
+    lang.boxed = 1;
+
+    let b = Ast::fn_body(3, 0, 1, |a, blk, ps| {
+        let mut pat_visit = 0u32;
+        a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+            pat_visit = a.node(k::PAT_IDENT, 0, 0, sl);
+            a.wrap(k::E_CLOSURE, 0, 0, sl, |a, cl| {
+                let mut subpat = 0u32;
+                a.wrap(k::PARAM, 0, 0, cl, |a, par| {
+                    subpat = a.node(k::PAT_IDENT, 0, 0, par);
+                });
+                a.wrap(k::E_CALL, 0, 0, cl, |a, call| {
+                    a.def_path(call, 2);
+                    a.local(call, subpat);
+                });
+            });
+        });
+        a.wrap(k::STMT_SEMI, 0, 0, blk, |a, se| {
+            a.wrap(k::E_CALL, 0, 0, se, |a, call| {
+                a.local(call, pat_visit);
+                a.local(call, ps[0]);
+            });
+        });
+    });
+
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (_, v) = chk.typed_with_verdicts(false);
+    assert_eq!(v, vec![Verdict::Clean], "local closure param must bind `&u32` from body: {:?}", v[0]);
+}
+
+/// Regression for `objc2::runtime::declare::ClassBuilder::with_superclass` (`fnvrust` Wave 52J):
+/// `opt.map_or(null(), |c| c)` where `opt: Opt<&u32>` and `null() -> *const ?T` — the closure's
+/// `FnOnce::Output == ?U` projection must not defer arg 1 (`null()`) via `cm::DECIDED_EARLIER`, so `null()`
+/// sets `?U = *const ?T` and `|c| c` coerces `&u32 -> *const u32`.
+/// Shared `Opt<T>::map_or<U, F>(self, default: U, f: F) -> U where F: FnOnce<(T,), Output = U>` test fixture.
+fn check_opt_map_or(
+    mk_tys: impl FnOnce(&mut concorde_ty::solve_cpu::Tcx, u32) -> (u32, u32, Option<u32>),
+    mk_default: impl FnOnce(&mut Ast, u32),
+    msg: &str,
+) {
+    use concorde_ty::consts::pk as ppk;
+    use concorde_ty::solve_cpu::world::NS_TYPE;
+    let mut tcx = base_tcx();
+    let (p0, p1, p2) = (tcx.mk(tk::PARAM, 0, 0), tcx.mk(tk::PARAM, 1, 0), tcx.mk(tk::PARAM, 2, 0));
+    let (elem_ty, ret_ty, extra_fn_sig) = mk_tys(&mut tcx, p0);
+    let (opt_p0, opt_elem) = (tcx.adt(3, &[p0]), tcx.adt(3, &[elem_ty]));
+    let tup_p0 = tcx.tuple(&[p0]);
+    let fnonce_args = tcx.intern_list(&[p2, tup_p0]);
+    let proj_out = tcx.mk(tk::ALIAS_PROJ, 2, fnonce_args);
+    let map_or_sig = fn_sig(&mut tcx, &[opt_p0, p1, p2], p1);
+    let test_sig = fn_sig(&mut tcx, &[opt_elem], ret_ty);
+    tcx.freeze();
+
+    let (sym_map_or, test_def) = (0u32, if extra_fn_sig.is_some() { 7usize } else { 6 });
+    let mut w = empty_world(test_def + 1);
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::TRAIT, 0, 0),
+        def(dk::ASSOC_TY, 1, 0),
+        def(dk::STRUCT, 0, 0),
+        def(dk::IMPL, 0, 0),
+        def(dk::ASSOC_FN, 4, sym_map_or),
+    ];
+    if extra_fn_sig.is_some() {
+        w.defs.push(def(dk::FN, 0, 0));
+    }
+    w.defs.push(def(dk::FN, 0, 0));
+    (w.gen_total[1], w.gen_total[2]) = (2, 2);
+    (w.gen_total[3], w.gen_own[3]) = (1, 1);
+    (w.gen_total[4], w.gen_own[4], w.ty_of[4]) = (1, 1, opt_p0);
+    (w.gen_total[5], w.gen_own[5], w.ty_of[5]) = (3, 2, map_or_sig);
+    if let Some(sig) = extra_fn_sig {
+        (w.gen_total[6], w.gen_own[6], w.ty_of[6]) = (1, 1, sig);
+    }
+    w.ty_of[test_def] = test_sig;
+    w.lang[1] = concorde_ty::solve_cpu::consts::lk::FN_ONCE as u8;
+    w.lang[2] = concorde_ty::solve_cpu::consts::lk::FN_ONCE_OUTPUT as u8;
+    w.lang_def[concorde_ty::solve_cpu::consts::lk::FN_ONCE as usize - 1] = 1;
+    w.lang_def[concorde_ty::solve_cpu::consts::lk::FN_ONCE_OUTPUT as usize - 1] = 2;
+    w.assoc.insert((1, NS_TYPE | 1), 2);
+    let simp_opt = simp_of(&tcx, opt_p0);
+    w.impls.push(impl_rec(4, NONE, opt_p0, simp_opt, 0));
+    w.assoc.insert((4, NS_VALUE | sym_map_or), 5);
+    w.preds = vec![
+        concorde_ty::solve_cpu::world::Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED, neg: false, a: fnonce_args, b: 1 },
+        concorde_ty::solve_cpu::world::Pred { kind: ppk::PROJ, tags: ppk::TAG_PRED, neg: false, a: proj_out, b: p1 },
+    ];
+    (w.pred_first[5], w.pred_count[5]) = (0, 2);
+
+    let mut f = empty_facts(&w);
+    f.syms = vec!["map_or".into(), "Output".into()];
+    for name in ["m", "m::FnOnce", "m::FnOnce::Output", "m::Opt", "m::impl", "m::map_or"] {
+        f.paths.push_child(NONE, name);
+    }
+    if extra_fn_sig.is_some() {
+        f.paths.push_child(NONE, "m::null");
+    }
+    f.paths.push_child(NONE, "m::test");
+    f.has_self[5] = true;
+    f.inherent_methods.insert((simp_opt, sym_map_or), vec![(4, 5)]);
+
+    let mut lang = Lang::new(&f);
+    (lang.fn_once, lang.fn_once_output) = (1, 2);
+
+    let mut mc_node = 0u32;
+    let b = Ast::fn_body(test_def as u32, 0, 1, |a, blk, ps| {
+        let mut pat_x = 0u32;
+        a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+            pat_x = a.node(k::PAT_IDENT, 0, 0, sl);
+            mc_node = a.wrap(k::E_METHOD, 0, 0, sl, |a, mc| {
+                a.local(mc, ps[0]);
+                a.node(k::PATH_SEG, 0, sym_map_or, mc);
+                mk_default(a, mc);
+                a.wrap(k::E_CLOSURE, 0, 0, mc, |a, cl| {
+                    let mut c_pat = 0u32;
+                    a.wrap(k::PARAM, 0, 0, cl, |a, par| {
+                        c_pat = a.node(k::PAT_IDENT, 0, 0, par);
+                    });
+                    a.local(cl, c_pat);
+                });
+                mc
+            });
+        });
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+            a.local(se, pat_x);
+        });
+    });
+
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (typed, v) = chk.typed_with_verdicts(false);
+    assert_eq!(v, vec![Verdict::Clean], "{msg}: {:?}", v[0]);
+    assert_eq!(typed[0].ty[mc_node as usize], ret_ty);
+}
+
+#[test]
+fn map_or_null_ptr_before_closure_coerces_ref_to_const_ptr() {
+    check_opt_map_or(
+        |tcx, p0| {
+            let u32_ty = ty::UINT0 + 2;
+            let ptr_p0 = tcx.mk(tk::PTR_CONST, p0, 0);
+            (tcx.mk(tk::REF, u32_ty, 0), tcx.mk(tk::PTR_CONST, u32_ty, 0), Some(fn_sig(tcx, &[], ptr_p0)))
+        },
+        |a, mc| {
+            a.wrap(k::E_CALL, 0, 0, mc, |a, c| {
+                a.def_path(c, 6);
+            });
+        },
+        "opt.map_or(null(), |c| c) must resolve to *const u32",
+    );
+}
+
+/// `opt.map_or(&[], |xs| xs)` where `opt: Opt<&[u32]>` — `&[]` must wait for `<F as FnOnce>::Output` so `|xs| xs`
+/// sets `?U = &[u32]` and `&[]` unsizes to `&[u32]`.
+#[test]
+fn map_or_empty_array_ref_before_closure_unsizes_to_slice() {
+    check_opt_map_or(
+        |tcx, _| {
+            let slice_u32 = tcx.mk(tk::SLICE, ty::UINT0 + 2, 0);
+            let ref_slice = tcx.mk(tk::REF, slice_u32, 0);
+            (ref_slice, ref_slice, None)
+        },
+        |a, mc| {
+            a.wrap(k::E_REF, 0, 0, mc, |a, rf| {
+                a.node(k::E_ARRAY, 0, 0, rf);
+            });
+        },
+        "opt.map_or(&[], |xs| xs) must unsize &[] to &[u32]",
+    );
+}
+
+/// Regression for `http::header::value::HeaderValue::from_static` (`Wave 52M`):
+/// `[] as [u8; 0]` must unify `[?T; 0]` with `[u8; 0]` instead of letting `?T` fall back to `()`.
+#[test]
+fn empty_array_identity_cast_unifies_element_ty() {
+    let mut tcx = base_tcx();
+    let u8_ty = ty::UINT0;
+    let usize_ty = ty::UINT0 + 5;
+    let len0 = tcx.intern_list(&[concorde_ty::consts::ck::VALUE, usize_ty, 0, 0]);
+    let arr_u8_0 = tcx.mk(tk::ARRAY, u8_ty, len0);
+    let test_sig = fn_sig(&mut tcx, &[], arr_u8_0);
+    tcx.freeze();
+
+    let mut w = empty_world(2);
+    w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0)];
+    w.ty_of[1] = test_sig;
+    let f = empty_facts(&w);
+    let lang = Lang::new(&f);
+
+    // fn test() -> [u8; 0] { [] as [u8; 0] }
+    let mut arr_node = 0u32;
+    let mut cast_node = 0u32;
+    let b = Ast::fn_body(1, 0, 0, |a, blk, _| {
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+            cast_node = a.wrap(k::E_CAST, 0, 0, se, |a, c| {
+                arr_node = a.node(k::E_ARRAY, 0, 0, c);
+                a.wrap(k::TY_ARRAY, 0, 0, c, |a, ta| {
+                    a.wrap(k::TY_PATH, 0, 0, ta, |a, tp| {
+                        a.0.res[tp as usize] = res::make(res::PRIM, 6); // u8
+                        a.node(k::PATH_SEG, 0, 0, tp);
+                    });
+                    a.wrap(k::ARRAY_LEN, 0, 0, ta, |a, len| {
+                        a.0.litval[len as usize] = 0;
+                        let lit = a.node(k::E_LIT, 0, 0, len);
+                        a.0.lit[lit as usize] = crate::ast::lit::INT;
+                        a.0.litval[lit as usize] = 0;
+                    });
+                });
+                c
+            });
+        });
+    });
+
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (typed, v) = chk.typed_with_verdicts(false);
+    assert_eq!(v, vec![Verdict::Clean], "[] as [u8; 0] must pass cleanly: {:?}", v[0]);
+    assert_eq!(typed[0].ty[arr_node as usize], arr_u8_0);
+    assert_eq!(typed[0].ty[cast_node as usize], arr_u8_0);
+}
+
+/// Regression for `m4/f32_panic_2015_upcast_clone` (`Wave 52W`, rule 94):
+/// `let v = Box::new(1); let bar: Box<dyn Bar> = v.clone();` — `v.clone()` waits in Phase 0 because
+/// `autoderef(Box<{int}>)` reaches `{int}`. At Phase 1 entry, `STMT_LET`'s `pk::COERCE(?ret, Box<dyn Bar>)`
+/// must wait for `v.clone()` (`pk::METHOD`) to fire rather than unifying `?ret = Box<dyn Bar>` early and
+/// triggering E0308 `mismatched types: i32 and dyn Bar`.
+#[test]
+fn box_int_clone_unsizes_to_box_dyn_trait_in_phase_1() {
+    let mut tcx = base_tcx();
+    let p0 = tcx.mk(tk::PARAM, 0, 0);
+    // Defs:
+    //   0=mod, 1=trait Deref, 2=Deref::Target, 3=trait Clone, 4=Clone::clone(&self) -> Self,
+    //   5=trait Bar, 6=struct Box<T>, 7=impl<T> Deref for Box<T>, 8=Target=T,
+    //   9=impl<T> Clone for Box<T>, 10=Box::clone, 11=fn box_new<T>(T) -> Box<T>,
+    //   12=impl Bar for i32, 13=fn test()
+    let box_p0 = tcx.adt(6, &[p0]);
+    let ref_p0 = tcx.mk(tk::REF, p0, 0);
+    let ref_box_p0 = tcx.mk(tk::REF, box_p0, 0);
+    let deref_tref = tcx.intern_list(&[box_p0]);
+    let clone_tref = tcx.intern_list(&[box_p0]);
+    let bar_i32_tref = tcx.intern_list(&[ty::INT0 + 2]);
+    let dyn_bar = {
+        let l = tcx.intern_list(&[5, 0, 0, 0]);
+        tcx.mk(tk::DYN, l, 0)
+    };
+    let box_dyn_bar = tcx.adt(6, &[dyn_bar]);
+    let box_i32 = tcx.adt(6, &[ty::INT0 + 2]);
+    let sig_clone_tr = fn_sig(&mut tcx, &[ref_p0], p0);
+    let sig_clone_box = fn_sig(&mut tcx, &[ref_box_p0], box_p0);
+    let sig_box_new = fn_sig(&mut tcx, &[p0], box_p0);
+    let sig_test = fn_sig(&mut tcx, &[], box_dyn_bar);
+    tcx.freeze();
+
+    let sym_target = 0u32;
+    let sym_clone = 1u32;
+    let mut w = empty_world(14);
+    w.defs = vec![
+        def(dk::MOD, NONE, 0),
+        def(dk::TRAIT, 0, 0),
+        def(dk::ASSOC_TY, 1, sym_target),
+        def(dk::TRAIT, 0, 0),
+        def(dk::ASSOC_FN, 3, sym_clone),
+        def(dk::TRAIT, 0, 0),
+        def(dk::STRUCT, 0, 0),
+        def(dk::IMPL, 0, 0),
+        def(dk::ASSOC_TY, 7, sym_target),
+        def(dk::IMPL, 0, 0),
+        def(dk::ASSOC_FN, 9, sym_clone),
+        def(dk::FN, 0, 0),
+        def(dk::IMPL, 0, 0),
+        def(dk::FN, 0, 0),
+    ];
+    w.gen_total[1] = 1;
+    w.gen_total[2] = 1;
+    w.gen_total[3] = 1;
+    w.gen_total[4] = 1;
+    w.ty_of[4] = sig_clone_tr;
+    w.gen_total[5] = 1;
+    (w.gen_total[6], w.gen_own[6]) = (1, 1);
+    (w.gen_total[7], w.gen_own[7], w.impl_trait[7], w.ty_of[7]) = (1, 1, 1, box_p0);
+    (w.gen_total[8], w.ty_of[8]) = (1, p0);
+    (w.gen_total[9], w.gen_own[9], w.impl_trait[9], w.ty_of[9]) = (1, 1, 3, box_p0);
+    (w.gen_total[10], w.ty_of[10]) = (1, sig_clone_box);
+    (w.gen_total[11], w.gen_own[11], w.ty_of[11]) = (1, 1, sig_box_new);
+    (w.impl_trait[12], w.ty_of[12]) = (5, ty::INT0 + 2);
+    w.ty_of[13] = sig_test;
+
+    let simp_box = simp_of(&tcx, box_p0);
+    let simp_i32 = simp_of(&tcx, ty::INT0 + 2);
+    w.impls = vec![
+        impl_rec(7, 1, box_p0, simp_box, deref_tref),
+        impl_rec(9, 3, box_p0, simp_box, clone_tref),
+        impl_rec(12, 5, ty::INT0 + 2, simp_i32, bar_i32_tref),
+    ];
+    w.tent = vec![[1, simp_box, 0], [3, simp_box, 1], [5, simp_i32, 2]];
+    w.tseg[1] = [0, NONE, 1];
+    w.tseg[3] = [1, NONE, 2];
+    w.tseg[5] = [2, NONE, 3];
+    w.assoc.insert((1, concorde_ty::solve_cpu::world::NS_TYPE | sym_target), 2);
+    w.assoc.insert((7, concorde_ty::solve_cpu::world::NS_TYPE | sym_target), 8);
+    w.assoc.insert((3, NS_VALUE | sym_clone), 4);
+    w.assoc.insert((9, NS_VALUE | sym_clone), 10);
+
+    let mut f = empty_facts(&w);
+    f.syms = vec!["Target".into(), "clone".into()];
+    f.has_self[4] = true;
+    f.has_self[10] = true;
+    f.methods_by_name.insert(sym_clone, vec![(3, 4)]);
+    f.scope_traits.insert(0, vec![3]);
+
+    let mut lang = Lang::new(&f);
+    (lang.deref, lang.deref_target, lang.boxed) = (1, 2, 6);
+
+    let mut clone_node = 0u32;
+    let b = Ast::fn_body(13, 0, 0, |a, blk, _| {
+        // let v = box_new(1);
+        let v_pat = a.wrap(k::STMT_LET, k::F_LET_INIT, 0, blk, |a, sl| {
+            let pat = a.node(k::PAT_IDENT, 0, 0, sl);
+            a.wrap(k::E_CALL, 0, 0, sl, |a, c| {
+                let p = a.node(k::E_PATH, 0, 0, c);
+                a.0.res[p as usize] = res::def(11);
+                a.lit(c, lit::INT, 1);
+            });
+            pat
+        });
+        // let bar: Box<dyn Bar> = v.clone();
+        let bar_pat = a.wrap(k::STMT_LET, k::F_HAS_TY | k::F_LET_INIT, 0, blk, |a, sl| {
+            let pat = a.node(k::PAT_IDENT, 0, 0, sl);
+            a.wrap(k::TY_PATH, 0, 0, sl, |a, tp| {
+                a.0.res[tp as usize] = res::def(6);
+                a.wrap(k::PATH_SEG, k::F_ANGLE, 0, tp, |a, seg| {
+                    a.wrap(k::TY_DYN, 0, 0, seg, |a, td| {
+                        a.wrap(k::TRAIT_BOUND, 0, 0, td, |a, tb| {
+                            a.0.res[tb as usize] = res::def(5);
+                            a.node(k::PATH_SEG, 0, 0, tb);
+                        });
+                    });
+                });
+            });
+            clone_node = a.wrap(k::E_METHOD, 0, 0, sl, |a, mc| {
+                a.local(mc, v_pat);
+                a.node(k::PATH_SEG, 0, sym_clone, mc);
+                mc
+            });
+            pat
+        });
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+            a.local(se, bar_pat);
+        });
+    });
+
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (typed, verdicts) = chk.typed_with_verdicts(false);
+    assert_eq!(verdicts, vec![Verdict::Clean], "Box::new(1).clone() must unsize to Box<dyn Bar>: {:?}", verdicts[0]);
+    assert_eq!(typed[0].ty[clone_node as usize], box_i32, "v.clone() itself keeps type Box<i32>");
+    assert_eq!(
+        typed[0].adj.get(&clone_node).map(Vec::as_slice),
+        Some(&[Adj::Unsize][..]),
+        "v.clone() must carry Adj::Unsize to Box<dyn Bar>"
+    );
+}
+
+/// Regression for `selfhost` Stage-1 exit code 96 (`#1575` / `#1576`):
+/// a diverging call (`exit_rustc(code) -> !`) in a match arm of a tuple-returning function must keep
+/// `tb.ty[call] == ty::NEVER` with `Adj::NeverToAny` + `coerce_to == tuple_ty` rather than unifying
+/// `?call_ret` directly with the tuple target before `fire_call` runs (which caused lowering to pass `sret`
+/// in `x0` into a `-> !` callee).
+#[test]
+fn diverging_call_coerced_to_tuple_keeps_never_type_and_records_adj() {
+    let mut tcx = base_tcx();
+    let i32_ty = ty::INT0 + 2;
+    let u64_ty = ty::UINT0 + 3;
+    let tup_ty = tcx.tuple(&[u64_ty, u64_ty, u64_ty]);
+    let sig_exit = fn_sig(&mut tcx, &[i32_ty], ty::NEVER);
+    let sig_dispatch = fn_sig(&mut tcx, &[ty::BOOL, i32_ty], tup_ty);
+    tcx.freeze();
+
+    let mut w = empty_world(3);
+    w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 0), def(dk::FN, 0, 0)];
+    (w.ty_of[1], w.ty_of[2]) = (sig_exit, sig_dispatch);
+    let f = empty_facts(&w);
+    let lang = Lang::new(&f);
+
+    let mut call_node = 0u32;
+    let b = Ast::fn_body(2, 0, 2, |a, blk, p| {
+        // if p[0] { my_exit(p[1]) } else { (1, 2, 3) }
+        a.wrap(k::STMT_EXPR, 0, 0, blk, |a, se| {
+            a.wrap(k::E_IF, k::F_HAS_ELSE, 0, se, |a, eif| {
+                a.local(eif, p[0]);
+                a.wrap(k::E_BLOCK, 0, 0, eif, |a, b1| {
+                    a.wrap(k::STMT_EXPR, 0, 0, b1, |a, s1| {
+                        call_node = a.wrap(k::E_CALL, 0, 0, s1, |a, c| {
+                            let cp = a.node(k::E_PATH, 0, 0, c);
+                            a.0.res[cp as usize] = res::def(1);
+                            a.local(c, p[1]);
+                            c
+                        });
+                    });
+                });
+                a.wrap(k::E_BLOCK, 0, 0, eif, |a, b2| {
+                    a.wrap(k::STMT_EXPR, 0, 0, b2, |a, s2| {
+                        a.wrap(k::E_TUPLE, 0, 0, s2, |a, tp| {
+                            a.lit(tp, lit::INT, 1);
+                            a.lit(tp, lit::INT, 2);
+                            a.lit(tp, lit::INT, 3);
+                        });
+                    });
+                });
+            });
+        });
+    });
+
+    let mut chk = Chk::new(&f, &w, Solver::new(&w, tcx), &lang, vec![&b]);
+    chk.run();
+    let (typed, verdicts) = chk.typed_with_verdicts(false);
+    assert_eq!(verdicts, vec![Verdict::Clean], "diverging call coerced to tuple must be Clean: {:?}", verdicts[0]);
+    assert_eq!(typed[0].ty[call_node as usize], ty::NEVER, "call to `-> !` must keep type `!`");
+    assert_eq!(typed[0].adj.get(&call_node).map(Vec::as_slice), Some(&[Adj::NeverToAny][..]));
+    assert_eq!(typed[0].coerce_to.get(&call_node).copied(), Some(tup_ty));
+}
+
+fn check_temp_crate(name: &str, src: &str, fns: &[&str]) -> Vec<(String, Verdict)> {
+    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+    let path = std::env::temp_dir().join(format!("concorde_{name}_{}.rs", std::process::id()));
+    std::fs::write(&path, src).expect("write temp crate");
+    let mut opts = concorde_front::Options::new(library);
+    opts.lazy = true;
+    opts.bodies = true;
+    opts.lazy_std_bodies = true;
+    opts.user = Some(concorde_load::UserCrate {
+        name: name.into(),
+        root: path.clone(),
+        edition: 2021,
+        debug: true,
+        features: vec![],
+        cfgs: vec![],
+    });
+    let mut world = concorde_front::run(&opts, std::time::Instant::now())
+        .expect("front")
+        .into_world()
+        .expect("world");
+    let want: Vec<String> = fns.iter().map(|f| format!("{name}::{f}")).collect();
+    let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+    let _ = std::fs::remove_file(&path);
+    drop(world);
+
+    let lang = Lang::new(&prep.facts);
+    let body_refs: Vec<&Body> = prep.bodies.iter().collect();
+    let mut chk = Chk::new(&prep.facts, &prep.sworld, Solver::new(&prep.sworld, prep.tcx), &lang, body_refs);
+    chk.run();
+    let (_, verdicts) = chk.typed_with_verdicts(false);
+    prep.body_paths.into_iter().zip(verdicts).collect()
+}
+
+/// `let ... else { ... };` must coerce its `else` block to `!`, rejecting non-diverging `else` blocks (E0308).
+#[test]
+fn let_else_requires_diverging_else_block() {
+    let src = r#"
+pub fn valid_return(opt: Option<i32>) -> i32 {
+    let Some(x) = opt else { return 0; };
+    x
+}
+
+pub fn valid_panic(opt: Option<i32>) -> i32 {
+    let Some(x) = opt else { panic!("none") };
+    x
+}
+
+pub fn invalid_int_else(opt: Option<i32>) -> i32 {
+    let Some(x) = opt else { 42 };
+    x
+}
+
+pub fn invalid_unit_else(opt: Option<i32>) -> i32 {
+    let Some(x) = opt else { () };
+    x
+}
+"#;
+    let res = check_temp_crate(
+        "let_else_div_test",
+        src,
+        &["valid_return", "valid_panic", "invalid_int_else", "invalid_unit_else"],
+    );
+    let get = |k: &str| &res.iter().find(|(p, _)| p.ends_with(k)).expect(k).1;
+    assert_eq!(get("::valid_return"), &Verdict::Clean);
+    assert_eq!(get("::valid_panic"), &Verdict::Clean);
+    assert!(
+        matches!(get("::invalid_int_else"), Verdict::TypeError(_)),
+        "non-diverging int else must fail: {:?}",
+        get("::invalid_int_else")
+    );
+    assert!(
+        matches!(get("::invalid_unit_else"), Verdict::TypeError(_)),
+        "non-diverging unit else must fail: {:?}",
+        get("::invalid_unit_else")
+    );
+}
+
+/// `as` casts to trait objects (`&T as &dyn Tr`, `*const T as *const dyn Tr`) and `&T as &mut U` must enforce trait
+/// & auto-trait bounds, bind associated-type `_` holes, allow deref+unsize (`&Box<T> as &dyn Tr`), and reject
+/// `&T as &mut U` mutability upgrades.
+#[test]
+fn as_casts_on_trait_objects_and_ref_mut_enforce_bounds_and_mutability() {
+    let src = r#"extern crate alloc;
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+
+pub trait Foo {
+    fn tag(&self) -> u32;
+}
+
+pub trait Assoc {
+    type Item;
+    fn get(&self) -> Self::Item;
+}
+
+pub struct S(pub u32);
+impl Foo for S {
+    fn tag(&self) -> u32 { self.0 }
+}
+impl Assoc for S {
+    type Item = u32;
+    fn get(&self) -> u32 { self.0 }
+}
+
+pub fn valid_ref_dyn(s: &S) -> u32 {
+    let d = s as &dyn Foo;
+    d.tag()
+}
+
+pub fn valid_box_deref_dyn(b: &Box<S>) -> u32 {
+    let d = b as &dyn Foo;
+    d.tag()
+}
+
+pub fn valid_assoc_hole_dyn(s: &S) -> u32 {
+    let d = s as &dyn Assoc<Item = _>;
+    d.get()
+}
+
+pub fn valid_ptr_dyn(s: &S) -> *const dyn Foo {
+    (s as *const S) as *const dyn Foo
+}
+
+pub fn invalid_not_impl_dyn(x: &i32) -> &dyn Foo {
+    x as &dyn Foo
+}
+
+pub fn invalid_not_send_dyn(r: &Rc<i32>) -> &dyn Send {
+    r as &dyn Send
+}
+
+pub fn invalid_ref_to_mut_ref(x: &i32) -> &mut i32 {
+    x as &mut i32
+}
+
+pub fn invalid_ref_to_mut_dyn(s: &S) -> &mut dyn Foo {
+    s as &mut dyn Foo
+}
+"#;
+    let res = check_temp_crate(
+        "cast_dyn_test",
+        src,
+        &[
+            "valid_ref_dyn",
+            "valid_box_deref_dyn",
+            "valid_assoc_hole_dyn",
+            "valid_ptr_dyn",
+            "invalid_not_impl_dyn",
+            "invalid_not_send_dyn",
+            "invalid_ref_to_mut_ref",
+            "invalid_ref_to_mut_dyn",
+        ],
+    );
+    let get = |k: &str| &res.iter().find(|(p, _)| p.ends_with(k)).expect(k).1;
+    for ok in ["::valid_ref_dyn", "::valid_box_deref_dyn", "::valid_assoc_hole_dyn", "::valid_ptr_dyn"] {
+        assert_eq!(get(ok), &Verdict::Clean, "{ok} must be Clean: {:?}", get(ok));
+    }
+    for bad in [
+        "::invalid_not_impl_dyn",
+        "::invalid_not_send_dyn",
+        "::invalid_ref_to_mut_ref",
+        "::invalid_ref_to_mut_dyn",
+    ] {
+        assert!(
+            matches!(get(bad), Verdict::TypeError(_)),
+            "{bad} must report TypeError: {:?}",
+            get(bad)
+        );
+    }
+}
+
+/// Regression for `thread_local-1.1.9` (`allocate_bucket`: `Box::into_raw((0..n).map(...).collect()) as *mut _`)
+/// and `curl-0.4.49` (`let ptr = &*self.data as *const _; ptr as *const u8`): raw-pointer `as *mut _` / `as *const _`
+/// casts must not wait on `is_infer(from)` in Phase 0 when the target pointee is not `dyn`, which would prematurely
+/// force `Box::into_raw`'s `?X` to unify with `Entry<T>` instead of `[Entry<T>]`.
+#[test]
+fn raw_ptr_cast_does_not_force_box_into_raw_slice_or_deref_target() {
+    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+    let path = std::env::temp_dir().join(format!("concorde_raw_ptr_cast_regress_{}.rs", std::process::id()));
+    let src = r#"extern crate alloc;
+use alloc::boxed::Box;
+
+pub struct Entry<T>(pub Option<T>);
+pub struct MultiData { pub x: u32 }
+pub struct Multi { pub data: Box<MultiData> }
+
+pub fn allocate_bucket<T>(size: usize) -> *mut Entry<T> {
+    Box::into_raw((0..size).map(|_| Entry::<T>(None)).collect()) as *mut _
+}
+
+pub fn curl_socket_ptr(m: &mut Multi) -> *const u8 {
+    let ptr = &*m.data as *const _;
+    ptr as *const u8
+}
+"#;
+    std::fs::write(&path, src).expect("write temp crate");
+    let mut opts = concorde_front::Options::new(library);
+    opts.lazy = true;
+    opts.bodies = true;
+    opts.lazy_std_bodies = true;
+    opts.user = Some(concorde_load::UserCrate {
+        name: "raw_ptr_cast_regress".into(),
+        root: path.clone(),
+        edition: 2021,
+        debug: true,
+        features: vec![],
+        cfgs: vec![],
+    });
+    let mut world = concorde_front::run(&opts, std::time::Instant::now())
+        .expect("front")
+        .into_world()
+        .expect("world");
+    let want = vec![
+        "raw_ptr_cast_regress::allocate_bucket".to_string(),
+        "raw_ptr_cast_regress::curl_socket_ptr".to_string(),
+    ];
+    let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+    let _ = std::fs::remove_file(&path);
+    drop(world);
+
+    let lang = Lang::new(&prep.facts);
+    let body_refs: Vec<&Body> = prep.bodies.iter().collect();
+    let mut chk = Chk::new(&prep.facts, &prep.sworld, Solver::new(&prep.sworld, prep.tcx), &lang, body_refs);
+    chk.run();
+    let (typed, verdicts) = chk.typed_with_verdicts(false);
+    assert_eq!(verdicts.len(), 2);
+
+    // 1. `allocate_bucket`: `.collect()` must infer `Box<[Entry<T>]>` (inner `tk::SLICE`), NOT `Box<Entry<T>>`.
+    let bi_alloc = prep.body_paths.iter().position(|p| p.ends_with("::allocate_bucket")).unwrap();
+    assert_eq!(verdicts[bi_alloc], Verdict::Clean, "allocate_bucket: {:?}", verdicts[bi_alloc]);
+    let b_alloc = &prep.bodies[bi_alloc];
+    let collect_nodes: Vec<usize> = b_alloc
+        .kind
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &kd)| (kd == k::E_METHOD).then_some(i))
+        .collect();
+    let has_box_slice = collect_nodes.iter().any(|&i| {
+        let t = typed[bi_alloc].ty[i];
+        chk.s.tcx.kind(t) == tk::ADT && {
+            let args = chk.s.tcx.list(chk.s.tcx.ent(t)[2]);
+            args.first().is_some_and(|&a0| chk.s.tcx.kind(a0) == tk::SLICE)
+        }
+    });
+    assert!(has_box_slice, "allocate_bucket `.collect()` must infer `Box<[Entry<T>]>` (tk::SLICE)");
+
+    // 2. `curl_socket_ptr`: `&*m.data as *const _` must resolve to `*const MultiData` (`tk::ADT`), with zero `ALIAS_PROJ`.
+    let bi_curl = prep.body_paths.iter().position(|p| p.ends_with("::curl_socket_ptr")).unwrap();
+    assert_eq!(verdicts[bi_curl], Verdict::Clean, "curl_socket_ptr: {:?}", verdicts[bi_curl]);
+    let b_curl = &prep.bodies[bi_curl];
+    for (ni, &t) in typed[bi_curl].ty.iter().enumerate() {
+        if t != 0 && t != concorde_ty::consts::UNSET && t & concorde_ty::consts::CONST_TAG == 0 {
+            assert_eq!(
+                chk.s.tcx.flags(t) & tf::HAS_PROJ,
+                0,
+                "curl_socket_ptr node {ni} left unnormalized projection"
+            );
+        }
+    }
+    let first_cast = b_curl.kind.iter().position(|&kd| kd == k::E_CAST).expect("E_CAST");
+    let cty = typed[bi_curl].ty[first_cast];
+    assert_eq!(chk.s.tcx.kind(cty), tk::PTR_CONST);
+    assert_eq!(
+        chk.s.tcx.kind(chk.s.tcx.ent(cty)[1]),
+        tk::ADT,
+        "`&*m.data as *const _` must resolve to `*const MultiData` (ADT)"
+    );
+}

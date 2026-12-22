@@ -72,13 +72,22 @@ kernel void cg_measure(
                     && (!strip || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
                 uint prev_prod = can_prev ? op_prod_kind(blob, ops[gid - 1u]) : 0u;
                 uint x9_reg = skip_x9_base_reg(op);
-                uint skip = (x9_reg != 0u)
-                    ? ((prev_prod != 0u && can_forward_store_val_p(prev_prod, ops[gid - 1u], op)) ? 2u : 1u)
-                    : ((prev_prod != 0u && can_forward_p(prev_prod, info1, ops[gid - 1u], op)) ? 1u : 0u);
+                uint skip_mask;
+                if (x9_reg != 0u) {
+                    skip_mask = (prev_prod != 0u && can_forward_store_val_p(prev_prod, ops[gid - 1u], op)) ? 3u : 1u;
+                } else {
+                    uint ra_p = patch_ra_reg(op, info1);
+                    uint rb_p = patch_rb_reg(op, info1);
+                    bool fwd_w3 = (ra_p == 0u) && can_prev && can_forward_ovf_w3(ops[gid - 1u], op);
+                    bool skip_w0 = (ra_p != 0u) || fwd_w3 || (prev_prod != 0u && can_forward_p(prev_prod, info1, ops[gid - 1u], op));
+                    bool skip_w1 = (rb_p != 0u);
+                    skip_mask = (skip_w0 ? 1u : 0u) | (skip_w1 ? 2u : 0u);
+                }
+                uint n_skip = (skip_mask & 1u) + ((skip_mask >> 1u) & 1u);
                 uint mov_d = fill_d_mov(blob, op);
                 uint skip_st = ((mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
                     || (can_next && can_skip_store(blob, op, ops[gid + 1u]))) ? 1u : 0u;
-                uint body_len = nw - skip_st - skip;
+                uint body_len = nw - skip_st - n_skip;
                 bool patch_rd = (mov_d != 0u) && (((info1 >> 29u) & 1u) != 0u)
                     && ((skip_st != 0u) ? (body_len >= 1u) : (body_len >= 2u));
                 w = body_len + ((mov_d != 0u && !patch_rd) ? 1u : 0u);

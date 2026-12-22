@@ -254,7 +254,7 @@ pub fn build(
             let crate_envs = hosts::CrateEnvs::from_graph(cfg, &program.abs, graph);
             let r = handed.recv();
             let Handed { back: kept, typed } = match r {
-                Ok(r) => r.map_err(|e| format!("building the proc-macro host: {e}"))?,
+                Ok(r) => r.map_err(|e| format_host_build_error(&e))?,
                 Err(_) => {
                     let msg = h.join().err().map(|p| crate::panic_message(&p)).unwrap_or_default();
                     return Err(format!("building the proc-macro host: the compiler panicked: {msg}"));
@@ -272,8 +272,10 @@ pub fn build(
                     .name("proc-macro host start".into())
                     .spawn_scoped(s, move || {
                         let res = hosts::Hosts::start(&exe_p, &env_set, crate_envs).and_then(|h| {
-                            if decl_sigs(h.decls()) != decl_sigs(&listed) {
-                                return Err("the proc-macro host lists other macros than its build".into());
+                            let expected = decl_sigs(&listed);
+                            let actual = decl_sigs(h.decls());
+                            if actual != expected {
+                                return Err(decl_mismatch_error(&expected, &actual));
                             }
                             Ok(h)
                         });
@@ -292,7 +294,11 @@ pub fn build(
         };
         let r = concorde_front::run::run_shared(&opts, t0, side_job(cfg.threads, !decoupled), hook);
         drop(span);
-        let out = r.and_then(|(front, side)| {
+        // Proc-macro hosts are never invoked after `run_shared` returns: join `start_thread` (already finished if any
+        // macro ran) and reap all host processes asynchronously beside `back()`.
+        let started = start_thread.take().map_or(Ok(Ok(())), |h| h.join());
+        let mut hosts_cleanup: Option<std::thread::JoinHandle<()>> = None;
+        let out = r.and_then(|(mut front, side)| {
             let total = ms(t);
             sc.stage(
                 "front, the host's world (load..collect, one world: std graph, host, program) [cpu+gpu]",
@@ -301,6 +307,12 @@ pub fn build(
             sc.stage("proc-macro host: build (its back end) and start, in the shared world", host_at.1);
             sc.stage("front, the program's world (its proc macros..collect) [cpu+gpu]", total - host_at.0 - host_at.1);
             sc.stage_sub("the GPU lock's wait (another process held it)", concorde_gpu::lock_wait_ms());
+            drop(front.ex.pm.take());
+            drop(opts.pm.take());
+            let prev = std::mem::replace(&mut *shared.state.lock().unwrap_or_else(|e| e.into_inner()), State::Building);
+            if matches!(prev, State::Ready(_)) {
+                hosts_cleanup = std::thread::Builder::new().name("pm-hosts-cleanup".into()).spawn(move || drop(prev)).ok();
+            }
             back(cfg, sc, &program, front, side, None, host_typed)
         });
         if let Err(e) = &out {
@@ -308,10 +320,12 @@ pub fn build(
             *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Failed(e.clone());
             shared.ready.notify_all();
         }
-        let started = start_thread.map_or(Ok(Ok(())), |h| h.join());
         // The host's back end has ended by now (the program's lowering waited for its lowering), unless the program's
         // build failed before: it is waited for here (its own error after the hand-off went to the program's build).
         let joined = host_thread.map_or(Ok(()), |h| h.join());
+        if let Some(h) = hosts_cleanup {
+            let _ = h.join();
+        }
         let out = out?;
         match started {
             Ok(Ok(())) => {}

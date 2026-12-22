@@ -205,8 +205,8 @@ impl Resolved {
         };
         let ta = crate::twin::arena(arena, hyg);
         let t = match heads {
-            Some(fl) => crate::twin::resolve_heads(self, &ta, fl.as_slice(), bodies, twin_threads()),
-            None => crate::twin::resolve_bodies(self, &ta, bodies, twin_threads()),
+            Some(fl) => crate::twin::resolve_heads_no_meters(self, &ta, fl.as_slice(), bodies, twin_threads()),
+            None => crate::twin::resolve_bodies_no_meters(self, &ta, bodies, twin_threads()),
         };
         let out = BodyRes {
             bodies: bodies.to_vec(),
@@ -294,7 +294,11 @@ impl Resolved {
         // the longest body in it (the dispatch order gives every part a body of every size class), so the paths take
         // half the margin of the other passes (`PATHS_MARGIN`: two parts on the std graph, 14.4 and 7.2 ms; four were
         // 31 ms); a pass that runs out goes to the CPU twin, which resolves the std graph's bodies in 7 ms.
-        let share = body_share(steps, bufs.nodes) * PATHS_MARGIN / pool::MARGIN;
+        let share = match heads {
+            Some(_) => (body_share(steps, bufs.nodes) * PATHS_MARGIN / pool::MARGIN)
+                .max((n_recs as u64).saturating_mul(2048)),
+            None => body_share(steps, bufs.nodes) * PATHS_MARGIN / pool::MARGIN,
+        };
         let parts = Gpu::parts_for(capv, share);
         let value = pool_of(share.div_ceil(parts as u64), self.limits.pool_max).max(1);
         let mut sent: Vec<(Sent, GpuBuffer<u32>)> = Vec::with_capacity(parts as usize);
@@ -389,12 +393,21 @@ impl Resolved {
                 return Err(e);
             }
             // On the host: the slots the kernel merged hold the same values, the others their placeholders.
-            let np = self.n(crate::consts::slot::PATHS);
-            let head = arena.head.as_slice();
-            let (mut pres, mut pflags) = (self.pres.reinterpret::<u32>(), self.pflags.reinterpret::<u32>());
-            crate::twin::merge(head, &b.recs, &self.pnode.as_slice()[..np], pres.as_mut_slice(), pflags.as_mut_slice());
+            self.merge_body_paths_cpu(arena, b);
         }
         Ok(ms)
+    }
+
+    /// Merges the type-path and trait-bound records of `b` into the header path table directly on the CPU (shared
+    /// storage), replacing `IN_BODY` placeholders identically to `res_body_merge`.
+    pub fn merge_body_paths_cpu(&self, arena: &ArenaView, b: &BodyRes) {
+        if b.recs.is_empty() {
+            return;
+        }
+        let np = self.n(crate::consts::slot::PATHS);
+        let head = arena.head.as_slice();
+        let (mut pres, mut pflags) = (self.pres.reinterpret::<u32>(), self.pflags.reinterpret::<u32>());
+        crate::twin::merge(head, &b.recs, &self.pnode.as_slice()[..np], pres.as_mut_slice(), pflags.as_mut_slice());
     }
     /// A copy of the status words (the lookup tables read `st::DYN_EXT`, queries count `st::FUEL`) with a pool of
     /// `steps` (at most `Limits::pool_max`) at `st::POOL0`, for a command buffer of the queries.
@@ -463,16 +476,22 @@ pub(crate) fn count_bufs(
     let mut list = Vec::with_capacity(2 * nb);
     list.extend_from_slice(bodies);
     list.extend(dispatch_order(bodies, sizes));
+    let head_nodes = body_nodes(bodies, sizes);
     let nodes = if heads.is_some() {
         // `pool::HEAD_COUNT` / `pool::HEAD_PATHS` are calibrated against `pool::BODY_NODES` (~60% of the arena), so
         // pre-filtering `bodies` to `Merged::head_leaves` must keep the full-arena fuel scale.
-        body_nodes(bodies, sizes).max((arena.head.len() as u64 * 3 / 5).max(1))
+        head_nodes.max((arena.head.len() as u64 * 3 / 5).max(1))
     } else {
-        body_nodes(bodies, sizes)
+        head_nodes
     };
-    let (capv, steps) =
-        if heads.is_some() { (cap::HEAD_COUNT, pool::HEAD_COUNT) } else { (cap::BODY_COUNT, pool::BODY_COUNT) };
-    let share = body_share(steps, nodes);
+    let (capv, share) = if heads.is_some() {
+        // Proc-macro crates (`serde_derive` `const _: () = { impl ... }`) can pack dense non-`NOT_HEADER` subtrees
+        // into `head_leaves`, exceeding `std`'s `HEAD_COUNT` density; floor by `BODY_COUNT` density over the actual
+        // `head_leaves` node count so `res_head_count` never starves its pool.
+        (cap::HEAD_COUNT, body_share(pool::HEAD_COUNT, nodes).max(body_share(pool::BODY_COUNT, head_nodes)))
+    } else {
+        (cap::BODY_COUNT, body_share(pool::BODY_COUNT, nodes))
+    };
     let k = Gpu::parts_for(capv, share);
     let value = pool_of(share.div_ceil(k as u64), pool_max).max(1);
     let b = CountBufs {

@@ -183,7 +183,8 @@ pub fn resolve_and_collect(
                 drop(span);
             }
             let span = trace::span("front: header paths");
-            let heads = f.heads.take().unwrap().finish(&resolved, &arena, rin.hygiene, flags)?;
+            let all_ready = path_leaves.is_none() && f.bodies.as_ref().and_then(|b| b.ready_ref()).is_some();
+            let heads = f.heads.take().unwrap().finish_or_reused(&resolved, &arena, rin.hygiene, flags, all_ready)?;
             drop(span);
             if !cpu_all
                 && let Some(s) = f.bodies.as_mut().and_then(|b| b.split_mut())
@@ -191,13 +192,21 @@ pub fn resolve_and_collect(
                 let _span = trace::span("front: body paths, the CPU share (beside collect)");
                 s.run_twin(&resolved, &arena, rin.hygiene, twin_threads());
             }
-            if heads.redone {
-                // The header pass's kernels ran out of fuel and its CPU twin made the records: collect read the header
-                // path table before they were merged, so it runs again after the merge.
+            if heads.as_ref().is_none_or(|h| h.redone) {
+                // The header pass's kernels ran out of fuel: collect read the header path table before body-header
+                // paths were merged, so abandon it, merge the CPU records, and run collect again.
                 if let Some(l) = f.lowering.take() {
                     l.abandon();
                 }
-                resolved.merge_body_paths(ctx, &arena, &heads)?;
+                match heads {
+                    Some(h) => {
+                        resolved.merge_body_paths(ctx, &arena, &h)?;
+                    }
+                    None => {
+                        let b = f.bodies.as_ref().and_then(|b| b.ready_ref()).expect("all_ready");
+                        resolved.merge_body_paths_cpu(&arena, b);
+                    }
+                }
                 tm.head_resolve = ms(t);
                 let t = Instant::now();
                 let _span = trace::span("front: collect (again)");

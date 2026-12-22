@@ -8,9 +8,14 @@
 //! of them for a value that is not a reference). An input written `&'a X` matches the argument's `TOP` with `'a` and
 //! its `INNER` with what `X` names; any other input matches the argument's two buckets with all it names.
 
+use crate::cache::SmallU32;
 use concorde_syntax::ast as k;
 use concorde_ty::solve_cpu::World;
-use concorde_ty::solve_cpu::tcx::FxMap;
+
+pub use crate::sig_adt::{
+    Sigs, assoc_ty_impl_inner_only, assoc_ty_param_index, future_adt_output_only_assoc, pin_shared_self_of,
+    self_ref_of, struct_field_buckets,
+};
 
 pub const TOP: u8 = 0;
 pub const INNER: u8 = 1;
@@ -32,51 +37,38 @@ pub type Flow = [u8; 4];
 #[derive(Clone, Default, Debug)]
 pub struct Sig {
     pub flows: Vec<Flow>,
-    /// Per flow: the type parameters (symbols; `SELF_COND` for a trait's `Self`) it goes through when it goes only
-    /// through type parameters: it carries loans only if one of them is instantiated with a type that can hold one.
-    /// Empty: always.
+    /// Per flow: type-parameter symbols (`SELF_COND` for trait `Self`) gating the flow; empty = unconditional.
     pub conds: Vec<Vec<u32>>,
     pub known: bool,
-    /// The receiver: 0 none or by value, 1 `&self`, 2 `&mut self`.
+    /// Receiver: 0 none/by-value, 1 `&self`, 2 `&mut self`.
     pub self_ref: u8,
-    /// True for a `&self`/`&mut self` method on a multi-region ADT `Adt<'a, Rest...>` (e.g. `At<'a, 'tcx>`,
-    /// `TypeVariableTable<'a, 'tcx>`, `OccupiedEntry<'a, T>`) whose signature does not flow the leading
-    /// borrow lifetime `'a` into its output or any `&mut` argument (only `Rest...` from `INNER`).
+    /// `&[mut] self` on `Adt<'a, Rest...>` does not flow `'a` (`TOP`), only `Rest...` (`INNER`).
     pub self_adt_inner_only: bool,
-    /// Dual of `self_adt_inner_only` for `<'tcx, 'a>` ADTs (`SimplifyMatch<'tcx, 'a>`, `ReplacementVisitor<'tcx, 'll>`):
-    /// true when the signature never flows the `INNER` region group (`'a`), only the leading lifetime (`'tcx` in `TOP`).
+    /// Dual of `self_adt_inner_only`: only leading `'tcx` (`TOP`) flows, never `INNER`.
     pub self_adt_top_only: bool,
-    /// True for a `&self`/`&mut self` method whose return type only uses `&self`'s outer lifetime inside
-    /// `TY_REF` components (e.g. `InterpResult<'tcx, Either<MPlaceTy<'tcx>, (&mut Immediate, TyAndLayout<'tcx>, Local)>>`),
-    /// with `&self` placed in `OUT.TOP` and all other regions (`'tcx`) in `OUT.INNER`.
+    /// `&[mut] self` lifetime appears only inside `TY_REF` return components (`OUT.TOP` = `&self`, `OUT.INNER` = rest).
     pub self_ref_in_ref_only: bool,
-    /// Bitmask of input indices `0..32` that are `&Adt<'a, Rest...>` or `&mut Adt<'a, Rest...>` whose leading
-    /// borrow lifetime `'a` never participates in any flow (so borrowing the argument uses `BorrowRead::InnerOnly`).
+    /// Input bitmask (`0..32`) for `&[mut] Adt<'a, Rest...>` whose leading `'a` never participates in any flow.
     pub arg_adt_inner_only: u32,
-    /// Bitmask of input indices `0..32` with `cb_out` atoms (`impl Fn*(...) -> R` or `impl IntoIterator<Item = T>`).
+    /// Input bitmask (`0..32`) with `cb_out` atoms (`impl Fn*`, `F: Fn*`, or `impl IntoIterator<Item = T>`).
     pub cb_out_inputs: u32,
-    /// True when the return type is `impl Iterator<Item = T> + 'a` (or similar `TY_IMPL` with `ASSOC_BINDING`),
-    /// split into `OUT.TOP = Item` and `OUT.INNER = + 'a`.
+    /// Flow bitmask (`0..64`) justified strictly by a `F: Fn*(Args) -> Ret` bound (narrowable via closure `param_mask`).
+    pub cb_arg_flows: u64,
+    /// Return type is `impl Trait<Assoc = T> + 'a`, split into `OUT.TOP = Assoc` and `OUT.INNER = + 'a`.
     pub returns_split_iter: bool,
-    /// For a tuple return type `(E_0, ..., E_{m-1})` whose leading receiver lifetime `'a` (`OUT.TOP`) appears in
-    /// some elements but not others (e.g. `OccupiedEntry::remove(self) -> (T, VacantEntry<'a, T, A>)`), bit `k`
-    /// is set when element `k` only mentions `OUT.INNER` (never `'a`).
+    /// Bitmask of tuple return elements (`0..8`) that never mention the receiver's leading lifetime (`OUT.INNER` only).
     pub tuple_inner_only_mask: u8,
-    /// Bitmask of input indices `0..32` whose type requires `'static` (e.g. `f: F where F: 'static`, `x: &'static T`).
+    /// Input bitmask (`0..32`) whose type requires `'static`.
     pub static_inputs: u32,
-    /// True for a `&self`/`&mut self` method on `Adt<'a, Rest...>` whose return type cleanly separates `'a`
-    /// (`OUT.TOP`) from `Rest...` (`OUT.INNER`), e.g. `LocalTableInContext<'a, V>::get(&self, id) -> Option<&'a V>`.
+    /// `&[mut] self` on `Adt<'a, Rest...>` cleanly splits `'a` (`OUT.TOP`) from `Rest...` (`OUT.INNER`).
     pub self_adt_split_out: bool,
-    /// True when the signature populates both `OUT.TOP` and `OUT.INNER` separately (so the returned value holds
-    /// a split-bucket representation, e.g. a type alias `UnificationTable<'_, 'tcx, K>`).
+    /// Signature populates both `OUT.TOP` and `OUT.INNER` separately.
     pub returns_split_out: bool,
-    /// For a `&self`/`&mut self` method on `impl<P> Adt<P>` returning `P::Assoc` (e.g. `UnificationTable::new_key -> S::Key`),
-    /// the symbol of `Assoc` so the call site can check whether `P::Assoc` drops `&`/`&mut` args of `P`.
+    /// For `&[mut] self` on `impl<P> Adt<P>` returning `P::Assoc`, the symbol of `Assoc`.
     pub ret_self_assoc_sym: Option<u32>,
-    /// True for a pure polymorphic pass-through with no `&mut` inputs (`race`, `or`, `zip`, `FutureExt::or`, `Pin::new_unchecked`)
-    /// where every loan-carrying input passes `TOP -> OUT.TOP` and `INNER -> OUT.INNER` unchanged.
+    /// Pure polymorphic pass-through with no `&mut` inputs (`TOP -> OUT.TOP`, `INNER -> OUT.INNER`).
     pub is_passthrough: bool,
-    /// True for an `async fn` whose `Output` does not split into `OUT.INNER`, so 100% of `Output` loans sit in `OUT.TOP`.
+    /// `async fn` whose `Output` sits strictly in `OUT.TOP` while captures sit in `OUT.INNER`.
     pub returns_split_future: bool,
 }
 
@@ -92,7 +84,7 @@ pub struct Arena<'a> {
 }
 
 #[inline]
-fn is_ty(kd: u16) -> bool {
+pub(crate) fn is_ty(kd: u16) -> bool {
     (k::TY_PATH..=k::TY_TYPEOF).contains(&kd)
 }
 
@@ -110,22 +102,22 @@ fn retain_from(out: &mut Vec<u64>, base: usize, keep: impl Fn(u64) -> bool) {
 
 impl Arena<'_> {
     #[inline]
-    fn kind(&self, n: u32) -> u16 {
+    pub(crate) fn kind(&self, n: u32) -> u16 {
         self.head.get(n as usize).map_or(0, |h| (h & 0xFFFF) as u16)
     }
     #[inline]
-    fn flags(&self, n: u32) -> u32 {
+    pub(crate) fn flags(&self, n: u32) -> u32 {
         self.head.get(n as usize).map_or(0, |h| h >> 16)
     }
     #[inline]
-    fn payload(&self, n: u32) -> u32 {
+    pub(crate) fn payload(&self, n: u32) -> u32 {
         self.payload.get(n as usize).copied().unwrap_or(u32::MAX)
     }
     /// Whether item `node` has a direct `k::ATTR` child whose payload symbol equals `sym`.
     pub fn has_attr(&self, node: u32, sym: u32) -> bool {
         self.kids(node).any(|c| self.kind(c) == k::ATTR && self.payload(c) == sym)
     }
-    fn kids(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
+    pub(crate) fn kids(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
         let end = n.saturating_add(self.size.get(n as usize).copied().unwrap_or(1));
         let mut c = n + 1;
         std::iter::from_fn(move || {
@@ -138,7 +130,7 @@ impl Arena<'_> {
         })
     }
 
-    fn strip_parens(&self, mut t: u32) -> u32 {
+    pub(crate) fn strip_parens(&self, mut t: u32) -> u32 {
         while self.kind(t) == k::TY_PAREN {
             match self.kids(t).next() {
                 Some(c) => t = c,
@@ -149,7 +141,7 @@ impl Arena<'_> {
     }
 
     /// `(lifetime_node, pointee_node)` of a `k::TY_REF` node.
-    fn ref_parts(&self, t: u32) -> (Option<u32>, Option<u32>) {
+    pub(crate) fn ref_parts(&self, t: u32) -> (Option<u32>, Option<u32>) {
         let (mut lt, mut inner) = (None, None);
         for c in self.kids(t) {
             if self.kind(c) == k::LIFETIME {
@@ -162,7 +154,7 @@ impl Arena<'_> {
     }
 
     /// Last `PATH_SEG` of a plain (non-`F_QSELF`, non-`F_PAREN_ARGS`) `TY_PATH` whose earlier segments carry no args.
-    fn last_plain_seg(&self, t: u32) -> Option<u32> {
+    pub(crate) fn last_plain_seg(&self, t: u32) -> Option<u32> {
         let t = self.strip_parens(t);
         if self.kind(t) != k::TY_PATH || self.flags(t) & k::F_QSELF != 0 {
             return None;
@@ -181,7 +173,7 @@ impl Arena<'_> {
     }
 
     /// Calls `f` on every direct generic/assoc argument of `PATH_SEG` `seg`, unwrapping `k::GENERIC_ARGS`.
-    fn for_seg_args(&self, seg: u32, mut f: impl FnMut(u32)) {
+    pub(crate) fn for_seg_args(&self, seg: u32, mut f: impl FnMut(u32)) {
         for a in self.kids(seg) {
             if self.kind(a) == k::GENERIC_ARGS {
                 for c in self.kids(a) {
@@ -193,9 +185,53 @@ impl Arena<'_> {
         }
     }
 
+    pub(crate) fn seg_has_args(&self, seg: u32) -> bool {
+        let mut has = false;
+        self.for_seg_args(seg, |_| has = true);
+        has
+    }
+
+    /// Symbol of a single-segment non-`F_QSELF` `TY_PATH` (when `!allow_args`, rejects paren/generic args).
+    pub(crate) fn single_seg_sym(&self, t: u32, allow_args: bool) -> Option<u32> {
+        let t = self.strip_parens(t);
+        if self.kind(t) != k::TY_PATH || self.flags(t) & k::F_QSELF != 0 {
+            return None;
+        }
+        let mut s = self.kids(t).filter(|&c| self.kind(c) == k::PATH_SEG);
+        match (s.next(), s.next()) {
+            (Some(s0), None) if allow_args || (self.flags(s0) & k::F_PAREN_ARGS == 0 && !self.seg_has_args(s0)) => {
+                Some(self.payload(s0))
+            }
+            _ => None,
+        }
+    }
+
+    /// `(impl_self_ty, assoc_rhs_ty)` for a trait `IMPL` + `TYPE_ALIAS` associated type item.
+    pub(crate) fn trait_impl_assoc_tys(&self, impl_node: u32, assoc_node: u32) -> Option<(u32, u32)> {
+        if self.kind(impl_node) != k::IMPL
+            || self.flags(impl_node) & k::F_TRAIT == 0
+            || self.kind(assoc_node) != k::TYPE_ALIAS
+        {
+            return None;
+        }
+        let st = self.kids(impl_node).filter(|&c| is_ty(self.kind(c))).nth(1)?;
+        let rhs = self.kids(assoc_node).filter(|&c| is_ty(self.kind(c))).last()?;
+        Some((st, rhs))
+    }
+
+    /// The `SELF_PARAM` node of function def `def`, if any.
+    pub(crate) fn fn_self_param(&self, w: &World, def: u32) -> Option<u32> {
+        let node = w.defs.get(def as usize).map_or(u32::MAX, |d| d.node);
+        if self.kind(node) != k::FN {
+            return None;
+        }
+        let params = self.kids(node).find(|&c| self.kind(c) == k::PARAMS)?;
+        self.kids(params).next().filter(|&p| self.kind(p) == k::SELF_PARAM)
+    }
+
     /// Lifetime and type argument nodes of `PATH_SEG` `seg` (stack-inline for up to 8 each).
-    fn seg_lts_tys(&self, seg: u32) -> (SmallNodes, SmallNodes) {
-        let (mut lts, mut tys) = (SmallNodes::default(), SmallNodes::default());
+    pub(crate) fn seg_lts_tys(&self, seg: u32) -> (SmallU32, SmallU32) {
+        let (mut lts, mut tys) = (SmallU32::default(), SmallU32::default());
         self.for_seg_args(seg, |a| match self.kind(a) {
             k::LIFETIME => lts.push(a),
             kd if is_ty(kd) => tys.push(a),
@@ -232,80 +268,52 @@ impl Arena<'_> {
     }
 }
 
-/// Stack-inline small node list (avoids heap allocations for generic argument lists).
-#[derive(Default)]
-struct SmallNodes {
-    buf: [u32; 8],
-    len: usize,
-    extra: Vec<u32>,
-}
-
-impl SmallNodes {
-    #[inline]
-    fn push(&mut self, n: u32) {
-        if self.len < self.buf.len() {
-            self.buf[self.len] = n;
-        } else {
-            self.extra.push(n);
-        }
-        self.len += 1;
-    }
-    #[inline]
-    fn len(&self) -> usize {
-        self.len
-    }
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    #[inline]
-    fn get(&self, i: usize) -> u32 {
-        if i < self.buf.len() { self.buf[i] } else { self.extra[i - self.buf.len()] }
-    }
-    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        let head = self.len.min(self.buf.len());
-        self.buf[..head].iter().chain(self.extra.iter()).copied()
-    }
-}
-
-const A_NAMED: u64 = 1 << 32;
-const A_STATIC: u64 = 2 << 32;
-const A_ELIDED: u64 = 3 << 32;
-const A_PARAM: u64 = 4 << 32;
-const A_SELF: u64 = 5 << 32;
+pub(crate) const A_NAMED: u64 = 1 << 32;
+pub(crate) const A_STATIC: u64 = 2 << 32;
+pub(crate) const A_ELIDED: u64 = 3 << 32;
+pub(crate) const A_PARAM: u64 = 4 << 32;
+pub(crate) const A_SELF: u64 = 5 << 32;
 /// An output `impl Trait` that captures every input.
 const A_ANY: u64 = 6 << 32;
 
-/// The generic scope of a signature: type parameter names, lifetime outlives edges, what `Self` names.
+/// The generic scope of a signature: type params, outlives bounds, callback bounds, `Self` atoms.
 #[derive(Default)]
-struct Scope {
-    params: Vec<u32>,
-    /// `a: b` edges (atoms).
-    outlives: Vec<(u64, u64)>,
-    /// Type-parameter atoms (`A_PARAM | sym`) bounded by `'static` (e.g. `F: Send + 'static`).
-    static_params: Vec<u64>,
-    /// `(param_sym, trait_bound_node)` from generic params and `where P: Trait<Args>` bounds,
-    /// used when expanding associated type projections like `I::Output` (e.g. `I: SliceIndex<Self>`).
-    param_trait_bounds: Vec<(u32, u32)>,
-    /// The atoms `Self` stands for (an impl's self type), or `[A_SELF]` (a trait).
-    self_atoms: Vec<u64>,
-    /// If an impl's self type is a single-reference wrapper (e.g. `impl<T> Option<&T>` or `impl<T> Option<&mut T>`),
-    /// `(top_lt, inner_atoms, mutable)` so by-value `self` splits `TOP` (the outer `&`) from `INNER` (`T`).
-    self_wrapper: Option<(u64, Vec<u64>, bool)>,
+pub(crate) struct Scope {
+    pub params: Vec<u32>,
+    pub outlives: Vec<(u64, u64)>,
+    pub cb_outlives: Vec<(u64, u64)>,
+    pub static_params: Vec<u64>,
+    pub param_trait_bounds: Vec<(u32, u32)>,
+    pub self_atoms: Vec<u64>,
+    pub self_wrapper: Option<(u64, Vec<u64>, bool)>,
 }
 
 /// The walk over one signature.
-struct W<'a, 'b> {
-    ar: Arena<'a>,
-    sc: &'b Scope,
-    fresh: u32,
-    budget: u32,
-    expanding: [u32; 8],
-    n_expanding: usize,
+pub(crate) struct W<'a, 'b> {
+    pub ar: Arena<'a>,
+    pub sc: &'b Scope,
+    pub fresh: u32,
+    pub budget: u32,
+    pub expanding: [u32; 8],
+    pub n_expanding: usize,
 }
 
-impl W<'_, '_> {
-    fn lifetime(&mut self, lt: Option<u32>) -> u64 {
+impl<'a, 'b> W<'a, 'b> {
+    pub(crate) fn new(ar: Arena<'a>, sc: &'b Scope, fresh: u32, budget: u32) -> Self {
+        Self { ar, sc, fresh, budget, expanding: [0; 8], n_expanding: 0 }
+    }
+
+    pub(crate) fn ref_atoms(&mut self, ty_ref: u32) -> (u64, Vec<u64>, bool) {
+        let (lt, x) = self.ar.ref_parts(ty_ref);
+        let top = self.lifetime(lt);
+        let mut inner = vec![];
+        if let Some(x) = x {
+            self.atoms(x, &mut inner);
+        }
+        (top, inner, self.ar.flags(ty_ref) & k::F_PTR_MUT != 0)
+    }
+
+    pub(crate) fn lifetime(&mut self, lt: Option<u32>) -> u64 {
         match lt.map(|l| self.ar.payload(l)) {
             Some(s) if s == self.ar.sym_static => A_STATIC,
             Some(s) if s != self.ar.sym_anon && s != u32::MAX => A_NAMED | s as u64,
@@ -368,7 +376,7 @@ impl W<'_, '_> {
     }
 
     /// The atoms type syntax `t` names (lifetimes, type parameters, `Self`'s), into `out`.
-    fn atoms(&mut self, t: u32, out: &mut Vec<u64>) {
+    pub(crate) fn atoms(&mut self, t: u32, out: &mut Vec<u64>) {
         if self.budget == 0 {
             return;
         }
@@ -554,28 +562,21 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
             let skip = usize::from(ar.flags(pnode) & k::F_TRAIT != 0);
             if let Some(st) = ar.kids(pnode).filter(|&c| is_ty(ar.kind(c))).nth(skip) {
                 let st = ar.strip_parens(st);
-                let mut wk = W { ar, sc: &sc, fresh: 1 << 20, budget: 4096, expanding: [0; 8], n_expanding: 0 };
-                if ar.kind(st) == k::TY_PATH
+                let mut wk = W::new(ar, &sc, 1 << 20, 4096);
+                let split = if ar.kind(st) == k::TY_PATH
                     && ar.flags(st) & k::F_QSELF == 0
                     && let Some(ft) = single_ref_wrapper_arg(ar, st)
                 {
-                    let (lt, x) = ar.ref_parts(ft);
-                    let top = wk.lifetime(lt);
-                    let mut inner = vec![];
-                    if let Some(x) = x {
-                        wk.atoms(x, &mut inner);
-                    }
+                    Some(wk.ref_atoms(ft))
+                } else {
+                    adt_leading_lt_split(&mut wk, st).map(|(top, inner)| (top, inner, false))
+                };
+                if let Some((top, inner, mutable)) = split {
                     let mut all = Vec::with_capacity(1 + inner.len());
                     all.push(top);
                     all.extend_from_slice(&inner);
                     sc.self_atoms = all;
-                    sc.self_wrapper = Some((top, inner, ar.flags(ft) & k::F_PTR_MUT != 0));
-                } else if let Some((top, inner)) = adt_leading_lt_split(&mut wk, st) {
-                    let mut all = Vec::with_capacity(1 + inner.len());
-                    all.push(top);
-                    all.extend_from_slice(&inner);
-                    sc.self_atoms = all;
-                    sc.self_wrapper = Some((top, inner, false));
+                    sc.self_wrapper = Some((top, inner, mutable));
                 } else {
                     let mut v = vec![];
                     wk.atoms(st, &mut v);
@@ -589,27 +590,109 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         }
         _ => {}
     }
-    let mut wk = W { ar, sc: &sc, fresh: 0, budget: 8192, expanding: [0; 8], n_expanding: 0 };
-    let mut inputs: Vec<Input> = vec![];
-    let mut ret = None;
-    let mut seen_params = false;
-    for c in ar.kids(node) {
-        match ar.kind(c) {
-            k::PARAMS => {
+    let ret = if ar.flags(node) & k::F_HAS_RET != 0 {
+        let mut seen_params = false;
+        ar.kids(node).find(|&c| {
+            if ar.kind(c) == k::PARAMS {
                 seen_params = true;
-                for p in ar.kids(c) {
-                    match ar.kind(p) {
-                        k::SELF_PARAM => inputs.push(self_input(&mut wk, p)),
-                        k::PARAM => {
-                            let ty = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last();
-                            inputs.push(ty.map_or_else(Input::default, |t| input_of(&mut wk, t)));
+                false
+            } else {
+                seen_params && is_ty(ar.kind(c))
+            }
+        })
+    } else {
+        None
+    };
+    // Extract `F: Fn*(Args...) -> Ret` bounds on generic type parameters:
+    // - skip any `F` that appears in the return type (stored callback adapters like `PollFn<F>`, `Map<I, F>`)
+    // - `Args -> Ret` edges go into `sc.cb_outlives` (e.g. `Option::map`, `Ref::map`, `RefMut::map_split`)
+    // - `Ret` atoms per `F` populate `inp.cb_out` for `f: F` / `f: &mut F` inputs.
+    let mut fn_param_rets: Vec<(u32, Vec<u64>)> = vec![];
+    let mut cb_outlives: Vec<(u64, u64)> = vec![];
+    if !sc.param_trait_bounds.is_empty() {
+        let mut wk_cb = W::new(ar, &sc, 1 << 21, 4096);
+        let mut ret_raw = vec![];
+        if let Some(rt) = ret {
+            wk_cb.atoms(rt, &mut ret_raw);
+        }
+        let mut arg_atoms = vec![];
+        for &(ps, b) in &sc.param_trait_bounds {
+            if ret_raw.contains(&(A_PARAM | ps as u64)) {
+                continue;
+            }
+            let (bound_lts, n_bound) = ar.bound_lts(b);
+            let keep = |a: u64| {
+                a != A_STATIC
+                    && a & !0xFFFF_FFFF != A_ELIDED
+                    && !(a & !0xFFFF_FFFF == A_NAMED
+                        && bound_lts[..n_bound].contains(&((a & 0xFFFF_FFFF) as u32)))
+            };
+            for s in ar.kids(b) {
+                if ar.kind(s) == k::PATH_SEG && ar.flags(s) & (k::F_PAREN_ARGS | k::F_HAS_RET) == (k::F_PAREN_ARGS | k::F_HAS_RET) {
+                    let mut tys = SmallU32::default();
+                    for c in ar.kids(s) {
+                        if is_ty(ar.kind(c)) {
+                            tys.push(c);
                         }
-                        _ => {}
+                    }
+                    if tys.is_empty() {
+                        continue;
+                    }
+                    let ret_ty = tys[tys.len() - 1];
+                    let mut ret_atoms = vec![];
+                    wk_cb.atoms(ret_ty, &mut ret_atoms);
+                    retain_from(&mut ret_atoms, 0, keep);
+                    if ret_atoms.is_empty() {
+                        continue;
+                    }
+                    arg_atoms.clear();
+                    for &ty in &tys[..tys.len() - 1] {
+                        wk_cb.atoms(ty, &mut arg_atoms);
+                    }
+                    retain_from(&mut arg_atoms, 0, keep);
+                    for &ra in &ret_atoms {
+                        if ra & !0xFFFF_FFFF == A_PARAM {
+                            for &aa in &arg_atoms {
+                                if aa != ra && !cb_outlives.contains(&(aa, ra)) {
+                                    cb_outlives.push((aa, ra));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(entry) = fn_param_rets.iter_mut().find(|(p, _)| *p == ps) {
+                        entry.1.extend_from_slice(&ret_atoms);
+                    } else {
+                        fn_param_rets.push((ps, ret_atoms));
                     }
                 }
             }
-            kd if seen_params && ret.is_none() && is_ty(kd) && ar.flags(node) & k::F_HAS_RET != 0 => ret = Some(c),
-            _ => {}
+        }
+    }
+    sc.cb_outlives = cb_outlives;
+    let mut wk = W::new(ar, &sc, 0, 8192);
+    let mut inputs: Vec<Input> = vec![];
+    for c in ar.kids(node) {
+        if ar.kind(c) == k::PARAMS {
+            for p in ar.kids(c) {
+                match ar.kind(p) {
+                    k::SELF_PARAM => inputs.push(self_input(&mut wk, p)),
+                    k::PARAM => {
+                        let ty = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last();
+                        let mut inp = ty.map_or_else(Input::default, |t| input_of(&mut wk, t));
+                        if inp.cb_out.is_empty()
+                            && inp.inner.len() == 1
+                            && inp.inner[0] & !0xFFFF_FFFF == A_PARAM
+                            && let Some((_, rets)) =
+                                fn_param_rets.iter().find(|(ps, _)| *ps == (inp.inner[0] & 0xFFFF_FFFF) as u32)
+                        {
+                            inp.cb_out.extend_from_slice(rets);
+                        }
+                        inputs.push(inp);
+                    }
+                    _ => {}
+                }
+            }
+            break;
         }
     }
     if wk.budget == 0 || inputs.len() >= OUT as usize {
@@ -672,29 +755,33 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         .or_else(|| unique_lt(true))
         .or_else(|| unique_lt(false))
         .unwrap_or(A_ANY);
-    // Each flow with what justifies it: a type parameter (or `Self`) it goes through, or 0 (a lifetime: always).
-    let mut raw: Vec<(Flow, u64)> = vec![];
+    // Each flow with what justifies it: `(flow, via_atom, cb_only)` where `via_atom` is a type parameter (or `Self`)
+    // it goes through (or 0 = always) and `cb_only` is true when it required a `sc.cb_outlives` callback edge.
+    let mut raw: Vec<(Flow, u64, bool)> = vec![];
     let via = |x: u64| if x & !0xFFFF_FFFF == A_PARAM || x == A_SELF { x } else { 0 };
-    let push_one_input = |raw: &mut Vec<(Flow, u64)>, i: usize, inp: &Input, a: u64, dst: u8, db: u8| {
-        if let Some(t) = inp.top
-            && reaches(&sc, t, a)
-        {
-            raw.push(([i as u8, TOP, dst, db], via(t)));
+    let push_atom = |raw: &mut Vec<(Flow, u64, bool)>, i: usize, sb: u8, x: u64, a: u64, dst: u8, db: u8| {
+        if reaches(&sc, x, a) {
+            raw.push(([i as u8, sb, dst, db], via(x), false));
+        } else if reaches_cb(&sc, x, a) {
+            raw.push(([i as u8, sb, dst, db], via(x), true));
+        }
+    };
+    let push_one_input = |raw: &mut Vec<(Flow, u64, bool)>, i: usize, inp: &Input, a: u64, dst: u8, db: u8| {
+        if let Some(t) = inp.top {
+            push_atom(raw, i, TOP, t, a, dst, db);
         }
         let sb = if inp.top.is_some() { INNER } else { ALL };
         for &x in &inp.inner {
-            if reaches(&sc, x, a) {
-                raw.push(([i as u8, sb, dst, db], via(x)));
-            }
+            push_atom(raw, i, sb, x, a, dst, db);
         }
         let cb_sb = if a == A_ANY { ALL } else { TOP };
         for &x in &inp.cb_out {
             if reaches(&sc, x, a) {
-                raw.push(([i as u8, cb_sb, dst, db], via(x)));
+                raw.push(([i as u8, cb_sb, dst, db], via(x), false));
             }
         }
     };
-    let push_flows = |raw: &mut Vec<(Flow, u64)>, a: u64, dst: u8, db: u8, skip: Option<usize>| {
+    let push_flows = |raw: &mut Vec<(Flow, u64, bool)>, a: u64, dst: u8, db: u8, skip: Option<usize>| {
         for (i, inp) in inputs.iter().enumerate() {
             if skip != Some(i) {
                 push_one_input(raw, i, inp, a, dst, db);
@@ -793,8 +880,8 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
             for (i, inp) in inputs.iter().enumerate() {
                 if inp.top.is_none() && inp.inner.len() == 1 && otop.contains(&inp.inner[0]) {
                     let a = inp.inner[0];
-                    raw.push(([i as u8, TOP, OUT, TOP], via(a)));
-                    raw.push(([i as u8, INNER, OUT, INNER], via(a)));
+                    raw.push(([i as u8, TOP, OUT, TOP], via(a), false));
+                    raw.push(([i as u8, INNER, OUT, INNER], via(a), false));
                 } else {
                     for &a in &otop {
                         push_one_input(&mut raw, i, inp, a, OUT, TOP);
@@ -809,8 +896,8 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         {
             // By-value wrapper constructor `fn f(self, ...) -> Results<'tcx, Self>`: preserve `self.TOP -> OUT.TOP`
             // and `self.INNER -> OUT.INNER` while placing `'tcx` in `OUT.INNER`.
-            raw.push(([0, TOP, OUT, TOP], via(A_SELF)));
-            raw.push(([0, INNER, OUT, INNER], via(A_SELF)));
+            raw.push(([0, TOP, OUT, TOP], via(A_SELF), false));
+            raw.push(([0, INNER, OUT, INNER], via(A_SELF), false));
             push_flows(&mut raw, otop[0], OUT, INNER, None);
         } else if self_ref == 0
             && inputs.first().is_some_and(|i| i.bare_self && i.top.is_some() && i.inner.len() == 1 && i.inner[0] & !0xFFFF_FFFF == A_PARAM)
@@ -823,8 +910,8 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
             // By-value wrapper adapter `Results<'tcx, A>::into_results_cursor<'mir>(self, body: &'mir Body<'tcx>) -> ResultsCursor<'mir, 'tcx, A>`:
             // preserve `self`'s `TOP`/`INNER` split into `OUT.TOP`/`OUT.INNER` alongside `'mir` (`TOP`) and `'tcx` (`INNER`).
             let p = inputs[0].inner[0];
-            raw.push(([0, TOP, OUT, TOP], via(p)));
-            raw.push(([0, INNER, OUT, INNER], via(p)));
+            raw.push(([0, TOP, OUT, TOP], via(p), false));
+            raw.push(([0, INNER, OUT, INNER], via(p), false));
             for (bucket, atoms) in [(TOP, otop), (INNER, oinner)] {
                 for a in atoms {
                     push_flows(&mut raw, a, OUT, bucket, Some(0));
@@ -891,12 +978,15 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     raw.sort_unstable();
     let mut flows: Vec<Flow> = vec![];
     let mut conds: Vec<Vec<u32>> = vec![];
+    let mut cb_arg_flows = 0u64;
     let mut i = 0;
     while i < raw.len() {
         let f = raw[i].0;
         let mut c: Vec<u32> = vec![];
         let mut always = false;
+        let mut cb_only = true;
         while i < raw.len() && raw[i].0 == f {
+            cb_only &= raw[i].2;
             match raw[i].1 {
                 0 => always = true,
                 A_SELF => c.push(SELF_COND),
@@ -909,6 +999,9 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         }
         c.sort_unstable();
         c.dedup();
+        if cb_only && flows.len() < 64 {
+            cb_arg_flows |= 1u64 << flows.len();
+        }
         flows.push(f);
         conds.push(c);
     }
@@ -925,6 +1018,7 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         self_ref_in_ref_only,
         arg_adt_inner_only,
         cb_out_inputs,
+        cb_arg_flows,
         returns_split_iter,
         tuple_inner_only_mask,
         static_inputs,
@@ -936,8 +1030,16 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     }
 }
 
+/// Whether `from` reaches `to` using a callback-mediated `Fn*(Args) -> Ret` edge in `sc.cb_outlives`.
+fn reaches_cb(sc: &Scope, from: u64, to: u64) -> bool {
+    if from == A_STATIC || to == A_STATIC || sc.cb_outlives.is_empty() {
+        return false;
+    }
+    sc.cb_outlives.iter().any(|&(a, b)| reaches(sc, from, a) && reaches(sc, b, to))
+}
+
 /// Whether loans in atom `from` reach atom `to`: the same atom, `ANY`, or an outlives chain `from: .. : to`.
-fn reaches(sc: &Scope, from: u64, to: u64) -> bool {
+pub(crate) fn reaches(sc: &Scope, from: u64, to: u64) -> bool {
     if from == A_STATIC || to == A_STATIC {
         return false;
     }
@@ -1052,13 +1154,8 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
     }
     // Single-reference wrapper input (`Pin<&mut Self>`, `Option<&T>`, `(Abi, Option<&FnAbi<'tcx>>)`).
     if let Some(ft) = single_ref_in_wrapper(wk, t, 0) {
-        let (lt, x) = ar.ref_parts(ft);
-        let top = wk.lifetime(lt);
-        let mut inner = vec![];
-        if let Some(x) = x {
-            wk.atoms(x, &mut inner);
-        }
-        return Input { top: Some(top), inner, mutable: ar.flags(ft) & k::F_PTR_MUT != 0, ..Input::default() };
+        let (top, inner, mutable) = wk.ref_atoms(ft);
+        return Input { top: Some(top), inner, mutable, ..Input::default() };
     }
     // Multi-region ADT input (`CmResolver<'r, 'ra, 'tcx>`, `OccupiedEntry<'a, T>`).
     if let Some((top, inner)) = adt_leading_lt_split(wk, t) {
@@ -1158,7 +1255,7 @@ fn single_ref_in_wrapper(wk: &mut W<'_, '_>, t: u32, depth: u32) -> Option<u32> 
 fn single_arg_wrapper_ty(ar: Arena<'_>, t: u32) -> Option<u32> {
     let seg = ar.last_plain_seg(t)?;
     let (lts, tys) = ar.seg_lts_tys(seg);
-    (lts.is_empty() && tys.len() == 1).then(|| tys.get(0))
+    (lts.is_empty() && tys.len() == 1).then(|| tys[0])
 }
 
 /// If `TY_PATH` `t` has no lifetime args and exactly one type arg which is a non-pin `TY_REF` (e.g. `Pin<&mut Self>`,
@@ -1170,18 +1267,18 @@ fn single_ref_wrapper_arg(ar: Arena<'_>, t: u32) -> Option<u32> {
 
 /// If `t` is a multi-region ADT path `Adt<'a, Rest...>` (no `F_QSELF`, no `F_PAREN_ARGS`, at least one leading
 /// lifetime `'a` and at least one additional lifetime/type arg with region atoms), returns `Some((top_lt, inner_atoms))`.
-fn adt_leading_lt_split(wk: &mut W<'_, '_>, t: u32) -> Option<(u64, Vec<u64>)> {
+pub(crate) fn adt_leading_lt_split(wk: &mut W<'_, '_>, t: u32) -> Option<(u64, Vec<u64>)> {
     let seg = wk.ar.last_plain_seg(t)?;
     let (lts, tys) = wk.ar.seg_lts_tys(seg);
     if lts.is_empty() || (lts.len() < 2 && tys.is_empty()) {
         return None;
     }
-    let top = wk.lifetime(Some(lts.get(0)));
+    let top = wk.lifetime(Some(lts[0]));
     let mut inner = vec![];
-    for lt in lts.iter().skip(1) {
+    for &lt in &lts[1..] {
         inner.push(wk.lifetime(Some(lt)));
     }
-    for ty in tys.iter() {
+    for &ty in tys.as_slice() {
         wk.atoms(ty, &mut inner);
     }
     (!inner.is_empty()).then_some((top, inner))
@@ -1431,43 +1528,40 @@ fn output_atoms(
         let v = opaque(wk, t);
         return if has_assoc { (fix(assoc_atoms), fix(v), true) } else { (fix(v), vec![], false) };
     }
-    if ar.kind(t) == k::TY_REF {
-        let (lt, x) = ar.ref_parts(t);
-        let top = wk.lifetime(lt);
-        let mut inner = vec![];
-        if let Some(x) = x {
-            if ar.kind(x) == k::TY_IMPL {
-                inner = opaque(wk, x);
-            } else {
-                wk.atoms(x, &mut inner);
+    let push_with_impls = |wk: &mut W<'_, '_>, x: u32, out: &mut Vec<u64>, scan_impls: bool| {
+        if ar.kind(x) == k::TY_IMPL {
+            out.extend(opaque(wk, x));
+        } else {
+            wk.atoms(x, out);
+            if scan_impls {
+                ar.for_impls_in(x, |imp| out.extend(opaque(wk, imp)));
             }
         }
-        return (fix(vec![top]), fix(inner), false);
+    };
+    if ar.kind(t) == k::TY_REF {
+        let (lt, x) = ar.ref_parts(t);
+        let mut inner = vec![];
+        if let Some(x) = x {
+            push_with_impls(wk, x, &mut inner, false);
+        }
+        return (fix(vec![wk.lifetime(lt)]), fix(inner), false);
     }
-    // Wrapper like `Option<&'a [mut] T>` or `Result<&'a [mut] T, E>`: keep the wrapped reference's outer
-    // lifetime in `TOP` and its pointee's regions in `INNER`.
+    // Wrapper like `Option<&'a [mut] T>` or `Result<&'a [mut] T, E>`.
     if let Some(seg) = ar.last_plain_seg(t) {
         let (lts, tys) = ar.seg_lts_tys(seg);
         if lts.is_empty()
             && !tys.is_empty()
-            && let ft = ar.strip_parens(tys.get(0))
+            && let ft = ar.strip_parens(tys[0])
             && ar.kind(ft) == k::TY_REF
             && ar.flags(ft) & k::F_TY_PIN == 0
         {
             let (lt, x) = ar.ref_parts(ft);
-            let mut top = vec![wk.lifetime(lt)];
-            let mut inner = vec![];
+            let (mut top, mut inner) = (vec![wk.lifetime(lt)], vec![]);
             if let Some(x) = x {
-                if ar.kind(x) == k::TY_IMPL {
-                    inner = opaque(wk, x);
-                } else {
-                    wk.atoms(x, &mut inner);
-                    ar.for_impls_in(x, |imp| inner.extend(opaque(wk, imp)));
-                }
+                push_with_impls(wk, x, &mut inner, true);
             }
-            for rt in tys.iter().skip(1) {
-                wk.atoms(rt, &mut top);
-                ar.for_impls_in(rt, |imp| top.extend(opaque(wk, imp)));
+            for &rt in &tys[1..] {
+                push_with_impls(wk, rt, &mut top, true);
             }
             return (fix(top), fix(inner), false);
         }
@@ -1479,12 +1573,12 @@ fn output_atoms(
         let Some(seg) = ar.last_plain_seg(cur) else { break };
         let (lts, tys) = ar.seg_lts_tys(seg);
         if lts.is_empty() && tys.len() == 1 {
-            cur = tys.get(0);
+            cur = tys[0];
             continue;
         }
         if lts.len() == 1 && tys.len() == 1 {
-            let outer_lt = wk.lifetime(Some(lts.get(0)));
-            if let Some((inner_top, mut inner_rest)) = adt_leading_lt_split(wk, tys.get(0))
+            let outer_lt = wk.lifetime(Some(lts[0]));
+            if let Some((inner_top, mut inner_rest)) = adt_leading_lt_split(wk, tys[0])
                 && inner_top != outer_lt
                 && inner_rest.contains(&outer_lt)
             {
@@ -1493,12 +1587,12 @@ fn output_atoms(
             }
         }
         if !lts.is_empty() && (lts.len() >= 2 || !tys.is_empty()) {
-            let top = vec![wk.lifetime(Some(lts.get(0)))];
+            let top = vec![wk.lifetime(Some(lts[0]))];
             let mut inner = vec![];
-            for lt in lts.iter().skip(1) {
+            for &lt in &lts[1..] {
                 inner.push(wk.lifetime(Some(lt)));
             }
-            for ty in tys.iter() {
+            for &ty in tys.as_slice() {
                 wk.atoms(ty, &mut inner);
                 ar.for_impls_in(ty, |imp| inner.extend(opaque(wk, imp)));
             }
@@ -1508,6 +1602,42 @@ fn output_atoms(
         }
         break;
     }
+    // Tuple of split refs / multi-region ADTs (e.g. `slice::split_at_mut -> (&'a mut [T], &'a mut [T])`,
+    // `RefMut::map_split -> (RefMut<'b, U>, RefMut<'b, V>)`): keep outer lifetimes in `TOP` and pointee/inner
+    // atoms in `INNER` so dereferencing a destructured element reads `INNER` cleanly.
+    if ar.kind(t) == k::TY_TUPLE {
+        let mut top = vec![];
+        let mut inner = vec![];
+        let mut all_split = true;
+        let mut n_elems = 0usize;
+        for c in ar.kids(t) {
+            if !is_ty(ar.kind(c)) {
+                continue;
+            }
+            n_elems += 1;
+            let sc_el = ar.strip_parens(c);
+            if ar.kind(sc_el) == k::TY_REF && ar.flags(sc_el) & k::F_TY_PIN == 0 {
+                let (lt, x) = ar.ref_parts(sc_el);
+                top.push(wk.lifetime(lt));
+                if let Some(x) = x {
+                    wk.atoms(x, &mut inner);
+                }
+            } else if let Some((et, ei)) = adt_leading_lt_split(wk, sc_el) {
+                top.push(et);
+                inner.extend(ei);
+            } else {
+                let mut probe = vec![];
+                wk.atoms(sc_el, &mut probe);
+                if !probe.is_empty() {
+                    all_split = false;
+                    break;
+                }
+            }
+        }
+        if all_split && n_elems >= 2 && !top.is_empty() && !inner.is_empty() {
+            return (fix(top), fix(inner), false);
+        }
+    }
     let mut v = vec![];
     wk.atoms(t, &mut v);
     ar.for_impls_in(t, |x| v.extend(opaque(wk, x)));
@@ -1515,7 +1645,7 @@ fn output_atoms(
 }
 
 /// Type parameters, lifetime parameters' bounds and where-clauses of item node `item`.
-fn gather_generics(ar: Arena<'_>, item: u32, sc: &mut Scope) {
+pub(crate) fn gather_generics(ar: Arena<'_>, item: u32, sc: &mut Scope) {
     let mut push_lt_bounds = |lhs: u64, kids: &mut dyn Iterator<Item = u32>, bound_kind: u16| {
         for b in kids {
             if ar.kind(b) == bound_kind {
@@ -1550,10 +1680,7 @@ fn gather_generics(ar: Arena<'_>, item: u32, sc: &mut Scope) {
                         }
                         k::WHERE_TYPE => {
                             let mut kids = ar.kids(g).filter(|&x| ar.kind(x) != k::BINDER);
-                            let Some(bt) = kids.next().filter(|&n| ar.kind(n) == k::TY_PATH) else { continue };
-                            let mut segs = ar.kids(bt);
-                            let (Some(seg0), None) = (segs.next(), segs.next()) else { continue };
-                            let s = ar.payload(seg0);
+                            let Some(s) = kids.next().and_then(|bt| ar.single_seg_sym(bt, true)) else { continue };
                             for b in ar.kids(g).filter(|&x| ar.kind(x) == k::TRAIT_BOUND) {
                                 sc.param_trait_bounds.push((s, b));
                             }
@@ -1565,441 +1692,5 @@ fn gather_generics(ar: Arena<'_>, item: u32, sc: &mut Scope) {
             }
             _ => {}
         }
-    }
-}
-
-/// Per-field region bucket mask for a multi-region struct `S<'a, Rest...>`:
-/// - bit 0 (`1`): field mentions the leading borrow group (`'a`, plus any type param that only co-occurs with `'a`)
-/// - bit 1 (`2`): field mentions the remaining group (`'tcx` / other lifetimes & type params)
-/// - bit 2 (`4`): field is an outer `&'a [mut] T` whose pointee `T` does not mention `'a` (`flow_same` splits `TOP`/`INNER`)
-///
-/// Returns `None` if `adt` is not a multi-region struct or any field's AST type is unavailable.
-pub fn struct_field_buckets(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) -> Option<Vec<u8>> {
-    if fields.is_empty() {
-        return None;
-    }
-    let def_kind = w.kind(adt);
-    let owner = if def_kind == concorde_resolve::consts::dk::VARIANT { w.parent(adt) } else { adt };
-    let node = w.defs.get(owner as usize).map_or(u32::MAX, |d| d.node);
-    if !matches!(ar.kind(node), k::STRUCT | k::ENUM) {
-        return None;
-    }
-    let mut lts = SmallNodes::default();
-    for c in ar.kids(node) {
-        if ar.kind(c) == k::GENERICS {
-            for g in ar.kids(c) {
-                if ar.kind(g) == k::LIFETIME_PARAM {
-                    lts.push(ar.payload(g));
-                }
-            }
-        }
-    }
-    let mut sc = Scope::default();
-    gather_generics(ar, node, &mut sc);
-    if lts.is_empty() || (lts.len() < 2 && sc.params.is_empty()) {
-        return None;
-    }
-    let top_lt = A_NAMED | lts.get(0) as u64;
-    let mut wk = W { ar, sc: &sc, fresh: 0, budget: 4096, expanding: [0; 8], n_expanding: 0 };
-    let mut field_tys = Vec::with_capacity(fields.len());
-    let mut field_atoms: Vec<Vec<u64>> = Vec::with_capacity(fields.len());
-    for &fd in fields {
-        let fnode = w.defs.get(fd as usize).map_or(u32::MAX, |d| d.node);
-        let fty = ar.strip_parens(ar.kids(fnode).filter(|&c| is_ty(ar.kind(c))).last()?);
-        let mut atoms = vec![];
-        wk.atoms(fty, &mut atoms);
-        field_tys.push(fty);
-        field_atoms.push(atoms);
-    }
-    // When the struct has >= 2 lifetimes (`S<'a, 'tcx, F>`), any type parameter `F` that only ever appears
-    // alongside `'a` (e.g. `name: &'a mut F` in `RegionFolder<'a, 'tcx, F>`) belongs to the `TOP` borrow group
-    // so `'tcx`-only fields (`region_map: UnordMap<BoundRegion<'tcx>, ...>`) stay cleanly isolated in `INNER`.
-    let mut top_atoms = vec![top_lt];
-    if lts.len() >= 2 {
-        for &p in &sc.params {
-            let pa = A_PARAM | p as u64;
-            let mut seen = false;
-            let mut only_with_top = true;
-            for atoms in &field_atoms {
-                if atoms.contains(&pa) {
-                    seen = true;
-                    if !atoms.iter().any(|&a| a == top_lt || reaches(&sc, top_lt, a)) {
-                        only_with_top = false;
-                        break;
-                    }
-                }
-            }
-            if seen && only_with_top {
-                top_atoms.push(pa);
-            }
-        }
-    }
-    let is_top = |a: u64| top_atoms.iter().any(|&t| a == t || reaches(&sc, t, a));
-    let is_inner = |a: u64| !is_top(a) && a != A_STATIC && matches!(a & !0xFFFF_FFFF, A_NAMED | A_PARAM | A_SELF);
-    let mut out = Vec::with_capacity(fields.len());
-    let mut scratch = vec![];
-    for (fty, atoms) in field_tys.into_iter().zip(field_atoms) {
-        let has_top = atoms.iter().any(|&a| is_top(a));
-        let has_inner = atoms.iter().any(|&a| is_inner(a));
-        let mut outer_ref_top = false;
-        let mut dyn_fn_top = false;
-        let mut outer_ref_inner = false;
-        if has_top && has_inner && ar.kind(fty) == k::TY_REF && ar.flags(fty) & k::F_TY_PIN == 0 {
-            let (lt, x) = ar.ref_parts(fty);
-            if lt.is_some_and(|l| ar.payload(l) == lts.get(0)) {
-                if let Some(x) = x {
-                    let sx = ar.strip_parens(x);
-                    if ar.kind(sx) == k::TY_DYN
-                        && ar.kids(sx).any(|b| ar.kind(b) == k::LIFETIME_BOUND && ar.payload(b) == lts.get(0))
-                        && ar.kids(sx).any(|b| {
-                            ar.kind(b) == k::TRAIT_BOUND
-                                && ar.kids(b).any(|s| ar.kind(s) == k::PATH_SEG && ar.flags(s) & k::F_PAREN_ARGS != 0)
-                        })
-                    {
-                        dyn_fn_top = true;
-                    } else {
-                        scratch.clear();
-                        wk.atoms(x, &mut scratch);
-                        outer_ref_top = !scratch.iter().any(|&a| is_top(a));
-                    }
-                }
-            } else if let Some(l) = lt
-                && ar.payload(l) != ar.sym_static
-                && let Some(x) = x
-                && !is_top(wk.lifetime(Some(l)))
-            {
-                // `&'inner T<'top>` (e.g. `ReplacementVisitor<'tcx, 'll>` where `'tcx` is `TOP` and `'ll` is `INNER`).
-                scratch.clear();
-                wk.atoms(x, &mut scratch);
-                outer_ref_inner = !scratch.iter().any(|&a| is_inner(a));
-            }
-        } else if has_top && has_inner && adt_top_aligned(&mut wk, fty, &is_top, 0) {
-            outer_ref_top = true;
-        }
-        out.push(
-            (has_top as u8)
-                | ((has_inner as u8) << 1)
-                | ((outer_ref_top as u8) << 2)
-                | ((dyn_fn_top as u8) << 3)
-                | ((outer_ref_inner as u8) << 4),
-        );
-    }
-    Some(out)
-}
-
-/// Whether `fty` is a multi-region ADT `Adt<'a, Rest...>` whose leading lifetime `'a` belongs to `TOP` and
-/// whose remaining args either carry no `TOP` atoms or are themselves `adt_top_aligned`.
-fn adt_top_aligned(wk: &mut W<'_, '_>, fty: u32, is_top: &dyn Fn(u64) -> bool, depth: u32) -> bool {
-    if depth > 4 {
-        return false;
-    }
-    let Some(seg) = wk.ar.last_plain_seg(fty) else { return false };
-    let (lts, tys) = wk.ar.seg_lts_tys(seg);
-    if lts.is_empty() || !is_top(wk.lifetime(Some(lts.get(0)))) || lts.iter().skip(1).any(|lt| is_top(wk.lifetime(Some(lt)))) {
-        return false;
-    }
-    let mut atoms = vec![];
-    for ty in tys.iter() {
-        atoms.clear();
-        wk.atoms(ty, &mut atoms);
-        if atoms.iter().any(|&a| is_top(a)) && !adt_top_aligned(wk, ty, is_top, depth + 1) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Whether `impl<...> Trait for Adt<'a, Rest...>` has an associated type `assoc_node` (`type Target = ...`
-/// for `Deref`, or `type Item = ...` for `Iterator`) that does NOT mention the leading borrow lifetime `'a`
-/// (e.g. `Ref<'a, T>`, `MutexGuard<'a, T>`, `LockGuard<'a, T>`, `Builder<'a, 'll, 'tcx>`, `Drain<'a, T>`).
-pub fn assoc_ty_impl_inner_only(ar: Arena<'_>, impl_node: u32, assoc_node: u32) -> bool {
-    if ar.kind(impl_node) != k::IMPL || ar.flags(impl_node) & k::F_TRAIT == 0 {
-        return false;
-    }
-    if ar.kind(assoc_node) != k::TYPE_ALIAS {
-        return false;
-    }
-    let Some(st) = ar.kids(impl_node).filter(|&c| is_ty(ar.kind(c))).nth(1) else {
-        return false;
-    };
-    let mut sc = Scope::default();
-    gather_generics(ar, impl_node, &mut sc);
-    let mut wk = W { ar, sc: &sc, fresh: 0, budget: 2048, expanding: [0; 8], n_expanding: 0 };
-    let Some((top_lt, _)) = adt_leading_lt_split(&mut wk, st) else {
-        return false;
-    };
-    if !matches!(top_lt & !0xFFFF_FFFF, A_NAMED | A_ELIDED) {
-        return false;
-    }
-    let Some(target_ty) = ar.kids(assoc_node).filter(|&c| is_ty(ar.kind(c))).last() else {
-        return false;
-    };
-    let mut atoms = vec![];
-    wk.atoms(target_ty, &mut atoms);
-    if top_lt & !0xFFFF_FFFF == A_ELIDED {
-        !atoms.iter().any(|&a| a & !0xFFFF_FFFF == A_ELIDED)
-    } else {
-        !atoms.iter().any(|&a| a == top_lt || reaches(&sc, top_lt, a))
-    }
-}
-
-/// If `impl<T0, ...> Trait for Adt<A0, A1, ...>` defines `type Assoc = Tk;` where `Tk` is the `pos`-th
-/// type argument of `Adt<...>`, returns `Some(pos)` (e.g. `impl<K, V, L> UnificationStoreBase for InPlace<K, V, L>`
-/// with `type Key = K;` -> `Some(0)`).
-pub fn assoc_ty_param_index(ar: Arena<'_>, impl_node: u32, assoc_node: u32) -> Option<usize> {
-    if ar.kind(impl_node) != k::IMPL || ar.flags(impl_node) & k::F_TRAIT == 0 || ar.kind(assoc_node) != k::TYPE_ALIAS {
-        return None;
-    }
-    let single_seg_sym = |t: u32| -> Option<u32> {
-        let t = ar.strip_parens(t);
-        if ar.kind(t) != k::TY_PATH || ar.flags(t) & k::F_QSELF != 0 {
-            return None;
-        }
-        let mut s = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG);
-        match (s.next(), s.next()) {
-            (Some(s0), None) => Some(ar.payload(s0)),
-            _ => None,
-        }
-    };
-    let sym = single_seg_sym(ar.kids(assoc_node).filter(|&c| is_ty(ar.kind(c))).last()?)?;
-    let st = ar.strip_parens(ar.kids(impl_node).filter(|&c| is_ty(ar.kind(c))).nth(1)?);
-    if ar.kind(st) != k::TY_PATH || ar.flags(st) & k::F_QSELF != 0 {
-        return None;
-    }
-    let last_seg = ar.kids(st).filter(|&c| ar.kind(c) == k::PATH_SEG).last()?;
-    let (mut ty_idx, mut found) = (0usize, None);
-    ar.for_seg_args(last_seg, |a| {
-        if found.is_none() && is_ty(ar.kind(a)) {
-            if single_seg_sym(a) == Some(sym) {
-                found = Some(ty_idx);
-            }
-            ty_idx += 1;
-        }
-    });
-    found
-}
-
-/// Whether `impl<F, ...> Future for Adt<F, ...>` (no lifetime params on `Adt`) defines `type Output = ...`
-/// where every occurrence of `Adt`'s type parameters `F` is strictly projected through `allowed_assocs`
-/// (`Output`, `Ok`, `Error`) — e.g. `JoinAll<F>` (`Vec<F::Output>`) and `TryJoinAll<F>` (`Result<Vec<F::Ok>, F::Error>`),
-/// while rejecting `SelectAll<F>` (`(F::Output, usize, Vec<F>)`) which returns unawaited futures `Vec<F>`.
-pub fn future_adt_output_only_assoc(
-    ar: Arena<'_>,
-    impl_node: u32,
-    assoc_node: u32,
-    allowed_assocs: &[u32],
-) -> bool {
-    if ar.kind(impl_node) != k::IMPL || ar.flags(impl_node) & k::F_TRAIT == 0 || ar.kind(assoc_node) != k::TYPE_ALIAS {
-        return false;
-    }
-    let Some(st) = ar.kids(impl_node).filter(|&c| is_ty(ar.kind(c))).nth(1) else {
-        return false;
-    };
-    let Some(seg) = ar.last_plain_seg(st) else {
-        return false;
-    };
-    let (lts, tys) = ar.seg_lts_tys(seg);
-    if !lts.is_empty() || tys.is_empty() {
-        return false;
-    }
-    let mut sc = Scope::default();
-    gather_generics(ar, impl_node, &mut sc);
-    let single_seg_sym = |t: u32| -> Option<u32> {
-        let t = ar.strip_parens(t);
-        if ar.kind(t) != k::TY_PATH || ar.flags(t) & k::F_QSELF != 0 {
-            return None;
-        }
-        let mut s = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG);
-        match (s.next(), s.next()) {
-            (Some(s0), None) if ar.flags(s0) & k::F_PAREN_ARGS == 0 => {
-                let mut has_args = false;
-                ar.for_seg_args(s0, |_| has_args = true);
-                (!has_args).then(|| ar.payload(s0))
-            }
-            _ => None,
-        }
-    };
-    let mut params = SmallNodes::default();
-    for ty in tys.iter() {
-        let Some(sym) = single_seg_sym(ty) else { return false };
-        if !sc.params.contains(&sym) {
-            return false;
-        }
-        params.push(sym);
-    }
-    let Some(out_ty) = ar.kids(assoc_node).filter(|&c| is_ty(ar.kind(c))).last() else {
-        return false;
-    };
-    fn walk(
-        ar: Arena<'_>,
-        t: u32,
-        params: &SmallNodes,
-        allowed_assocs: &[u32],
-        single_seg_sym: &impl Fn(u32) -> Option<u32>,
-        depth: u32,
-    ) -> bool {
-        if depth > 16 {
-            return false;
-        }
-        let t = ar.strip_parens(t);
-        match ar.kind(t) {
-            k::TY_TUPLE | k::TY_SLICE | k::TY_ARRAY | k::TY_PAREN => ar
-                .kids(t)
-                .filter(|&c| is_ty(ar.kind(c)))
-                .all(|c| walk(ar, c, params, allowed_assocs, single_seg_sym, depth + 1)),
-            k::TY_REF => {
-                let (_, inner) = ar.ref_parts(t);
-                inner.is_none_or(|x| walk(ar, x, params, allowed_assocs, single_seg_sym, depth + 1))
-            }
-            k::TY_PTR | k::TY_NEVER => true,
-            k::TY_PATH => {
-                let fl = ar.flags(t);
-                if fl & k::F_QSELF != 0 {
-                    let Some(qself) = ar.kids(t).find(|&c| is_ty(ar.kind(c))) else { return false };
-                    let Some(last) = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG).last() else { return false };
-                    let mut has_args = false;
-                    ar.for_seg_args(last, |_| has_args = true);
-                    if !has_args
-                        && allowed_assocs.contains(&ar.payload(last))
-                        && single_seg_sym(qself).is_some_and(|s| params.iter().any(|p| p == s))
-                    {
-                        return true;
-                    }
-                    return false;
-                }
-                let mut segs = SmallNodes::default();
-                for c in ar.kids(t) {
-                    if ar.kind(c) == k::PATH_SEG {
-                        segs.push(c);
-                    }
-                }
-                if segs.is_empty() {
-                    return false;
-                }
-                let s0 = segs.get(0);
-                let sym0 = ar.payload(s0);
-                if fl & k::F_GLOBAL == 0 && sym0 == ar.sym_self {
-                    return false;
-                }
-                if fl & k::F_GLOBAL == 0 && params.iter().any(|p| p == sym0) {
-                    if segs.len() != 2 {
-                        return false;
-                    }
-                    let s1 = segs.get(1);
-                    let mut has_args = false;
-                    ar.for_seg_args(s0, |_| has_args = true);
-                    ar.for_seg_args(s1, |_| has_args = true);
-                    return !has_args
-                        && ar.flags(s1) & k::F_PAREN_ARGS == 0
-                        && allowed_assocs.contains(&ar.payload(s1));
-                }
-                for seg in segs.iter() {
-                    if ar.flags(seg) & k::F_PAREN_ARGS != 0 {
-                        return false;
-                    }
-                    let mut ok = true;
-                    ar.for_seg_args(seg, |a| {
-                        if !ok {
-                            return;
-                        }
-                        match ar.kind(a) {
-                            k::LIFETIME | k::CONST_ARG => {}
-                            kd if is_ty(kd) => ok = walk(ar, a, params, allowed_assocs, single_seg_sym, depth + 1),
-                            _ => ok = false,
-                        }
-                    });
-                    if !ok {
-                        return false;
-                    }
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-    walk(ar, out_ty, &params, allowed_assocs, &single_seg_sym, 0)
-}
-
-/// Fast receiver-reference check without parsing the full signature: 0 none or by value, 1 `&self`, 2 `&mut self`.
-pub fn self_ref_of(ar: Arena<'_>, w: &World, def: u32) -> u8 {
-    let node = w.defs.get(def as usize).map_or(u32::MAX, |d| d.node);
-    if ar.kind(node) != k::FN {
-        return 0;
-    }
-    let Some(params) = ar.kids(node).find(|&c| ar.kind(c) == k::PARAMS) else { return 0 };
-    let Some(p) = ar.kids(params).next().filter(|&p| ar.kind(p) == k::SELF_PARAM) else { return 0 };
-    let fl = ar.flags(p);
-    if fl & k::F_TYPED != 0 {
-        let Some(t) = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last().map(|t| ar.strip_parens(t)) else {
-            return 0;
-        };
-        if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN == 0 {
-            return 1 + (ar.flags(t) & k::F_PTR_MUT != 0) as u8;
-        }
-        return 0;
-    }
-    if fl & k::F_REF != 0 { 1 + (fl & k::F_SELF_MUT != 0) as u8 } else { 0 }
-}
-
-/// For a `Pin<&mut T>` receiver under `pin_ergonomics`, returns `true` for `&pin const self` / `self: Pin<&Self>`
-/// (rustc's `ReborrowPin`, which reborrows `Pin<&mut T>` as `Pin<&T>` rather than moving it; `self: Pin<&mut Self>`
-/// takes `Pin<&mut T>` by value and must not borrow the `Pin` local itself).
-pub fn pin_shared_self_of(ar: Arena<'_>, w: &World, def: u32) -> bool {
-    let node = w.defs.get(def as usize).map_or(u32::MAX, |d| d.node);
-    if ar.kind(node) != k::FN {
-        return false;
-    }
-    let Some(params) = ar.kids(node).find(|&c| ar.kind(c) == k::PARAMS) else { return false };
-    let Some(p) = ar.kids(params).next().filter(|&p| ar.kind(p) == k::SELF_PARAM) else { return false };
-    if ar.flags(p) & k::F_TYPED == 0 {
-        return false;
-    }
-    let Some(t) = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last().map(|t| ar.strip_parens(t)) else { return false };
-    if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN != 0 {
-        return ar.flags(t) & k::F_PTR_MUT == 0;
-    }
-    if ar.kind(t) == k::TY_PATH
-        && ar.flags(t) & k::F_QSELF == 0
-        && let Some(last_seg) = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG).last()
-    {
-        let mut hit = false;
-        ar.for_seg_args(last_seg, |a| {
-            let a = ar.strip_parens(a);
-            if ar.kind(a) == k::TY_REF && ar.flags(a) & (k::F_TY_PIN | k::F_PTR_MUT) == 0 {
-                hit = true;
-            }
-        });
-        return hit;
-    }
-    false
-}
-
-/// Signatures and per-struct bucket masks read so far (L1 cache per worker thread, backed by `SharedCache`).
-#[derive(Default)]
-pub struct Sigs {
-    pub map: FxMap<u32, std::sync::Arc<Sig>>,
-    pub struct_fields: FxMap<u32, Option<std::sync::Arc<[u8]>>>,
-}
-
-impl Sigs {
-    #[inline]
-    pub fn get_shared_ref(
-        &mut self,
-        shared: &crate::build::SharedCache,
-        cx: &crate::Cx<'_>,
-        def: u32,
-        edition_2024: bool,
-    ) -> &Sig {
-        &**self.map.entry(def).or_insert_with(|| shared.sig_cached(cx, def, edition_2024))
-    }
-
-    #[inline]
-    pub fn struct_field_buckets(
-        &mut self,
-        shared: &crate::build::SharedCache,
-        cx: &crate::Cx<'_>,
-        adt: u32,
-    ) -> Option<&[u8]> {
-        self.struct_fields.entry(adt).or_insert_with(|| shared.struct_field_buckets(cx, adt)).as_deref()
     }
 }

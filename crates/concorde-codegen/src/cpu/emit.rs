@@ -3,7 +3,7 @@
 use super::tables::{
     NO_DIRECT, NO_STENCIL, Tables, cache_reg, const_direct_reg, const_plan, const_value, const_zero_store,
     direct_reg_icmp_cset, direct_reg_jmp_bcond, direct_reg_jmp_bcond_short, direct_reg_ovf_cset, direct_reg_store,
-    direct_reg_word0, direct_reg_words, skip_x9_base_reg,
+    direct_reg_word0, direct_reg_words, patch_ra_reg, patch_rb_reg, skip_x9_base_reg,
 };
 use crate::ir::{Op, is_copyn_16_fast};
 use crate::opcodes::*;
@@ -257,8 +257,16 @@ pub fn emit_op_id(
             if (op.d & 7) != 0 || (op.a & 7) != 0 || op.d >= 32768 || op.a >= 32768 {
                 bad = true;
             }
-            out[0] = 0xF940_0000 | ((op.d >> 3) << 10) | (31 << 5) | 9;
-            out[1] = 0xF940_0000 | ((op.a >> 3) << 10) | (31 << 5) | 10;
+            out[0] = if (skip_first & 1) != 0 {
+                0xAA00_03E9
+            } else {
+                0xF940_0000 | ((op.d >> 3) << 10) | (31 << 5) | 9
+            };
+            out[1] = if (skip_first & 2) != 0 {
+                0xAA00_03EA
+            } else {
+                0xF940_0000 | ((op.a >> 3) << 10) | (31 << 5) | 10
+            };
         }
         let mut k = 2usize;
         let q32 = n >> 5;
@@ -366,7 +374,10 @@ pub fn emit_op_id(
             }
             return OpStatus { no_stencil: false, bad, bad_id };
         }
-        let skip = skip_first as usize;
+        let skip_w0 = (skip_first & 1) as usize;
+        let skip_w1 = ((skip_first >> 1) & 1) as usize;
+        let fwd_w3 = (skip_first & 4) != 0;
+        let n_skip = skip_w0 + skip_w1;
         let skip_st = usize::from(skip_store);
         let b = &x.t.blob;
         let (info0, info1) = x.t.info(id);
@@ -394,26 +405,23 @@ pub fn emit_op_id(
             }
             end_w
         } else {
-            out[..end_w - skip].copy_from_slice(&b[sw + skip..sw + end_w]);
-            if skip == 0 {
-                if rep_w0 != 0 && end_w >= 1 {
-                    out[0] = rep_w0;
+            let mut out_i = 0usize;
+            for wi in 0..end_w {
+                if (wi == 0 && skip_w0 != 0) || (wi == 1 && skip_w1 != 0) {
+                    continue;
                 }
-                if rep_w1 != 0 && end_w >= 2 {
-                    out[1] = rep_w1;
-                }
-                if rep_w2 != 0 && end_w >= 3 {
-                    out[2] = rep_w2;
-                }
-            } else if skip == 1 {
-                if rep_w1 != 0 && end_w >= 2 {
-                    out[0] = rep_w1;
-                }
-                if rep_w2 != 0 && end_w >= 3 {
-                    out[1] = rep_w2;
-                }
+                out[out_i] = if wi == 0 && rep_w0 != 0 {
+                    rep_w0
+                } else if wi == 1 && rep_w1 != 0 {
+                    rep_w1
+                } else if wi == 2 && rep_w2 != 0 {
+                    rep_w2
+                } else {
+                    b[sw + wi]
+                };
+                out_i += 1;
             }
-            end_w - skip
+            out_i
         };
         let hs = b[5] as usize + (info1 & 0xFFFF) as usize;
         for &h in &b[hs..hs + nh] {
@@ -432,19 +440,13 @@ pub fn emit_op_id(
                 }
                 wi
             } else {
-                if wi < skip {
+                if (wi == 0 && (skip_w0 != 0 || rep_w0 != 0))
+                    || (wi == 1 && (skip_w1 != 0 || rep_w1 != 0))
+                    || (wi == 2 && rep_w2 != 0)
+                {
                     continue;
                 }
-                if wi == 0 && rep_w0 != 0 {
-                    continue;
-                }
-                if wi == 1 && rep_w1 != 0 {
-                    continue;
-                }
-                if wi == 2 && rep_w2 != 0 {
-                    continue;
-                }
-                wi - skip
+                wi - if wi > 0 { skip_w0 } else { 0 } - if wi > 1 { skip_w1 } else { 0 }
             };
             let kind = (h >> 8) & 0xFF;
             let src = (h >> 16) & 0xFF;
@@ -472,11 +474,26 @@ pub fn emit_op_id(
                         out[2] = (out[2] & rn_mask) | rn_bits;
                         out[3] = (out[3] & rn_mask) | rn_bits;
                     } else {
-                        out[2 - skip] = (out[2 - skip] & rn_mask) | rn_bits;
+                        out[2 - n_skip] = (out[2 - n_skip] & rn_mask) | rn_bits;
                     }
                 }
                 OP_STORE_IDX => out[2] = (out[2] & rn_mask) | rn_bits,
                 _ => {}
+            }
+        } else {
+            let ra_p = patch_ra_reg(op, info1);
+            let rb_p = patch_rb_reg(op, info1);
+            if ra_p != 0 || rb_p != 0 {
+                let op_wi = if ((info1 >> 22) & 7) != 0 { 2usize } else { 1usize };
+                let op_dst = op_wi - skip_w0 - if op_wi > 1 { skip_w1 } else { 0 };
+                if ra_p != 0 {
+                    out[op_dst] |= ra_p << 5;
+                }
+                if rb_p != 0 {
+                    out[op_dst] = (out[op_dst] & !(31u32 << 16)) | (rb_p << 16);
+                }
+            } else if fwd_w3 {
+                out[0] |= 3u32;
             }
         }
         let patch_rd = mov_d != 0

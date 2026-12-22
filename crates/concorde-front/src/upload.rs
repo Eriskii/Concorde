@@ -52,8 +52,11 @@ pub fn overlapped<'a, R>(tasks: Vec<Task<'a>>, main: impl FnOnce() -> R) -> R {
             s.spawn(|| drain(ptr, len, &next));
         }
         let r = main();
-        // The main thread helps with what is left.
-        drain(ptr, len, &next);
+        // Once `main` (`splice`) finishes, drain any remaining chunks across all cores of `shared_pool()` instead of
+        // waiting on 4 helper threads + 1 main thread.
+        if next.load(Ordering::Relaxed) < len {
+            concorde_cpu::shared_pool().run(&|_| drain(ptr, len, &next));
+        }
         r
     })
 }
@@ -179,21 +182,31 @@ impl TokBufs {
 
     /// The copies that fill the buffers from `ex` (tokens and sources must not change until they are done).
     pub fn tasks<'a>(&'a mut self, ex: &'a Expander) -> Vec<Task<'a>> {
-        let mut t = vec![];
         let delta = self.base_len.wrapping_sub(EXT_BASE);
         let re = move |x: u32| {
             let is_ext = (x >= EXT_BASE) & (x != u32::MAX);
             x.wrapping_add(if is_ext { delta } else { 0 })
         };
-        copy_tasks(self.lo.as_mut_slice(), &ex.toks.lo, re, &mut t);
-        copy_tasks(self.hi.as_mut_slice(), &ex.toks.hi, re, &mut t);
-        copy_plain_tasks(self.aux.as_mut_slice(), &ex.toks.aux, &mut t);
-        copy_plain_tasks(self.tok_ctx.as_mut_slice(), &ex.toks.ctx, &mut t);
-        copy_plain_tasks(self.kind.as_mut_slice(), &ex.toks.kind, &mut t);
+        let (n_tok, n_src) = (self.lo.len(), self.src.len());
+        let (mut lo_t, mut hi_t, mut aux_t, mut ctx_t, mut kind_t, mut src_t) =
+            (vec![], vec![], vec![], vec![], vec![], vec![]);
+        copy_tasks(self.lo.as_mut_slice(), &ex.toks.lo, re, &mut lo_t);
+        copy_tasks(self.hi.as_mut_slice(), &ex.toks.hi, re, &mut hi_t);
+        copy_plain_tasks(self.aux.as_mut_slice(), &ex.toks.aux, &mut aux_t);
+        copy_plain_tasks(self.tok_ctx.as_mut_slice(), &ex.toks.ctx, &mut ctx_t);
+        copy_plain_tasks(self.kind.as_mut_slice(), &ex.toks.kind, &mut kind_t);
         let (b, e) = self.src.as_mut_slice().split_at_mut(ex.src.base.len());
-        copy_plain_tasks(b, &ex.src.base, &mut t);
-        copy_plain_tasks(e, &ex.src.ext, &mut t);
-        t
+        copy_plain_tasks(b, &ex.src.base, &mut src_t);
+        copy_plain_tasks(e, &ex.src.ext, &mut src_t);
+        // Interleave independent Metal buffers round-robin so concurrent workers touch distinct XNU VM objects.
+        interleave(vec![
+            (n_tok * 4, lo_t),
+            (n_tok * 4, hi_t),
+            (n_tok * 4, aux_t),
+            (n_tok * 4, ctx_t),
+            (n_src, src_t),
+            (n_tok, kind_t),
+        ])
     }
 }
 

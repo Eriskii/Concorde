@@ -706,17 +706,24 @@ impl X86Cpu {
                     _ => unreachable!(),
                 }
             }
-            // Group 5 (0xFF): CALL r/m64 (/2), JMP r/m64 (/4)
+            // Group 5 (0xFF): DEC r/m (/1), CALL r/m64 (/2), JMP r/m64 (/4)
             0xFF => {
                 let (sub, ea, rm) = self.decode_modrm(0, rex_x, rex_b, fs_seg);
-                let target = self.rm_r(ea, rm, 8, true);
                 match sub {
+                    1 => {
+                        let v = self.rm_r(ea, rm, op_sz, has_rex);
+                        let saved_cf = self.cf;
+                        let r = self.alu_sub(v, 1, false, op_sz);
+                        self.cf = saved_cf;
+                        self.rm_w(ea, rm, op_sz, has_rex, r);
+                    }
                     2 => {
+                        let target = self.rm_r(ea, rm, 8, true);
                         let ret_pc = self.rip;
                         self.push64(ret_pc);
                         self.rip = target;
                     }
-                    4 => self.rip = target,
+                    4 => self.rip = self.rm_r(ea, rm, 8, true),
                     _ => panic!("unhandled FF /{sub} at {start_pc:#x}"),
                 }
             }
@@ -872,9 +879,37 @@ impl X86Cpu {
                         if pf2 { self.set_xmm_f64(reg, sv as f64); } else { self.set_xmm_f32(reg, sv as f32); }
                     }
                     0x2C => {
+                        // Intel SDM CVTTSS2SI / CVTTSD2SI: NaN or out-of-range yields integer indefinite
+                        // (`i64::MIN` for 64-bit, `i32::MIN` for 32-bit), NOT Rust's saturating `as`.
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
-                        let sv = if pf2 { self.xmm_r64(ea, rm) as i64 } else { self.xmm_r32(ea, rm) as i64 };
+                        let v = if pf2 { self.xmm_r64(ea, rm) } else { self.xmm_r32(ea, rm) as f64 };
+                        let sv: i64 = if op_sz == 8 {
+                            if v.is_nan() || v < -9223372036854775808.0 || v >= 9223372036854775808.0 {
+                                i64::MIN
+                            } else {
+                                v as i64
+                            }
+                        } else if v.is_nan() || v < -2147483648.0 || v >= 2147483648.0 {
+                            i32::MIN as i64
+                        } else {
+                            v as i32 as i64
+                        };
                         self.set_reg(reg, op_sz, has_rex, sv as u64);
+                    }
+                    0x57 => {
+                        let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
+                        let rhs = if let Some(a) = ea {
+                            let mut b = [0u8; 16];
+                            for (i, slot) in b.iter_mut().enumerate() {
+                                *slot = self.r8(a + i as u64);
+                            }
+                            b
+                        } else {
+                            self.xmm[rm]
+                        };
+                        for i in 0..16 {
+                            self.xmm[reg][i] ^= rhs[i];
+                        }
                     }
                     0x5A => {
                         let (reg, ea, rm) = self.decode_modrm(rex_r, rex_x, rex_b, fs_seg);
@@ -2254,4 +2289,117 @@ fn x86_large_frame_prologue_preserves_all_sysv_args() {
     let (mut cpu, entry_va) = X86Cpu::from_elf(&gpu_elf);
     let (got, _) = cpu.run_fn(entry_va);
     assert_eq!(got, 7_654_321, "large-frame prologue or I128 argstk clobbered SysV arg: got {got}");
+}
+
+#[test]
+fn x86_exec_saturating_fptosi_and_fptoui() {
+    let mut ctx = MetalContext::empty().expect("MetalContext");
+    let cases_f64: &[f64] = &[
+        f64::NAN,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        -0.0,
+        -1.5,
+        42.9,
+        200.0,
+        -200.0,
+        70_000.0,
+        -70_000.0,
+        3_000_000_000.0,
+        -3_000_000_000.0,
+        9_223_372_036_854_775_808.0,   // 2^63
+        18_446_744_073_709_549_568.0,  // 2^64 - 2048 (largest exact f64 < 2^64)
+        18_446_744_073_709_551_616.0,  // 2^64
+        -9_223_372_036_854_775_808.0,  // -2^63
+        -1e20,
+    ];
+    let cases_f32: &[f32] = &[
+        f32::NAN,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        -0.0,
+        -1.5,
+        42.9,
+        200.0,
+        -200.0,
+        70_000.0,
+        -70_000.0,
+        3_000_000_000.0,
+        -3_000_000_000.0,
+        9_223_372_036_854_775_808.0,   // 2^63
+        18_446_742_974_197_923_840.0,  // largest f32 < 2^64
+        18_446_744_073_709_551_616.0,  // 2^64
+        -9_223_372_036_854_775_808.0,  // -2^63
+        -1e20,
+    ];
+
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 8192, funcs: 4, blocks: 1024 }).unwrap();
+    let f = m.declare_func();
+    set_name(&mut m, f, "main");
+    m.entry_func = f.0;
+    {
+        let mut fb = FuncBuilder::new(&mut m, f, 0);
+        let (sf64, sf32, s_got, s_got64, s_exp, s_ok, s_fail) = (
+            fb.slot(TY_F64),
+            fb.slot(TY_F32),
+            fb.slot(TY_I64),
+            fb.slot(TY_I64),
+            fb.slot(TY_I64),
+            fb.slot(TY_I8),
+            fb.slot(TY_I64),
+        );
+        let mut idx = 1u64;
+        let mut check_case = |fb: &mut FuncBuilder<'_>, code: u8, ty: u8, fsub: u16, fslot: u32, expect: u64| {
+            push_op(fb, code, ty, fsub, s_got, fslot, 0);
+            let got64 = if ty == TY_I64 {
+                s_got
+            } else {
+                push_op(fb, OP_ZEXT, TY_I64, ty as u16, s_got64, s_got, 0);
+                s_got64
+            };
+            push_op(fb, OP_CONST, TY_I64, 0, s_exp, expect as u32, (expect >> 32) as u32);
+            push_op(fb, OP_ICMP_EQ, TY_I64, 0, s_ok, got64, s_exp);
+            let next = fb.m.new_block();
+            push_op(fb, OP_JMPNZ, TY_I8, 0, 0, s_ok, next.0);
+            push_op(fb, OP_CONST, TY_I64, 0, s_fail, idx as u32, (idx >> 32) as u32);
+            ret_int(fb, TY_I64, s_fail);
+            fb.m.place_block(next);
+            idx += 1;
+        };
+        for &v in cases_f64 {
+            let bits = v.to_bits();
+            push_op(&mut fb, OP_CONST, TY_F64, 0, sf64, bits as u32, (bits >> 32) as u32);
+            check_case(&mut fb, OP_FPTOSI, TY_I8, 1, sf64, (v as i8) as u8 as u64);
+            check_case(&mut fb, OP_FPTOSI, TY_I16, 1, sf64, (v as i16) as u16 as u64);
+            check_case(&mut fb, OP_FPTOSI, TY_I32, 1, sf64, (v as i32) as u32 as u64);
+            check_case(&mut fb, OP_FPTOSI, TY_I64, 1, sf64, (v as i64) as u64);
+            check_case(&mut fb, OP_FPTOUI, TY_I8, 1, sf64, (v as u8) as u64);
+            check_case(&mut fb, OP_FPTOUI, TY_I16, 1, sf64, (v as u16) as u64);
+            check_case(&mut fb, OP_FPTOUI, TY_I32, 1, sf64, (v as u32) as u64);
+            check_case(&mut fb, OP_FPTOUI, TY_I64, 1, sf64, v as u64);
+        }
+        for &v in cases_f32 {
+            push_op(&mut fb, OP_CONST, TY_F32, 0, sf32, v.to_bits(), 0);
+            check_case(&mut fb, OP_FPTOSI, TY_I8, 0, sf32, (v as i8) as u8 as u64);
+            check_case(&mut fb, OP_FPTOSI, TY_I16, 0, sf32, (v as i16) as u16 as u64);
+            check_case(&mut fb, OP_FPTOSI, TY_I32, 0, sf32, (v as i32) as u32 as u64);
+            check_case(&mut fb, OP_FPTOSI, TY_I64, 0, sf32, (v as i64) as u64);
+            check_case(&mut fb, OP_FPTOUI, TY_I8, 0, sf32, (v as u8) as u64);
+            check_case(&mut fb, OP_FPTOUI, TY_I16, 0, sf32, (v as u16) as u64);
+            check_case(&mut fb, OP_FPTOUI, TY_I32, 0, sf32, (v as u32) as u64);
+            check_case(&mut fb, OP_FPTOUI, TY_I64, 0, sf32, v as u64);
+        }
+        let zero = c64(&mut fb, 0);
+        ret_int(&mut fb, TY_I64, zero);
+        fb.finish();
+    }
+
+    let cfg = ElfConfig { dead_strip: false, ..ElfConfig::X86_64_LINUX_GNU };
+    let (cpu_elf, _) = compile_bytes(&mut m, cfg).expect("x86 fp sat CPU");
+    let (gpu_elf, _) = compile_bytes_gpu(&mut m, cfg, Some(&mut ctx)).expect("x86 fp sat GPU");
+    assert_eq!(gpu_elf, cpu_elf, "x86 saturating fp->int: GPU != CPU!");
+
+    let (mut cpu, entry_va) = X86Cpu::from_elf(&gpu_elf);
+    let (got, _) = cpu.run_fn(entry_va);
+    assert_eq!(got, 0, "x86 saturating OP_FPTOSI/OP_FPTOUI failed at case #{got}");
 }

@@ -149,22 +149,6 @@ impl Tys<'_> {
         (c.len() == 4 && c[0] == concorde_ty::consts::ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32)
     }
 
-    /// Whether dropping a value of `t` uses its regions: one of `drop_adts`, or a tuple or array holding one.
-    pub fn drop_uses(&self, t: u32, depth: u32) -> bool {
-        let e = self.ent(t);
-        match e[0] {
-            tk::ADT => self.drop_adts.contains_key(&e[1]),
-            tk::TUPLE if depth < 8 => self.list(e[1]).iter().any(|&x| self.drop_uses(x, depth + 1)),
-            tk::ARRAY if depth < 8 => self.drop_uses(e[1], depth + 1),
-            _ => false,
-        }
-    }
-
-    pub fn is_box(&self, t: u32) -> bool {
-        let e = self.ent(t);
-        e[0] == tk::ADT && e[1] == self.boxed
-    }
-
     /// What a builtin deref of `t` reaches: a reference's or raw pointer's pointee, a box's contents.
     pub fn pointee(&self, t: u32) -> Option<u32> {
         let e = self.ent(t);

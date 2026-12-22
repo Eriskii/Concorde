@@ -426,26 +426,7 @@ impl Fx<'_, '_, '_> {
                 if w == b {
                     return Ok(V::Sc(d, b));
                 }
-                // Saturate at the narrow type's range (the conversion above saturated at 64 bits).
-                let nb = bits(b);
-                let (mx, mn): (u64, u64) =
-                    if sg { ((1u64 << (nb - 1)) - 1, (-(1i64 << (nb - 1))) as u64) } else { ((1u64 << nb) - 1, 0) };
-                let (cmx, cmn) = (self.konst(TY_I64, mx), self.konst(TY_I64, mn));
-                let (lt, _) = if sg { (OP_JMP_SLT, 0) } else { (OP_JMP_ULT, 0) };
-                let (hi, lo, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
-                self.b.jmp_cmp(lt, TY_I64, cmx, d, hi);
-                if sg {
-                    self.b.jmp_cmp(lt, TY_I64, d, cmn, lo);
-                }
-                self.goto(done);
-                self.b.place(hi);
-                self.b.copy(TY_I64, d, cmx);
-                self.goto(done);
-                self.b.place(lo);
-                self.b.copy(TY_I64, d, cmn);
-                self.goto(done);
-                self.b.place(done);
-                Ok(V::Sc(self.int_conv(d, w, b, sg), b))
+                Ok(V::Sc(self.saturate_int_narrow(d, w, b, sg), b))
             }
             (_, Some(a), _, Some(b)) => {
                 let d = self.tmp(b);
@@ -455,6 +436,35 @@ impl Fx<'_, '_, '_> {
             }
             _ => Err(format!("cast from {} to {}", self.cx.show(st), self.cx.show(tt))),
         }
+    }
+
+    /// Saturates a wider integer slot `d` (of IR type `w`: `TY_I32` or `TY_I64`) into the narrower integer range
+    /// `b` (`TY_I8`/`TY_I16`/`TY_I32`) and truncates to `b` (for Rust's saturating `float as int` casts).
+    pub(crate) fn saturate_int_narrow(&mut self, d: Slot, w: u8, b: u8, sg: bool) -> Slot {
+        let nb = bits(b);
+        let (mx, mn): (u64, u64) = if sg {
+            let lo = (-(1i64 << (nb - 1))) as u64;
+            let lo = if w == TY_I32 { lo as u32 as u64 } else { lo };
+            ((1u64 << (nb - 1)) - 1, lo)
+        } else {
+            ((1u64 << nb) - 1, 0)
+        };
+        let (cmx, cmn) = (self.konst(w, mx), self.konst(w, mn));
+        let lt = if sg { OP_JMP_SLT } else { OP_JMP_ULT };
+        let (hi, lo, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
+        self.b.jmp_cmp(lt, w, cmx, d, hi);
+        if sg {
+            self.b.jmp_cmp(lt, w, d, cmn, lo);
+        }
+        self.goto(done);
+        self.b.place(hi);
+        self.b.copy(w, d, cmx);
+        self.goto(done);
+        self.b.place(lo);
+        self.b.copy(w, d, cmn);
+        self.goto(done);
+        self.b.place(done);
+        self.int_conv(d, w, b, sg)
     }
 
     /// The discriminant value of the enum at `pl` and its IR type: `I64` (signed values sign-extended), or `I128` for a

@@ -211,31 +211,34 @@ impl<'a> B<'a, '_> {
                     self.bind_pat_mode(c, o, declare, may_move)?;
                 }
             }
-            k::PAT_OR => {
-                let mut alts = SmallU32::default();
-                for c in self.kids(p) {
-                    if crate::build::is_pat(self.kind(c)) {
-                        alts.push(c);
-                    }
-                }
-                let join = self.new_block();
-                let head = self.cur;
-                let reach = self.reachable;
-                for (i, &a) in alts.iter().enumerate() {
-                    let b = self.new_block();
-                    self.cur = head;
-                    self.reachable = reach;
-                    self.goto(b);
-                    self.enter(b);
-                    self.bind_pat_mode(a, o.clone(), declare && i == 0, may_move)?;
-                    self.goto(join);
-                }
-                self.cur = join;
-                self.reachable = reach;
-            }
+            k::PAT_OR => self.for_pat_or(p, |this, a, first| this.bind_pat_mode(a, o.clone(), declare && first, may_move))?,
             // Literals, ranges, paths, wildcards, rest, constants, macros: nothing is bound.
             _ => {}
         }
+        Ok(())
+    }
+
+    pub(crate) fn for_pat_or(
+        &mut self,
+        p: u32,
+        mut f: impl FnMut(&mut Self, u32, bool) -> Result<(), Gave>,
+    ) -> Result<(), Gave> {
+        let mut alts = SmallU32::default();
+        for c in self.kids(p) {
+            if crate::build::is_pat(self.kind(c)) {
+                alts.push(c);
+            }
+        }
+        let (join, head, reach) = (self.new_block(), self.cur, self.reachable);
+        for (i, &a) in alts.iter().enumerate() {
+            let b = self.new_block();
+            (self.cur, self.reachable) = (head, reach);
+            self.goto(b);
+            self.enter(b);
+            f(self, a, i == 0)?;
+            self.goto(join);
+        }
+        (self.cur, self.reachable) = (join, reach);
         Ok(())
     }
 

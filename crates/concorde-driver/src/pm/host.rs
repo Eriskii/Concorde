@@ -84,11 +84,27 @@ fn spawn_envp() -> Vec<*mut libc::c_char> {
     envp
 }
 
+fn signal_name(sig: i32) -> Option<&'static str> {
+    match sig {
+        libc::SIGILL => Some("SIGILL"),
+        libc::SIGTRAP => Some("SIGTRAP"),
+        libc::SIGABRT => Some("SIGABRT"),
+        libc::SIGBUS => Some("SIGBUS"),
+        libc::SIGKILL => Some("SIGKILL"),
+        libc::SIGSEGV => Some("SIGSEGV"),
+        _ => None,
+    }
+}
+
 fn format_wait_status(status: i32) -> String {
     if libc::WIFEXITED(status) {
         format!("exit status: {}", libc::WEXITSTATUS(status))
     } else if libc::WIFSIGNALED(status) {
-        format!("signal: {}", libc::WTERMSIG(status))
+        let sig = libc::WTERMSIG(status);
+        match signal_name(sig) {
+            Some(name) => format!("signal: {sig} ({name})"),
+            None => format!("signal: {sig}"),
+        }
     } else {
         format!("status: {status}")
     }
@@ -484,8 +500,18 @@ impl Host {
     }
 
     fn died(&mut self) -> String {
+        self.died_during("")
+    }
+
+    fn died_during(&mut self, what: &str) -> String {
         let st = self.wait_pid().map(format_wait_status).unwrap_or_default();
-        format!("the proc-macro host stopped ({st})")
+        if what.is_empty() {
+            format!("the proc-macro host stopped ({st}); hint: re-run with CONCORDE_PM_LOG=1 or CONCORDE_PM_DEBUG=1")
+        } else {
+            format!(
+                "proc macro `{what}`: the proc-macro host stopped ({st}); hint: re-run with CONCORDE_PM_LOG=1 or CONCORDE_PM_DEBUG=1"
+            )
+        }
     }
 
     /// Receives one length-prefixed message into `dst` (reusing its allocation across turns).
@@ -525,19 +551,19 @@ impl Host {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(self.died());
+                return Err(self.died_during(what));
             }
             let direct = buf.len() - got >= self.rx.len();
             let res = if direct { self.out.read(&mut buf[got..]) } else { self.out.read(&mut self.rx) };
             match res {
-                Ok(0) => return Err(self.died()),
+                Ok(0) => return Err(self.died_during(what)),
                 Ok(k) if direct => got += k,
                 Ok(k) => {
                     self.rx_pos = 0;
                     self.rx_len = k;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(self.died()),
+                Err(_) => return Err(self.died_during(what)),
             }
         }
         Ok(())
@@ -729,5 +755,13 @@ mod tests {
         assert_ne!(moved.as_raw_fd(), orig);
         assert_ne!(unsafe { libc::fcntl(moved.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
         drop((r, moved));
+    }
+
+    #[test]
+    fn formats_exit_and_crash_signal_names() {
+        assert_eq!(format_wait_status(libc::SIGTRAP), "signal: 5 (SIGTRAP)");
+        assert_eq!(format_wait_status(libc::SIGABRT), "signal: 6 (SIGABRT)");
+        assert_eq!(format_wait_status(libc::SIGSEGV), "signal: 11 (SIGSEGV)");
+        assert_eq!(format_wait_status(1 << 8), "exit status: 1");
     }
 }

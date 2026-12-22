@@ -147,7 +147,16 @@ impl Fx<'_, '_, '_> {
             let u = if signed { "" } else { "uns" };
             if from {
                 let (r, _) = self.soft(&format!("__fix{u}tf{w}"), vec![(v, F128)])?;
-                return if wt == tt { Ok(r) } else { self.num_cast(r, wt, tt) };
+                if wt == tt {
+                    return Ok(r);
+                }
+                if matches!(ity, TY_I8 | TY_I16) {
+                    let s = self.sc(r, TY_I32)?;
+                    let d = self.tmp(TY_I32);
+                    self.b.copy(TY_I32, d, s);
+                    return Ok(V::Sc(self.saturate_int_narrow(d, TY_I32, ity, signed), ity));
+                }
+                return self.num_cast(r, wt, tt);
             }
             let wide = if wt == st { v } else { self.num_cast(v, st, wt)? };
             let u = if signed { "" } else { "un" };

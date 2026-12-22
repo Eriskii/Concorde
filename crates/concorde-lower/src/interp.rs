@@ -254,9 +254,36 @@ impl<'m> Interp<'m> {
         self.s.heap.get(i as usize).map(|(b, a)| (b.len(), *a))
     }
 
+    /// Checks whether a read of `[addr, addr + n)` touches an unevaluated pending static.
+    fn check_pending(&mut self, addr: u64, n: usize) -> R<()> {
+        if !self.s.pending.is_empty()
+            && let Word::Data(o) = Word::of(addr)
+        {
+            let lo = o as u64;
+            let hi = lo.saturating_add(n as u64);
+            if let Some(p) = self.s.pending.iter().find(|p| {
+                let plo = p.0 as u64;
+                let phi = plo + p.1 as u64;
+                lo < phi && hi > plo
+            }) {
+                self.s.need_static = Some(p.2);
+                return Err("const eval: reads a static not evaluated yet".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Reads `n` bytes at a fake address (the result of a const that returns by pointer).
     pub fn bytes(&mut self, addr: u64, n: usize) -> R<Vec<u8>> {
-        (0..n).map(|i| self.read(addr + i as u64, 1).map(|b| b as u8)).collect()
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        self.check_pending(addr, n)?;
+        if (RO_BASE..RO_BASE + self.m.rodata.len() as u64).contains(&addr) {
+            let o = (addr - RO_BASE) as usize;
+            return self.m.rodata.get(o..o + n).map(|s| s.to_vec()).ok_or_else(|| "const eval: read past rodata".into());
+        }
+        Ok(self.mem(addr, n)?.to_vec())
     }
 
     fn mem(&mut self, addr: u64, n: usize) -> R<&mut [u8]> {
@@ -279,13 +306,7 @@ impl<'m> Interp<'m> {
 
     fn read(&mut self, addr: u64, n: usize) -> R<u128> {
         let mut b = [0u8; 16];
-        if !self.s.pending.is_empty()
-            && let Word::Data(o) = Word::of(addr)
-            && let Some(p) = self.s.pending.iter().find(|p| o >= p.0 && o - p.0 < p.1)
-        {
-            self.s.need_static = Some(p.2);
-            return Err("const eval: reads a static not evaluated yet".into());
-        }
+        self.check_pending(addr, n)?;
         if (RO_BASE..RO_BASE + self.m.rodata.len() as u64).contains(&addr) {
             let o = (addr - RO_BASE) as usize;
             let s = self.m.rodata.get(o..o + n).ok_or("const eval: read past rodata")?;
@@ -314,12 +335,24 @@ impl<'m> Interp<'m> {
         if n == 0 {
             return Ok(());
         }
-        let tmp = if (RO_BASE..RO_BASE + self.m.rodata.len() as u64).contains(&src) {
+        self.check_pending(src, n)?;
+        if (RO_BASE..RO_BASE + self.m.rodata.len() as u64).contains(&src) {
             let o = (src - RO_BASE) as usize;
-            self.m.rodata.get(o..o + n).ok_or("const eval: read past rodata")?.to_vec()
-        } else {
-            self.mem(src, n)?.to_vec()
-        };
+            let ro = self.m.rodata.get(o..o + n).ok_or("const eval: read past rodata")?;
+            self.mem(dst, n)?.copy_from_slice(ro);
+            return Ok(());
+        }
+        let lo = self.s.stack_lo();
+        if (lo..STACK_TOP).contains(&src) && (lo..STACK_TOP).contains(&dst) {
+            let (so, doff) = ((src - lo) as usize, (dst - lo) as usize);
+            let len = self.s.mem.len();
+            if so.checked_add(n).is_some_and(|e| e <= len) && doff.checked_add(n).is_some_and(|e| e <= len) {
+                self.s.low = self.s.low.min(src).min(dst);
+                self.s.mem.copy_within(so..so + n, doff);
+                return Ok(());
+            }
+        }
+        let tmp = self.mem(src, n)?.to_vec();
         self.mem(dst, n)?.copy_from_slice(&tmp);
         Ok(())
     }
@@ -436,7 +469,7 @@ impl<'m> Interp<'m> {
                     self.wr(ty, d, sext(x, sub) as u128)?;
                 }
                 OP_TRUNC => {
-                    let x = self.rd(TY_I128, a)?;
+                    let x = self.rd(ty, a)?;
                     self.wr(ty, d, x)?;
                 }
                 OP_ADDOVF_U..=OP_MULOVF_S => {
@@ -579,38 +612,7 @@ impl<'m> Interp<'m> {
     }
 
     fn arith(&self, code: u8, ty: u8, x: u128, y: u128) -> R<u128> {
-        let bits = size(ty) as u32 * 8;
-        let m = mask(ty);
-        Ok(match code {
-            OP_ADD => x.wrapping_add(y),
-            OP_SUB => x.wrapping_sub(y),
-            OP_MUL => x.wrapping_mul(y),
-            OP_AND => x & y,
-            OP_OR => x | y,
-            OP_XOR => x ^ y,
-            OP_SHL | OP_LSHR | OP_ASHR => {
-                let s = (y & m) as u32;
-                if s >= bits {
-                    return Err("const eval: shift amount out of range".into());
-                }
-                match code {
-                    OP_SHL => x << s,
-                    OP_LSHR => (x & m) >> s,
-                    _ => (sext(x, ty) >> s) as u128,
-                }
-            }
-            _ => {
-                if y & m == 0 {
-                    return Err("const eval: division by zero".into());
-                }
-                match code {
-                    OP_UDIV => (x & m) / (y & m),
-                    OP_UREM => (x & m) % (y & m),
-                    OP_SDIV => sext(x, ty).wrapping_div(sext(y, ty)) as u128,
-                    _ => sext(x, ty).wrapping_rem(sext(y, ty)) as u128,
-                }
-            }
-        } & m)
+        arith_op(code, ty, x, y)
     }
 
     fn float(&mut self, op: Op) -> R<()> {
@@ -713,8 +715,8 @@ impl<'m> Interp<'m> {
                 self.s.x[0] = a0;
             }
             "_memset" | "memset" => {
-                for i in 0..a2 {
-                    self.write(a0 + i, 1, a1 as u8 as u128)?;
+                if a2 > 0 {
+                    self.mem(a0, a2 as usize)?.fill(a1 as u8);
                 }
                 self.s.x[0] = a0;
             }
@@ -835,6 +837,42 @@ impl<'m> Interp<'m> {
     }
 }
 
+fn arith_op(code: u8, ty: u8, x: u128, y: u128) -> R<u128> {
+    let bits = size(ty) as u32 * 8;
+    let m = mask(ty);
+    Ok(match code {
+        OP_ADD => x.wrapping_add(y),
+        OP_SUB => x.wrapping_sub(y),
+        OP_MUL => x.wrapping_mul(y),
+        OP_AND => x & y,
+        OP_OR => x | y,
+        OP_XOR => x ^ y,
+        OP_SHL | OP_LSHR | OP_ASHR => {
+            let ym = y & m;
+            if ym >= bits as u128 {
+                return Err("const eval: shift amount out of range".into());
+            }
+            let s = ym as u32;
+            match code {
+                OP_SHL => x << s,
+                OP_LSHR => (x & m) >> s,
+                _ => (sext(x, ty) >> s) as u128,
+            }
+        }
+        _ => {
+            if y & m == 0 {
+                return Err("const eval: division by zero".into());
+            }
+            match code {
+                OP_UDIV => (x & m) / (y & m),
+                OP_UREM => (x & m) % (y & m),
+                OP_SDIV => sext(x, ty).wrapping_div(sext(y, ty)) as u128,
+                _ => sext(x, ty).wrapping_rem(sext(y, ty)) as u128,
+            }
+        }
+    } & m)
+}
+
 fn ovf(code: u8, ty: u8, x: u128, y: u128) -> (u128, bool) {
     let m = mask(ty);
     let (ux, uy) = (x & m, y & m);
@@ -912,5 +950,16 @@ mod tests {
         assert_eq!(ovf(OP_ADDOVF_S, TY_I8, 127, 1), (128, true));
         assert_eq!(ovf(OP_SUBOVF_S, TY_I8, 128, 1), (127, true));
         assert_eq!(ovf(OP_ADDOVF_U, TY_I8, 255, 1), (0, true));
+    }
+
+    #[test]
+    fn arith_shift_rejects_high_bit_overflow_without_u32_truncation() {
+        // Previously `(y & m) as u32` truncated `1u64 << 32` to `0`, silently allowing out-of-range 64/128-bit shifts.
+        assert!(arith_op(OP_SHL, TY_I64, 1, 1u128 << 32).is_err());
+        assert!(arith_op(OP_LSHR, TY_I64, 16, (1u128 << 32) | 2).is_err());
+        assert!(arith_op(OP_ASHR, TY_I128, 16, 1u128 << 64).is_err());
+        assert_eq!(arith_op(OP_SHL, TY_I64, 1, 63), Ok(1u128 << 63));
+        assert_eq!(arith_op(OP_LSHR, TY_I128, 1u128 << 127, 127), Ok(1));
+        assert_eq!(arith_op(OP_ASHR, TY_I8, 0x80, 7), Ok(0xFF));
     }
 }

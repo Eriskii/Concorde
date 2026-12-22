@@ -349,6 +349,13 @@ impl Expander {
             });
         }
         let (base, roots) = self.append_parsed_roots(parsed.arena.seg(), lo as u32, NONE);
+        let crate::parse::Parsed { arena: parsed_arena, errors: parsed_errors } = parsed;
+        if parsed_arena.len() >= super::round::DROP_BESIDE_NODES && !concorde_cpu::is_beside() {
+            self.push_bg_drop(std::thread::spawn(move || drop(parsed_arena)));
+        } else {
+            drop(parsed_arena);
+        }
+        drop(parsed_errors);
         let first_exp = self.expansions.len();
         self.exp_of.reserve(jobs.len());
         self.expansions.reserve(jobs.len());
@@ -658,7 +665,7 @@ impl Expander {
                     end = self.toks.len();
                     r
                 }
-                Some(CallPlan::Include(Err(msg))) => Err(msg),
+                Some(CallPlan::Include(Err(msg))) if !msg.starts_with(builtins::EAGER) => Err(msg),
                 _ => self.expand_in_place(m, &call, None, true, &mut placed, &mut end),
             };
             match r {

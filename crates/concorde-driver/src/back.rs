@@ -481,7 +481,7 @@ pub(crate) fn back(
             drop(awake.take());
             concorde_gpu::release_lock_when_idle();
         }
-        drop(dump);
+        std::mem::forget(dump);
         drop(world.ex.pm.take());
         let (gpu, rest) = world.into_parts();
         std::mem::forget((gpu, rest, p, keep_alive, src, adts_opt, adts_bg, ahead, by_def, closures, deferred_drops));
@@ -717,7 +717,12 @@ pub(crate) fn back(
     if !bck_bodies.is_empty() {
         keep_alive = bck_bodies;
     }
-    drop(dump);
+    if !keep && !cfg.pm_host {
+        // One-shot CLI exit: skip synchronous `WorldDump` drop right before `generate()`/`_exit(0)`.
+        std::mem::forget(dump);
+    } else {
+        drop(dump);
+    }
     let teardown = Teardown {
         bodies: keep_alive,
         fn_by_tok: std::mem::take(&mut src.fn_by_tok),

@@ -236,7 +236,23 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
 /// Runs the twin of the header pass (`res_head_count`, `res_head_paths`) over `bodies`; `flags` are the splice's node
 /// flags (`NOT_HEADER`). The layout of the output is `resolve_bodies`'s.
 pub fn resolve_heads(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32], threads: usize) -> TwinOut {
-    run(r, bodies, threads, true, |tab, d0, crates, b, _, out, m, o| {
+    resolve_heads_inner(r, arena, flags, bodies, threads, true)
+}
+
+/// Like [`resolve_heads`], omitting per-body [`Meter`] storage when the caller only needs the records and status.
+pub fn resolve_heads_no_meters(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32], threads: usize) -> TwinOut {
+    resolve_heads_inner(r, arena, flags, bodies, threads, false)
+}
+
+fn resolve_heads_inner(
+    r: &Resolved,
+    arena: &Arena<'_>,
+    flags: &[u32],
+    bodies: &[u32],
+    threads: usize,
+    keep_meters: bool,
+) -> TwinOut {
+    run(r, bodies, threads, keep_meters, |tab, d0, crates, b, _, out, m, o| {
         let cnt = head_count(arena, flags, b, m, o);
         head_paths(tab, arena, flags, d0, crates, b, cnt, out, m)
     })

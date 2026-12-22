@@ -279,14 +279,25 @@ impl Chk<'_> {
         self.push(pk::OBLIG, bi, NONE, parts.principal, li, 0);
     }
 
-    /// Does `t` (resolved) still contain an inference variable? A walk of at most 256 type nodes; a larger type
-    /// counts as having one.
+    /// Does `t` (resolved) still contain an inference variable? Uses `tf::HAS_INFER` for an O(1) zero-alloc fast path
+    /// and walks at most 256 type nodes otherwise.
     pub(crate) fn has_vars(&mut self, t: u32) -> bool {
-        let mut todo = vec![self.resolve(t)];
+        use concorde_ty::consts::tf;
+        if t == 0 || t == UNSET || t & CONST_TAG != 0 || self.s.tcx.flags(t) & tf::HAS_INFER == 0 {
+            return false;
+        }
+        let r = self.resolve(t);
+        if r == 0 || r == UNSET || r & CONST_TAG != 0 || self.s.tcx.flags(r) & tf::HAS_INFER == 0 {
+            return false;
+        }
+        if self.kind(r) == tk::INFER {
+            return true;
+        }
+        let mut todo = vec![r];
         let mut kids = vec![];
         for _ in 0..256 {
             let Some(x) = todo.pop() else { return false };
-            if x == 0 || x == UNSET || x & CONST_TAG != 0 {
+            if x == 0 || x == UNSET || x & CONST_TAG != 0 || self.s.tcx.flags(x) & tf::HAS_INFER == 0 {
                 continue;
             }
             if self.kind(x) == tk::INFER {

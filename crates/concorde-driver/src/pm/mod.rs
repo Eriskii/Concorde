@@ -49,6 +49,28 @@ fn decl_sigs(decls: &[(u32, PmDecl)]) -> Vec<DeclSig> {
     decls.iter().map(|(k, d)| (*k, d.kind, d.name.clone(), d.attrs.clone())).collect()
 }
 
+/// Formats a host build error cleanly without leaking `errors::ALREADY_REPORTED_PREFIX` (`\x00`).
+pub(super) fn format_host_build_error(e: &str) -> String {
+    let clean = e.strip_prefix(crate::errors::ALREADY_REPORTED_PREFIX).unwrap_or(e);
+    format!("building the proc-macro host: {clean}")
+}
+
+/// Actionable error when the running proc-macro host's macro list disagrees with the compile-time scan/list.
+pub(super) fn decl_mismatch_error(expected: &[DeclSig], actual: &[DeclSig]) -> String {
+    let detail = expected
+        .iter()
+        .zip(actual.iter())
+        .enumerate()
+        .find(|(_, (a, b))| a != b)
+        .map(|(i, (a, b))| format!(" (first diff at #{i}: expected `{}`, host reported `{}`)", a.2, b.2))
+        .unwrap_or_default();
+    format!(
+        "the proc-macro host listed {} macros vs {} expected{detail}; re-run with CONCORDE_PM_LOG=1 for details",
+        actual.len(),
+        expected.len()
+    )
+}
+
 /// Slices the macro host's dependency graph directly from the already-parsed program `graph` (rooted at `pms`),
 /// avoiding redundant disk reads, `canonicalize` syscalls, and manifest re-parsing for every host crate.
 pub(super) fn slice_host_graph(graph: &Graph, pms: &[usize]) -> Graph {
@@ -600,9 +622,10 @@ fn host_sources(
 /// `static_scan_decls` for plain `#[proc_macro*]` crate roots, or from the host build's front end after its item
 /// rounds): each of them a stub crate, the libraries only they need left out. The build then runs beside the host's;
 /// its invocations wait for the host (`Pending`).
-pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Result<Prepared, String> {
+pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0: Instant) -> Result<Prepared, String> {
     let t = Instant::now();
     let host_graph = slice_host_graph(graph, pms);
+    let crate_env_inputs = hosts::CrateEnvs::snapshot_graph(cfg, user_abs, graph);
     let static_listed = scan::scan_decls(graph, pms);
     let (tx, rx) = if static_listed.is_some() {
         (None, None)
@@ -621,9 +644,6 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
         let _ = shared.listed.set(decl_sigs(l));
     }
     let (sh, env) = (shared.clone(), cfg.env_set.clone());
-    // Compute `CrateEnvs::from_graph` after spawning the host build thread so canonicalizing 250-400 crate paths
-    // overlaps with host front-end startup (0 ms added to host spawn latency).
-    let (env_tx, env_rx) = std::sync::mpsc::sync_channel::<hosts::CrateEnvs>(1);
     // The host's build runs on a thread of its own, with the driver thread's stack (`main.rs`).
     std::thread::Builder::new()
         .name("proc-macro host build".into())
@@ -637,30 +657,20 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
                 crate::pipeline::build_host(&cfg, Some(host_graph), t0)
             }));
             let r = match built {
-                Ok(r) => r.map_err(|e| format!("building the proc-macro host: {e}")),
+                Ok(r) => r.map_err(|e| format_host_build_error(&e)),
                 Err(p) => {
                     Err(format!("building the proc-macro host: the compiler panicked: {}", crate::panic_message(&p)))
                 }
             };
-            let crate_envs = env_rx.recv().unwrap_or_default();
-            let r = r.and_then(|_| hosts::Hosts::start(&exe, &env, crate_envs)).and_then(|h| {
-                match sh.listed.get() {
+            let r = r
+                .and_then(|_| hosts::Hosts::start(&exe, &env, hosts::CrateEnvs::from_inputs(crate_env_inputs)))
+                .and_then(|h| match sh.listed.get() {
                     Some(l) if *l != decl_sigs(h.decls()) => {
-                        if std::env::var_os("CONCORDE_PM_LOG").is_some() {
-                            let actual = decl_sigs(h.decls());
-                            eprintln!("[pm-scan] handshake mismatch: scanned {} vs host {}", l.len(), actual.len());
-                            for (idx, (a, b)) in l.iter().zip(actual.iter()).enumerate() {
-                                if a != b {
-                                    eprintln!("[pm-scan]   first diff at #{idx}: scanned={a:?} host={b:?}");
-                                    break;
-                                }
-                            }
-                        }
-                        Err("the proc-macro host lists other macros than its build".into())
+                        let actual = decl_sigs(h.decls());
+                        Err(decl_mismatch_error(l, &actual))
                     }
                     _ => Ok(h),
-                }
-            });
+                });
             // Nothing more is listed (a build that failed before its list ends the program's wait for it).
             cfg.pm_decls = None;
             *sh.host_ms.lock().unwrap_or_else(|e| e.into_inner()) = th.elapsed().as_secs_f64() * 1e3;
@@ -671,8 +681,6 @@ pub fn prepare(cfg: &Cfg, graph: &mut Graph, pms: &[usize], t0: Instant) -> Resu
             sh.ready.notify_all();
         })
         .map_err(|e| format!("proc-macro host: no thread: {e}"))?;
-    let user_root = std::fs::canonicalize(&cfg.file).unwrap_or_else(|_| PathBuf::from(&cfg.file));
-    let _ = env_tx.send(hosts::CrateEnvs::from_graph(cfg, &user_root, graph));
     // The program's build starts from the static scan (instant) or the host build's list of the macros.
     let listed = match static_listed {
         Some(l) => l,
@@ -1427,5 +1435,19 @@ mod tests {
         let mut r = wire::R::new(out.bytes());
         assert_eq!(r.u8(), 1, "expected Result::Err tag");
         assert_eq!(r.opt_str(), Some("boom inside server dispatch"));
+    }
+
+    #[test]
+    fn formats_host_errors_without_nul_and_names_decl_mismatches() {
+        let wrapped = format_host_build_error(&format!("{}could not compile: 2 type errors", crate::errors::ALREADY_REPORTED_PREFIX));
+        assert_eq!(wrapped, "building the proc-macro host: could not compile: 2 type errors");
+        assert!(!wrapped.contains('\0'));
+
+        let expected = vec![(0, 0, "Serialize".into(), vec![]), (0, 0, "Deserialize".into(), vec![])];
+        let actual = vec![(0, 0, "Serialize".into(), vec![]), (0, 0, "Other".into(), vec![])];
+        let msg = decl_mismatch_error(&expected, &actual);
+        assert!(msg.contains("listed 2 macros vs 2 expected"), "{msg}");
+        assert!(msg.contains("expected `Deserialize`"), "{msg}");
+        assert!(msg.contains("host reported `Other`"), "{msg}");
     }
 }

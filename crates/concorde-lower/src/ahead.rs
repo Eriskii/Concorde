@@ -47,7 +47,7 @@ impl Ahead {
         };
         let _span = concorde_cpu::trace::span("lowering's shard modules and scratch (ahead)");
         let shard_modules = if shards > 1 {
-            let caps = crate::shards::shard_caps_for_world(1 << 14, shards, n_roots, n_defs);
+            let caps = crate::shards::shard_caps_for_world_budgeted(1 << 14, shards, n_roots, n_defs);
             (0..shards)
                 .map_while(|_| {
                     let mut m = ModuleBuf::new(ctx, caps).ok()?;

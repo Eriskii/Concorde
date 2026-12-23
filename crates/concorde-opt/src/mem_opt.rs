@@ -519,6 +519,16 @@ pub fn run(f: &mut SsaFn) -> bool {
     run_with_attrs(f, None)
 }
 
+/// Runs ONLY forward `MemCpy`/`SlotCopy` copy-elision (used right between `sroa` Phase 1 `StackAddr` deref
+/// rewriting and Phase 2 scalarization so temporary `56B`/`64B` stack bounces like `middle::Arena::alloc`
+/// collapse straight from `src -> dst` BEFORE scalarization can shred them into scalar spills!).
+pub(crate) fn elide_copies(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+    if f.blocks.is_empty() || f.inst_count() > MAX_MEM_OPT_INSTS {
+        return false;
+    }
+    elide_forward_copies(f, attrs)
+}
+
 /// Runs store-to-load forwarding, RLE, forward `MemCpy`/`SlotCopy` copy-elision, and DSE on `f`, using whole-program
 /// [`FnAttrs`] so `READ_ONLY`/`NO_MEM` direct calls never kill dominating loads or block DSE / copy-elision.
 pub fn run_with_attrs(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {

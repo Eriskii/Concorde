@@ -328,6 +328,7 @@ fn clone_cfg_for_jit(
         std_pack: cfg.std_pack.clone(),
         precompiled_std: cfg.precompiled_std,
         incremental: None,
+        incremental_explicit: false,
         in_memory: true,
         keep_going: cfg.keep_going,
         edition: cfg.edition,
@@ -347,11 +348,13 @@ fn clone_cfg_for_jit(
         metadata: cfg.metadata.clone(),
         threads: cfg.threads,
         build_script: false,
+        force_unstable_if_unmarked: cfg.force_unstable_if_unmarked,
         pm_host: false,
         pm_decls: None,
         jit_out: Some(jit_out),
         patch_map_out: None,
         inc_capture_out,
+        check_inc_out: None,
     }
 }
 

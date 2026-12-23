@@ -219,18 +219,22 @@ impl Tys<'_> {
                     return c;
                 }
                 memo.insert(t, Yes);
-                let c = match e[0] {
-                    tk::TUPLE => self.all_copy(self.list(e[1]), env, memo, depth),
-                    tk::ARRAY => self.copy_d(e[1], env, memo, depth + 1),
-                    tk::CLOSURE => {
-                        // A coroutine (its kind argument is a marker, not an integer kind) is never `Copy` here.
-                        match self.list(e[2]).last() {
-                            Some(&u) => self.copy_d(u, env, memo, depth + 1),
-                            None => Yes,
+                let c = if self.env_has_copy(t, env) {
+                    Yes
+                } else {
+                    match e[0] {
+                        tk::TUPLE => self.all_copy(self.list(e[1]), env, memo, depth),
+                        tk::ARRAY => self.copy_d(e[1], env, memo, depth + 1),
+                        tk::CLOSURE => {
+                            // A coroutine (its kind argument is a marker, not an integer kind) is never `Copy` here.
+                            match self.list(e[2]).last() {
+                                Some(&u) => self.copy_d(u, env, memo, depth + 1),
+                                None => Yes,
+                            }
                         }
+                        tk::PARAM => No,
+                        _ => self.adt_copy(e[1], e[2], env, memo, depth),
                     }
-                    tk::PARAM => self.param_copy(t, env),
-                    _ => self.adt_copy(e[1], e[2], env, memo, depth),
                 };
                 memo.insert(t, c);
                 c
@@ -248,18 +252,13 @@ impl Tys<'_> {
         Copyness::Yes
     }
 
-    /// A type parameter is `Copy` when its env says so (the envs are elaborated: a bound whose supertraits include
-    /// `Copy` lists `Copy` too).
-    fn param_copy(&self, t: u32, env: &[Clause]) -> Copyness {
-        for c in env {
-            if let Clause::Trait { trait_def, args } = *c
-                && trait_def == self.copy_trait
-                && self.list(args).first() == Some(&t)
-            {
-                return Copyness::Yes;
-            }
-        }
-        Copyness::No
+    /// Whether `env` explicitly grants `t: Copy` (covers both `T: Copy` params and compound where-clauses like
+    /// `where UInt<Ui, Bi>: Copy`; envs are elaborated so supertraits of `Copy` list `Copy` too).
+    #[inline]
+    pub(crate) fn env_has_copy(&self, t: u32, env: &[Clause]) -> bool {
+        env.iter().any(|c| {
+            matches!(*c, Clause::Trait { trait_def, args } if trait_def == self.copy_trait && self.list(args).first() == Some(&t))
+        })
     }
 
     fn adt_copy(&self, def: u32, args: u32, env: &[Clause], memo: &mut FxMap<u32, Copyness>, depth: u32) -> Copyness {
@@ -362,5 +361,57 @@ mod tests {
         assert_eq!(snap.ents()[t_ref as usize], tcx.ent(t_ref));
         assert_eq!(snap.ents().as_ptr(), tcx.view().base_ents.as_ptr(), "must share Arc base without copying");
         assert_eq!(snap.pool().as_ptr(), tcx.view().base_pool.as_ptr(), "must share Arc pool without copying");
+    }
+
+    #[test]
+    fn copy_honors_compound_where_clause_bounds() {
+        let mut tcx = concorde_ty::solve_cpu::Tcx::from_view(
+            concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 },
+            1,
+        );
+        let p_ui = tcx.mk(tk::PARAM, 0, 0);
+        let p_bi = tcx.mk(tk::PARAM, 1, 0);
+        let adt_args = tcx.intern_list(&[p_ui, p_bi]);
+        let uint_ty = tcx.mk(tk::ADT, 7, adt_args);
+        let tup_ty = tcx.mk(tk::TUPLE, adt_args, 0);
+        let arr_len = tcx.error_const();
+        let arr_ty = tcx.mk(tk::ARRAY, p_ui, arr_len & !CONST_TAG);
+        let copy_uint_args = tcx.intern_list(&[uint_ty]);
+        let copy_tup_args = tcx.intern_list(&[tup_ty]);
+        let copy_arr_args = tcx.intern_list(&[arr_ty]);
+        tcx.freeze();
+        let snap = Snapshot::from_tcx(&tcx);
+        let w = World::default();
+        let empty_u8: FxMap<u32, u8> = FxMap::default();
+        let empty_impls: FxMap<u32, Vec<u32>> = FxMap::default();
+        let empty_drop: FxMap<u32, ()> = FxMap::default();
+        let copy_trait = 42;
+        let tys = Tys {
+            ents: snap.ents(),
+            pool: snap.pool(),
+            w: &w,
+            lifetimes: &empty_u8,
+            boxed: UNSET,
+            copy_trait,
+            copy_impls: &empty_impls,
+            drop_adts: &empty_drop,
+        };
+
+        // Without where-clauses, unconstrained `UInt<Ui, Bi>`, `(Ui, Bi)`, and `[Ui; 4]` are non-Copy.
+        assert_eq!(tys.copy(uint_ty, &[], &mut FxMap::default()), Copyness::No);
+        assert_eq!(tys.copy(tup_ty, &[], &mut FxMap::default()), Copyness::No);
+        assert_eq!(tys.copy(arr_ty, &[], &mut FxMap::default()), Copyness::No);
+
+        // With `where UInt<Ui, Bi>: Copy` (typenum `GetBit`/`PrivateDivIf` pattern) and compound bounds in env:
+        let env = [
+            Clause::Trait { trait_def: copy_trait, args: copy_uint_args },
+            Clause::Trait { trait_def: copy_trait, args: copy_tup_args },
+            Clause::Trait { trait_def: copy_trait, args: copy_arr_args },
+        ];
+        assert_eq!(tys.copy(uint_ty, &env, &mut FxMap::default()), Copyness::Yes);
+        assert_eq!(tys.copy(tup_ty, &env, &mut FxMap::default()), Copyness::Yes);
+        assert_eq!(tys.copy(arr_ty, &env, &mut FxMap::default()), Copyness::Yes);
+        // Unrelated unconstrained param `Ui` remains non-Copy.
+        assert_eq!(tys.copy(p_ui, &env, &mut FxMap::default()), Copyness::No);
     }
 }

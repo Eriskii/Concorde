@@ -183,9 +183,7 @@ pub fn rodata(out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Spots>, St
     let mut at = vec![0u32; uniq.len()];
     for &u in &order {
         let (_, align, bytes) = uniq[u as usize];
-        align_pad(&mut out.rodata, align);
-        at[u as usize] = out.rodata.len() as u32;
-        out.rodata.extend_from_slice(bytes);
+        at[u as usize] = out.add_rodata(bytes, align as usize);
     }
     Ok(shards
         .iter()
@@ -525,12 +523,70 @@ pub fn imports(imports: &mut Vec<String>, base: &Base, shards: &[Appendix]) -> V
 
 #[cfg(test)]
 mod tests {
-    use super::finalize_vtable_method_relocs;
+    use super::{Item, finalize_vtable_method_relocs, ik, prepare, rodata};
+    use crate::merge::{Appendix, Base};
+    use concorde_codegen::ir::{Caps, ModuleBuf};
+    use concorde_gpu::MetalContext;
 
     #[test]
     fn finalize_vtable_method_relocs_dedups_and_drops_collided_offsets() {
         let mut v = vec![(48, 4), (16, 1), (32, 3), (16, 1), (32, 2), (64, 5)];
         finalize_vtable_method_relocs(&mut v);
         assert_eq!(v, vec![(16, 1), (48, 4), (64, 5)]);
+    }
+
+    #[test]
+    fn rodata_merge_preserves_alignment_and_records_rodata_items() {
+        let ctx = MetalContext::host_only();
+        let caps = Caps { ops: 16, funcs: 4, blocks: 4 };
+        let mut out = ModuleBuf::new(&ctx, caps).unwrap();
+        // Base starts with an unaligned 3-byte string literal.
+        let base_str = out.add_rodata(b"abc", 1);
+        assert_eq!(base_str, 0);
+        let base = Base::of(&out);
+
+        let mut layout_bytes = Vec::new();
+        layout_bytes.extend_from_slice(&8u64.to_le_bytes()); // align = 8
+        layout_bytes.extend_from_slice(&56u64.to_le_bytes()); // size = 56
+        let simd_bytes = [0x5Au8; 16];
+
+        // Shard 0 adds `const LAYOUT` (align 8) + 16B SIMD const (align 16).
+        let mut m0 = ModuleBuf::new(&ctx, caps).unwrap();
+        m0.rodata = out.rodata.clone();
+        let o0_lay = m0.add_rodata(&layout_bytes, 8);
+        let o0_simd = m0.add_rodata(&simd_bytes, 16);
+        let items0 = vec![
+            Item { off: o0_lay, len: 16, align: 8, kind: ik::RO, who: 0 },
+            Item { off: o0_simd, len: 16, align: 16, kind: ik::RO, who: 0 },
+        ];
+        let prep0 = prepare(&m0, &base, &items0).unwrap();
+
+        // Shard 1 independently adds the same `const LAYOUT` (align 8).
+        let mut m1 = ModuleBuf::new(&ctx, caps).unwrap();
+        m1.rodata = out.rodata.clone();
+        let o1_lay = m1.add_rodata(&layout_bytes, 8);
+        let items1 = vec![Item { off: o1_lay, len: 16, align: 8, kind: ik::RO, who: 0 }];
+        let prep1 = prepare(&m1, &base, &items1).unwrap();
+
+        let apps = vec![
+            Appendix { m: m0, funcs: vec![], decl: vec![], items: items0, prep: prep0 },
+            Appendix { m: m1, funcs: vec![], decl: vec![], items: items1, prep: prep1 },
+        ];
+        let spots = rodata(&mut out, &apps).unwrap();
+        let merged_lay0 = spots[0][0].2;
+        let merged_simd = spots[0][1].2;
+        let merged_lay1 = spots[1][0].2;
+
+        // Deduplicated across shards and strictly aligned!
+        assert_eq!(merged_lay0, merged_lay1);
+        assert_eq!(merged_lay0 % 8, 0);
+        assert_eq!(merged_simd % 16, 0);
+        assert_eq!(&out.rodata[merged_lay0 as usize..merged_lay0 as usize + 16], layout_bytes.as_slice());
+        assert_eq!(&out.rodata[merged_simd as usize..merged_simd as usize + 16], &simd_bytes);
+        // `out.rodata_items` covers every item (base + merged shards) in sorted order with exact `align_log2`.
+        assert_eq!(out.rodata_items.len(), 3);
+        assert_eq!(out.rodata_items.last().map(|&(o, l, _)| (o + l) as usize), Some(out.rodata.len()));
+        assert!(out.rodata_items.contains(&(merged_lay0, 16, 3)));
+        assert!(out.rodata_items.contains(&(merged_simd, 16, 4)));
     }
 }

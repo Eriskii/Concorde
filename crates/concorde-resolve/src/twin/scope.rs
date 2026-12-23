@@ -487,7 +487,12 @@ fn block_use(
                     return false;
                 }
                 let l = t.look_in(cont, ns, name, NONE, [NONE; 3], mm, o, m);
-                if l.status == LK_FOUND && l.res != 0 && l.res != ABSENT && res::class(l.res) != res::ERR {
+                if l.status == LK_FOUND
+                    && l.res != 0
+                    && l.res != ABSENT
+                    && res::class(l.res) != res::ERR
+                    && t.vis_accessible(l.vis, mm, o, m)
+                {
                     r = l.res;
                     return true;
                 }

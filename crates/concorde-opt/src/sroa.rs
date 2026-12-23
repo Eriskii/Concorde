@@ -16,7 +16,9 @@
 
 use concorde_cpu::FxMap;
 
+use crate::attrs::FnAttrs;
 use crate::ir::*;
+use crate::mem_opt;
 
 /// Maximum byte length of a non-overlapping `SlotCopy` eligible for scalarization.
 const MAX_SCALARIZE_COPY_BYTES: u32 = 128;
@@ -29,13 +31,27 @@ const MAX_SCALARIZE_MEMCPY_CHUNKS: usize = 16;
 
 /// Runs SROA on `f`. Returns the number of newly created scalar slots (or scalarized/promoted ops).
 pub fn run(f: &mut SsaFn) -> usize {
+    run_with_attrs(f, None)
+}
+
+/// Runs SROA on `f`, invoking `mem_opt::elide_copies(f, attrs)` right between Phase 1 (`StackAddr` deref
+/// rewriting) and Phase 2 (`SlotCopy`/`MemCpy` scalarization) so temporary `33..=128 B` stack bounces
+/// (`src -> local_slot -> dst`, e.g. `middle::Arena::alloc` 56B `Predicate` / 64B `TyKind`) collapse to a single
+/// direct copy BEFORE scalarization can shred them into scalar loads/stores.
+pub fn run_with_attrs(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
     if f.slots.is_empty() || f.blocks.is_empty() {
         return 0;
     }
 
     let mut progress = 0usize;
-    let (p1, ptr_origin) = rewrite_stack_addr_derefs(f);
+    let (p1, mut ptr_origin) = rewrite_stack_addr_derefs(f);
     progress += p1;
+    if mem_opt::elide_copies(f, attrs) {
+        progress += 1;
+        let (p1b, po2) = rewrite_stack_addr_derefs(f);
+        progress += p1b;
+        ptr_origin = po2;
+    }
     progress += scalarize_slot_copies(f, &ptr_origin);
     progress += decompose_mixed_width_slots(f);
     progress += split_aggregate_slots(f);
@@ -640,10 +656,17 @@ fn scalarize_slot_copies(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) ->
                         let s_orig = ptr_origin.get(src.index()).copied().flatten();
                         match (d_orig, s_orig) {
                             // One-sided `MemCpy(sret/out_ptr, &src_slot[soff], len)`:
+                            // For `33..=64 B` opaque pass-through slots with ZERO scalar field accesses (e.g.
+                            // standalone `middle::Arena::alloc`'s 56B value temp), keep compact NEON `MemCpy` intact
+                            // instead of shredding into 7+ scalar loads/stores that spill across cold `grow` calls!
                             (None, Some((ss, soff)))
                                 if soff >= 0
                                     && (soff as u64).saturating_add(len as u64) <= f.slots[ss.index()].size as u64
-                                    && (len <= 32 || !has_non_memcpy_escape[ss.index()]) =>
+                                    && (len <= 32
+                                        || (!has_non_memcpy_escape[ss.index()]
+                                            && slot_bounds[ss.index()]
+                                                .iter()
+                                                .any(|&(lo, hi)| lo < (soff as u32) + len && (soff as u32) < hi))) =>
                             {
                                 let soff = soff as u32;
                                 cuts.clear();
@@ -672,7 +695,11 @@ fn scalarize_slot_copies(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) ->
                             (Some((ds, doff)), None)
                                 if doff >= 0
                                     && (doff as u64).saturating_add(len as u64) <= f.slots[ds.index()].size as u64
-                                    && (len <= 32 || !has_non_memcpy_escape[ds.index()]) =>
+                                    && (len <= 32
+                                        || (!has_non_memcpy_escape[ds.index()]
+                                            && slot_bounds[ds.index()]
+                                                .iter()
+                                                .any(|&(lo, hi)| lo < (doff as u32) + len && (doff as u32) < hi))) =>
                             {
                                 let doff = doff as u32;
                                 cuts.clear();
@@ -1491,6 +1518,87 @@ mod tests {
                     "bit-exact mismatch for ({lo_v:#x}, {hi_v:#x}, {mask_v:#x}, {tag_v:#x})"
                 );
             }
+        }
+    }
+
+    /// Wave 75: verifies 56B `middle::Arena::alloc` double-copy (`slot_A -> slot_B -> dst_ptr`) collapses BEFORE
+    /// SROA scalarization shreds `slot_B` into 7+ scalar spills, leaving ZERO stack frame bytes and executing
+    /// bit-exact live on Apple Silicon `MAP_JIT`!
+    #[test]
+    fn wave75_arena_alloc_56b_copy_elides_stack_bounce_before_sroa_live_jit() {
+        let mut f = SsaFn::new(0, "_w75_arena_56b".into());
+        let b0 = f.new_block();
+        let dst_ptr = f.new_val(Ty::Ptr);
+        let x0 = f.new_val(Ty::I64);
+        let x1 = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, dst_ptr),
+            (AbiReg::Gpr(1), Ty::I64, x0),
+            (AbiReg::Gpr(2), Ty::I64, x1),
+        ];
+        let slot_a = f.new_slot(56, 8, 0);
+        let slot_b = f.new_slot(56, 8, 56);
+        let p_a = f.new_val(Ty::Ptr);
+        let p_b = f.new_val(Ty::Ptr);
+
+        let mut insts = vec![
+            Inst::Param { dst: dst_ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: x0, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: x1, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+        ];
+        // Write 7 I64 fields into `slot_a` (like `intern_predicate` constructing a 56B `Predicate`).
+        for k in 0..7u32 {
+            let v = f.new_val(Ty::I64);
+            let base = if (k & 1) == 0 { x0 } else { x1 };
+            insts.push(Inst::IntBinImm { dst: v, ty: Ty::I64, op: IntBinOp::Add, lhs: base, imm: (k as u64) * 10 });
+            insts.push(Inst::SlotStore { ty: Ty::I64, slot: slot_a, off: k * 8, val: v });
+        }
+        // Bounce `slot_a -> slot_b` (56B) then `slot_b -> dst_ptr` (56B) like inlined `middle::Arena::alloc`!
+        insts.push(Inst::StackAddr { dst: p_a, slot: slot_a, off: 0 });
+        insts.push(Inst::StackAddr { dst: p_b, slot: slot_b, off: 0 });
+        insts.push(Inst::MemCpy { dst: p_b, src: p_a, len: 56 });
+        insts.push(Inst::MemCpy { dst: dst_ptr, src: p_b, len: 56 });
+        f.blocks[b0.index()].insts = insts;
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, dst_ptr)]);
+
+        assert!(run_with_attrs(&mut f, None) > 0);
+        crate::mem2reg::run(&mut f);
+        crate::gvn::run(&mut f, 3);
+        f.verify().expect("valid SSA after Wave 75 56B copy-elision + SROA");
+
+        assert!(f.slots[slot_b.index()].dead, "bounce slot_b (56B) must be completely eliminated!");
+        assert!(
+            !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotCopy { .. })),
+            "both 56B copies must collapse straight into direct dst stores: {:?}",
+            f.blocks[0].insts
+        );
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            use concorde_gpu::MetalContext;
+
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile _w75_arena_56b");
+            assert!(
+                nf.unwind.frameless && nf.unwind.frame_bytes == 0,
+                "56B Arena::alloc copy-elision must produce 0-byte frameless leaf! frame={}",
+                nf.unwind.frame_bytes
+            );
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 1, blocks: 1 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w75_arena_56b".into()];
+            m.exports = vec![("_w75_arena_56b".into(), 0)];
+            m.native_fns = vec![Some(nf)];
+            let jit = JitImage::load(&m, JitConfig::default()).expect("JIT load");
+            let fun: extern "C" fn(*mut u64, u64, u64) -> *mut u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w75_arena_56b")).unwrap() as usize) };
+            let mut out = [0u64; 7];
+            let ret = fun(out.as_mut_ptr(), 100, 1000);
+            assert_eq!(ret, out.as_mut_ptr());
+            assert_eq!(out, [100, 1010, 120, 1030, 140, 1050, 160]);
         }
     }
 }

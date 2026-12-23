@@ -303,9 +303,259 @@ pub fn run_with_attrs(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) ->
             changed = true;
             changed |= instcombine(f, opt_mode);
         }
+        if reassociate_late_operand(f) {
+            changed = true;
+        }
     }
     changed |= dce(f);
     changed
+}
+
+/// Strength-reduces `a * k` (or `acc +/- a * k`) when `k = 2^s + 1` or `k = 2^s - 1` into 1–2 cycle
+/// shift+add/sub ops (`add/sub d, a, a, lsl #s`) instead of 3-cycle `mul`/`madd`/`msub` + constant register.
+fn emit_mul_shift_add_sub(
+    f: &mut SsaFn,
+    out: &mut Vec<Inst>,
+    dst: Val,
+    ty: Ty,
+    a: Val,
+    k: u64,
+    acc_opt: Option<(Val, bool)>,
+) -> bool {
+    if !matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
+        return false;
+    }
+    let bits = ty.bits() as u64;
+    let km = k & ty.mask_u64();
+    if km >= 3 && (km - 1).is_power_of_two() {
+        let s = (km - 1).trailing_zeros() as u64;
+        if s >= 1 && s < bits {
+            let sh = f.new_val(ty);
+            out.push(Inst::IntBinImm { dst: sh, ty, op: IntBinOp::Shl, lhs: a, imm: s });
+            if let Some((acc, is_sub)) = acc_opt {
+                let prod = f.new_val(ty);
+                out.push(Inst::IntBin { dst: prod, ty, op: IntBinOp::Add, lhs: a, rhs: sh });
+                out.push(Inst::IntBin {
+                    dst,
+                    ty,
+                    op: if is_sub { IntBinOp::Sub } else { IntBinOp::Add },
+                    lhs: acc,
+                    rhs: prod,
+                });
+            } else {
+                out.push(Inst::IntBin { dst, ty, op: IntBinOp::Add, lhs: a, rhs: sh });
+            }
+            return true;
+        }
+    }
+    if km >= 3 && (km + 1).is_power_of_two() {
+        let s = (km + 1).trailing_zeros() as u64;
+        if s >= 2 && s < bits {
+            if let Some((acc, is_sub)) = acc_opt {
+                // `acc - a*(2^s - 1) == acc + (a - (a << s))`, `acc + a*(2^s - 1) == acc - (a - (a << s))`:
+                // `Sub(a, Shl(a, s))` lowers to 1 ARM64 `sub t, a, a, lsl #s` (1 cyc) + 1 `add/sub` (1 cyc)!
+                let sh = f.new_val(ty);
+                out.push(Inst::IntBinImm { dst: sh, ty, op: IntBinOp::Shl, lhs: a, imm: s });
+                let neg_prod = f.new_val(ty);
+                out.push(Inst::IntBin { dst: neg_prod, ty, op: IntBinOp::Sub, lhs: a, rhs: sh });
+                out.push(Inst::IntBin {
+                    dst,
+                    ty,
+                    op: if is_sub { IntBinOp::Add } else { IntBinOp::Sub },
+                    lhs: acc,
+                    rhs: neg_prod,
+                });
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Reassociates single-use commutative+associative integer chains `(early1 op late) op early2` into
+/// `(early1 op early2) op late` when `depth(late) > max(depth(early1), depth(early2)) + 1`, hoisting
+/// `early1 op early2` right after its operands so it runs in parallel with `late` (cutting loop-carried
+/// critical-path latency and shrinking live ranges of `early1`/`early2`).
+fn reassociate_late_operand(f: &mut SsaFn) -> bool {
+    let nv = f.val_ty.len();
+    if nv == 0 || f.blocks.is_empty() {
+        return false;
+    }
+    let mut use_cnt = vec![0u32; nv];
+    for blk in &f.blocks {
+        for phi in &blk.phis {
+            for &(_, v) in &phi.args {
+                if v.is_valid() {
+                    use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+                }
+            }
+        }
+        for inst in &blk.insts {
+            inst.for_each_use(|v| {
+                if v.is_valid() {
+                    use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+                }
+            });
+        }
+        blk.term.for_each_use(|v| {
+            if v.is_valid() {
+                use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+            }
+        });
+    }
+
+    let mut any_changed = false;
+    let mut def_in_blk = vec![u32::MAX; nv];
+    let mut depth = vec![0u16; nv];
+    let mut touched: Vec<usize> = Vec::new();
+
+    for bi in 0..f.blocks.len() {
+        for _round in 0..2 {
+            let n_insts = f.blocks[bi].insts.len();
+            if n_insts < 3 {
+                break;
+            }
+            touched.clear();
+            let mut drop_mask = vec![false; n_insts];
+            let mut replace_cur: Vec<(usize, Inst)> = Vec::new();
+            let mut insert_front: Vec<Inst> = Vec::new();
+            let mut insert_after: Vec<(usize, Inst)> = Vec::new();
+            let mut claimed_inner: Vec<bool> = vec![false; n_insts];
+
+            for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
+                let mut max_in = 0u16;
+                inst.for_each_use(|v| {
+                    if v.is_valid() {
+                        max_in = max_in.max(depth[v.index()]);
+                    }
+                });
+                let lat: u16 = match *inst {
+                    Inst::Const { .. }
+                    | Inst::Const128 { .. }
+                    | Inst::Param { .. }
+                    | Inst::StackAddr { .. }
+                    | Inst::GlobalAddr { .. }
+                    | Inst::ParamAddr { .. } => 0,
+                    Inst::IntBin { op: IntBinOp::Mul, .. } => 3,
+                    Inst::IntBin { op: IntBinOp::MulHU | IntBinOp::MulHS, .. } => 4,
+                    Inst::MAdd { .. } => 3,
+                    Inst::IntBin { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, .. }
+                    | Inst::IntBinImm { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, .. } => 10,
+                    Inst::Load { .. } | Inst::LoadIdx { .. } | Inst::SlotLoad { .. } => 4,
+                    Inst::FltBin { op: FltBinOp::FDiv, .. } => 10,
+                    Inst::FltBin { .. } => 3,
+                    _ => 1,
+                };
+                let d_val = max_in.saturating_add(lat);
+                inst.for_each_def(|d| {
+                    let di = d.index();
+                    def_in_blk[di] = ii as u32;
+                    depth[di] = d_val;
+                    touched.push(di);
+                });
+
+                if let Inst::IntBin { dst, ty, op, lhs, rhs } = *inst
+                    && matches!(op, IntBinOp::Add | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor)
+                    && ty.is_scalar_gpr()
+                    && lhs != rhs
+                {
+                    let try_side = |inner_v: Val, other_v: Val| -> Option<(usize, Val, Val, Val)> {
+                        if use_cnt[inner_v.index()] != 1 {
+                            return None;
+                        }
+                        let inner_idx = def_in_blk[inner_v.index()];
+                        if inner_idx == u32::MAX {
+                            return None;
+                        }
+                        let inner_i = inner_idx as usize;
+                        if inner_i >= ii || claimed_inner[inner_i] {
+                            return None;
+                        }
+                        let Inst::IntBin { ty: ity, op: iop, lhs: a, rhs: b, .. } = f.blocks[bi].insts[inner_i] else {
+                            return None;
+                        };
+                        if ity != ty || iop != op {
+                            return None;
+                        }
+                        let da = depth[a.index()];
+                        let db = depth[b.index()];
+                        let do_ = depth[other_v.index()];
+                        if da > db && da > do_.saturating_add(1) {
+                            Some((inner_i, a, b, other_v))
+                        } else if db > da && db > do_.saturating_add(1) {
+                            Some((inner_i, b, a, other_v))
+                        } else {
+                            None
+                        }
+                    };
+                    let hit = try_side(lhs, rhs).map(|x| (lhs, x)).or_else(|| try_side(rhs, lhs).map(|x| (rhs, x)));
+                    if let Some((inner_v, (inner_i, late, early1, early2))) = hit {
+                        claimed_inner[inner_i] = true;
+                        claimed_inner[ii] = true;
+                        drop_mask[inner_i] = true;
+                        let new_inner = Inst::IntBin { dst: inner_v, ty, op, lhs: early1, rhs: early2 };
+                        let new_cur = Inst::IntBin { dst, ty, op, lhs: inner_v, rhs: late };
+                        // Place `new_inner` right after the later intra-block def of `early1`/`early2`.
+                        let p1 = def_in_blk[early1.index()];
+                        let p2 = def_in_blk[early2.index()];
+                        let after = match (p1 != u32::MAX, p2 != u32::MAX) {
+                            (true, true) => Some((p1.max(p2) as usize).min(ii - 1)),
+                            (true, false) => Some((p1 as usize).min(ii - 1)),
+                            (false, true) => Some((p2 as usize).min(ii - 1)),
+                            (false, false) => None,
+                        };
+                        match after {
+                            Some(pos) => insert_after.push((pos, new_inner)),
+                            None => insert_front.push(new_inner),
+                        }
+                        replace_cur.push((ii, new_cur));
+                        // Update estimated depth of `inner_v` and `dst`.
+                        let d_new_inner = depth[early1.index()].max(depth[early2.index()]).saturating_add(1);
+                        depth[inner_v.index()] = d_new_inner;
+                        depth[dst.index()] = d_new_inner.max(depth[late.index()]).saturating_add(1);
+                    }
+                }
+            }
+
+            for &di in &touched {
+                def_in_blk[di] = u32::MAX;
+                depth[di] = 0;
+            }
+            if replace_cur.is_empty() {
+                break;
+            }
+
+            let old = std::mem::take(&mut f.blocks[bi].insts);
+            let mut out = Vec::with_capacity(old.len());
+            let mut cur_map = vec![None; n_insts];
+            for (ci, inst) in replace_cur {
+                cur_map[ci] = Some(inst);
+            }
+            insert_after.sort_by_key(|(pos, _)| *pos);
+            let mut after_cursor = 0usize;
+            let lead_params = old.iter().take_while(|i| matches!(i, Inst::Param { .. })).count();
+            for (idx, inst) in old.into_iter().enumerate() {
+                if idx == lead_params && !insert_front.is_empty() {
+                    out.append(&mut insert_front);
+                }
+                if let Some(repl_i) = cur_map[idx].take() {
+                    out.push(repl_i);
+                } else if !drop_mask[idx] {
+                    out.push(inst);
+                }
+                while after_cursor < insert_after.len() && insert_after[after_cursor].0 == idx {
+                    out.push(insert_after[after_cursor].1.clone());
+                    after_cursor += 1;
+                }
+            }
+            if !insert_front.is_empty() {
+                out.append(&mut insert_front);
+            }
+            f.blocks[bi].insts = out;
+            any_changed = true;
+        }
+    }
+    any_changed
 }
 
 /// Compact metadata about each SSA value's defining instruction for single-pass InstCombine.
@@ -316,6 +566,7 @@ enum DefInfo {
     NonZero,
     BinImm(Ty, IntBinOp, Val, u64),
     Add(Ty, Val, Val),
+    Sub(Ty, Val, Val),
     And(Ty, Val, Val),
     Or(Ty, Val, Val),
     Mul(Ty, Val, Val),
@@ -339,6 +590,7 @@ fn record_def(inst: &Inst, defs: &mut [DefInfo]) {
         }
         Inst::IntBinImm { dst, ty, op, lhs, imm } => defs[dst.index()] = DefInfo::BinImm(ty, op, lhs, imm),
         Inst::IntBin { dst, ty, op: IntBinOp::Add, lhs, rhs } => defs[dst.index()] = DefInfo::Add(ty, lhs, rhs),
+        Inst::IntBin { dst, ty, op: IntBinOp::Sub, lhs, rhs } => defs[dst.index()] = DefInfo::Sub(ty, lhs, rhs),
         Inst::IntBin { dst, ty, op: IntBinOp::And, lhs, rhs } => defs[dst.index()] = DefInfo::And(ty, lhs, rhs),
         Inst::IntBin { dst, ty, op: IntBinOp::Or, lhs, rhs } => defs[dst.index()] = DefInfo::Or(ty, lhs, rhs),
         Inst::IntBin { dst, ty, op: IntBinOp::Mul, lhs, rhs } => defs[dst.index()] = DefInfo::Mul(ty, lhs, rhs),
@@ -499,6 +751,7 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
         }
     }
 
+    let mut visited = vec![false; nb];
     for &b in &dom.rpo {
         let bi = b.index();
         let mut cur = if bi != BlockId::ENTRY.index() {
@@ -523,7 +776,8 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
             }
         }
 
-        // `Ty::Ptr` loop Phis whose outside incoming value(s) are all proven non-zero and whose self-step is inbounds.
+        // `Ty::Ptr` Phis (both diamond merges like `RawVec::with_capacity` and loop Phis) whose non-backedge
+        // incoming values are all proven non-zero along their respective incoming edges `pr -> b`!
         for phi in &f.blocks[bi].phis {
             if phi.ty == Ty::Ptr && !phi.args.is_empty() {
                 let mut saw_outside = false;
@@ -537,7 +791,17 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
                         break;
                     }
                     saw_outside = true;
-                    if !cur.contains(&v.0) {
+                    let edge_nz = cur.contains(&v.0)
+                        || (visited[pr.index()] && nz_out[pr.index()].contains(&v.0))
+                        || matches!(
+                            f.blocks[pr.index()].term,
+                            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb }
+                                if lhs == v
+                                    && then_bb != else_bb
+                                    && (imm & ty.mask_u64()) == 0
+                                    && ((op == ICmpOp::Ne && then_bb == b) || (op == ICmpOp::Eq && else_bb == b))
+                        );
+                    if !edge_nz {
                         all_ok = false;
                         break;
                     }
@@ -558,7 +822,20 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
                 Inst::Const { dst, ty, val } if (val & ty.mask_u64()) != 0 => {
                     cur.insert(dst.0);
                 }
-                Inst::Copy { dst, src, .. } if cur.contains(&src.0) => {
+                Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. } if cur.contains(&src.0) => {
+                    cur.insert(dst.0);
+                }
+                Inst::IntBinImm { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs, imm }
+                    if (1..=64).contains(&imm) && cur.contains(&lhs.0) =>
+                {
+                    cur.insert(dst.0);
+                }
+                Inst::PtrIdx { dst, base, .. }
+                    if is_ptr_step_of[dst.index()] == Some(base) && cur.contains(&base.0) =>
+                {
+                    cur.insert(dst.0);
+                }
+                Inst::Select { dst, tval, fval, .. } if cur.contains(&tval.0) && cur.contains(&fval.0) => {
                     cur.insert(dst.0);
                 }
                 Inst::Load { ptr, off: 0, .. } | Inst::Store { ptr, off: 0, .. } => {
@@ -569,6 +846,7 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
         }
 
         nz_out[bi] = cur;
+        visited[bi] = true;
     }
 
     nz_in
@@ -640,6 +918,7 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
 
             // Simplify instruction in place (or emit expansion for magic div/mod).
             let mut emitted_multi = false;
+            let out_start = out.len();
             match inst {
                 Inst::IntBin { dst, ty, op, lhs, rhs } => {
                     let lc = match defs.get(lhs.index()).copied() {
@@ -666,6 +945,13 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                     {
                         inst = Inst::IntBinImm { dst, ty, op, lhs: rhs, imm: c & ty.mask_u64() };
                         changed = true;
+                    } else if op == IntBinOp::Mul
+                        && opt_mode >= 2
+                        && let Some((a, k)) = rc.map(|c| (lhs, c)).or_else(|| lc.map(|c| (rhs, c)))
+                        && emit_mul_shift_add_sub(f, &mut out, dst, ty, a, k, None)
+                    {
+                        changed = true;
+                        emitted_multi = true;
                     } else if lhs == rhs {
                         match op {
                             IntBinOp::Sub | IntBinOp::Xor => {
@@ -679,23 +965,85 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                             }
                             _ => {}
                         }
+                    } else if op == IntBinOp::Add
+                        && let Some(DefInfo::Sub(sty, b, a)) = defs.get(rhs.index()).copied()
+                        && sty == ty
+                        && a == lhs
+                    {
+                        repl[dst.index()] = b;
+                        changed = true;
+                        continue;
+                    } else if op == IntBinOp::Add
+                        && let Some(DefInfo::Sub(sty, b, a)) = defs.get(lhs.index()).copied()
+                        && sty == ty
+                        && a == rhs
+                    {
+                        repl[dst.index()] = b;
+                        changed = true;
+                        continue;
+                    } else if op == IntBinOp::Sub
+                        && let Some(DefInfo::Add(aty, a, b)) = defs.get(lhs.index()).copied()
+                        && aty == ty
+                        && (a == rhs || b == rhs)
+                    {
+                        repl[dst.index()] = if a == rhs { b } else { a };
+                        changed = true;
+                        continue;
+                    } else if op == IntBinOp::Sub
+                        && let Some(DefInfo::Sub(sty, a, b)) = defs.get(rhs.index()).copied()
+                        && sty == ty
+                        && a == lhs
+                    {
+                        repl[dst.index()] = b;
+                        changed = true;
+                        continue;
                     } else if matches!(op, IntBinOp::Add | IntBinOp::Sub) && matches!(ty, Ty::I32 | Ty::I64) {
-                        // Fuse `acc +/- (a * b)` into `MAdd { is_sub }` when multiply is single-use.
+                        // Fuse `acc +/- (a * b)` into `MAdd { is_sub }` (or 2-cyc shift+add/sub for `2^s +/- 1`)
+                        // when multiply is single-use.
                         let is_sub = op == IntBinOp::Sub;
-                        if let Some(DefInfo::Mul(mty, ma, mb)) = defs.get(rhs.index()).copied()
+                        let fused_mul = if let Some(DefInfo::Mul(mty, ma, mb)) = defs.get(rhs.index()).copied()
                             && mty == ty
                             && use_cnt[rhs.index()] == 1
                         {
-                            inst = Inst::MAdd { dst, ty, lhs: ma, rhs: mb, acc: lhs, is_sub };
-                            changed = true;
+                            Some((ma, mb, lhs, is_sub))
                         } else if !is_sub
                             && let Some(DefInfo::Mul(mty, ma, mb)) = defs.get(lhs.index()).copied()
                             && mty == ty
                             && use_cnt[lhs.index()] == 1
                         {
-                            inst = Inst::MAdd { dst, ty, lhs: ma, rhs: mb, acc: rhs, is_sub: false };
-                            changed = true;
+                            Some((ma, mb, rhs, false))
+                        } else {
+                            None
+                        };
+                        if let Some((ma, mb, acc, sub)) = fused_mul {
+                            let mk = match (defs.get(ma.index()).copied(), defs.get(mb.index()).copied()) {
+                                (_, Some(DefInfo::Const(k))) => Some((ma, k)),
+                                (Some(DefInfo::Const(k)), _) => Some((mb, k)),
+                                _ => None,
+                            };
+                            if let Some((a, k)) = mk
+                                && emit_mul_shift_add_sub(f, &mut out, dst, ty, a, k, Some((acc, sub)))
+                            {
+                                changed = true;
+                                emitted_multi = true;
+                            } else {
+                                inst = Inst::MAdd { dst, ty, lhs: ma, rhs: mb, acc, is_sub: sub };
+                                changed = true;
+                            }
                         }
+                    }
+                }
+                Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub } if matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) => {
+                    let mk = match (defs.get(lhs.index()).copied(), defs.get(rhs.index()).copied()) {
+                        (_, Some(DefInfo::Const(k))) => Some((lhs, k)),
+                        (Some(DefInfo::Const(k)), _) => Some((rhs, k)),
+                        _ => None,
+                    };
+                    if let Some((a, k)) = mk
+                        && emit_mul_shift_add_sub(f, &mut out, dst, ty, a, k, Some((acc, is_sub)))
+                    {
+                        changed = true;
+                        emitted_multi = true;
                     }
                 }
                 Inst::FltBin { dst, ty, op, lhs, rhs } => {
@@ -1444,9 +1792,11 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                                     } else {
                                         let q = f.new_val(ty);
                                         emit_q(f, &mut out, q);
-                                        let d_val = f.new_val(ty);
-                                        out.push(Inst::Const { dst: d_val, ty, val: c });
-                                        out.push(Inst::MAdd { dst, ty, lhs: q, rhs: d_val, acc: lhs, is_sub: true });
+                                        if !emit_mul_shift_add_sub(f, &mut out, dst, ty, q, c, Some((lhs, true))) {
+                                            let d_val = f.new_val(ty);
+                                            out.push(Inst::Const { dst: d_val, ty, val: c });
+                                            out.push(Inst::MAdd { dst, ty, lhs: q, rhs: d_val, acc: lhs, is_sub: true });
+                                        }
                                     }
                                     changed = true;
                                     emitted_multi = true;
@@ -1559,9 +1909,11 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                                     } else {
                                         let q = f.new_val(ty);
                                         emit_sq(f, &mut out, q);
-                                        let d_val = f.new_val(ty);
-                                        out.push(Inst::Const { dst: d_val, ty, val: c });
-                                        out.push(Inst::MAdd { dst, ty, lhs: q, rhs: d_val, acc: lhs, is_sub: true });
+                                        if !emit_mul_shift_add_sub(f, &mut out, dst, ty, q, c, Some((lhs, true))) {
+                                            let d_val = f.new_val(ty);
+                                            out.push(Inst::Const { dst: d_val, ty, val: c });
+                                            out.push(Inst::MAdd { dst, ty, lhs: q, rhs: d_val, acc: lhs, is_sub: true });
+                                        }
                                     }
                                     changed = true;
                                     emitted_multi = true;
@@ -1577,13 +1929,16 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
             }
 
             if emitted_multi {
-                // Resize `defs`/`repl`/`use_cnt` if new values were allocated by magic div/mod.
+                // Resize `defs`/`repl`/`use_cnt` if new values were allocated and record newly emitted defs.
                 let new_nv = f.val_ty.len();
                 if new_nv > defs.len() {
                     let old_len = repl.len();
                     defs.resize(new_nv, DefInfo::None);
                     use_cnt.resize(new_nv, 0);
                     repl.extend((old_len as u32..new_nv as u32).map(Val));
+                }
+                for ni in &out[out_start..] {
+                    record_def(ni, &mut defs);
                 }
                 continue;
             }
@@ -4376,5 +4731,86 @@ mod tests {
         assert_eq!(probe_fn(table.as_ptr(), multi, 50), 4);
         assert_eq!(probe_fn(table.as_ptr(), multi, 80), 7);
         assert_eq!(probe_fn(table.as_ptr(), multi, 30), u64::MAX);
+    }
+
+    #[test]
+    fn wave74_msub7_strength_reduce_late_xor_reassoc_and_add_sub_cancel() {
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        use concorde_codegen::jit::{JitConfig, JitImage};
+        use concorde_codegen::patch::sym_hash;
+        use concorde_gpu::MetalContext;
+
+        // 1. `fxhash_step(state, i) = (state.rotate_left(5) ^ (((state ^ i) / 13) + ((state ^ i) % 7))) ^ ((state ^ i) * K)`
+        //    plus `((state + i) - i)` algebraic cancel check!
+        let k_mul: u64 = 0x517c_c1b7_2722_0a95;
+        let mut f = SsaFn::new(0, "_w74_fxhash_step".into());
+        let b0 = f.new_block();
+        let state = f.new_val(Ty::I64);
+        let idx = f.new_val(Ty::I64);
+        let cancel_add = f.new_val(Ty::I64);
+        let cancel_sub = f.new_val(Ty::I64);
+        let x = f.new_val(Ty::I64);
+        let q = f.new_val(Ty::I64);
+        let r = f.new_val(Ty::I64);
+        let qr = f.new_val(Ty::I64);
+        let rot = f.new_val(Ty::I64);
+        let ck = f.new_val(Ty::I64);
+        let mul = f.new_val(Ty::I64);
+        let t1 = f.new_val(Ty::I64);
+        let res = f.new_val(Ty::I64);
+
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, state), (AbiReg::Gpr(1), Ty::I64, idx)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: state, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::IntBin { dst: cancel_add, ty: Ty::I64, op: IntBinOp::Add, lhs: state, rhs: idx },
+            Inst::IntBin { dst: cancel_sub, ty: Ty::I64, op: IntBinOp::Sub, lhs: cancel_add, rhs: idx },
+            Inst::IntBin { dst: x, ty: Ty::I64, op: IntBinOp::Xor, lhs: cancel_sub, rhs: idx },
+            Inst::IntBinImm { dst: q, ty: Ty::I64, op: IntBinOp::UDiv, lhs: x, imm: 13 },
+            Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::URem, lhs: x, imm: 7 },
+            Inst::IntBin { dst: qr, ty: Ty::I64, op: IntBinOp::Add, lhs: q, rhs: r },
+            Inst::IntBinImm { dst: rot, ty: Ty::I64, op: IntBinOp::Ror, lhs: cancel_sub, imm: 59 },
+            Inst::Const { dst: ck, ty: Ty::I64, val: k_mul },
+            Inst::IntBin { dst: mul, ty: Ty::I64, op: IntBinOp::Mul, lhs: x, rhs: ck },
+            Inst::IntBin { dst: t1, ty: Ty::I64, op: IntBinOp::Xor, lhs: rot, rhs: qr },
+            Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Xor, lhs: t1, rhs: mul },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+
+        assert!(run(&mut f, 3));
+        f.verify().expect("valid SSA after Wave 74 MSub7 + reassociate + cancel");
+
+        // `x % 7` must NOT emit `MAdd` (`msub`) — it must strength-reduce to `Sub(q, Shl(q, 3))` + `Add(x, neg)`!
+        assert!(
+            !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::MAdd { .. })),
+            "x % 7 must strength-reduce away MAdd/msub: {:?}",
+            f.blocks[0].insts
+        );
+        // Reassociation must combine `rot ^ mul` FIRST so the final `res` XOR combines `(rot ^ mul) ^ qr`!
+        let final_xor = f.blocks[0]
+            .insts
+            .iter()
+            .find(|i| matches!(i, Inst::IntBin { dst, op: IntBinOp::Xor, .. } if *dst == res))
+            .expect("final res xor");
+        assert!(
+            matches!(*final_xor, Inst::IntBin { lhs, rhs, .. } if lhs == qr || rhs == qr),
+            "late `qr` must be pushed to the outer XOR after `(rot ^ mul)`: {final_xor:?}"
+        );
+
+        let nf = crate::emit_a64::compile_fn(&f).expect("compile _w74_fxhash_step");
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 1, blocks: 1 }).unwrap();
+        m.n_funcs = 1;
+        m.names = vec!["_w74_fxhash_step".into()];
+        m.exports = vec![("_w74_fxhash_step".into(), 0)];
+        m.native_fns = vec![Some(nf)];
+        let jit = JitImage::load(&m, JitConfig::default()).expect("JIT load");
+        let step: extern "C" fn(u64, u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w74_fxhash_step")).unwrap() as usize) };
+        for (s, i) in [(0u64, 0u64), (1, 7), (42, 13), (0xdead_beef_cafe_babe, 1234567), (u64::MAX, 999_999)] {
+            let x = s ^ i;
+            let want = s.rotate_left(5) ^ ((x / 13).wrapping_add(x % 7)) ^ x.wrapping_mul(k_mul);
+            assert_eq!(step(s, i), want, "mismatch for s={s:#x} i={i}");
+        }
     }
 }

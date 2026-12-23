@@ -519,7 +519,13 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
             use_fpr(tval);
             use_fpr(fval);
             def_fpr(dst);
-            fpr_def |= SCRATCH_FPR_MASK;
+            // `emit_a64` only uses scratch `v29` when `dst` aliases >=2 of `(mask, tval, fval)`.
+            let needs_scratch = !((dst != tval && dst != fval)
+                || (dst != tval && dst != mask)
+                || (dst != fval && dst != mask));
+            if needs_scratch {
+                fpr_def |= SCRATCH_FPR_MASK;
+            }
             lat = 2;
             pipe = Pipe::Vec;
         }

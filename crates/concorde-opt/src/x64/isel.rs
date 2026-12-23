@@ -10,8 +10,11 @@
 //!   `rax/rdx`, `xmm0/xmm1`, stack args, `%al` XMM arg count for external variadic calls, `TailCall`, `lpad`).
 //! - Sound critical-edge splitting for SSA `Phi` destruction via `ParCopy`.
 
+use concorde_cpu::FxMap;
+
 use crate::ir::{
-    AbiReg, BlockId, CallTarget, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, SsaFn, Terminator, Ty, Val,
+    AbiReg, BlockId, CallTarget, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, SsaFn, Terminator, Ty, Val, VecBinOp,
+    VecUnOp,
 };
 
 use super::mir::*;
@@ -157,6 +160,7 @@ pub fn select_fn(f: &SsaFn) -> Option<X64Func> {
         mf.blocks[0].insts.extend(stack_loads);
     }
 
+    let entry_prefix_len = mf.blocks[0].insts.len();
     let mut ctx = SelCx {
         f,
         mf: &mut mf,
@@ -165,10 +169,20 @@ pub fn select_fn(f: &SsaFn) -> Option<X64Func> {
         use_cnt: &use_cnt,
         def_loc: &def_loc,
         fused: &mut fused,
+        blk_consts: FxMap::default(),
+        entry_big_consts: FxMap::default(),
+        hoisted_consts: Vec::new(),
+        cur_bi: 0,
     };
 
     for bi in 0..n_blocks {
         ctx.select_block(bi)?;
+    }
+
+    if !ctx.hoisted_consts.is_empty() {
+        let hoisted = std::mem::take(&mut ctx.hoisted_consts);
+        let ins_at = entry_prefix_len.min(ctx.mf.blocks[0].insts.len());
+        ctx.mf.blocks[0].insts.splice(ins_at..ins_at, hoisted);
     }
 
     Some(mf)
@@ -192,6 +206,10 @@ struct SelCx<'a> {
     use_cnt: &'a [u32],
     def_loc: &'a [Option<(usize, usize)>],
     fused: &'a mut [Vec<bool>],
+    blk_consts: FxMap<(bool, u64), X64Reg>,
+    entry_big_consts: FxMap<u64, X64Reg>,
+    hoisted_consts: Vec<X64Inst>,
+    cur_bi: usize,
 }
 
 impl<'a> SelCx<'a> {
@@ -274,11 +292,234 @@ impl<'a> SelCx<'a> {
         }
     }
 
-    /// Materializes a 64-bit/32-bit constant into a fresh GPR.
+    /// Materializes a 64-bit/32-bit constant into a GPR, hoisting loop-invariant >32-bit 64-bit constants to the
+    /// function entry block (capped at 4 per function; `regalloc` still rematerializes them if pressure is high) and
+    /// CSE-ing repeated immediates within the same basic block.
     fn mat_imm(&mut self, out: &mut Vec<X64Inst>, is64: bool, val: u64) -> X64Reg {
+        let norm = if is64 { val } else { val & 0xFFFF_FFFF };
+        if is64 && fit_i32(norm, true).is_none() && self.cur_bi > 0 && self.f.blocks[self.cur_bi].loop_depth >= 1 {
+            if let Some(&r) = self.entry_big_consts.get(&norm) {
+                return r;
+            }
+            if self.entry_big_consts.len() < 6 {
+                let r = self.mf.new_vreg(X64RegClass::Gpr);
+                self.hoisted_consts.push(X64Inst::MovImm { dst: r, is64: true, val: norm });
+                self.entry_big_consts.insert(norm, r);
+                return r;
+            }
+        }
+        if let Some(&r) = self.blk_consts.get(&(is64, norm)) {
+            return r;
+        }
         let tmp = self.mf.new_vreg(X64RegClass::Gpr);
-        out.push(X64Inst::MovImm { dst: tmp, is64, val });
+        out.push(X64Inst::MovImm { dst: tmp, is64, val: norm });
+        self.blk_consts.insert((is64, norm), tmp);
         tmp
+    }
+
+    /// True if `v` is provably a byte-uniform SIMD comparison mask (`0x00` or `0xFF` in every byte), so SSE4.1
+    /// `pblendvb` (1 instruction) is bit-exact for `VecBsl(v, tval, fval)`!
+    fn is_byte_uniform_vec_mask(&self, v: Val) -> bool {
+        if !v.is_valid() {
+            return false;
+        }
+        let Some((db, di)) = self.def_loc[v.index()] else {
+            return false;
+        };
+        match self.f.blocks[db].insts[di] {
+            Inst::VecBin { op: VecBinOp::CmEq | VecBinOp::CmGtS | VecBinOp::CmLtS | VecBinOp::CmGtU, .. } => true,
+            Inst::VecUn { op: VecUnOp::Not, src, .. } => self.is_byte_uniform_vec_mask(src),
+            _ => false,
+        }
+    }
+
+    /// True if no memory-modifying or barrier instruction lies strictly between `load_ii` and `use_ii` in block `bi`.
+    fn can_fold_load_at(&self, bi: usize, load_ii: usize, use_ii: usize) -> bool {
+        if load_ii >= use_ii {
+            return false;
+        }
+        for inst in &self.f.blocks[bi].insts[(load_ii + 1)..use_ii] {
+            if matches!(
+                inst,
+                Inst::Store { .. }
+                    | Inst::StoreIdx { .. }
+                    | Inst::SlotStore { .. }
+                    | Inst::SlotCopy { .. }
+                    | Inst::MemCpy { .. }
+                    | Inst::AtomicStore { .. }
+                    | Inst::AtomicRmw { .. }
+                    | Inst::AtomicCas { .. }
+                    | Inst::Fence { .. }
+                    | Inst::VecStore { .. }
+                    | Inst::Call(_)
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `Some(load_ii)` if `v` is a single-use intra-block `Load`/`LoadIdx`/`SlotLoad` of exact type `want_ty`
+    /// (`I32`/`I64`/`Ptr`) safe to fold into an ALU/Cmp memory operand at `use_ii`.
+    fn fusible_mem_load(&self, bi: usize, v: Val, want_ty: Ty, use_ii: usize) -> Option<usize> {
+        if !matches!(want_ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
+            return None;
+        }
+        let li = self.single_use_in_block(v, bi)?;
+        if !self.can_fold_load_at(bi, li, use_ii) {
+            return None;
+        }
+        match self.f.blocks[bi].insts[li] {
+            Inst::Load { ty, .. } | Inst::SlotLoad { ty, .. } if ty == want_ty => Some(li),
+            Inst::LoadIdx { ty, scale, .. } if ty == want_ty && scale <= 3 => Some(li),
+            _ => None,
+        }
+    }
+
+    /// Resolves a fused `Load`/`LoadIdx`/`SlotLoad` instruction into its `X64Mem` operand.
+    fn resolve_fused_load_mem(&self, bi: usize, v: Val) -> Option<X64Mem> {
+        let (db, di) = self.def_loc[v.index()]?;
+        if db != bi || !self.fused[bi][di] {
+            return None;
+        }
+        match self.f.blocks[bi].insts[di] {
+            Inst::Load { ptr, off, .. } => Some(self.resolve_mem_addr(bi, ptr, off)),
+            Inst::LoadIdx { base, idx, scale, .. } if scale <= 3 => {
+                Some(X64Mem::Sib { base: self.vreg(base), idx: self.vreg(idx), scale: 1u8 << scale, disp: 0 })
+            }
+            Inst::SlotLoad { slot, off, .. } => Some(X64Mem::Slot { slot, disp: off as i32 }),
+            _ => None,
+        }
+    }
+
+    /// True if `val` is directly tested against 0 by this block's conditional branch (`sub r, N; jne` macro-fusion!).
+    fn is_block_zero_branch_lhs(&self, bi: usize, val: Val) -> bool {
+        match self.f.blocks[bi].term {
+            Terminator::BrICmpImm { op: ICmpOp::Eq | ICmpOp::Ne, ty, lhs, imm, .. } => {
+                lhs == val && (imm & ty.mask_u64()) == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Matches rotate idiom `(x << k) |/^/+ (x >> (W - k))` on single-use intra-block shifts (`I32`/`I64`).
+    /// Returns `(lhs_idx, rhs_idx, x, rol_amt)`.
+    fn match_rotate_idiom(&self, bi: usize, ty: Ty, lhs: Val, rhs: Val) -> Option<(usize, usize, Val, u8)> {
+        if !matches!(ty, Ty::I32 | Ty::I64) {
+            return None;
+        }
+        let li = self.single_use_in_block(lhs, bi)?;
+        let ri = self.single_use_in_block(rhs, bi)?;
+        if li == ri {
+            return None;
+        }
+        let bits = ty.bits() as u64;
+        let extract = |idx: usize| -> Option<(IntBinOp, Val, u64)> {
+            match self.f.blocks[bi].insts[idx] {
+                Inst::IntBinImm { ty: sty, op: op @ (IntBinOp::Shl | IntBinOp::LShr), lhs: x, imm, .. }
+                    if sty == ty =>
+                {
+                    let a = imm & (bits - 1);
+                    if a > 0 { Some((op, x, a)) } else { None }
+                }
+                _ => None,
+            }
+        };
+        let (op1, x1, a1) = extract(li)?;
+        let (op2, x2, a2) = extract(ri)?;
+        if x1 != x2 || a1 + a2 != bits {
+            return None;
+        }
+        match (op1, op2) {
+            (IntBinOp::Shl, IntBinOp::LShr) => Some((li, ri, x1, a1 as u8)),
+            (IntBinOp::LShr, IntBinOp::Shl) => Some((li, ri, x1, a2 as u8)),
+            _ => None,
+        }
+    }
+
+    /// Resolves an already-fused rotate idiom (`lhs` and `rhs` both marked fused) into `(x, rol_amt)`.
+    fn resolve_fused_rotate(&self, bi: usize, ty: Ty, lhs: Val, rhs: Val) -> Option<(Val, u8)> {
+        if !matches!(ty, Ty::I32 | Ty::I64) {
+            return None;
+        }
+        let (lb, li) = self.def_loc[lhs.index()]?;
+        let (rb, ri) = self.def_loc[rhs.index()]?;
+        if lb != bi || rb != bi || li == ri || !self.fused[bi][li] || !self.fused[bi][ri] {
+            return None;
+        }
+        let bits = ty.bits() as u64;
+        let extract = |idx: usize| -> Option<(IntBinOp, Val, u64)> {
+            match self.f.blocks[bi].insts[idx] {
+                Inst::IntBinImm { ty: sty, op: op @ (IntBinOp::Shl | IntBinOp::LShr), lhs: x, imm, .. }
+                    if sty == ty =>
+                {
+                    let a = imm & (bits - 1);
+                    if a > 0 { Some((op, x, a)) } else { None }
+                }
+                _ => None,
+            }
+        };
+        let (op1, x1, a1) = extract(li)?;
+        let (op2, x2, a2) = extract(ri)?;
+        if x1 != x2 || a1 + a2 != bits {
+            return None;
+        }
+        match (op1, op2) {
+            (IntBinOp::Shl, IntBinOp::LShr) => Some((x1, a1 as u8)),
+            (IntBinOp::LShr, IntBinOp::Shl) => Some((x1, a2 as u8)),
+            _ => None,
+        }
+    }
+
+    /// Resolves a fused single-use 64-bit `Mul(x, 3|5|9)` / `PtrIdx` / `Add(a, b << 0..=3)` producer into an
+    /// `X64Mem::Sib` with added `disp` (`lea dst, [base + idx*scale + disp]`).
+    fn resolve_fused_lea_base(&self, bi: usize, v: Val, disp: i32) -> Option<X64Mem> {
+        let (db, di) = self.def_loc[v.index()]?;
+        if db != bi || !self.fused[bi][di] {
+            return None;
+        }
+        match self.f.blocks[bi].insts[di] {
+            Inst::IntBinImm { ty, op: IntBinOp::Mul, lhs: x, imm, .. } if ty.is_64() && matches!(imm, 3 | 5 | 9) => {
+                Some(X64Mem::Sib { base: self.vreg(x), idx: self.vreg(x), scale: (imm - 1) as u8, disp })
+            }
+            Inst::PtrIdx { base, idx, scale, .. } if scale <= 3 => {
+                Some(X64Mem::Sib { base: self.vreg(base), idx: self.vreg(idx), scale: 1u8 << scale, disp })
+            }
+            Inst::IntBin { ty, op: IntBinOp::Add, lhs: a, rhs: b, .. } if ty.is_64() => {
+                if let Some((sb, si)) = self.def_loc[b.index()]
+                    && sb == bi
+                    && self.fused[bi][si]
+                    && let Inst::IntBinImm { ty: sty, op: IntBinOp::Shl, lhs: idx, imm, .. } =
+                        self.f.blocks[bi].insts[si]
+                    && sty.is_64()
+                    && (1..=3).contains(&imm)
+                {
+                    return Some(X64Mem::Sib {
+                        base: self.vreg(a),
+                        idx: self.vreg(idx),
+                        scale: 1u8 << imm,
+                        disp,
+                    });
+                }
+                if let Some((sb, si)) = self.def_loc[a.index()]
+                    && sb == bi
+                    && self.fused[bi][si]
+                    && let Inst::IntBinImm { ty: sty, op: IntBinOp::Shl, lhs: idx, imm, .. } =
+                        self.f.blocks[bi].insts[si]
+                    && sty.is_64()
+                    && (1..=3).contains(&imm)
+                {
+                    return Some(X64Mem::Sib {
+                        base: self.vreg(b),
+                        idx: self.vreg(idx),
+                        scale: 1u8 << imm,
+                        disp,
+                    });
+                }
+                Some(X64Mem::Sib { base: self.vreg(a), idx: self.vreg(b), scale: 1, disp })
+            }
+            _ => None,
+        }
     }
 
     /// Marks fusible single-use address producers for `Load`/`Store`/`VecLoad`/`VecStore`:
@@ -451,6 +692,17 @@ impl<'a> SelCx<'a> {
                     }
                 }
             }
+            Terminator::BrICmp { ty, lhs, rhs, .. } if matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) => {
+                let use_ii = blk.insts.len();
+                if let Some(li) =
+                    self.fusible_mem_load(bi, rhs, ty, use_ii).or_else(|| self.fusible_mem_load(bi, lhs, ty, use_ii))
+                {
+                    self.mark_fused(bi, li);
+                    if let Inst::Load { ptr, off, .. } = self.f.blocks[bi].insts[li] {
+                        self.premark_mem_addr(bi, ptr, off);
+                    }
+                }
+            }
             Terminator::BrICmpImm { ty, op, lhs, imm, .. }
                 if ty != Ty::I128 && (imm & ty.mask_u64()) == 0 && matches!(op, ICmpOp::Eq | ICmpOp::Ne) =>
             {
@@ -465,20 +717,131 @@ impl<'a> SelCx<'a> {
                 continue;
             }
             match self.f.blocks[bi].insts[ii].clone() {
-                // `Add(base, ShlImm(idx, 1..=3))` -> 3-op `lea dst, [base + idx*scale]`!
-                Inst::IntBin { ty, op: IntBinOp::Add, lhs, rhs, .. } if ty.is_64() => {
-                    if let Some(si) = self.single_use_in_block(rhs, bi)
-                        && let Inst::IntBinImm { ty: sty, op: IntBinOp::Shl, imm, .. } = self.f.blocks[bi].insts[si]
-                        && sty.is_64()
-                        && (1..=3).contains(&imm)
+                // Rotate idiom `(x << k) |/^/+ (x >> (W - k))` -> 1-instruction `rol x, k`,
+                // `Add(base, ShlImm(idx, 1..=3))` / `Add(a, AddImm(b, d))` -> 3-op `lea`,
+                // else fold single-use intra-block `Load`/`LoadIdx`/`SlotLoad` into `AluMem`!
+                Inst::IntBin { ty, op, lhs, rhs, .. }
+                    if matches!(op, IntBinOp::Add | IntBinOp::Sub | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor) =>
+                {
+                    if matches!(op, IntBinOp::Or | IntBinOp::Xor | IntBinOp::Add)
+                        && let Some((li, ri, _, _)) = self.match_rotate_idiom(bi, ty, lhs, rhs)
                     {
-                        self.mark_fused(bi, si);
-                    } else if let Some(si) = self.single_use_in_block(lhs, bi)
-                        && let Inst::IntBinImm { ty: sty, op: IntBinOp::Shl, imm, .. } = self.f.blocks[bi].insts[si]
-                        && sty.is_64()
-                        && (1..=3).contains(&imm)
+                        self.mark_fused(bi, li);
+                        self.mark_fused(bi, ri);
+                        continue;
+                    }
+                    let mut fused_lea = false;
+                    if op == IntBinOp::Add && ty.is_64() {
+                        if let Some(si) = self.single_use_in_block(rhs, bi) {
+                            match self.f.blocks[bi].insts[si] {
+                                Inst::IntBinImm { ty: sty, op: IntBinOp::Shl, imm, .. }
+                                    if sty.is_64() && (1..=3).contains(&imm) =>
+                                {
+                                    self.mark_fused(bi, si);
+                                    fused_lea = true;
+                                }
+                                Inst::IntBinImm { ty: sty, op: IntBinOp::Add, imm, .. }
+                                    if sty.is_64() && fit_i32(imm, true).is_some() =>
+                                {
+                                    self.mark_fused(bi, si);
+                                    fused_lea = true;
+                                }
+                                Inst::IntBinImm { ty: sty, op: IntBinOp::Sub, imm, .. }
+                                    if sty.is_64() && fit_i32(imm, true).and_then(i32::checked_neg).is_some() =>
+                                {
+                                    self.mark_fused(bi, si);
+                                    fused_lea = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !fused_lea
+                            && let Some(si) = self.single_use_in_block(lhs, bi)
+                        {
+                            match self.f.blocks[bi].insts[si] {
+                                Inst::IntBinImm { ty: sty, op: IntBinOp::Shl, imm, .. }
+                                    if sty.is_64() && (1..=3).contains(&imm) =>
+                                {
+                                    self.mark_fused(bi, si);
+                                    fused_lea = true;
+                                }
+                                Inst::IntBinImm { ty: sty, op: IntBinOp::Add, imm, .. }
+                                    if sty.is_64() && fit_i32(imm, true).is_some() =>
+                                {
+                                    self.mark_fused(bi, si);
+                                    fused_lea = true;
+                                }
+                                Inst::IntBinImm { ty: sty, op: IntBinOp::Sub, imm, .. }
+                                    if sty.is_64() && fit_i32(imm, true).and_then(i32::checked_neg).is_some() =>
+                                {
+                                    self.mark_fused(bi, si);
+                                    fused_lea = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !fused_lea && matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
+                        let mem_li = self.fusible_mem_load(bi, rhs, ty, ii).or_else(|| {
+                            if op != IntBinOp::Sub { self.fusible_mem_load(bi, lhs, ty, ii) } else { None }
+                        });
+                        if let Some(li) = mem_li {
+                            self.mark_fused(bi, li);
+                            if let Inst::Load { ptr, off, .. } = self.f.blocks[bi].insts[li] {
+                                self.premark_mem_addr(bi, ptr, off);
+                            }
+                        }
+                    }
+                }
+                // `AddImm`/`SubImm` on single-use 64-bit `Mul(x, 3|5|9)`, `PtrIdx`, or `Add(a, b << 0..=3)` ->
+                // single 3-operand `lea dst, [base + idx*scale + disp]` (e.g. `3*n + 1` -> `lea r, [n + n*2 + 1]`)!
+                Inst::IntBinImm { dst, ty, op: op @ (IntBinOp::Add | IntBinOp::Sub), lhs, imm }
+                    if ty.is_64() && !self.is_block_zero_branch_lhs(bi, dst) =>
+                {
+                    let disp = fit_i32(imm & ty.mask_u64(), true)
+                        .and_then(|d| if op == IntBinOp::Sub { d.checked_neg() } else { Some(d) });
+                    if disp.is_some()
+                        && let Some(li) = self.single_use_in_block(lhs, bi)
                     {
-                        self.mark_fused(bi, si);
+                        match self.f.blocks[bi].insts[li].clone() {
+                            Inst::IntBinImm { ty: mty, op: IntBinOp::Mul, imm: mimm, .. }
+                                if mty.is_64() && matches!(mimm, 3 | 5 | 9) =>
+                            {
+                                self.mark_fused(bi, li);
+                            }
+                            Inst::PtrIdx { scale, .. } if scale <= 3 => {
+                                self.mark_fused(bi, li);
+                            }
+                            Inst::IntBin { ty: aty, op: IntBinOp::Add, lhs: a, rhs: b, .. } if aty.is_64() => {
+                                self.mark_fused(bi, li);
+                                if let Some(si) = self.single_use_in_block(b, bi)
+                                    && let Inst::IntBinImm { ty: sty, op: IntBinOp::Shl, imm: simm, .. } =
+                                        self.f.blocks[bi].insts[si]
+                                    && sty.is_64()
+                                    && (1..=3).contains(&simm)
+                                {
+                                    self.mark_fused(bi, si);
+                                } else if let Some(si) = self.single_use_in_block(a, bi)
+                                    && let Inst::IntBinImm { ty: sty, op: IntBinOp::Shl, imm: simm, .. } =
+                                        self.f.blocks[bi].insts[si]
+                                    && sty.is_64()
+                                    && (1..=3).contains(&simm)
+                                {
+                                    self.mark_fused(bi, si);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Inst::ICmp { ty, lhs, rhs, .. } if matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) => {
+                    if let Some(li) =
+                        self.fusible_mem_load(bi, rhs, ty, ii).or_else(|| self.fusible_mem_load(bi, lhs, ty, ii))
+                    {
+                        self.mark_fused(bi, li);
+                        if let Inst::Load { ptr, off, .. } = self.f.blocks[bi].insts[li] {
+                            self.premark_mem_addr(bi, ptr, off);
+                        }
                     }
                 }
                 // `Select(ICmp/ICmpImm, tval, fval)` for scalar GPR -> `Cmp`/`CmpImm`/`Test` + `CMov`!
@@ -512,6 +875,8 @@ impl<'a> SelCx<'a> {
     }
 
     fn select_block(&mut self, bi: usize) -> Option<()> {
+        self.cur_bi = bi;
+        self.blk_consts.clear();
         self.premark_fusions(bi);
         let n_insts = self.f.blocks[bi].insts.len();
         let mut out = std::mem::take(&mut self.mf.blocks[bi].insts);
@@ -531,6 +896,62 @@ impl<'a> SelCx<'a> {
     }
 
     fn emit_icmp_flags(&mut self, out: &mut Vec<X64Inst>, ty: Ty, op: ICmpOp, lhs: Val, rhs: Val) -> X64Cc {
+        let bi = self.cur_bi;
+        // Fold constant RHS (or LHS with swapped op) straight into `CmpImm` / `Test` (zero `MovImm`!).
+        let const_of = |v: Val| -> Option<u64> {
+            let (db, di) = self.def_loc[v.index()]?;
+            match self.f.blocks[db].insts[di] {
+                Inst::Const { ty: cty, val, .. } if cty.is_scalar_gpr() && cty != Ty::I128 => {
+                    Some(val & ty.mask_u64())
+                }
+                _ => None,
+            }
+        };
+        if let Some(c) = const_of(rhs)
+            && ((c == 0 && matches!(op, ICmpOp::Eq | ICmpOp::Ne)) || fit_i32(c, ty.is_64()).is_some())
+        {
+            return self.emit_icmp_imm_flags(bi, out, ty, op, lhs, c);
+        }
+        if let Some(c) = const_of(lhs)
+            && ((c == 0 && matches!(op, ICmpOp::Eq | ICmpOp::Ne)) || fit_i32(c, ty.is_64()).is_some())
+        {
+            let swapped = match op {
+                ICmpOp::Eq => ICmpOp::Eq,
+                ICmpOp::Ne => ICmpOp::Ne,
+                ICmpOp::ULt => ICmpOp::UGt,
+                ICmpOp::ULe => ICmpOp::UGe,
+                ICmpOp::UGt => ICmpOp::ULt,
+                ICmpOp::UGe => ICmpOp::ULe,
+                ICmpOp::SLt => ICmpOp::SGt,
+                ICmpOp::SLe => ICmpOp::SGe,
+                ICmpOp::SGt => ICmpOp::SLt,
+                ICmpOp::SGe => ICmpOp::SLe,
+            };
+            return self.emit_icmp_imm_flags(bi, out, ty, swapped, rhs, c);
+        }
+        if matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
+            let is64 = ty.is_64();
+            if let Some(mem) = self.resolve_fused_load_mem(bi, rhs) {
+                out.push(X64Inst::CmpMem { is64, lhs: self.vreg(lhs), mem });
+                return X64Cc::from_icmp(op);
+            }
+            if let Some(mem) = self.resolve_fused_load_mem(bi, lhs) {
+                let swapped = match op {
+                    ICmpOp::Eq => ICmpOp::Eq,
+                    ICmpOp::Ne => ICmpOp::Ne,
+                    ICmpOp::ULt => ICmpOp::UGt,
+                    ICmpOp::ULe => ICmpOp::UGe,
+                    ICmpOp::UGt => ICmpOp::ULt,
+                    ICmpOp::UGe => ICmpOp::ULe,
+                    ICmpOp::SLt => ICmpOp::SGt,
+                    ICmpOp::SLe => ICmpOp::SGe,
+                    ICmpOp::SGt => ICmpOp::SLt,
+                    ICmpOp::SGe => ICmpOp::SLe,
+                };
+                out.push(X64Inst::CmpMem { is64, lhs: self.vreg(rhs), mem });
+                return X64Cc::from_icmp(swapped);
+            }
+        }
         let signed = matches!(op, ICmpOp::SLt | ICmpOp::SLe | ICmpOp::SGt | ICmpOp::SGe);
         let is64 = ty.is_64();
         let l = self.clean_narrow(out, lhs, ty, signed);
@@ -626,7 +1047,10 @@ impl<'a> SelCx<'a> {
                 Ty::V128 => return None,
                 _ => {
                     let is64 = ty.is_64();
-                    out.push(X64Inst::MovImm { dst: self.vreg(dst), is64, val: val & ty.mask_u64() });
+                    let masked = val & ty.mask_u64();
+                    let d = self.vreg(dst);
+                    out.push(X64Inst::MovImm { dst: d, is64, val: masked });
+                    self.blk_consts.entry((is64, masked)).or_insert(d);
                 }
             },
             Inst::Const128 { dst, lo, hi } => {
@@ -668,48 +1092,128 @@ impl<'a> SelCx<'a> {
                 }
                 let is64 = ty.is_64();
                 let d = self.vreg(dst);
+                if matches!(op, IntBinOp::Or | IntBinOp::Xor | IntBinOp::Add)
+                    && let Some((x, rol_amt)) = self.resolve_fused_rotate(bi, ty, lhs, rhs)
+                {
+                    out.push(X64Inst::ShiftImm {
+                        dst: d,
+                        is64,
+                        op: X64ShiftOp::Rol,
+                        lhs: self.vreg(x),
+                        amt: rol_amt,
+                    });
+                    return Some(());
+                }
                 match op {
                     IntBinOp::Add => {
                         if is64 {
-                            // Check fused `Add(a, ShlImm(b, 1..=3))` -> 3-op `lea dst, [a + b*scale]`!
+                            // Check fused `Add(a, ShlImm(b, 1..=3))` / `Add(a, AddImm|SubImm(b, d))` -> 3-op `lea`!
                             if let Some((sb, si)) = self.def_loc[rhs.index()]
                                 && sb == bi
                                 && self.fused[bi][si]
-                                && let Inst::IntBinImm { op: IntBinOp::Shl, lhs: idx, imm, .. } =
-                                    self.f.blocks[bi].insts[si]
-                                && (1..=3).contains(&imm)
                             {
-                                out.push(X64Inst::Lea {
-                                    dst: d,
-                                    mem: X64Mem::Sib {
-                                        base: self.vreg(lhs),
-                                        idx: self.vreg(idx),
-                                        scale: 1u8 << imm,
-                                        disp: 0,
-                                    },
-                                });
-                                return Some(());
+                                match self.f.blocks[bi].insts[si] {
+                                    Inst::IntBinImm { op: IntBinOp::Shl, lhs: idx, imm, .. }
+                                        if (1..=3).contains(&imm) =>
+                                    {
+                                        out.push(X64Inst::Lea {
+                                            dst: d,
+                                            mem: X64Mem::Sib {
+                                                base: self.vreg(lhs),
+                                                idx: self.vreg(idx),
+                                                scale: 1u8 << imm,
+                                                disp: 0,
+                                            },
+                                        });
+                                        return Some(());
+                                    }
+                                    Inst::IntBinImm { op: IntBinOp::Add, lhs: b, imm, .. }
+                                        if let Some(d32) = fit_i32(imm, true) =>
+                                    {
+                                        out.push(X64Inst::Lea {
+                                            dst: d,
+                                            mem: X64Mem::Sib {
+                                                base: self.vreg(lhs),
+                                                idx: self.vreg(b),
+                                                scale: 1,
+                                                disp: d32,
+                                            },
+                                        });
+                                        return Some(());
+                                    }
+                                    Inst::IntBinImm { op: IntBinOp::Sub, lhs: b, imm, .. }
+                                        if let Some(d32) = fit_i32(imm, true).and_then(i32::checked_neg) =>
+                                    {
+                                        out.push(X64Inst::Lea {
+                                            dst: d,
+                                            mem: X64Mem::Sib {
+                                                base: self.vreg(lhs),
+                                                idx: self.vreg(b),
+                                                scale: 1,
+                                                disp: d32,
+                                            },
+                                        });
+                                        return Some(());
+                                    }
+                                    _ => {}
+                                }
                             }
                             if let Some((sb, si)) = self.def_loc[lhs.index()]
                                 && sb == bi
                                 && self.fused[bi][si]
-                                && let Inst::IntBinImm { op: IntBinOp::Shl, lhs: idx, imm, .. } =
-                                    self.f.blocks[bi].insts[si]
-                                && (1..=3).contains(&imm)
                             {
-                                out.push(X64Inst::Lea {
-                                    dst: d,
-                                    mem: X64Mem::Sib {
-                                        base: self.vreg(rhs),
-                                        idx: self.vreg(idx),
-                                        scale: 1u8 << imm,
-                                        disp: 0,
-                                    },
-                                });
-                                return Some(());
+                                match self.f.blocks[bi].insts[si] {
+                                    Inst::IntBinImm { op: IntBinOp::Shl, lhs: idx, imm, .. }
+                                        if (1..=3).contains(&imm) =>
+                                    {
+                                        out.push(X64Inst::Lea {
+                                            dst: d,
+                                            mem: X64Mem::Sib {
+                                                base: self.vreg(rhs),
+                                                idx: self.vreg(idx),
+                                                scale: 1u8 << imm,
+                                                disp: 0,
+                                            },
+                                        });
+                                        return Some(());
+                                    }
+                                    Inst::IntBinImm { op: IntBinOp::Add, lhs: b, imm, .. }
+                                        if let Some(d32) = fit_i32(imm, true) =>
+                                    {
+                                        out.push(X64Inst::Lea {
+                                            dst: d,
+                                            mem: X64Mem::Sib {
+                                                base: self.vreg(rhs),
+                                                idx: self.vreg(b),
+                                                scale: 1,
+                                                disp: d32,
+                                            },
+                                        });
+                                        return Some(());
+                                    }
+                                    Inst::IntBinImm { op: IntBinOp::Sub, lhs: b, imm, .. }
+                                        if let Some(d32) = fit_i32(imm, true).and_then(i32::checked_neg) =>
+                                    {
+                                        out.push(X64Inst::Lea {
+                                            dst: d,
+                                            mem: X64Mem::Sib {
+                                                base: self.vreg(rhs),
+                                                idx: self.vreg(b),
+                                                scale: 1,
+                                                disp: d32,
+                                            },
+                                        });
+                                        return Some(());
+                                    }
+                                    _ => {}
+                                }
                             }
-                            // Non-destructive 3-op 64-bit add via `lea dst, [lhs + rhs]` when `lhs` has other uses!
-                            if self.use_cnt[lhs.index()] > 1 {
+                            // Non-destructive 3-op 64-bit add via `lea dst, [lhs + rhs]` when `lhs` has other uses
+                            // and neither operand is a fused memory load!
+                            if self.use_cnt[lhs.index()] > 1
+                                && self.resolve_fused_load_mem(bi, rhs).is_none()
+                                && self.resolve_fused_load_mem(bi, lhs).is_none()
+                            {
                                 out.push(X64Inst::Lea {
                                     dst: d,
                                     mem: X64Mem::Sib { base: self.vreg(lhs), idx: self.vreg(rhs), scale: 1, disp: 0 },
@@ -717,49 +1221,77 @@ impl<'a> SelCx<'a> {
                                 return Some(());
                             }
                         }
-                        out.push(X64Inst::Alu {
-                            dst: d,
-                            is64,
-                            op: X64AluOp::Add,
-                            lhs: self.vreg(lhs),
-                            rhs: self.vreg(rhs),
-                        });
+                        if let Some(mem) = self.resolve_fused_load_mem(bi, rhs) {
+                            out.push(X64Inst::AluMem { dst: d, is64, op: X64AluOp::Add, lhs: self.vreg(lhs), mem });
+                        } else if let Some(mem) = self.resolve_fused_load_mem(bi, lhs) {
+                            out.push(X64Inst::AluMem { dst: d, is64, op: X64AluOp::Add, lhs: self.vreg(rhs), mem });
+                        } else {
+                            out.push(X64Inst::Alu {
+                                dst: d,
+                                is64,
+                                op: X64AluOp::Add,
+                                lhs: self.vreg(lhs),
+                                rhs: self.vreg(rhs),
+                            });
+                        }
                     }
                     IntBinOp::Sub => {
-                        out.push(X64Inst::Alu {
-                            dst: d,
-                            is64,
-                            op: X64AluOp::Sub,
-                            lhs: self.vreg(lhs),
-                            rhs: self.vreg(rhs),
-                        });
+                        if let Some(mem) = self.resolve_fused_load_mem(bi, rhs) {
+                            out.push(X64Inst::AluMem { dst: d, is64, op: X64AluOp::Sub, lhs: self.vreg(lhs), mem });
+                        } else {
+                            out.push(X64Inst::Alu {
+                                dst: d,
+                                is64,
+                                op: X64AluOp::Sub,
+                                lhs: self.vreg(lhs),
+                                rhs: self.vreg(rhs),
+                            });
+                        }
                     }
                     IntBinOp::And => {
-                        out.push(X64Inst::Alu {
-                            dst: d,
-                            is64,
-                            op: X64AluOp::And,
-                            lhs: self.vreg(lhs),
-                            rhs: self.vreg(rhs),
-                        });
+                        if let Some(mem) = self.resolve_fused_load_mem(bi, rhs) {
+                            out.push(X64Inst::AluMem { dst: d, is64, op: X64AluOp::And, lhs: self.vreg(lhs), mem });
+                        } else if let Some(mem) = self.resolve_fused_load_mem(bi, lhs) {
+                            out.push(X64Inst::AluMem { dst: d, is64, op: X64AluOp::And, lhs: self.vreg(rhs), mem });
+                        } else {
+                            out.push(X64Inst::Alu {
+                                dst: d,
+                                is64,
+                                op: X64AluOp::And,
+                                lhs: self.vreg(lhs),
+                                rhs: self.vreg(rhs),
+                            });
+                        }
                     }
                     IntBinOp::Or => {
-                        out.push(X64Inst::Alu {
-                            dst: d,
-                            is64,
-                            op: X64AluOp::Or,
-                            lhs: self.vreg(lhs),
-                            rhs: self.vreg(rhs),
-                        });
+                        if let Some(mem) = self.resolve_fused_load_mem(bi, rhs) {
+                            out.push(X64Inst::AluMem { dst: d, is64, op: X64AluOp::Or, lhs: self.vreg(lhs), mem });
+                        } else if let Some(mem) = self.resolve_fused_load_mem(bi, lhs) {
+                            out.push(X64Inst::AluMem { dst: d, is64, op: X64AluOp::Or, lhs: self.vreg(rhs), mem });
+                        } else {
+                            out.push(X64Inst::Alu {
+                                dst: d,
+                                is64,
+                                op: X64AluOp::Or,
+                                lhs: self.vreg(lhs),
+                                rhs: self.vreg(rhs),
+                            });
+                        }
                     }
                     IntBinOp::Xor => {
-                        out.push(X64Inst::Alu {
-                            dst: d,
-                            is64,
-                            op: X64AluOp::Xor,
-                            lhs: self.vreg(lhs),
-                            rhs: self.vreg(rhs),
-                        });
+                        if let Some(mem) = self.resolve_fused_load_mem(bi, rhs) {
+                            out.push(X64Inst::AluMem { dst: d, is64, op: X64AluOp::Xor, lhs: self.vreg(lhs), mem });
+                        } else if let Some(mem) = self.resolve_fused_load_mem(bi, lhs) {
+                            out.push(X64Inst::AluMem { dst: d, is64, op: X64AluOp::Xor, lhs: self.vreg(rhs), mem });
+                        } else {
+                            out.push(X64Inst::Alu {
+                                dst: d,
+                                is64,
+                                op: X64AluOp::Xor,
+                                lhs: self.vreg(lhs),
+                                rhs: self.vreg(rhs),
+                            });
+                        }
                     }
                     IntBinOp::Mul => {
                         out.push(X64Inst::Imul { dst: d, is64, lhs: self.vreg(lhs), rhs: self.vreg(rhs) });
@@ -840,7 +1372,15 @@ impl<'a> SelCx<'a> {
                 match op {
                     IntBinOp::Add => {
                         if let Some(d32) = fit_i32(masked, is64) {
-                            if is64 && d32 != 0 && self.use_cnt[lhs.index()] > 1 {
+                            if is64
+                                && let Some(mem) = self.resolve_fused_lea_base(bi, lhs, d32)
+                            {
+                                out.push(X64Inst::Lea { dst: d, mem });
+                            } else if is64
+                                && d32 != 0
+                                && self.use_cnt[lhs.index()] > 1
+                                && !self.is_block_zero_branch_lhs(bi, dst)
+                            {
                                 out.push(X64Inst::Lea { dst: d, mem: X64Mem::BaseDisp { base: l, disp: d32 } });
                             } else {
                                 out.push(X64Inst::AluImm { dst: d, is64, op: X64AluOp::Add, lhs: l, imm: d32 });
@@ -853,8 +1393,14 @@ impl<'a> SelCx<'a> {
                     IntBinOp::Sub => {
                         if let Some(d32) = fit_i32(masked, is64) {
                             if is64
+                                && let Some(neg) = d32.checked_neg()
+                                && let Some(mem) = self.resolve_fused_lea_base(bi, lhs, neg)
+                            {
+                                out.push(X64Inst::Lea { dst: d, mem });
+                            } else if is64
                                 && d32 != 0
                                 && self.use_cnt[lhs.index()] > 1
+                                && !self.is_block_zero_branch_lhs(bi, dst)
                                 && let Some(neg) = d32.checked_neg()
                             {
                                 out.push(X64Inst::Lea { dst: d, mem: X64Mem::BaseDisp { base: l, disp: neg } });
@@ -884,8 +1430,8 @@ impl<'a> SelCx<'a> {
                         }
                     }
                     IntBinOp::Mul => {
-                        // 1-cycle 3-op `lea` for multiply by 3, 5, 9!
-                        if is64 && matches!(masked, 3 | 5 | 9) {
+                        // 1-cycle 3-op `lea` for multiply by 2, 3, 5, 9!
+                        if is64 && matches!(masked, 2 | 3 | 5 | 9) {
                             out.push(X64Inst::Lea {
                                 dst: d,
                                 mem: X64Mem::Sib { base: l, idx: l, scale: (masked - 1) as u8, disp: 0 },
@@ -907,14 +1453,15 @@ impl<'a> SelCx<'a> {
                             IntBinOp::AShr => self.clean_narrow(out, lhs, ty, true),
                             _ => l,
                         };
-                        let sop = match op {
-                            IntBinOp::Shl => X64ShiftOp::Shl,
-                            IntBinOp::LShr => X64ShiftOp::Shr,
-                            IntBinOp::AShr => X64ShiftOp::Sar,
-                            IntBinOp::Ror => X64ShiftOp::Ror,
+                        let (sop, eff_amt) = match op {
+                            IntBinOp::Shl => (X64ShiftOp::Shl, amt),
+                            IntBinOp::LShr => (X64ShiftOp::Shr, amt),
+                            IntBinOp::AShr => (X64ShiftOp::Sar, amt),
+                            IntBinOp::Ror if amt == (ty.bits() as u8) - 1 => (X64ShiftOp::Rol, 1),
+                            IntBinOp::Ror => (X64ShiftOp::Ror, amt),
                             _ => unreachable!(),
                         };
-                        out.push(X64Inst::ShiftImm { dst: d, is64, op: sop, lhs: src, amt });
+                        out.push(X64Inst::ShiftImm { dst: d, is64, op: sop, lhs: src, amt: eff_amt });
                     }
                     IntBinOp::SDiv | IntBinOp::UDiv | IntBinOp::SRem | IntBinOp::URem => {
                         let signed = matches!(op, IntBinOp::SDiv | IntBinOp::SRem);
@@ -1175,7 +1722,7 @@ impl<'a> SelCx<'a> {
                 }
                 let d = self.vreg(dst);
                 let s = self.vreg(src);
-                if src_ty.bits() >= dst_ty.bits() {
+                if src_ty.bits() >= dst_ty.bits() || self.is_known_zext(src, src_ty.bits()) {
                     out.push(X64Inst::Mov { dst: d, src: s, class: X64RegClass::Gpr });
                 } else {
                     out.push(X64Inst::Extend {
@@ -1245,18 +1792,22 @@ impl<'a> SelCx<'a> {
                 }
                 let d = self.vreg(dst);
                 let s = self.vreg(src);
-                match dst_ty {
-                    Ty::I8 => {
-                        out.push(X64Inst::Extend { dst: d, dst_64: false, src_bits: 8, signed: false, src: s });
-                    }
-                    Ty::I16 => {
-                        out.push(X64Inst::Extend { dst: d, dst_64: false, src_bits: 16, signed: false, src: s });
-                    }
-                    Ty::I32 => {
-                        out.push(X64Inst::Extend { dst: d, dst_64: false, src_bits: 32, signed: false, src: s });
-                    }
-                    _ => {
-                        out.push(X64Inst::Mov { dst: d, src: s, class: X64RegClass::Gpr });
+                if matches!(dst_ty, Ty::I8 | Ty::I16 | Ty::I32) && self.is_known_zext(src, dst_ty.bits()) {
+                    out.push(X64Inst::Mov { dst: d, src: s, class: X64RegClass::Gpr });
+                } else {
+                    match dst_ty {
+                        Ty::I8 => {
+                            out.push(X64Inst::Extend { dst: d, dst_64: false, src_bits: 8, signed: false, src: s });
+                        }
+                        Ty::I16 => {
+                            out.push(X64Inst::Extend { dst: d, dst_64: false, src_bits: 16, signed: false, src: s });
+                        }
+                        Ty::I32 => {
+                            out.push(X64Inst::Extend { dst: d, dst_64: false, src_bits: 32, signed: false, src: s });
+                        }
+                        _ => {
+                            out.push(X64Inst::Mov { dst: d, src: s, class: X64RegClass::Gpr });
+                        }
                     }
                 }
             }
@@ -1526,6 +2077,28 @@ impl<'a> SelCx<'a> {
 
             // ---- 128-bit SSE2 / SSE4.1 SIMD (`V128`) ----
             Inst::VecSplat { dst, elem, src } => {
+                // Direct 0-cycle `pxor xmm, xmm` for zero splat and `pcmpeqd xmm, xmm` for all-ones splat!
+                if let Some((db, di)) = self.def_loc[src.index()]
+                    && let Inst::Const { ty, val, .. } = self.f.blocks[db].insts[di]
+                    && !matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64)
+                {
+                    let mask = match elem {
+                        crate::ir::VecElem::I8 => 0xFF,
+                        crate::ir::VecElem::I16 => 0xFFFF,
+                        crate::ir::VecElem::I32 => 0xFFFF_FFFF,
+                        crate::ir::VecElem::I64 => u64::MAX,
+                        _ => unreachable!(),
+                    };
+                    let masked = (val & ty.mask_u64()) & mask;
+                    if masked == 0 {
+                        out.push(X64Inst::VecConst { dst: self.vreg(dst), all_ones: false });
+                        return Some(());
+                    }
+                    if masked == mask {
+                        out.push(X64Inst::VecConst { dst: self.vreg(dst), all_ones: true });
+                        return Some(());
+                    }
+                }
                 out.push(X64Inst::VecSplat { dst: self.vreg(dst), elem, src: self.vreg(src) });
             }
             Inst::VecLoad { dst, ptr, off } => {
@@ -1549,12 +2122,23 @@ impl<'a> SelCx<'a> {
                 out.push(X64Inst::VecUn { dst: self.vreg(dst), elem, op, src: self.vreg(src) });
             }
             Inst::VecBsl { dst, mask, tval, fval } => {
-                out.push(X64Inst::VecBsl {
-                    dst: self.vreg(dst),
-                    mask: self.vreg(mask),
-                    tval: self.vreg(tval),
-                    fval: self.vreg(fval),
-                });
+                if self.is_byte_uniform_vec_mask(mask) {
+                    let m = self.vreg(mask);
+                    self.mf.set_hint(m, 0);
+                    out.push(X64Inst::Mov { dst: X64Reg::phys(0), src: m, class: X64RegClass::Xmm });
+                    out.push(X64Inst::VecBlendv {
+                        dst: self.vreg(dst),
+                        fval: self.vreg(fval),
+                        tval: self.vreg(tval),
+                    });
+                } else {
+                    out.push(X64Inst::VecBsl {
+                        dst: self.vreg(dst),
+                        mask: self.vreg(mask),
+                        tval: self.vreg(tval),
+                        fval: self.vreg(fval),
+                    });
+                }
             }
             Inst::VecExtract { dst, elem, vec, lane, .. } => {
                 out.push(X64Inst::VecExtract { dst: self.vreg(dst), elem, vec: self.vreg(vec), lane });

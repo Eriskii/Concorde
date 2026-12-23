@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 
 /// The toolchain this compiler stands in for.
 const VERSION: &str = "rustc 1.99.1 (58cf8f9c3 2026-10-13)";
+
+pub(crate) fn compiler_version_str() -> &'static str {
+    VERSION
+}
 const VERBOSE: &str = "binary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\n\
                        host: aarch64-apple-darwin\nrelease: 1.99.1\nLLVM version: 23.1.1";
 const HOST: &str = TargetSpec::HOST.triple;
@@ -115,7 +119,7 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
             a,
             "-v" | "-V" | "-vV" | "-Vv" | "-h" | "-g" | "-O" | "--version" | "--verbose" | "--help" | "--test"
                 | "--fast" | "--timings" | "--dump-ir" | "--no-borrowck" | "--precompiled-std" | "--incremental"
-                | "--superopt" | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle"
+                | "--no-incremental" | "--superopt" | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle"
                 | "--superopt-progress" | "--merge-rodata" | "--compact-eh" | "--in-memory" | "--mem"
         ) {
             i += 1;
@@ -715,7 +719,7 @@ pub(crate) fn feature_gate(src: &str, name: &str, cfg: &Cfg) -> Result<(), Strin
 
 /// The inner attributes at the head of a crate root (`#![..]`, comments and doc comments skipped), each as its text
 /// inside the brackets.
-fn inner_attrs(src: &str) -> Vec<String> {
+pub(crate) fn inner_attrs(src: &str) -> Vec<String> {
     let b = src.as_bytes();
     let mut v = vec![];
     let mut i = 0;

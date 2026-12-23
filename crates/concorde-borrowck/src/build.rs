@@ -370,8 +370,10 @@ impl B<'_, '_> {
         if matches!(e[0], tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN) {
             return false;
         }
-        // A type without parameters is `Copy` or not whatever the param env.
-        if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0 {
+        // A type without parameters is `Copy` or not whatever the param env (unless `env` itself asserts `T: Copy`).
+        if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0
+            && (self.env.is_empty() || !self.cx.tys.env_has_copy(t, self.env))
+        {
             return self.shared.copy_cached(self.cx, t, self.copy_memo);
         }
         self.cx.tys.copy(t, self.env, self.copy_memo) == Copyness::Yes

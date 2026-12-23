@@ -1710,6 +1710,68 @@ mod e2e {
         });
         assert_eq!(env.run(&tb, &mut sc), vec![515]);
     }
+
+    #[test]
+    fn wave74_compound_copy_where_bound_and_mut_pat_field_reset() {
+        // Part A (`typenum 1.20.1`): `where NonCopy: Copy` (and compound `where UInt<Ui, Bi>: Copy`) in `w.envs`
+        // must make `*i` and `(a, a)` copy instead of firing E0507 + E0382.
+        let mut env = Env::new();
+        let mut sc = Scratch::default();
+        let tb = env.build_param(env.ty_ref_noncopy, false, env.ty_pair_noncopy, |a, i_param, blk| {
+            let a_var = a.let_init(blk, 0, 10, env.ty_noncopy, |a, st| {
+                a.deref_expr(st, env.ty_noncopy, |a, d| {
+                    a.local_path(d, i_param, env.ty_ref_noncopy);
+                });
+            });
+            a.node(k::E_TUPLE, 0, 0, blk, env.ty_pair_noncopy, |a, tup| {
+                a.local_path(tup, a_var, env.ty_noncopy);
+                a.local_path(tup, a_var, env.ty_noncopy);
+            });
+        });
+        let without_bound = env.run(&tb, &mut sc);
+        assert!(without_bound.contains(&507) && without_bound.contains(&382), "got {without_bound:?}");
+
+        let copy_args = env.snap.ents()[env.ty_option_noncopy as usize][2];
+        env.w.envs.push(vec![concorde_ty::solve_cpu::goal::Clause::Trait {
+            trait_def: env.d_copy,
+            args: copy_args,
+        }]);
+        env.w.env_of.insert(env.fn_body, 0);
+        sc = Scratch::default();
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        // Part B (`anyhow 1.0.105` `Chain::next_back` pattern): shorthand `PAT_FIELD` with `F_PAT_MUT` inside
+        // `match &mut x` resets default binding mode to by-value in edition < 2024 even when `tb.bm[f] == 255`.
+        let env2 = Env::new();
+        let mut sc2 = Scratch::default();
+        let build_match = |pat_flags: u32, bind_ty: u32| -> TypedBody {
+            env2.build_param(env2.ty_i32, true, bind_ty, |a, x, blk| {
+                a.node(k::E_MATCH, 0, 0, blk, bind_ty, |a, m| {
+                    a.ref_expr(m, true, env2.ty_ref_mut_i32, |a, rf| {
+                        a.local_path(rf, x, env2.ty_i32);
+                    });
+                    a.node(k::ARM, 0, 0, m, bind_ty, |a, arm| {
+                        let mut f_node = 0u32;
+                        a.node(k::PAT_STRUCT, 0, 0, arm, env2.ty_ref_mut_i32, |a, ps| {
+                            a.tb.pexp[ps as usize] = env2.ty_i32;
+                            a.tb.padj.insert(ps, 1);
+                            f_node = a.push(k::PAT_FIELD, k::F_SHORTHAND | pat_flags, 20, ps, bind_ty);
+                            a.tb.pexp[f_node as usize] = env2.ty_i32;
+                            // Leave `tb.bm[f_node] == 255` to exercise `build_pat::binding_mode` fallback directly.
+                        });
+                        a.block(arm, bind_ty, |a, ab| {
+                            a.assign_lit_stmt(ab, x, env2.ty_i32, env2.ty_unit);
+                            a.local_path(ab, f_node, bind_ty);
+                        });
+                    });
+                });
+            })
+        };
+        let tb_mut = build_match(k::F_PAT_MUT, env2.ty_i32);
+        assert_eq!(env2.run(&tb_mut, &mut sc2), Vec::<u16>::new());
+        let tb_ref_mut = build_match(0, env2.ty_ref_mut_i32);
+        assert_eq!(env2.run(&tb_ref_mut, &mut sc2), vec![506]);
+    }
 }
 
 #[test]

@@ -240,10 +240,14 @@ impl<'a> Cx<'a> {
         self.ceval.stacks.extend(env.stacks.into_inner().unwrap_or_else(|e| e.into_inner()));
         let garbages = env.garbages.into_inner().unwrap_or_else(|e| e.into_inner());
         if !garbages.is_empty() {
-            std::thread::spawn(move || {
-                concorde_cpu::Qos::Utility.set_current();
+            if self.w.defs.len() > crate::shards::SYNC_DROP_MIN_DEFS {
                 drop(garbages);
-            });
+            } else {
+                std::thread::spawn(move || {
+                    concorde_cpu::Qos::Utility.set_current();
+                    drop(garbages);
+                });
+            }
         }
         let results = env.results.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut failed = vec![];
@@ -647,9 +651,9 @@ impl Fx<'_, '_, '_> {
             let s = if ty == TY_I128 { self.konst128(x) } else { self.konst(ty, x as u64) };
             return Ok(Some(V::Sc(s, ty)));
         }
-        let off = self.cx.install(self.b.m, cv)?;
+        let (in_ro, off) = self.cx.install_rodata_or_data(self.b.m, cv, 1, true)?;
         let p = self.tmp(TY_PTR);
-        self.b.global_addr(p, false, off);
+        self.b.global_addr(p, in_ro, off);
         let src = Pl { b: Base::Ptr(p), off: 0, meta: None };
         if let Some(ty) = tl.sc {
             return Ok(Some(V::Sc(self.ld(src, ty), ty)));

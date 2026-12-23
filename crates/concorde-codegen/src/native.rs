@@ -535,7 +535,7 @@ fn fold_identical_native_fns(
             }
             let nf = native_fns[fid as usize].as_ref().unwrap();
             let full_h = hash_native_full(base_h, nf, fid, alias_of);
-            let key = (full_h, nf.words.len() as u32);
+            let key = (full_h, nf.code_byte_len() as u32);
 
             let mut matched = false;
             if let Some(entry) = canon_first.get_mut(&key) {
@@ -2030,12 +2030,23 @@ pub(crate) fn emit_x64_native_bytes(
 /// DWARF `.eh_frame` x86_64 SysV CFI instructions for a byte-coded [`NativeUnwind`].
 /// CIE starts with `CFA = rsp + 8, rip at CFA - 8`.
 pub(crate) fn x86_cfi_for_native(u: NativeUnwind) -> Vec<u8> {
+    // SysV callee-saved GPRs in `saved_gpr_mask` bits 0..=4: `rbx(3), r12(12), r13(13), r14(14), r15(15)`.
+    const SYSV_DWARF_REGS: [u8; 5] = [3, 12, 13, 14, 15];
     if u.frameless && !u.has_fp_lr {
-        if u.frame_bytes == 0 {
+        let n_saved = u.saved_gpr_mask.count_ones() as u64;
+        if n_saved == 0 && u.frame_bytes == 0 {
             return Vec::new();
         }
         let mut cfi = vec![0x0E]; // DW_CFA_def_cfa_offset
-        push_uleb(&mut cfi, 8 + u.frame_bytes as u64);
+        push_uleb(&mut cfi, 8 + n_saved * 8 + u.frame_bytes as u64);
+        let mut fact = 2u64;
+        for (bit, &dreg) in SYSV_DWARF_REGS.iter().enumerate() {
+            if ((u.saved_gpr_mask >> bit) & 1) != 0 {
+                cfi.push(0x80 | dreg); // DW_CFA_offset dreg, -(fact * 8)
+                push_uleb(&mut cfi, fact);
+                fact += 1;
+            }
+        }
         return cfi;
     }
     // Frame pointer prologue: `push rbp; mov rbp, rsp` -> `CFA = rbp + 16`, `rbp` (DWARF reg 6) at `CFA - 16`.
@@ -2043,8 +2054,6 @@ pub(crate) fn x86_cfi_for_native(u: NativeUnwind) -> Vec<u8> {
         0x0C, 6, 16, // DW_CFA_def_cfa rbp(6), 16
         0x80 | 6, 2, // DW_CFA_offset rbp(6), -16
     ];
-    // SysV callee-saved GPRs in `saved_gpr_mask` bits 0..=4: `rbx(3), r12(12), r13(13), r14(14), r15(15)`.
-    const SYSV_DWARF_REGS: [u8; 5] = [3, 12, 13, 14, 15];
     let mut fact = 3u64;
     for (bit, &dreg) in SYSV_DWARF_REGS.iter().enumerate() {
         if ((u.saved_gpr_mask >> bit) & 1) != 0 {

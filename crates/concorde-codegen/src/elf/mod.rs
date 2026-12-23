@@ -992,5 +992,68 @@ mod tests {
             // f0 (native), f1 (stencil), f3 (native; f2 aliased to f3, f4 dead-stripped) -> 3 kept!
             assert_eq!(tm.kept_funcs, 3, "f2 must alias f3 NativeFn and dead f4 must be stripped");
         }
+
+        // 4. Static call-graph hot-function ordering (`m.func_order`) + frameless callee-save DWARF CFI on x86_64 ELF!
+        {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 4, blocks: 0 }).unwrap();
+            m.n_funcs = 4;
+            m.entry_func = 0;
+            m.names = vec!["main".into(), "cold_fn".into(), "hot_b".into(), "hot_a".into()];
+            // Order: main (0) -> hot_a (3) -> hot_b (2) -> cold_fn (1)!
+            m.func_order = vec![0, 3, 2, 1];
+            let mk_fn = |bytes: Vec<u8>, relocs: Vec<NativeReloc>, saved_gpr_mask: u16| NativeFn {
+                words: Vec::new(),
+                bytes,
+                relocs,
+                unwind: NativeUnwind {
+                    frame_bytes: 0,
+                    saved_gpr_mask,
+                    saved_fpr_mask: 0,
+                    has_fp_lr: false,
+                    frameless: true,
+                },
+                call_sites: Vec::new(),
+            };
+            let f0 = mk_fn(
+                vec![0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3],
+                vec![
+                    NativeReloc::X64Rel32Func { off: 1, func: 3, is_tail: false },
+                    NativeReloc::X64Rel32Func { off: 6, func: 2, is_tail: false },
+                    NativeReloc::X64Rel32Func { off: 11, func: 1, is_tail: false },
+                ],
+                0,
+            );
+            // Distinct bodies >= 16 bytes so ICF does not merge them and 16B alignment triggers!
+            let f1 = mk_fn(vec![0x53, 0xB8, 1, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x5B, 0xC3], vec![], 1);
+            let f2 = mk_fn(vec![0xB8, 2, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3], vec![], 0);
+            let f3 = mk_fn(vec![0xB8, 3, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3], vec![], 0);
+            m.native_fns = vec![Some(f0), Some(f1), Some(f2), Some(f3)];
+
+            let (img, tm) = compile_bytes(&mut m, ElfConfig::X86_64_LINUX_GNU).expect("x86_64 func_order ELF");
+            assert_eq!(tm.kept_funcs, 4);
+            let (text_va, text_off, _) = find_sec(&img, ".text").expect(".text");
+            let code_off = (text_off + CRT_STUB_BYTES) as usize;
+            let code_va = text_va + CRT_STUB_BYTES;
+            let rd_i32 = |at: usize| i32::from_le_bytes(img[code_off + at..code_off + at + 4].try_into().unwrap());
+            let va_hot_a = (code_va + 5).wrapping_add_signed(rd_i32(1) as i64);
+            let va_hot_b = (code_va + 10).wrapping_add_signed(rd_i32(6) as i64);
+            let va_cold = (code_va + 15).wrapping_add_signed(rd_i32(11) as i64);
+            assert!(
+                code_va < va_hot_a && va_hot_a < va_hot_b && va_hot_b < va_cold,
+                "m.func_order [0, 3, 2, 1] must lay out main < hot_a < hot_b < cold_fn: {code_va:#x}, {va_hot_a:#x}, {va_hot_b:#x}, {va_cold:#x}"
+            );
+            assert_eq!(va_hot_a % 16, 0);
+            assert_eq!(va_hot_b % 16, 0);
+            assert_eq!(va_cold % 16, 0);
+            // Verify frameless callee-saved `rbx` CFI encodes `DW_CFA_def_cfa_offset 16; DW_CFA_offset rbx(3), 2`!
+            let cfi = crate::native::x86_cfi_for_native(NativeUnwind {
+                frame_bytes: 0,
+                saved_gpr_mask: 1,
+                saved_fpr_mask: 0,
+                has_fp_lr: false,
+                frameless: true,
+            });
+            assert_eq!(cfi, vec![0x0E, 16, 0x80 | 3, 2]);
+        }
     }
 }

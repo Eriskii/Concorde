@@ -249,6 +249,15 @@ fn for_each_phys_use(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
                 f(false, fval.phys_num());
             }
         }
+        X64Inst::VecBlendv { fval, tval, .. } => {
+            f(false, 0); // implicit XMM0 byte-mask
+            if fval.is_phys() {
+                f(false, fval.phys_num());
+            }
+            if tval.is_phys() {
+                f(false, tval.phys_num());
+            }
+        }
         X64Inst::Store { src, size, mem } => {
             if src.is_phys() {
                 f(size.class() == X64RegClass::Gpr, src.phys_num());
@@ -298,10 +307,12 @@ fn for_each_phys_def(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
         | X64Inst::FltUn { dst, .. }
         | X64Inst::IntToFlt { dst, .. }
         | X64Inst::FpCvt { dst, .. }
+        | X64Inst::VecConst { dst, .. }
         | X64Inst::VecSplat { dst, .. }
         | X64Inst::VecBin { dst, .. }
         | X64Inst::VecUn { dst, .. }
         | X64Inst::VecBsl { dst, .. }
+        | X64Inst::VecBlendv { dst, .. }
         | X64Inst::VecInsert { dst, .. } => {
             if dst.is_phys() {
                 f(false, dst.phys_num());
@@ -544,6 +555,7 @@ fn is_sink_barrier(inst: &X64Inst) -> bool {
             X64Inst::ParCopy(_)
                 | X64Inst::Cmp { .. }
                 | X64Inst::CmpImm { .. }
+                | X64Inst::CmpMem { .. }
                 | X64Inst::Test { .. }
                 | X64Inst::TestImm { .. }
                 | X64Inst::UComi { .. }
@@ -553,6 +565,110 @@ fn is_sink_barrier(inst: &X64Inst) -> bool {
                 | X64Inst::AdcSbb { .. }
                 | X64Inst::IntOvf { .. }
         )
+}
+
+/// Pre-regalloc intra-block register-pressure sinker: sinks pure flag-agnostic virtual definitions
+/// (`Lea`, `VecBin`, `VecUn`, `VecBsl`, and alias-safe `V128` `Load`s) down to immediately before their first use
+/// in the same basic block.
+///
+/// This collapses horizontal breadth-first unrolled loops (e.g. 4x SIMD `clamp_select_loop` with 8 masks live at
+/// once, or 4x `tco_collatz_sum` with `n-1..n-4` all computed up front) so peak live register pressure stays
+/// comfortably inside x86_64's 13 GPRs / 15 XMMs with zero spills and zero `XMM0` mask copies!
+fn sink_pure_defs_to_first_use(mf: &mut X64Func) {
+    for blk in &mut mf.blocks {
+        let n = blk.insts.len();
+        if n < 3 || n > 512 {
+            continue;
+        }
+        // Backward scan so sinking consumers exposes later first-use positions for their producers too!
+        for i in (0..n.saturating_sub(1)).rev() {
+            let is_v128_load = matches!(
+                blk.insts[i],
+                X64Inst::Load { dst, size: X64MemSize::V128, mem: X64Mem::BaseDisp { .. } | X64Mem::Sib { .. } }
+                    if !dst.is_phys() && dst.is_valid()
+            );
+            let is_pure_flagless = is_v128_load
+                || matches!(
+                    blk.insts[i],
+                    X64Inst::Lea { dst, .. }
+                        | X64Inst::VecBin { dst, .. }
+                        | X64Inst::VecUn { dst, .. }
+                        | X64Inst::VecBsl { dst, .. }
+                        if !dst.is_phys() && dst.is_valid()
+                );
+            if !is_pure_flagless {
+                continue;
+            }
+            let mut dst = X64Reg::INVALID;
+            let mut any_phys = false;
+            blk.insts[i].for_each_def(|d| {
+                if d.is_phys() {
+                    any_phys = true;
+                } else {
+                    dst = d;
+                }
+            });
+            let mut srcs = [X64Reg::INVALID; 4];
+            let mut n_srcs = 0usize;
+            blk.insts[i].for_each_use(|u| {
+                if u.is_phys() {
+                    any_phys = true;
+                } else if u.is_valid() && n_srcs < 4 {
+                    srcs[n_srcs] = u;
+                    n_srcs += 1;
+                }
+            });
+            if any_phys || !dst.is_valid() {
+                continue;
+            }
+
+            // Find the earliest legal sink position up to the first use of `dst` in this block.
+            let mut target = i;
+            for j in (i + 1)..n {
+                let inst = &blk.insts[j];
+                // Never cross terminators, calls, or `ParCopy` (and `V128` loads never cross memory writes/fences).
+                if inst.is_terminator() || inst.is_call_like() || matches!(inst, X64Inst::ParCopy(_)) {
+                    break;
+                }
+                if is_v128_load
+                    && matches!(
+                        inst,
+                        X64Inst::Store { .. }
+                            | X64Inst::SlotCopy { .. }
+                            | X64Inst::MemCpy { .. }
+                            | X64Inst::AtomicStore { .. }
+                            | X64Inst::AtomicRmw { .. }
+                            | X64Inst::AtomicCas { .. }
+                            | X64Inst::Fence { .. }
+                    )
+                {
+                    break;
+                }
+                let mut uses_dst = false;
+                inst.for_each_use(|u| {
+                    if u == dst {
+                        uses_dst = true;
+                    }
+                });
+                if uses_dst {
+                    target = j - 1;
+                    break;
+                }
+                let mut clobbers_src_or_dst = false;
+                inst.for_each_def(|d| {
+                    if d == dst || srcs[..n_srcs].contains(&d) {
+                        clobbers_src_or_dst = true;
+                    }
+                });
+                if clobbers_src_or_dst {
+                    break;
+                }
+            }
+            if target > i {
+                blk.insts[i..=target].rotate_left(1);
+            }
+        }
+    }
 }
 
 /// RFLAGS-safe sinking of pure loop-backedge Phi-update instructions past the last intra-block use of `phi_v`
@@ -618,12 +734,14 @@ fn sink_backedge_phi_defs(mf: &mut X64Func, n_vregs: usize, n_words: usize, live
         }
 
         let blk = &mut mf.blocks[bi];
-        let end_lim = blk.insts.iter().position(is_sink_barrier).unwrap_or(blk.insts.len());
         let next_vr = X64Reg(next_v);
         let phi_vr = X64Reg(phi_v);
 
         let mut def_idx = None;
-        for (idx, inst) in blk.insts[..end_lim].iter().enumerate() {
+        for (idx, inst) in blk.insts.iter().enumerate() {
+            if inst.is_terminator() || matches!(inst, X64Inst::ParCopy(_)) {
+                break;
+            }
             let mut defs_next = false;
             for_each_vreg_def(inst, |v| {
                 if v == next_vr {
@@ -639,6 +757,18 @@ fn sink_backedge_phi_defs(mf: &mut X64Func, n_vregs: usize, n_words: usize, live
             continue;
         };
         if !is_sinkable_pure_vreg_alu(&blk.insts[def_idx]) {
+            continue;
+        }
+        // `Lea` never touches RFLAGS so it can sink past `Cmp`/`Test`/`CMov` all the way to `ParCopy`/terminator!
+        let end_lim = if matches!(blk.insts[def_idx], X64Inst::Lea { .. }) {
+            blk.insts
+                .iter()
+                .position(|i| i.is_terminator() || matches!(i, X64Inst::ParCopy(_)))
+                .unwrap_or(blk.insts.len())
+        } else {
+            blk.insts.iter().position(is_sink_barrier).unwrap_or(blk.insts.len())
+        };
+        if def_idx >= end_lim {
             continue;
         }
 
@@ -943,7 +1073,7 @@ pub fn allocate(mf: &mut X64Func) -> bool {
     }
 
     // 1. Propagate ABI hints across `Mov` / `ParCopy` / 2-address tied edges for zero-copy coalescing!
-    for _ in 0..2 {
+    for _ in 0..4 {
         for blk in &mf.blocks {
             for inst in &blk.insts {
                 match inst {
@@ -963,7 +1093,8 @@ pub fn allocate(mf: &mut X64Func) -> bool {
         }
     }
 
-    // 2. Exact backward dataflow liveness + RFLAGS-safe backedge Phi sinking + pre-regalloc `ParCopy` coalescing!
+    // 2. Pre-regalloc pressure-reducing sink + exact backward liveness + backedge Phi sinking + `ParCopy` coalescing!
+    sink_pure_defs_to_first_use(mf);
     let n_words = n_vregs.div_ceil(64).max(1);
     let (mut live_in, mut live_out) = compute_liveness(mf, n_vregs, n_words);
     sink_backedge_phi_defs(mf, n_vregs, n_words, &live_out);
@@ -999,6 +1130,7 @@ pub fn allocate(mf: &mut X64Func) -> bool {
     let mut fixed_xmm_ranges: [Vec<(u32, u32)>; 16] = std::array::from_fn(|_| Vec::new());
 
     let mut def_count = vec![0u32; n_vregs];
+    let mut vreg_has_use = vec![false; n_vregs];
     let mut remat_cand: Vec<Option<RematDef>> = vec![None; n_vregs];
 
     let mut cur_end = vec![u32::MAX; n_vregs];
@@ -1082,6 +1214,7 @@ pub fn allocate(mf: &mut X64Func) -> bool {
             }
             for_each_vreg_use(inst, |v| {
                 let i = v.index();
+                vreg_has_use[i] = true;
                 iv_weight[i] += w_factor;
                 if !is_cold_blk {
                     used_in_hot[i] = true;
@@ -1304,15 +1437,21 @@ pub fn allocate(mf: &mut X64Func) -> bool {
         }
     }
 
-    // Collect coalescing buddies (`Mov`, `ParCopy`, and 2-address `tied_operand()`!).
-    let mut buddy = vec![u32::MAX; n_vregs];
+    // Collect dual-candidate coalescing buddies (`Mov`, `ParCopy`, 2-address `tied_operand()`, AND commutative/CMov
+    // `secondary_buddy()` so when `lhs`/`fval` stays live, `dst` coalesces onto dying `rhs`/`tval` with zero copies!).
+    let mut buddy = vec![[u32::MAX; 2]; n_vregs];
     let mut set_buddy = |a: X64Reg, b: X64Reg| {
         if !a.is_phys() && !b.is_phys() && a.is_valid() && b.is_valid() && a != b {
-            if buddy[a.index()] == u32::MAX {
-                buddy[a.index()] = b.0;
+            let (ai, bi) = (a.index(), b.index());
+            if buddy[ai][0] == u32::MAX {
+                buddy[ai][0] = b.0;
+            } else if buddy[ai][0] != b.0 && buddy[ai][1] == u32::MAX {
+                buddy[ai][1] = b.0;
             }
-            if buddy[b.index()] == u32::MAX {
-                buddy[b.index()] = a.0;
+            if buddy[bi][0] == u32::MAX {
+                buddy[bi][0] = a.0;
+            } else if buddy[bi][0] != a.0 && buddy[bi][1] == u32::MAX {
+                buddy[bi][1] = a.0;
             }
         }
     };
@@ -1329,6 +1468,9 @@ pub fn allocate(mf: &mut X64Func) -> bool {
                     if let Some((dst, tied)) = inst.tied_operand() {
                         set_buddy(dst, tied);
                     }
+                    if let Some((dst, alt)) = inst.secondary_buddy() {
+                        set_buddy(dst, alt);
+                    }
                 }
             }
         }
@@ -1340,6 +1482,13 @@ pub fn allocate(mf: &mut X64Func) -> bool {
     for v in 0..n_vregs {
         if iv_start[v] == u32::MAX {
             continue;
+        }
+        // Drop dead unused pure constants/addresses/moves completely (e.g. `Inst::Const` folded into `CmpImm`)!
+        if !vreg_has_use[v] && def_count[v] == 1 {
+            if let Some(rd) = remat_cand[v] {
+                alloc[v] = Some(Loc::Remat(rd));
+                continue;
+            }
         }
         let s = iv_start[v];
         let e = iv_end[v];
@@ -1489,20 +1638,25 @@ pub fn allocate(mf: &mut X64Func) -> bool {
     }
 
     // 8. Finalize SysV AMD64 stack frame layout (`rsp % 16 == 0` at every `call` and for every 16B spill/slot!).
+    //    Leaf functions with no calls & no `uses_fp` stay frameless (skipping `push rbp; mov rbp, rsp` even when
+    //    pushing callee-saved GPRs, and skipping `sub rsp, 8` when `local_bytes == 0`!).
     let local_bytes = cur_off;
-    let is_frameless = !mf.has_calls && !mf.uses_fp && used_callee_gpr == 0;
+    let is_frameless = !mf.has_calls && !mf.uses_fp;
     let has_fp = !is_frameless;
+    let n_saved = used_callee_gpr.count_ones();
     let frame_bytes = if is_frameless {
-        // Entry `rsp % 16 == 8`. Zero-byte leaf stays 0; non-empty leaf pads to `8 (mod 16)` so `rsp % 16 == 0`!
         if local_bytes == 0 {
             0
-        } else {
+        } else if (n_saved & 1) == 0 {
+            // Entry `rsp % 16 == 8`; even pushes -> `rsp % 16 == 8`; pad to `8 (mod 16)` so `rsp % 16 == 0`!
             ((local_bytes.max(8) + 7) & !15) + 8
+        } else {
+            // Odd pushes already align `rsp % 16 == 0`!
+            local_bytes.next_multiple_of(16)
         }
     } else {
         // Entry `rsp % 16 == 8` -> `push rbp` (`%16 == 0`) -> `n_saved` pushes -> `sub rsp, frame_bytes`.
         // Need `(n_saved * 8 + frame_bytes) % 16 == 0`!
-        let n_saved = used_callee_gpr.count_ones();
         if (n_saved & 1) == 0 {
             local_bytes.next_multiple_of(16)
         } else if local_bytes == 0 {
@@ -1558,7 +1712,7 @@ fn linear_scan_bank(
     fixed_ranges: &[Vec<(u32, u32)>; 16],
     caller_regs: &[u8],
     callee_regs: &[u8],
-    buddy: &[u32],
+    buddy: &[[u32; 2]],
     alloc: &mut [Option<Loc>],
     spill_bytes: &mut Vec<(u32, u32)>,
     used_callee_gpr: &mut u16,
@@ -1628,17 +1782,6 @@ fn linear_scan_bank(
             }
         }
 
-        // Preferred hint (ABI hint or already-allocated coalescing/2-address buddy).
-        let mut pref = iv.hint;
-        if pref == u8::MAX {
-            let b = buddy[iv.vreg as usize];
-            if b != u32::MAX
-                && let Some(Loc::Reg(r)) = alloc[b as usize]
-            {
-                pref = r;
-            }
-        }
-
         let reg_allowed = |r: u8| -> bool {
             if (fixed_blocked & (1u16 << r)) != 0 {
                 return false;
@@ -1650,12 +1793,29 @@ fn linear_scan_bank(
             }
         };
 
-        // 1. Try preferred hint register if free & allowed (without dirtying a fresh callee-saved reg unnecessarily).
+        // 1. Try preferred hint register or either coalescing/2-address buddy (primary `lhs`/`fval`, then secondary
+        //    commutative `rhs`/`tval`) if free & allowed (without dirtying a fresh callee-saved reg unnecessarily).
         let mut chosen: Option<u8> = None;
-        if pref != u8::MAX && reg_allowed(pref) && (blocked & (1u16 << pref)) == 0 {
-            let dirty_fresh_callee = (!iv.crosses_call || !iv.used_in_hot) && is_fresh_callee(pref, *used_callee_gpr);
-            if !dirty_fresh_callee {
-                chosen = Some(pref);
+        let bpair = buddy[iv.vreg as usize];
+        let mut prefs = [iv.hint, u8::MAX, u8::MAX];
+        if bpair[0] != u32::MAX
+            && let Some(Loc::Reg(r)) = alloc[bpair[0] as usize]
+        {
+            prefs[1] = r;
+        }
+        if bpair[1] != u32::MAX
+            && let Some(Loc::Reg(r)) = alloc[bpair[1] as usize]
+        {
+            prefs[2] = r;
+        }
+        for pref in prefs {
+            if pref != u8::MAX && reg_allowed(pref) && (blocked & (1u16 << pref)) == 0 {
+                let dirty_fresh_callee =
+                    (!iv.crosses_call || !iv.used_in_hot) && is_fresh_callee(pref, *used_callee_gpr);
+                if !dirty_fresh_callee {
+                    chosen = Some(pref);
+                    break;
+                }
             }
         }
         // 2. Try free caller-saved regs first (zero callee-save push/pop cost!).
@@ -2344,6 +2504,8 @@ fn is_commutative_vec(op: VecBinOp) -> bool {
             | VecBinOp::MaxS
             | VecBinOp::MaxU
             | VecBinOp::CmEq
+            | VecBinOp::FAdd
+            | VecBinOp::FMul
     )
 }
 
@@ -2519,11 +2681,21 @@ fn rewrite_inst(
 
         // ---- Compare & Conditional ----
         X64Inst::Cmp { is64, lhs, rhs } => {
-            let l = cx.r(lhs);
-            let r = cx.r(rhs);
-            X64Inst::Cmp { is64, lhs: l, rhs: r }
+            if let Loc::Spill(rhs_off) = loc_of(rhs, alloc) {
+                let l = cx.r(lhs);
+                X64Inst::CmpMem { is64, lhs: l, mem: X64Mem::Spill { off: rhs_off } }
+            } else {
+                let l = cx.r(lhs);
+                let r = cx.r(rhs);
+                X64Inst::Cmp { is64, lhs: l, rhs: r }
+            }
         }
         X64Inst::CmpImm { is64, lhs, imm } => X64Inst::CmpImm { is64, lhs: cx.r(lhs), imm },
+        X64Inst::CmpMem { is64, lhs, mem } => {
+            let l = cx.r(lhs);
+            let m = cx.r_mem(mem);
+            X64Inst::CmpMem { is64, lhs: l, mem: m }
+        }
         X64Inst::Test { is64, lhs, rhs } => {
             let l = cx.r(lhs);
             let r = cx.r(rhs);
@@ -2620,17 +2792,36 @@ fn rewrite_inst(
         X64Inst::Fence { ord } => X64Inst::Fence { ord },
 
         // ---- 128-bit SSE2 / SSE4.1 SIMD (`V128`) ----
+        X64Inst::VecConst { dst, all_ones } => X64Inst::VecConst { dst: cx.w(dst), all_ones },
         X64Inst::VecSplat { dst, elem, src } => {
             let s = cx.r(src);
             X64Inst::VecSplat { dst: cx.w(dst), elem, src: s }
         }
         X64Inst::VecBin { dst, elem, op, mut lhs, mut rhs } => {
-            if is_commutative_vec(op) && loc_of(dst, alloc) != loc_of(lhs, alloc) && loc_of(dst, alloc) == loc_of(rhs, alloc) {
-                std::mem::swap(&mut lhs, &mut rhs);
+            let swapped_2addr = (op == VecBinOp::CmLtS
+                && matches!(
+                    elem,
+                    crate::ir::VecElem::I8
+                        | crate::ir::VecElem::I16
+                        | crate::ir::VecElem::I32
+                        | crate::ir::VecElem::I64
+                ))
+                || (op == VecBinOp::CmGtS && matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64));
+            if swapped_2addr {
+                let l_phys = cx.r(lhs);
+                let d = cx.prepare_tied(dst, rhs, X64RegClass::Xmm, 1u16 << l_phys.phys_num());
+                X64Inst::VecBin { dst: d, elem, op, lhs: l_phys, rhs: d }
+            } else {
+                if is_commutative_vec(op)
+                    && loc_of(dst, alloc) != loc_of(lhs, alloc)
+                    && loc_of(dst, alloc) == loc_of(rhs, alloc)
+                {
+                    std::mem::swap(&mut lhs, &mut rhs);
+                }
+                let r_phys = cx.r(rhs);
+                let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 1u16 << r_phys.phys_num());
+                X64Inst::VecBin { dst: d, elem, op, lhs: d, rhs: r_phys }
             }
-            let r_phys = cx.r(rhs);
-            let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 1u16 << r_phys.phys_num());
-            X64Inst::VecBin { dst: d, elem, op, lhs: d, rhs: r_phys }
         }
         X64Inst::VecUn { dst, elem, op, src } => {
             let d = cx.prepare_tied(dst, src, X64RegClass::Xmm, 0);
@@ -2646,6 +2837,12 @@ fn rewrite_inst(
                 (1u16 << m_phys.phys_num()) | (1u16 << t_phys.phys_num()),
             );
             X64Inst::VecBsl { dst: d, mask: m_phys, tval: t_phys, fval: d }
+        }
+        X64Inst::VecBlendv { dst, fval, tval } => {
+            let t_phys = cx.r(tval);
+            // Bit 0 (`XMM0`) is in conflict_mask so `prepare_tied` never overwrites `XMM0`'s implicit mask before `pblendvb`!
+            let d = cx.prepare_tied(dst, fval, X64RegClass::Xmm, (1u16 << t_phys.phys_num()) | 1u16);
+            X64Inst::VecBlendv { dst: d, fval: d, tval: t_phys }
         }
         X64Inst::VecExtract { dst, elem, vec, lane } => {
             let v = cx.r(vec);

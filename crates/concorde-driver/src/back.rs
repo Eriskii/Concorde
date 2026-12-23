@@ -124,7 +124,7 @@ pub(crate) fn back(
     let user = user_crate(&dump)?;
     let lib_ids = lib_crates(&world.ld, &cr.libs);
     let user_files = user_files(&world.ld);
-    let tracked_inputs = if cfg.incremental.is_some() && !cfg.check_only && !cfg.pm_host {
+    let tracked_inputs = if cfg.incremental.is_some() && !cfg.pm_host {
         crate::pipeline::tracked_inputs(&world.ld, cfg)
     } else {
         Vec::new()
@@ -346,7 +346,8 @@ pub(crate) fn back(
         (adts.0, None)
     };
     let mut deferred_drops: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
-    let defer_prep_drops = !keep && !cfg.pm_host && shared.ordered.len() <= 120_000;
+    let high_mem = total_body_defs > 120_000 || crate::rss::over_fraction(1, 2);
+    let defer_prep_drops = !keep && !cfg.pm_host && !high_mem;
     macro_rules! maybe_defer {
         ($v:expr) => {
             if defer_prep_drops { deferred_drops.push(Box::new($v)); } else { drop($v); }
@@ -467,10 +468,17 @@ pub(crate) fn back(
             sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
         }
     }
-    let capture_inc = cfg.inc_capture_out.is_some() && !keep && !cfg.pm_host && !cfg.check_only;
-    let inc_verdicts = capture_inc.then(|| tr.verdicts.clone());
-    let inc_own_krates = capture_inc.then(|| own.clone());
-    let inc_own_files = capture_inc.then(|| crate::pipeline::own_rs_files(&world.ld, cr));
+    let allow_heavy_inc = should_capture_heavy_inc(
+        cfg.incremental_explicit,
+        total_body_defs,
+        crate::rss::over_fraction(45, 100),
+    );
+    let capture_inc = allow_heavy_inc && cfg.inc_capture_out.is_some() && !keep && !cfg.pm_host && !cfg.check_only;
+    let capture_check_inc =
+        allow_heavy_inc && cfg.check_inc_out.is_some() && !keep && !cfg.pm_host && cfg.check_only;
+    let inc_verdicts = (capture_inc || capture_check_inc).then(|| tr.verdicts.clone());
+    let inc_own_krates = (capture_inc || capture_check_inc).then(|| own.clone());
+    let inc_own_files = (capture_inc || capture_check_inc).then(|| crate::pipeline::own_rs_files(&world.ld, cr));
     maybe_defer!(batch);
     let (bck, mut keep_alive) = if host.is_none() && !cfg.pm_host && !cfg.no_borrowck {
         crate::borrowck::start(cfg, sched, ordered, &tr.verdicts, &p.facts, &p.sworld, &p.tcx, &dump, own)
@@ -493,8 +501,60 @@ pub(crate) fn back(
         }
         std::mem::forget(dump);
         drop(world.ex.pm.take());
-        let (gpu, rest) = world.into_parts();
-        std::mem::forget((gpu, rest, p, keep_alive, src, adts_opt, adts_bg, ahead, by_def, closures, deferred_drops));
+        if capture_check_inc
+            && let (Some(verdicts_in), Some(slot)) = (inc_verdicts, cfg.check_inc_out.as_ref())
+        {
+            let ast = &world.corpus.parsed.ast;
+            let n = ast.n_nodes;
+            let ast_head = ast.head.as_slice()[..n].to_vec();
+            let ast_size = ast.size.as_slice()[..n].to_vec();
+            let ast_payload = ast.payload.as_slice()[..n].to_vec();
+            let crate_stamps: Vec<concorde_check::inc_pack::CrateStamp> = world
+                .corpus
+                .specs
+                .iter()
+                .enumerate()
+                .map(|(k, s)| concorde_check::inc_pack::CrateStamp {
+                    krate: k as u32,
+                    name: s.name.clone(),
+                    edition: cfg.edition,
+                    fingerprint: 0,
+                })
+                .collect();
+            let typed_vec: Vec<concorde_check::typed::TypedBody> =
+                keep_alive.into_iter().map(|a| std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone())).collect();
+            let verdicts = if verdicts_in.len() == typed_vec.len() {
+                verdicts_in
+            } else {
+                vec![concorde_check::exec::Verdict::Clean; typed_vec.len()]
+            };
+            p.tcx.freeze();
+            let checked_pack = concorde_check::inc_pack::CheckedPack::new(
+                cfg.target.triple,
+                crate_stamps,
+                p.facts,
+                p.sworld,
+                p.tcx,
+                typed_vec,
+                verdicts,
+            );
+            let cap = crate::inc_patch::CheckIncCapture {
+                ast_head,
+                ast_size,
+                ast_payload,
+                checked_pack,
+                user_krate: user,
+                own_krates: inc_own_krates.unwrap_or_else(|| vec![user]),
+                own_files: inc_own_files.unwrap_or_default(),
+                user_file: cr.shown.clone(),
+            };
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cap);
+            let (gpu, rest) = world.into_parts();
+            std::mem::forget((gpu, rest, src, adts_opt, adts_bg, ahead, by_def, closures, deferred_drops));
+        } else {
+            let (gpu, rest) = world.into_parts();
+            std::mem::forget((gpu, rest, p, keep_alive, src, adts_opt, adts_bg, ahead, by_def, closures, deferred_drops));
+        }
         return Ok(BackOut { user_files, tracked_inputs, keep: None, typed: None });
     }
 
@@ -591,7 +651,7 @@ pub(crate) fn back(
         let missing = lsa.missing_imports.take();
         let prior_a = lsa.prior.take();
         let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
-        let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing, link_frameworks };
+        let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing, link_frameworks, use_patch_map: false };
         crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut(), awake.take())?;
         crate::codegen::join_unlinks();
         let Lowered { m: mut ma, .. } = a;
@@ -704,7 +764,11 @@ pub(crate) fn back(
             "check on demand (std/registry bodies lowering reached): {checked} bodies ({closed} on the shared \
              interner, {delta} with new types), {missing_bodies} without a body; {od_ms:.1} ms summed over the shards"
         ));
-        deferred_drops.push(Box::new(od));
+        if defer_prep_drops && !crate::rss::over_fraction(1, 2) {
+            deferred_drops.push(Box::new(od));
+        } else {
+            drop(od);
+        }
     }
     sc.funcs = m.n_funcs;
     sc.ops = m.n_ops;
@@ -714,7 +778,7 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
-    let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };
+    let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks, use_patch_map: capture_inc };
     let overlapped = !capture_inc && bck.as_ref().is_some_and(|b| !b.is_finished());
     let cg_res = overlapped.then(|| {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
@@ -793,7 +857,7 @@ pub(crate) fn back(
         }
         return Ok(BackOut { user_files, tracked_inputs, keep: None, typed: None });
     }
-    if !keep && !cfg.pm_host && !cfg.in_memory {
+    if !keep && !cfg.pm_host && !cfg.in_memory && !high_mem && !crate::rss::over_fraction(1, 2) {
         // One-shot CLI exit: skip synchronous `WorldDump` drop right before `generate()`/`_exit(0)`.
         std::mem::forget(dump);
     } else {
@@ -819,6 +883,15 @@ pub(crate) fn back(
     }
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake, teardown)?;
     Ok(BackOut { user_files, tracked_inputs, keep, typed })
+}
+
+/// Whether heavy incremental snapshot capture (`PriorPack`/`CheckedPack`/`PatchMap`) should run for this build:
+/// always honored when the user explicitly passed `--incremental`, and automatically skipped on giant worlds
+/// (`total_body_defs > 150_000`) or under high memory pressure (`footprint >= 45%` of RSS watchdog limit) during
+/// automatic `concorde cargo` dev incremental so multi-hundred-crate builds (`makima`, Bevy) stay well under 10 GiB
+/// while still keeping lightweight `NoOp`/`CommentOnly` stamps and shared `std.cpack` active.
+pub(crate) fn should_capture_heavy_inc(incremental_explicit: bool, total_body_defs: usize, over_rss_45: bool) -> bool {
+    incremental_explicit || (total_body_defs <= 150_000 && !over_rss_45)
 }
 
 /// Per-crate skip mask for a shared-world macro host's second lowering pass: excludes the host's generated root
@@ -856,8 +929,20 @@ fn pass2_skip_crates(
 
 #[cfg(test)]
 mod tests {
-    use super::{eager_own_only, pass2_skip_crates, use_main_only_lower, use_on_demand};
+    use super::{eager_own_only, pass2_skip_crates, should_capture_heavy_inc, use_main_only_lower, use_on_demand};
     use crate::pipeline::{Cfg, OutputKind};
+
+    #[test]
+    fn heavy_incremental_capture_guards_giant_worlds_unless_explicit() {
+        // Explicit `--incremental` always captures heavy snapshots.
+        assert!(should_capture_heavy_inc(true, 300_000, true));
+        assert!(should_capture_heavy_inc(true, 10_000, false));
+        // Automatic `concorde cargo` dev incremental captures on normal/medium worlds, skips on giant or high-RSS builds.
+        assert!(should_capture_heavy_inc(false, 60_000, false));
+        assert!(should_capture_heavy_inc(false, 150_000, false));
+        assert!(!should_capture_heavy_inc(false, 150_001, false));
+        assert!(!should_capture_heavy_inc(false, 60_000, true));
+    }
 
     #[test]
     fn on_demand_and_decoupled_shared_world_gating() {

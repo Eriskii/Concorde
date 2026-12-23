@@ -1206,6 +1206,53 @@ impl<'a> Cx<'a> {
         o
     }
 
+    /// Interns an immutable read-only byte blob in `rodata` with alignment `align` (always `<= 16`), returning its
+    /// offset in `m.rodata`. Preserves alignment in both normal builds and incremental `dirty_base_rodata` patching.
+    pub fn rodata_aligned(&mut self, m: &mut ModuleBuf, bytes: &[u8], align: usize) -> u32 {
+        let align = align.max(1);
+        if align == 1 {
+            return self.rodata(m, bytes);
+        }
+        let needle = if bytes.is_empty() { &[0u8][..] } else { bytes };
+        if self.dirty_base_rodata > 0 {
+            if needle.len() <= self.dirty_base_rodata {
+                let mut pos = 0usize;
+                while pos + needle.len() <= self.dirty_base_rodata {
+                    if &m.rodata[pos..pos + needle.len()] == needle {
+                        return pos as u32;
+                    }
+                    pos += align;
+                }
+            }
+            let mut pos = self.dirty_base_rodata;
+            while pos + needle.len() <= m.rodata.len() {
+                if &m.rodata[pos..pos + needle.len()] == needle {
+                    return pos as u32;
+                }
+                pos += align;
+            }
+            // Pad relative to `dirty_base_rodata` so `extra_rodata[o - dirty_base_rodata..]` stays aligned to `align`
+            // when mapped at a 16-byte-aligned `extra_rodata_vaddr`.
+            let extra_len = m.rodata.len() - self.dirty_base_rodata;
+            let rem = extra_len % align;
+            if rem != 0 {
+                m.rodata.resize(m.rodata.len() + (align - rem), 0);
+            }
+            let o = m.rodata.len() as u32;
+            m.rodata.extend_from_slice(needle);
+            self.log_item(o, needle.len(), align, crate::merge::ik::RO, 0);
+            return o;
+        }
+        let key = (align as u32, needle.to_vec());
+        if let Some(&o) = self.ceval.ro_aligned.get(&key) {
+            return o;
+        }
+        let o = m.add_rodata(needle, align);
+        self.log_item(o, needle.len(), align, crate::merge::ik::RO, 0);
+        self.ceval.ro_aligned.insert(key, o);
+        o
+    }
+
     /// Logs a data item just made (`items`).
     pub fn log_item(&mut self, off: u32, len: usize, align: usize, kind: u8, who: u32) {
         self.items.push(crate::merge::Item { off, len: len as u32, align: align as u32, kind, who });

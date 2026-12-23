@@ -45,9 +45,10 @@ impl Chk<'_> {
         if matches!(self.kind(target), tk::PTR_CONST | tk::PTR_MUT) {
             let tp = self.shallow(self.ent(target)[1]);
             let from = self.shallow(self.ty[(base + first_op) as usize]);
-            // (Also when the target's pointee is unknown only in part: `v as *const R<_>` before `v`'s binding is
-            // typed would be done without relating the pointees.)
-            if self.is_unresolved_var(from) && self.phase == 0 && self.has_vars(tp) {
+            // Wait while the operand's outer type is still an unresolved variable (e.g. a pending `pk::CALL` like
+            // `checked::from_bytes(aligned_bytes) as *const NonZeroU32`) so ref-to-ptr coercion sees `&?T` and unifies
+            // `?T = NonZeroU32` instead of discarding the cast before the call fires!
+            if self.is_unresolved_var(from) && self.phase < 2 {
                 return Fire::Wait;
             }
             let coerces = matches!(
@@ -56,11 +57,18 @@ impl Chk<'_> {
             );
             if coerces {
                 let fp = self.shallow(self.ent(from)[1]);
-                // An inner cast is checked first (rustc's deferred cast checks run in order): its target's pointee is
-                // this source's.
+                // An earlier cast whose target defines `from` / `fp` (either nested `(... as *const _) as *const u8`
+                // or via a local `let ptr = &*m.data as *const _; ptr as *const u8`) must run first so its source
+                // pointee decides `fp` before this outer raw-pointer cast runs!
                 if self.is_unresolved_var(fp)
-                    && b.kind[x as usize] == k::E_CAST
-                    && self.has_live_pend(p.body, |_, _, q| q.node == base + x && q.kind == pk::CAST)
+                    && self.has_live_pend(p.body, |this, j, q| {
+                        j != i && q.kind == pk::CAST && {
+                            let qa = this.shallow(q.a);
+                            qa == from
+                                || (matches!(this.kind(qa), tk::PTR_CONST | tk::PTR_MUT)
+                                    && this.shallow(this.ent(qa)[1]) == fp)
+                        }
+                    })
                 {
                     return Fire::Wait;
                 }
@@ -73,8 +81,15 @@ impl Chk<'_> {
                     }
                     self.unify(tp, fp);
                 } else if self.is_unresolved_var(fp) {
-                    // Something else may still decide the source's pointee; the cast coerces last.
-                    if self.phase == 0 {
+                    // References (`&?T as *const U`) must coerce with equal pointees (phase 1), whereas raw-pointer
+                    // casts (`*mut ?X as *mut Entry<T>`, e.g. `Box::into_raw(iter.collect()) as *mut _`) allow
+                    // differing pointees (`[Entry<T>]` -> `Entry<T>`) and must wait until phase 2 so trait obligations
+                    // like `FromIterator` resolve `?X` first!
+                    let min_phase = if matches!(self.kind(from), tk::REF | tk::REF_MUT) { 1 } else { 2 };
+                    if self.phase < min_phase {
+                        return Fire::Wait;
+                    }
+                    if self.drain_own_resolves(fp) {
                         return Fire::Wait;
                     }
                     self.unify(tp, fp);

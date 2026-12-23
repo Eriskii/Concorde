@@ -120,17 +120,23 @@ impl Fx<'_, '_, '_> {
         })
     }
 
-    fn install_promoted(&mut self, cv: &std::rc::Rc<crate::ceval::CVal>, size: u32, min_align: u32) -> R<Option<Pl>> {
+    fn install_promoted(
+        &mut self,
+        cv: &std::rc::Rc<crate::ceval::CVal>,
+        size: u32,
+        min_align: u32,
+        allow_rodata: bool,
+    ) -> R<Option<Pl>> {
         if cv.bytes.len() != size as usize {
             return Ok(None);
         }
-        let off = self.cx.install_aligned(self.b.m, cv, min_align)?;
+        let (in_ro, off) = self.cx.install_rodata_or_data(self.b.m, cv, min_align, allow_rodata)?;
         let p = self.tmp(TY_PTR);
-        self.b.global_addr(p, false, off);
+        self.b.global_addr(p, in_ro, off);
         Ok(Some(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: None }))
     }
 
-    /// Evaluates and installs promoted constant `op` once per content in the data image.
+    /// Evaluates and installs promoted constant `op` once per content in rodata (when freeze + reloc-free) or data.
     pub(crate) fn promoted_const(&mut self, op: u32, t: u32) -> R<Option<Pl>> {
         let min_align = self.promoted_proj_align(op)?;
         self.promoted_const_aligned(op, t, min_align)
@@ -146,7 +152,8 @@ impl Fx<'_, '_, '_> {
         }
         let args = self.args.clone();
         let Ok(cv) = self.cx.eval_promoted(self.tb.def, op, &args, t) else { return Ok(None) };
-        self.install_promoted(&cv, tl.size, min_align)
+        let freeze = self.cx.freeze(t);
+        self.install_promoted(&cv, tl.size, min_align, freeze)
     }
 
     /// Promotes a borrowed constant item into the data image rather than copying it into the frame.
@@ -184,7 +191,7 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         };
         let Ok(cv) = self.cx.eval_key(Key::item(d, a), t) else { return Ok(None) };
-        Ok(self.install_promoted(&cv, size, 1)?.map(|pl| (pl, t)))
+        Ok(self.install_promoted(&cv, size, 1, true)?.map(|pl| (pl, t)))
     }
 
     /// `x.use` (ergonomic_clones, rustc's `ExprKind::ByUse`): a copy of a `Copy` operand, `Clone::clone(&x)` of a

@@ -574,4 +574,122 @@ mod tests {
             assert_eq!(out_fast, out_ref, "records mismatch for body {body}");
         }
     }
+
+    #[test]
+    fn block_glob_use_skips_private_item_for_later_public_glob() {
+        // Exact `libc::macros::tests::c_enum_vis` shape: inside `fn f()`, `mod priv1` has private `X` (def 4) and
+        // `mod priv2` has public `X` (def 6); `use priv1::*; use priv2::*; let _ = X;` must resolve `X` to def 6!
+        const SYM_F: u32 = 100;
+        const SYM_PRIV1: u32 = 101;
+        const SYM_PRIV2: u32 = 102;
+        const SYM_X: u32 = 103;
+        const SYM_PUB1: u32 = 104;
+
+        let head = vec![
+            k::FILE as u32,
+            k::FN as u32,
+            k::FN_BODY as u32,
+            k::E_BLOCK as u32,
+            k::MOD as u32,
+            k::MOD as u32,
+            k::USE as u32,
+            (k::USE_TREE as u32) | (k::F_GLOB << 16),
+            k::PATH_SEG as u32,
+            k::USE as u32,
+            (k::USE_TREE as u32) | (k::F_GLOB << 16),
+            k::PATH_SEG as u32,
+            k::E_PATH as u32,
+            k::PATH_SEG as u32,
+            k::E_PATH as u32,
+            k::PATH_SEG as u32,
+        ];
+        let parent = vec![NONE, 0, 1, 2, 3, 3, 3, 6, 7, 3, 9, 10, 3, 12, 3, 14];
+        let size = vec![16, 15, 14, 13, 1, 1, 3, 2, 1, 3, 2, 1, 2, 1, 2, 1];
+        let tok_lo = vec![0; 16];
+        let payload = vec![
+            0, SYM_F, 0, 0, SYM_PRIV1, SYM_PRIV2, 0, NONE, SYM_PRIV1, 0, NONE, SYM_PRIV2, 0, SYM_X, 0, SYM_PUB1,
+        ];
+        let arena = Arena {
+            head: &head,
+            parent: &parent,
+            size: &size,
+            tok_lo: &tok_lo,
+            payload: &payload,
+            tok_ctx: &[],
+            ctx_crate: &[],
+            ctx_site: &[],
+            ctx_strip: &[],
+            ctx_def: &[],
+        };
+        let d0 = vec![
+            [0, dk::MOD, 0, NONE],
+            [1, dk::FN, SYM_F, 0],
+            [4, dk::MOD, SYM_PRIV1, 1],
+            [5, dk::MOD, SYM_PRIV2, 1],
+            [100, dk::CONST, SYM_X, 2],
+            [101, dk::CONST, SYM_PUB1, 2],
+            [102, dk::CONST, SYM_X, 3],
+        ];
+        let d1 = vec![
+            [0, 0, 0, 0],
+            [0, NONE, 0, 0],
+            [0, 1, 0, 0],
+            [0, 2, 0, 0],
+            [1, NONE, 0, 0],
+            [1, NONE, 0, 0],
+            [2, NONE, 0, 0],
+        ];
+        let cinfo = vec![[0, NONE, dk::MOD, 0], [2, 0, dk::MOD, 0], [3, 0, dk::MOD, 0]];
+        let sb = 16u32;
+        let ent_key = |c: u32, ns: u32, name: u32| -> u64 {
+            ((c as u64) << (sb + 2)) | ((ns as u64) << sb) | name as u64
+        };
+        let ekey = vec![
+            ent_key(1, NS_VALUE, SYM_X),
+            ent_key(1, NS_VALUE, SYM_PUB1),
+            ent_key(2, NS_VALUE, SYM_X),
+        ];
+        let eval = vec![res::make(res::DEF, 4), res::make(res::DEF, 5), res::make(res::DEF, 6)];
+        let evis = vec![1, PUBLIC, PUBLIC];
+        let seg_tab = vec![[0u32, 0], [0, 2], [2, 3]];
+        let gseg = vec![[0u32, 0]; 3];
+        let cprelude = vec![NONE];
+        let croot = vec![0u32];
+        let croot_def = vec![0u32];
+        let wk_tab = vec![NONE; 32];
+        let crates = vec![[0u32, 0, 0, 2]];
+        let tab = Tab {
+            d1: &d1,
+            cinfo: &cinfo,
+            ekey: &ekey,
+            eval: &eval,
+            evis: &evis,
+            seg: &seg_tab,
+            glob0: &[],
+            gtarget: &[],
+            gseg: &gseg,
+            cprelude: &cprelude,
+            croot: &croot,
+            croot_def: &croot_def,
+            ext_key: &[],
+            ext_val: &[],
+            wk: &wk_tab,
+            dyn_ext: &[],
+            dyn_n: 0,
+            dyn_cap: 0,
+            sb,
+            n_ext: 0,
+        };
+
+        let mut mc = paths::ModCache::new();
+        let mut locals = Vec::new();
+        let mut out = Vec::new();
+        let st = bodies::body_paths_single_pass(&tab, &arena, &d0, &crates, 2, &mut locals, &mut out, &mut mc)
+            .expect("single pass succeeds");
+        assert_eq!(st, 0);
+        let x_res = out.iter().find(|p| p[0] == 12).expect("E_PATH X")[1];
+        let pub1_res = out.iter().find(|p| p[0] == 14).expect("E_PATH PUB1")[1];
+        assert_eq!(x_res, res::make(res::DEF, 6), "private priv1::X must be skipped in favor of pub priv2::X");
+        assert_eq!(pub1_res, res::make(res::DEF, 5), "pub priv1::PUB1 must still be visible via priv1::*");
+    }
 }

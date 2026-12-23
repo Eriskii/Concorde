@@ -519,3 +519,32 @@ fn chained_block_uses_resolve_relative_first_segment() {
     assert_eq!(b.get("Go", 0), "variant t::overloads_fn::LocalState::Go", "glob through aliased local enum");
     bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
 }
+
+#[test]
+fn block_glob_use_skips_private_items_like_libc_c_enum_vis() {
+    // `libc::macros::tests::c_enum_vis`: inside a fn body, `use priv1::*; use priv2::*;` must skip private
+    // `priv1::PRIV_ON_1` (`u8`) and resolve `PRIV_ON_1` to public `priv2::PRIV_ON_1` (`u16`). GPU == CPU twin!
+    let src = format!(
+        "{PRELUDE}
+        fn c_enum_vis() {{
+            mod priv1 {{
+                const PRIV_ON_1: u8 = 10;
+                pub const PUB1: u8 = PRIV_ON_1 * 2;
+            }}
+            mod priv2 {{
+                pub const PRIV_ON_1: u16 = 42;
+                pub const PUB2: u16 = PRIV_ON_1 * 2;
+            }}
+            use priv1::*;
+            use priv2::*;
+            let _p1 = PUB1;
+            let _p2 = PUB2;
+            let _v = PRIV_ON_1;
+        }}"
+    );
+    let b = bodies(&src);
+    assert_eq!(b.get("PUB1", 0), "const t::c_enum_vis::priv1::PUB1");
+    assert_eq!(b.get("PUB2", 0), "const t::c_enum_vis::priv2::PUB2");
+    assert_eq!(b.get("PRIV_ON_1", 2), "const t::c_enum_vis::priv2::PRIV_ON_1");
+    bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
+}

@@ -427,6 +427,8 @@ pub enum X64Inst {
     // ---- Compare & Conditional ----
     Cmp { is64: bool, lhs: X64Reg, rhs: X64Reg },
     CmpImm { is64: bool, lhs: X64Reg, imm: i32 },
+    /// Memory-folded `cmp lhs, [mem]`.
+    CmpMem { is64: bool, lhs: X64Reg, mem: X64Mem },
     Test { is64: bool, lhs: X64Reg, rhs: X64Reg },
     TestImm { is64: bool, lhs: X64Reg, imm: i32 },
     /// `setcc dst8; movzx dst32, dst8` (writes 0 or 1 to GPR `dst`).
@@ -467,6 +469,8 @@ pub enum X64Inst {
     Fence { ord: AtomicOrd },
 
     // ---- 128-bit SSE2 / SSE4.1 SIMD (`V128`) ----
+    /// 1-instruction zero (`pxor dst, dst`) or all-ones (`pcmpeqd dst, dst`) vector constant (0 GPR->XMM transfer!).
+    VecConst { dst: X64Reg, all_ones: bool },
     VecSplat { dst: X64Reg, elem: VecElem, src: X64Reg },
     /// 2-address vector binary op (tied `dst == lhs`).
     VecBin { dst: X64Reg, elem: VecElem, op: VecBinOp, lhs: X64Reg, rhs: X64Reg },
@@ -474,6 +478,9 @@ pub enum X64Inst {
     VecUn { dst: X64Reg, elem: VecElem, op: VecUnOp, src: X64Reg },
     /// 2-address per-bit select `(mask & tval) | (!mask & fval)` (tied `dst == fval`; uses `SCRATCH_XMM`).
     VecBsl { dst: X64Reg, mask: X64Reg, tval: X64Reg, fval: X64Reg },
+    /// 1-instruction SSE4.1 byte-mask select `pblendvb dst, tval, <xmm0>` (tied `dst == fval`, implicitly reads `XMM0`).
+    /// Used when the mask is provably a byte-uniform comparison result (`CmEq`/`CmGtS`/`CmLtS`/`CmGtU`).
+    VecBlendv { dst: X64Reg, fval: X64Reg, tval: X64Reg },
     VecExtract { dst: X64Reg, elem: VecElem, vec: X64Reg, lane: u8 },
     /// 2-address lane insert (tied `dst == vec`).
     VecInsert { dst: X64Reg, elem: VecElem, vec: X64Reg, lane: u8, val: X64Reg },
@@ -515,6 +522,16 @@ impl X64Inst {
     #[inline]
     pub fn tied_operand(&self) -> Option<(X64Reg, X64Reg)> {
         match *self {
+            X64Inst::VecBin { dst, elem, op: VecBinOp::CmLtS, rhs, .. }
+                if matches!(elem, VecElem::I8 | VecElem::I16 | VecElem::I32 | VecElem::I64) =>
+            {
+                Some((dst, rhs))
+            }
+            X64Inst::VecBin { dst, elem, op: VecBinOp::CmGtS, rhs, .. }
+                if matches!(elem, VecElem::F32 | VecElem::F64) =>
+            {
+                Some((dst, rhs))
+            }
             X64Inst::Alu { dst, lhs, .. }
             | X64Inst::AluImm { dst, lhs, .. }
             | X64Inst::AluMem { dst, lhs, .. }
@@ -525,7 +542,9 @@ impl X64Inst {
             | X64Inst::FltBin { dst, lhs, .. }
             | X64Inst::VecBin { dst, lhs, .. } => Some((dst, lhs)),
             X64Inst::IntOvf { dst_val, lhs, .. } => Some((dst_val, lhs)),
-            X64Inst::CMov { dst, fval, .. } | X64Inst::VecBsl { dst, fval, .. } => Some((dst, fval)),
+            X64Inst::CMov { dst, fval, .. }
+            | X64Inst::VecBsl { dst, fval, .. }
+            | X64Inst::VecBlendv { dst, fval, .. } => Some((dst, fval)),
             X64Inst::Unary { dst, op, src, .. }
                 if matches!(op, X64UnaryOp::Neg | X64UnaryOp::Not | X64UnaryOp::Bswap | X64UnaryOp::Bswap16) =>
             {
@@ -533,6 +552,40 @@ impl X64Inst {
             }
             X64Inst::VecUn { dst, src, .. } => Some((dst, src)),
             X64Inst::VecInsert { dst, vec, .. } => Some((dst, vec)),
+            _ => None,
+        }
+    }
+
+    /// Returns a secondary coalescing pair `(dst, other_src)` for commutative 2-address ops and `CMov` (which can
+    /// invert its condition code when `dst == tval`), eliminating extra `mov`/`movaps` copies when the primary
+    /// tied source stays live!
+    #[inline]
+    pub fn secondary_buddy(&self) -> Option<(X64Reg, X64Reg)> {
+        match *self {
+            X64Inst::Alu { dst, op, rhs, .. } if !matches!(op, X64AluOp::Sub) => Some((dst, rhs)),
+            X64Inst::Imul { dst, rhs, .. } => Some((dst, rhs)),
+            X64Inst::AdcSbb { dst, is_sub: false, rhs, .. } => Some((dst, rhs)),
+            X64Inst::CMov { dst, tval, .. } => Some((dst, tval)),
+            X64Inst::FltBin { dst, op, rhs, .. } if matches!(op, FltBinOp::FAdd | FltBinOp::FMul) => Some((dst, rhs)),
+            X64Inst::VecBin { dst, op, rhs, .. }
+                if matches!(
+                    op,
+                    VecBinOp::Add
+                        | VecBinOp::Mul
+                        | VecBinOp::And
+                        | VecBinOp::Or
+                        | VecBinOp::Xor
+                        | VecBinOp::MinS
+                        | VecBinOp::MaxS
+                        | VecBinOp::MinU
+                        | VecBinOp::MaxU
+                        | VecBinOp::CmEq
+                        | VecBinOp::FAdd
+                        | VecBinOp::FMul
+                ) =>
+            {
+                Some((dst, rhs))
+            }
             _ => None,
         }
     }
@@ -599,6 +652,7 @@ impl X64Inst {
             | X64Inst::SetFcc { .. }
             | X64Inst::SlotCopy { .. }
             | X64Inst::Fence { .. }
+            | X64Inst::VecConst { .. }
             | X64Inst::Jmp(_)
             | X64Inst::Jcc { .. }
             | X64Inst::JmpFcc { .. }
@@ -632,7 +686,7 @@ impl X64Inst {
                 f(*src);
                 mem.for_each_use(f);
             }
-            X64Inst::AluMem { lhs, mem, .. } => {
+            X64Inst::AluMem { lhs, mem, .. } | X64Inst::CmpMem { lhs, mem, .. } => {
                 f(*lhs);
                 mem.for_each_use(f);
             }
@@ -677,6 +731,11 @@ impl X64Inst {
                 f(*mask);
                 f(*tval);
                 f(*fval);
+            }
+            X64Inst::VecBlendv { fval, tval, .. } => {
+                f(X64Reg::phys(0)); // implicit XMM0 byte-mask
+                f(*fval);
+                f(*tval);
             }
             X64Inst::VecInsert { vec, val, .. } => {
                 f(*vec);
@@ -725,6 +784,7 @@ impl X64Inst {
             | X64Inst::SetFcc { .. }
             | X64Inst::SlotCopy { .. }
             | X64Inst::Fence { .. }
+            | X64Inst::VecConst { .. }
             | X64Inst::Jmp(_)
             | X64Inst::Jcc { .. }
             | X64Inst::JmpFcc { .. }
@@ -762,7 +822,7 @@ impl X64Inst {
                 f(src);
                 mem.for_each_use_mut(f);
             }
-            X64Inst::AluMem { lhs, mem, .. } => {
+            X64Inst::AluMem { lhs, mem, .. } | X64Inst::CmpMem { lhs, mem, .. } => {
                 f(lhs);
                 mem.for_each_use_mut(f);
             }
@@ -799,6 +859,10 @@ impl X64Inst {
                 f(tval);
                 f(fval);
             }
+            X64Inst::VecBlendv { fval, tval, .. } => {
+                f(fval);
+                f(tval);
+            }
             X64Inst::VecInsert { vec, val, .. } => {
                 f(vec);
                 f(val);
@@ -817,6 +881,7 @@ impl X64Inst {
             X64Inst::Nop
             | X64Inst::Cmp { .. }
             | X64Inst::CmpImm { .. }
+            | X64Inst::CmpMem { .. }
             | X64Inst::Test { .. }
             | X64Inst::TestImm { .. }
             | X64Inst::UComi { .. }
@@ -859,10 +924,12 @@ impl X64Inst {
             | X64Inst::Load { dst, .. }
             | X64Inst::AtomicLoad { dst, .. }
             | X64Inst::AtomicRmw { dst, .. }
+            | X64Inst::VecConst { dst, .. }
             | X64Inst::VecSplat { dst, .. }
             | X64Inst::VecBin { dst, .. }
             | X64Inst::VecUn { dst, .. }
             | X64Inst::VecBsl { dst, .. }
+            | X64Inst::VecBlendv { dst, .. }
             | X64Inst::VecExtract { dst, .. }
             | X64Inst::VecInsert { dst, .. }
             | X64Inst::VecReduceAdd { dst, .. } => f(*dst),
@@ -906,6 +973,7 @@ impl X64Inst {
             | X64Inst::DivMod { .. }
             | X64Inst::Cmp { .. }
             | X64Inst::CmpImm { .. }
+            | X64Inst::CmpMem { .. }
             | X64Inst::Test { .. }
             | X64Inst::TestImm { .. }
             | X64Inst::UComi { .. }
@@ -950,10 +1018,12 @@ impl X64Inst {
             | X64Inst::AtomicLoad { dst, .. }
             | X64Inst::AtomicRmw { dst, .. }
             | X64Inst::AtomicCas { dst_ok: dst, .. }
+            | X64Inst::VecConst { dst, .. }
             | X64Inst::VecSplat { dst, .. }
             | X64Inst::VecBin { dst, .. }
             | X64Inst::VecUn { dst, .. }
             | X64Inst::VecBsl { dst, .. }
+            | X64Inst::VecBlendv { dst, .. }
             | X64Inst::VecExtract { dst, .. }
             | X64Inst::VecInsert { dst, .. }
             | X64Inst::VecReduceAdd { dst, .. } => f(dst),

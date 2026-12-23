@@ -78,9 +78,23 @@ fn configured_limit_bytes(env: Option<&str>) -> u64 {
     configured_limit_mb(env).saturating_mul(1 << 20)
 }
 
+/// Active RSS/footprint watchdog limit in bytes (`CONCORDE_MAX_RSS_MB` or `default_limit_mb()`), cached once.
+pub fn active_limit_bytes() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| configured_limit_bytes(std::env::var("CONCORDE_MAX_RSS_MB").ok().as_deref()))
+}
+
+pub(crate) fn exceeds_budget(cur_bytes: u64, limit_bytes: u64, num: u64, den: u64) -> bool {
+    cur_bytes > 0 && cur_bytes >= limit_bytes.saturating_mul(num) / den.max(1)
+}
+
+/// Whether the process's current physical footprint is at or above `num / den` of the active RSS watchdog limit.
+pub fn over_fraction(num: u64, den: u64) -> bool {
+    exceeds_budget(footprint(), active_limit_bytes(), num, den)
+}
+
 pub fn watchdog() {
-    let env = std::env::var("CONCORDE_MAX_RSS_MB").ok();
-    let limit: u64 = configured_limit_bytes(env.as_deref());
+    let limit: u64 = active_limit_bytes();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -107,5 +121,10 @@ mod tests {
         assert_eq!(configured_limit_mb(Some("not-a-number")), def);
         assert_eq!(configured_limit_bytes(Some("4096")), 4096u64 << 20);
         assert_eq!(configured_limit_bytes(Some("18446744073709551615")), u64::MAX);
+        assert!(!exceeds_budget(0, 10_240 << 20, 1, 2));
+        assert!(!exceeds_budget(4_000 << 20, 10_240 << 20, 1, 2));
+        assert!(exceeds_budget(5_120 << 20, 10_240 << 20, 1, 2));
+        assert!(!exceeds_budget(4_500 << 20, 10_240 << 20, 45, 100));
+        assert!(exceeds_budget(4_608 << 20, 10_240 << 20, 45, 100));
     }
 }

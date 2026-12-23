@@ -47,11 +47,25 @@ pub struct Scratch {
     pub mode: bool,
     /// Consts whose evaluation failed (with why): they are not tried again.
     failed: FxMap<(u32, u32, Vec<u32>), String>,
-    /// Values placed in the current module (`install`), by the address of their `Rc`: their data offsets.
-    installed: FxMap<usize, (Rc<CVal>, u32)>,
+    /// Values placed in the current module (`install`), by the address of their `Rc`: `(val, in_rodata, offset)`.
+    installed: FxMap<usize, (Rc<CVal>, bool, u32)>,
+    /// Aligned (`align > 1`) read-only blobs interned in the current module's `rodata`: `(align, bytes) -> offset`.
+    pub(crate) ro_aligned: FxMap<(u32, Vec<u8>), u32>,
     /// A const an evaluation `NEST` levels deep needed (with its type): the evaluations under way stop, and the
     /// outermost evaluates it first (`eval_key`).
     need: Option<(Key, u32)>,
+}
+
+/// Maximum alignment of an item placed into `ModuleBuf::rodata` (Mach-O `__TEXT,__const`, ELF `.rodata`, and JIT
+/// `.rodata` are all 16-byte aligned; over-aligned items with `align > 16` stay in `ModuleBuf::data`).
+const MAX_RODATA_ALIGN: usize = 16;
+
+/// Whether a compile-time constant blob is eligible for `ModuleBuf::rodata` (`GlobalKind::Rodata`):
+/// immutable (`allow_rodata`, no `UnsafeCell`/`static mut`/`CTarget::Own`), outside const-eval scratch mode,
+/// relocation-free (`!has_ptrs`), and within section alignment (`align <= 16`).
+#[inline]
+pub(crate) fn can_place_in_rodata(allow_rodata: bool, ceval_mode: bool, has_ptrs: bool, align: usize) -> bool {
+    allow_rodata && !ceval_mode && !has_ptrs && align <= MAX_RODATA_ALIGN
 }
 
 /// How many const evaluations nest natively (lowering one evaluation's code needs another's value; each level holds a
@@ -155,6 +169,7 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
     m.block_first_op.as_mut_slice()[..m.n_blocks].fill(0);
     (m.n_ops, m.n_funcs, m.n_blocks, m.entry_func, m.bound_words, m.tbss_len) = (0, 0, 0, 0, 0, 0);
     m.rodata.clear();
+    m.rodata_items.clear();
     m.data.clear();
     m.imports.clear();
     m.dylibs.clear();
@@ -187,13 +202,15 @@ struct ModState {
     locs: crate::cx::BaseMap<(u32, u32, u32), u32>,
     ext_funcs: Vec<concorde_codegen::ir::FuncId>,
     items: Vec<crate::merge::Item>,
-    installed: FxMap<usize, (Rc<CVal>, u32)>,
+    installed: FxMap<usize, (Rc<CVal>, bool, u32)>,
+    ro_aligned: FxMap<(u32, Vec<u8>), u32>,
     static_vals: Option<crate::cx::BaseMap<u32, ()>>,
 }
 
 impl Cx<'_> {
     fn swap_state(&mut self, st: &mut ModState) {
         std::mem::swap(&mut self.ceval.installed, &mut st.installed);
+        std::mem::swap(&mut self.ceval.ro_aligned, &mut st.ro_aligned);
         std::mem::swap(&mut self.fids, &mut st.fids);
         std::mem::swap(&mut self.queue, &mut st.queue);
         std::mem::swap(&mut self.strs, &mut st.strs);
@@ -632,26 +649,50 @@ impl Cx<'_> {
         self.install_aligned(m, v, 1)
     }
 
-    /// Places `v` in module `m` with alignment at least `min_align` (e.g. promoted field projection `&ALIGNED.field`).
+    /// Places `v` in module `m`'s data image with alignment at least `min_align`.
     pub fn install_aligned(&mut self, m: &mut ModuleBuf, v: &Rc<CVal>, min_align: u32) -> R<u32> {
+        let (_, off) = self.install_rodata_or_data(m, v, min_align, false)?;
+        Ok(off)
+    }
+
+    /// Places `v` in module `m` with alignment at least `min_align`, routing pure immutable relocation-free blobs
+    /// (`allow_rodata && !self.ceval.mode && v.ptrs.is_empty() && align <= MAX_RODATA_ALIGN`) into `m.rodata`
+    /// (`GlobalKind::Rodata`) so downstream constant folding (`sccp`) collapses `const LAYOUT` / const tables directly,
+    /// while relocated, mutable/`UnsafeCell`, or over-aligned (`> 16 B`) blobs stay in `m.data`.
+    pub fn install_rodata_or_data(
+        &mut self,
+        m: &mut ModuleBuf,
+        v: &Rc<CVal>,
+        min_align: u32,
+        allow_rodata: bool,
+    ) -> R<(bool, u32)> {
         let id = Rc::as_ptr(v) as usize;
         let align = v.align.max(min_align).max(if v.ptrs.is_empty() { 1 } else { 8 }) as usize;
+        let want_ro = can_place_in_rodata(allow_rodata, self.ceval.mode, !v.ptrs.is_empty(), align);
         if min_align <= v.align
-            && let Some(&(_, o)) = self.ceval.installed.get(&id)
+            && let Some(&(_, ro, o)) = self.ceval.installed.get(&id)
+            && ro == want_ro
         {
             // What placing it referred to, this use refers to as well (what `main` reaches, `refs.rs`).
             self.log_targets(m, v)?;
-            return Ok(o);
+            return Ok((ro, o));
         }
         // (Every item has a place of its own: a zero-sized one takes a byte.)
         let bytes: &[u8] = if v.bytes.is_empty() { &[0] } else { &v.bytes };
+        if want_ro {
+            let off = self.rodata_aligned(m, bytes, align);
+            if min_align <= v.align {
+                self.ceval.installed.insert(id, (v.clone(), true, off));
+            }
+            return Ok((true, off));
+        }
         let off = m.add_data(bytes, align);
         self.log_item(off, bytes.len(), align, crate::merge::ik::CONTENT, 0);
         if min_align <= v.align {
-            self.ceval.installed.insert(id, (v.clone(), off));
+            self.ceval.installed.insert(id, (v.clone(), false, off));
         }
         self.relocate_into(m, off, v, false)?;
-        Ok(off)
+        Ok((false, off))
     }
 
     /// Logs the functions and statics `v` points at, directly or through memory of its own, as `relocate` does when it
@@ -704,16 +745,26 @@ impl Cx<'_> {
             self.items[item].align = own_align;
         }
         for (at, target, add) in later {
-            let r = match target {
-                CTarget::Static(d) => self.static_ty(*d).and_then(|t| self.static_data(m, *d, t)),
-                CTarget::Mem(c) => self.install(m, c),
-                _ => Err("not shared".into()),
+            let rel_target = match target {
+                CTarget::Static(d) => {
+                    let r = self.static_ty(*d).and_then(|t| self.static_data(m, *d, t));
+                    let Ok(to) = r.and_then(|o| if o & crate::item::TLV == 0 { Ok(o) } else { Err("a thread-local".into()) })
+                    else {
+                        return;
+                    };
+                    concorde_codegen::ir::RelocTarget::Data(to)
+                }
+                CTarget::Mem(c) => {
+                    let Ok((ro, to)) = self.install_rodata_or_data(m, c, 1, true) else { return };
+                    if ro {
+                        concorde_codegen::ir::RelocTarget::Rodata(to)
+                    } else {
+                        concorde_codegen::ir::RelocTarget::Data(to)
+                    }
+                }
+                _ => return,
             };
-            let Ok(to) = r.and_then(|o| if o & crate::item::TLV == 0 { Ok(o) } else { Err("a thread-local".into()) })
-            else {
-                return;
-            };
-            m.add_reloc(at, concorde_codegen::ir::RelocTarget::Data(to), add);
+            m.add_reloc(at, rel_target, add);
         }
         if let Some(s) = self.static_vals.as_mut() {
             s.insert(def, ());
@@ -795,7 +846,11 @@ impl Cx<'_> {
                     }
                     RelocTarget::Data(o)
                 }
-                CTarget::Mem(c) | CTarget::Own(c) => RelocTarget::Data(self.install(m, c)?),
+                CTarget::Mem(c) => {
+                    let (ro, to) = self.install_rodata_or_data(m, c, 1, true)?;
+                    if ro { RelocTarget::Rodata(to) } else { RelocTarget::Data(to) }
+                }
+                CTarget::Own(c) => RelocTarget::Data(self.install(m, c)?),
             };
             if tdata {
                 m.add_tdata_reloc(off + at, target, *add);
@@ -1430,5 +1485,23 @@ impl Extract<'_> {
         let v = Rc::new(self.value(it, bytes, align, None)?);
         self.memo.insert(base, Some(v.clone()));
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_place_in_rodata;
+
+    #[test]
+    fn rodata_placement_policy_guards_mutability_relocs_ceval_and_overalign() {
+        // Pure `const LAYOUT: Layout` (16B, align 8, no relocs, freeze) -> rodata.
+        assert!(can_place_in_rodata(true, false, false, 1));
+        assert!(can_place_in_rodata(true, false, false, 8));
+        assert!(can_place_in_rodata(true, false, false, 16));
+        // Over-aligned (> 16B), relocated, interior-mutable (`!freeze`), or const-eval scratch -> data.
+        assert!(!can_place_in_rodata(true, false, false, 32));
+        assert!(!can_place_in_rodata(true, false, true, 8));
+        assert!(!can_place_in_rodata(false, false, false, 8));
+        assert!(!can_place_in_rodata(true, true, false, 8));
     }
 }

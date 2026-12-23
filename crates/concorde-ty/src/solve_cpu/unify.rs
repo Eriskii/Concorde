@@ -351,6 +351,13 @@ fn run_fuel(
             }
             (true, false) | (false, true) => {
                 let (v, other) = if pe[0] == tk::INFER { (pe, t) } else { (te, p) };
+                if v[2] != 0 && tcx.kind(other) == tk::ALIAS_PROJ {
+                    // An integer/float class variable cannot bind directly to an unnormalized projection
+                    // (e.g. `impl<A: Array> From<&[A::Item]> for SmallVec<A>` matched against `&[{integer}]`);
+                    // defer so `CANDEVAL` normalizes the projection first and then checks `class_ok`.
+                    st.deferred.push((p, t, mode == Mode::Pat));
+                    continue;
+                }
                 let from_pat = mode == Mode::Pat && pe[0] != tk::INFER;
                 if !class_ok(tcx, v[2], other) || occurs(tcx, st, v[1], other) {
                     return false;

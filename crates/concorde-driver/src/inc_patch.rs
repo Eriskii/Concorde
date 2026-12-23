@@ -144,6 +144,28 @@ pub struct SendIncCapture(pub IncCapture);
 // SAFETY: `IncCapture` is moved whole across a single `JoinHandle::join` boundary and never shared across threads.
 unsafe impl Send for SendIncCapture {}
 
+/// Lightweight incremental capture for `check_only` (`concorde cargo check` / `concorde check --incremental`):
+/// stores only `CheckedPack` + header-AST slices (`sig::Arena`) + `own` workspace file metadata (no `PriorPack`,
+/// `base_mod`, `AdtTable`, or `PatchMap`).
+pub struct CheckIncCapture {
+    pub ast_head: Vec<u32>,
+    pub ast_size: Vec<u32>,
+    pub ast_payload: Vec<u32>,
+    pub checked_pack: CheckedPack,
+    pub user_krate: u32,
+    pub own_krates: Vec<u32>,
+    pub own_files: Vec<(PathBuf, String, String)>,
+    pub user_file: String,
+}
+
+/// Outcome of attempting an on-disk `--incremental` `BodyOnly` zero-GPU check (`check_only`).
+pub enum DiskCheckResult {
+    /// Modified function bodies passed both `CheckedPack` type checking and NLL borrow checking cleanly.
+    Clean,
+    /// Sound fallback required (generic fn, macro, unseen import, or missing sidecar).
+    Fallback(String),
+}
+
 /// Result of attempting a `BodyOnly` incremental delta patch.
 pub enum PatchOutcome {
     /// Cleanly re-checked, borrow-checked, and re-lowered ONLY the modified functions.
@@ -588,6 +610,49 @@ pub fn patch_disk_body_only(
     // redundant ~15 MB `CheckedPack::save` keeps total disk APFS patching strictly `< 12 ms`.)
     let _ = patch_map.save(pm_path);
     Ok(DiskPatchResult::Patched(rep))
+}
+
+/// Zero-GPU on-disk `--incremental` `BodyOnly` checker for `check_only` (`concorde cargo check` / `concorde check`):
+/// loads `CheckedPack` (`~2.3 ms`), runs `recheck_changed_fns` (fast-failing genuine type errors), and runs
+/// `check_subset_dirty_slices` over zero-copy `mmap` `sig::Arena` (`0.05 ms`, fast-failing genuine borrow errors).
+pub fn check_disk_body_only(
+    sess: &IncSession,
+    cfg: &Cfg,
+    changed_fns: &[ChangedFnBody],
+    modified: &[ModifiedFile],
+) -> Result<DiskCheckResult, String> {
+    let Some(cp_path) = sess.checked_pack.as_deref() else {
+        return Ok(DiskCheckResult::Fallback("no cached CheckedPack".into()));
+    };
+    let own_krates: &[u32] =
+        if sess.own_krates.is_empty() { std::slice::from_ref(&sess.user_krate) } else { &sess.own_krates };
+    let mut pack = match CheckedPack::load_trusted(cp_path) {
+        Ok(p) => p,
+        Err(e) => return Ok(DiskCheckResult::Fallback(format!("load CheckedPack: {e}"))),
+    };
+    let (dirty_pairs, dirty_bodies) = match recheck_changed_fns(&mut pack, own_krates, changed_fns, modified) {
+        Ok(pair) => pair,
+        Err(PatchOutcome::CompileError(e)) => return Err(e),
+        Err(PatchOutcome::NeedFallback(why)) => return Ok(DiskCheckResult::Fallback(why)),
+        Err(PatchOutcome::Patched(_)) => unreachable!(),
+    };
+    if dirty_pairs.is_empty() {
+        return Ok(DiskCheckResult::Fallback("no dirty functions to check".into()));
+    }
+    if !cfg.no_borrowck {
+        let Some(ast_path) = sess.sig_arena.as_deref() else {
+            return Ok(DiskCheckResult::Fallback("missing cached sig_arena for borrowck".into()));
+        };
+        let arena = match MappedSigArena::open(ast_path) {
+            Ok(a) => a,
+            Err(why) => return Ok(DiskCheckResult::Fallback(format!("load sig_arena: {why}"))),
+        };
+        let (head, size, payload) = arena.slices();
+        if let Err(e) = check_subset_dirty_slices(&pack, head, size, payload, &dirty_bodies, cfg.threads, None) {
+            return Err(e);
+        }
+    }
+    Ok(DiskCheckResult::Clean)
 }
 
 #[cfg(test)]

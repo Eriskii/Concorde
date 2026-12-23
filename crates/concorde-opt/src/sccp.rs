@@ -4,12 +4,17 @@
 //! constant branches/switches to unconditional jumps, removes unreachable blocks, eliminates
 //! trivial `Phi` nodes, threads empty jump trampolines, and merges single-predecessor chains.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use concorde_codegen::ir::{ModuleBuf, RelocTarget};
+use concorde_codegen::opcodes::OP_GLOBALADDR;
+use crate::attrs::FnAttrs;
+use crate::inline::compute_fn_op_ranges;
 use crate::ir::{
     BlockId, CallTarget, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, SsaFn,
     Terminator, Ty, Val,
 };
-use concorde_cpu::{FxMap, FxSet};
+use concorde_cpu::{FxMap, FxSet, shared_pool};
 
 /// Sign-extends the low `ty.bits()` bits of `v` to `i64`.
 #[inline]
@@ -293,6 +298,8 @@ enum Lat {
     FuncAddr(u32),
     /// Known static data pointer (`Inst::GlobalAddr { kind: GlobalKind::Data(off) } + const_off`) for vtable lookup.
     DataAddr(u32),
+    /// Known immutable `.rodata` pointer (`Inst::GlobalAddr { kind: GlobalKind::Rodata(off) } + const_off`).
+    RodataAddr(u32),
     Overdefined,
 }
 
@@ -304,8 +311,37 @@ impl Lat {
             (Lat::Const(a), Lat::Const(b)) if a == b => Lat::Const(a),
             (Lat::FuncAddr(a), Lat::FuncAddr(b)) if a == b => Lat::FuncAddr(a),
             (Lat::DataAddr(a), Lat::DataAddr(b)) if a == b => Lat::DataAddr(a),
+            (Lat::RodataAddr(a), Lat::RodataAddr(b)) if a == b => Lat::RodataAddr(a),
             _ => Lat::Overdefined,
         }
+    }
+
+    #[inline]
+    fn is_nonnull_sym(self) -> bool {
+        matches!(self, Lat::FuncAddr(_) | Lat::DataAddr(_) | Lat::RodataAddr(_))
+    }
+}
+
+/// Reads an immutable little-endian scalar constant of type `ty` at `base + off` from `ModuleBuf::rodata`.
+/// `ModuleBuf::rodata` never carries relocations (`m.relocs` applies exclusively to `m.data`).
+#[inline]
+fn load_rodata_const(rodata: &[u8], base: u32, off: i64, ty: Ty) -> Option<u64> {
+    let addr = (base as i64).checked_add(off).and_then(|v| usize::try_from(v).ok())?;
+    match ty {
+        Ty::I8 => rodata.get(addr).copied().map(u64::from),
+        Ty::I16 => {
+            let s = rodata.get(addr..addr.checked_add(2)?)?;
+            Some(u16::from_le_bytes([s[0], s[1]]) as u64)
+        }
+        Ty::I32 | Ty::F32 => {
+            let s = rodata.get(addr..addr.checked_add(4)?)?;
+            Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64)
+        }
+        Ty::I64 | Ty::Ptr | Ty::F64 => {
+            let s = rodata.get(addr..addr.checked_add(8)?)?;
+            Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+        }
+        _ => None,
     }
 }
 
@@ -349,23 +385,418 @@ enum UseSite {
     Term(u32),      // (block)
 }
 
+/// Whole-program read-only byte-range view of `ModuleBuf::data` proven immutable across ALL functions (lifted &
+/// unlifted), relocations, and data exports. Every `[lo, hi)` interval in `ro_ranges` has ZERO relocations, ZERO
+/// exports, ZERO `RelocTarget::Data` pointers, and ZERO escaping/writing uses anywhere in the closed program.
+pub(crate) struct ReadOnlyData<'a> {
+    data: &'a [u8],
+    ro_ranges: Vec<(u32, u32)>,
+}
+
+impl<'a> ReadOnlyData<'a> {
+    pub(crate) fn analyze(m: &'a ModuleBuf, fns: &[Option<SsaFn>], fn_attrs: Option<&[FnAttrs]>) -> Self {
+        let data = m.data.as_slice();
+        let data_len = data.len();
+        if data_len == 0 || m.n_funcs == 0 {
+            return Self { data, ro_ranges: Vec::new() };
+        }
+        let Ok(data_len_u32) = u32::try_from(data_len) else {
+            return Self { data, ro_ranges: Vec::new() };
+        };
+
+        let n_funcs = m.n_funcs.min(fns.len());
+        let ops = m.ops.as_slice();
+        let fn_ranges = compute_fn_op_ranges(m);
+
+        // 1. Establish sorted non-overlapping `m.data` object boundaries (`(offset, len)`).
+        let valid_data_items = !m.data_items.is_empty()
+            && m.data_items.windows(2).all(|w| w[0].0.saturating_add(w[0].1) <= w[1].0)
+            && m.data_items
+                .last()
+                .is_some_and(|&(o, l)| o.saturating_add(l) <= data_len_u32);
+
+        let synth_items: Vec<(u32, u32)>;
+        let items: &[(u32, u32)] = if valid_data_items {
+            &m.data_items
+        } else {
+            let mut offs: Vec<u32> = Vec::new();
+            for f in fns[..n_funcs].iter().flatten() {
+                for b in &f.blocks {
+                    for inst in &b.insts {
+                        if let Inst::GlobalAddr { kind: GlobalKind::Data(off), .. } = *inst
+                            && off < data_len_u32
+                        {
+                            offs.push(off);
+                        }
+                    }
+                }
+            }
+            for (fid, f_opt) in fns[..n_funcs].iter().enumerate() {
+                if f_opt.is_none()
+                    && let Some(&(st, en)) = fn_ranges.get(fid)
+                    && en > st
+                {
+                    for op in &ops[st as usize..en as usize] {
+                        if op.code == OP_GLOBALADDR && (op.flags & 7) == 0 && op.a < data_len_u32 {
+                            offs.push(op.a);
+                        }
+                    }
+                }
+            }
+            for &(_, off) in &m.data_exports {
+                if off < data_len_u32 {
+                    offs.push(off);
+                }
+            }
+            if let Some((_, off)) = m.personality
+                && off < data_len_u32
+            {
+                offs.push(off);
+            }
+            for r in m.relocs.iter().chain(m.tdata_relocs.iter()) {
+                if let RelocTarget::Data(off) = r.target
+                    && off < data_len_u32
+                {
+                    offs.push(off);
+                }
+            }
+            if offs.is_empty() {
+                return Self { data, ro_ranges: Vec::new() };
+            }
+            offs.sort_unstable();
+            offs.dedup();
+            synth_items = offs
+                .iter()
+                .enumerate()
+                .map(|(i, &o)| {
+                    let end = offs.get(i + 1).copied().unwrap_or(data_len_u32);
+                    (o, end.saturating_sub(o))
+                })
+                .collect();
+            &synth_items
+        };
+
+        let find_item = |off: u32| -> Option<usize> {
+            let i = items.partition_point(|&(o, _)| o <= off);
+            if i == 0 {
+                return None;
+            }
+            let (o, l) = items[i - 1];
+            if off < o.saturating_add(l) { Some(i - 1) } else { None }
+        };
+
+        let mutable: Vec<AtomicBool> = (0..items.len()).map(|_| AtomicBool::new(false)).collect();
+        let abort_all = AtomicBool::new(false);
+        let mark_mut_off = |off: u32| {
+            if let Some(idx) = find_item(off) {
+                mutable[idx].store(true, Ordering::Relaxed);
+            } else {
+                abort_all.store(true, Ordering::Relaxed);
+            }
+        };
+
+        // 2. Mark exported data symbols, personality slot, and any `RelocTarget::Data` targets mutable.
+        for &(_, off) in &m.data_exports {
+            mark_mut_off(off);
+        }
+        if let Some((_, off)) = m.personality {
+            mark_mut_off(off);
+        }
+        for r in m.relocs.iter().chain(m.tdata_relocs.iter()) {
+            if let RelocTarget::Data(off) = r.target {
+                mark_mut_off(off);
+                if r.addend != 0
+                    && let Some(adj) = off.checked_add(r.addend)
+                    && adj < data_len_u32
+                {
+                    mark_mut_off(adj);
+                }
+            }
+        }
+        if abort_all.load(Ordering::Relaxed) {
+            return Self { data, ro_ranges: Vec::new() };
+        }
+
+        // 3. Parallel scan across ALL lifted & unlifted functions in the closed program.
+        let fn_ranges_ref: &[(u32, u32)] = &fn_ranges;
+        let mutable_ref: &[AtomicBool] = &mutable;
+        let abort_ref = &abort_all;
+        shared_pool().for_each_claimed(n_funcs, 32, |fid| {
+            if abort_ref.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(f) = fns[fid].as_ref() else {
+                // Unlifted fallback function: conservatively mark every referenced `Data` item mutable.
+                if let Some(&(st, en)) = fn_ranges_ref.get(fid)
+                    && en > st
+                {
+                    for op in &ops[st as usize..en as usize] {
+                        if op.code == OP_GLOBALADDR && (op.flags & 7) == 0 {
+                            if let Some(idx) = find_item(op.a) {
+                                mutable_ref[idx].store(true, Ordering::Relaxed);
+                            } else {
+                                abort_ref.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                }
+                return;
+            };
+
+            // Fast skip: ~90% of functions have zero `GlobalKind::Data` references!
+            let mut roots: Vec<(Val, u32)> = Vec::new();
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let Inst::GlobalAddr { dst, kind: GlobalKind::Data(off) } = *inst {
+                        roots.push((dst, off));
+                    }
+                }
+            }
+            if roots.is_empty() {
+                return;
+            }
+
+            // Build intra-function def-use lists once per function that references `GlobalKind::Data`.
+            let nv = f.val_ty.len();
+            let mut uses: Vec<Vec<UseSite>> = vec![Vec::new(); nv];
+            for (bi, b) in f.blocks.iter().enumerate() {
+                let b32 = bi as u32;
+                for (pi, phi) in b.phis.iter().enumerate() {
+                    for &(_, v) in &phi.args {
+                        if v.is_valid() {
+                            uses[v.index()].push(UseSite::Phi(b32, pi as u32));
+                        }
+                    }
+                }
+                for (ii, inst) in b.insts.iter().enumerate() {
+                    inst.for_each_use(|v| {
+                        if v.is_valid() {
+                            uses[v.index()].push(UseSite::Inst(b32, ii as u32));
+                        }
+                    });
+                }
+                b.term.for_each_use(|v| {
+                    if v.is_valid() {
+                        uses[v.index()].push(UseSite::Term(b32));
+                    }
+                });
+            }
+
+            let mut queue: Vec<Val> = Vec::with_capacity(8);
+            let mut visited: FxSet<u32> = FxSet::default();
+            for (root_val, off) in roots {
+                let item_idx = find_item(off);
+                if let Some(idx) = item_idx
+                    && mutable_ref[idx].load(Ordering::Relaxed)
+                {
+                    continue;
+                }
+                queue.clear();
+                visited.clear();
+                queue.push(root_val);
+                visited.insert(root_val.0);
+                let mut escaped = false;
+
+                while let Some(cur) = queue.pop() {
+                    for &site in &uses[cur.index()] {
+                        match site {
+                            UseSite::Phi(b, pi) => {
+                                let d = f.blocks[b as usize].phis[pi as usize].dst;
+                                if d.is_valid() && visited.insert(d.0) {
+                                    queue.push(d);
+                                }
+                            }
+                            UseSite::Inst(b, ii) => match &f.blocks[b as usize].insts[ii as usize] {
+                                Inst::Copy { dst, .. }
+                                | Inst::Bitcast { dst, .. }
+                                | Inst::IntBinImm { dst, op: IntBinOp::Add | IntBinOp::Sub, .. }
+                                | Inst::IntBin { dst, op: IntBinOp::Add | IntBinOp::Sub, .. } => {
+                                    if dst.is_valid() && visited.insert(dst.0) {
+                                        queue.push(*dst);
+                                    }
+                                }
+                                Inst::PtrIdx { dst, base, idx, .. } if *base == cur && *idx != cur => {
+                                    if dst.is_valid() && visited.insert(dst.0) {
+                                        queue.push(*dst);
+                                    }
+                                }
+                                Inst::Select { dst, cond, tval, fval, .. } => {
+                                    if *tval == cur || *fval == cur {
+                                        if dst.is_valid() && visited.insert(dst.0) {
+                                            queue.push(*dst);
+                                        }
+                                    } else if *cond != cur {
+                                        escaped = true;
+                                        break;
+                                    }
+                                }
+                                Inst::Load { ptr, .. } | Inst::VecLoad { ptr, .. } if *ptr == cur => {}
+                                Inst::LoadIdx { base, idx, .. } if *base == cur && *idx != cur => {}
+                                Inst::MemCpy { dst, src, .. } if *src == cur && *dst != cur => {}
+                                Inst::ICmp { .. } | Inst::ICmpImm { .. } => {}
+                                Inst::Call(ci) => {
+                                    let is_ro_direct = matches!(
+                                        ci.target,
+                                        CallTarget::Direct(cid)
+                                            if fn_attrs
+                                                .and_then(|a| a.get(cid as usize))
+                                                .is_some_and(|a| a.is_readonly() || a.is_nomem())
+                                    );
+                                    if is_ro_direct {
+                                        for &(_, _, rv) in &ci.rets {
+                                            if rv.is_valid() && visited.insert(rv.0) {
+                                                queue.push(rv);
+                                            }
+                                        }
+                                    } else {
+                                        escaped = true;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    escaped = true;
+                                    break;
+                                }
+                            },
+                            UseSite::Term(b) => match f.blocks[b as usize].term {
+                                Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. } => {}
+                                _ => {
+                                    escaped = true;
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                    if escaped {
+                        break;
+                    }
+                }
+
+                if escaped {
+                    if let Some(idx) = item_idx {
+                        mutable_ref[idx].store(true, Ordering::Relaxed);
+                    } else {
+                        abort_ref.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
+        });
+
+        if abort_all.load(Ordering::Relaxed) {
+            return Self { data, ro_ranges: Vec::new() };
+        }
+
+        // 4. Carve out every 8-byte `m.relocs` slot `[r.at .. r.at + 8)` from immutable items.
+        let mut reloc_ats: Vec<u32> = m.relocs.iter().map(|r| r.at).collect();
+        reloc_ats.sort_unstable();
+        reloc_ats.dedup();
+
+        let mut ro_ranges: Vec<(u32, u32)> = Vec::new();
+        for (i, &(lo, len)) in items.iter().enumerate() {
+            if len == 0 || mutable[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            let hi = lo.saturating_add(len).min(data_len_u32);
+            if hi <= lo {
+                continue;
+            }
+            let mut cur = lo;
+            let mut ri = reloc_ats.partition_point(|&a| a.saturating_add(8) <= lo);
+            while ri < reloc_ats.len() && reloc_ats[ri] < hi {
+                let r_lo = reloc_ats[ri];
+                let r_hi = r_lo.saturating_add(8);
+                if cur < r_lo {
+                    ro_ranges.push((cur, r_lo));
+                }
+                cur = cur.max(r_hi);
+                ri += 1;
+            }
+            if cur < hi {
+                ro_ranges.push((cur, hi));
+            }
+        }
+
+        Self { data, ro_ranges }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ro_ranges.is_empty()
+    }
+
+    /// Reads an immutable little-endian scalar constant of type `ty` at `base + off` iff the ENTIRE byte range
+    /// `[addr .. addr + ty.bytes())` falls strictly inside one proven read-only, relocation-free `m.data` interval.
+    #[inline]
+    pub(crate) fn load_const(&self, base: u32, off: i64, ty: Ty) -> Option<u64> {
+        if self.ro_ranges.is_empty() {
+            return None;
+        }
+        let sz = match ty {
+            Ty::I8 => 1u32,
+            Ty::I16 => 2,
+            Ty::I32 | Ty::F32 => 4,
+            Ty::I64 | Ty::Ptr | Ty::F64 => 8,
+            _ => return None,
+        };
+        let addr = (base as i64).checked_add(off).and_then(|v| u32::try_from(v).ok())?;
+        let end = addr.checked_add(sz)?;
+        let idx = self.ro_ranges.partition_point(|&(lo, _)| lo <= addr);
+        if idx == 0 {
+            return None;
+        }
+        let (lo, hi) = self.ro_ranges[idx - 1];
+        if addr < lo || end > hi {
+            return None;
+        }
+        load_rodata_const(self.data, addr, 0, ty)
+    }
+}
+
 /// Runs Wegman-Zadeck SCCP + devirtualization + CFG simplification on `f`. Returns `true` if `f` changed.
 pub fn run(f: &mut SsaFn) -> bool {
-    run_with_vtables(f, None)
+    run_with_all_data(f, None, None, None)
 }
 
 /// Runs Wegman-Zadeck SCCP + direct & immutable-vtable devirtualization + CFG simplification on `f`.
 pub fn run_with_vtables(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
+    run_with_all_data(f, vtable_fns, None, None)
+}
+
+/// Runs Wegman-Zadeck SCCP + direct & immutable-vtable devirtualization + immutable `.rodata` constant load folding
+/// + CFG simplification on `f`.
+pub fn run_with_module_data(
+    f: &mut SsaFn,
+    vtable_fns: Option<&FxMap<u32, u32>>,
+    rodata: Option<&[u8]>,
+) -> bool {
+    run_with_all_data(f, vtable_fns, rodata, None)
+}
+
+/// Runs Wegman-Zadeck SCCP + direct/vtable devirtualization + immutable `.rodata` & proven read-only `.data` constant
+/// load folding + CFG simplification on `f`.
+pub(crate) fn run_with_all_data(
+    f: &mut SsaFn,
+    vtable_fns: Option<&FxMap<u32, u32>>,
+    rodata: Option<&[u8]>,
+    ro_data: Option<&ReadOnlyData<'_>>,
+) -> bool {
     if f.blocks.is_empty() {
         return false;
     }
     let mut changed = false;
-    changed |= run_sccp(f, vtable_fns);
+    changed |= run_sccp(f, vtable_fns, rodata, ro_data);
     changed |= simplify_cfg(f);
     changed
 }
 
-fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
+fn run_sccp(
+    f: &mut SsaFn,
+    vtable_fns: Option<&FxMap<u32, u32>>,
+    rodata: Option<&[u8]>,
+    ro_data: Option<&ReadOnlyData<'_>>,
+) -> bool {
     let nb = f.blocks.len();
     let nv = f.val_ty.len();
     if nb == 0 || nv == 0 {
@@ -454,6 +885,7 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                 let l = match kind {
                     GlobalKind::Func(fid) => Lat::FuncAddr(fid),
                     GlobalKind::Data(off) => Lat::DataAddr(off),
+                    GlobalKind::Rodata(off) => Lat::RodataAddr(off),
                     _ => Lat::Overdefined,
                 };
                 set_lat(dst, l, lat, ssa_wl);
@@ -463,6 +895,7 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                     Lat::Const(c) => Lat::Const(c & ty.mask_u64()),
                     Lat::FuncAddr(fid) if matches!(ty, Ty::Ptr | Ty::I64) => Lat::FuncAddr(fid),
                     Lat::DataAddr(off) if matches!(ty, Ty::Ptr | Ty::I64) => Lat::DataAddr(off),
+                    Lat::RodataAddr(off) if matches!(ty, Ty::Ptr | Ty::I64) => Lat::RodataAddr(off),
                     Lat::Top => Lat::Top,
                     _ => Lat::Overdefined,
                 };
@@ -486,6 +919,40 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                             .and_then(|v| u32::try_from(v).ok())
                             .map_or(Lat::Overdefined, Lat::DataAddr)
                     }
+                    (Lat::DataAddr(off), Lat::Const(c))
+                        if op == IntBinOp::Sub && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    {
+                        (off as i64)
+                            .checked_sub(c as i64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .map_or(Lat::Overdefined, Lat::DataAddr)
+                    }
+                    (Lat::DataAddr(a), Lat::DataAddr(b))
+                        if op == IntBinOp::Sub && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    {
+                        Lat::Const((a as i64).wrapping_sub(b as i64) as u64 & ty.mask_u64())
+                    }
+                    (Lat::RodataAddr(off), Lat::Const(c)) | (Lat::Const(c), Lat::RodataAddr(off))
+                        if op == IntBinOp::Add && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    {
+                        (off as i64)
+                            .checked_add(c as i64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .map_or(Lat::Overdefined, Lat::RodataAddr)
+                    }
+                    (Lat::RodataAddr(off), Lat::Const(c))
+                        if op == IntBinOp::Sub && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    {
+                        (off as i64)
+                            .checked_sub(c as i64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .map_or(Lat::Overdefined, Lat::RodataAddr)
+                    }
+                    (Lat::RodataAddr(a), Lat::RodataAddr(b))
+                        if op == IntBinOp::Sub && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    {
+                        Lat::Const((a as i64).wrapping_sub(b as i64) as u64 & ty.mask_u64())
+                    }
                     _ => Lat::Overdefined,
                 };
                 set_lat(dst, l, lat, ssa_wl);
@@ -501,6 +968,14 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                             (off as i64).checked_sub(imm as i64)
                         };
                         sum.and_then(|v| u32::try_from(v).ok()).map_or(Lat::Overdefined, Lat::DataAddr)
+                    }
+                    Lat::RodataAddr(off) if matches!(op, IntBinOp::Add | IntBinOp::Sub) && matches!(ty, Ty::Ptr | Ty::I64) => {
+                        let sum = if op == IntBinOp::Add {
+                            (off as i64).checked_add(imm as i64)
+                        } else {
+                            (off as i64).checked_sub(imm as i64)
+                        };
+                        sum.and_then(|v| u32::try_from(v).ok()).map_or(Lat::Overdefined, Lat::RodataAddr)
                     }
                     _ => Lat::Overdefined,
                 };
@@ -562,6 +1037,14 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                     (Lat::Const(a), Lat::Const(b)) => {
                         fold_icmp(ty, op, a, b).map_or(Lat::Overdefined, Lat::Const)
                     }
+                    (Lat::RodataAddr(a), Lat::RodataAddr(b)) if matches!(op, ICmpOp::Eq | ICmpOp::Ne) => {
+                        Lat::Const(u64::from(if op == ICmpOp::Eq { a == b } else { a != b }))
+                    }
+                    (s, Lat::Const(0)) | (Lat::Const(0), s)
+                        if s.is_nonnull_sym() && matches!(op, ICmpOp::Eq | ICmpOp::Ne) && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    {
+                        Lat::Const(u64::from(op == ICmpOp::Ne))
+                    }
                     _ => Lat::Overdefined,
                 };
                 set_lat(dst, l, lat, ssa_wl);
@@ -570,6 +1053,9 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                 let l = match lat[lhs.index()] {
                     Lat::Top => Lat::Top,
                     Lat::Const(a) => fold_icmp(ty, op, a, imm).map_or(Lat::Overdefined, Lat::Const),
+                    s if s.is_nonnull_sym() && imm == 0 && matches!(op, ICmpOp::Eq | ICmpOp::Ne) && matches!(ty, Ty::Ptr | Ty::I64) => {
+                        Lat::Const(u64::from(op == ICmpOp::Ne))
+                    }
                     _ => Lat::Overdefined,
                 };
                 set_lat(dst, l, lat, ssa_wl);
@@ -593,6 +1079,7 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                             Lat::Const(v) => Lat::Const(v & ty.mask_u64()),
                             Lat::FuncAddr(fid) if matches!(ty, Ty::Ptr | Ty::I64) => Lat::FuncAddr(fid),
                             Lat::DataAddr(off) if matches!(ty, Ty::Ptr | Ty::I64) => Lat::DataAddr(off),
+                            Lat::RodataAddr(off) if matches!(ty, Ty::Ptr | Ty::I64) => Lat::RodataAddr(off),
                             Lat::Top => Lat::Top,
                             _ => Lat::Overdefined,
                         }
@@ -639,6 +1126,24 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                     }
                     Lat::FuncAddr(fid) if matches!(dst_ty, Ty::Ptr | Ty::I64) => Lat::FuncAddr(fid),
                     Lat::DataAddr(off) if matches!(dst_ty, Ty::Ptr | Ty::I64) => Lat::DataAddr(off),
+                    Lat::RodataAddr(off) if matches!(dst_ty, Ty::Ptr | Ty::I64) => Lat::RodataAddr(off),
+                    _ => Lat::Overdefined,
+                };
+                set_lat(dst, l, lat, ssa_wl);
+            }
+            Inst::PtrIdx { dst, base, idx, scale } => {
+                let l = match (lat[base.index()], lat[idx.index()]) {
+                    (Lat::Top, _) | (_, Lat::Top) => Lat::Top,
+                    (Lat::DataAddr(off), Lat::Const(i)) if scale <= 4 => (i as i64)
+                        .checked_mul(1i64 << scale)
+                        .and_then(|d| (off as i64).checked_add(d))
+                        .and_then(|v| u32::try_from(v).ok())
+                        .map_or(Lat::Overdefined, Lat::DataAddr),
+                    (Lat::RodataAddr(off), Lat::Const(i)) if scale <= 4 => (i as i64)
+                        .checked_mul(1i64 << scale)
+                        .and_then(|d| (off as i64).checked_add(d))
+                        .and_then(|v| u32::try_from(v).ok())
+                        .map_or(Lat::Overdefined, Lat::RodataAddr),
                     _ => Lat::Overdefined,
                 };
                 set_lat(dst, l, lat, ssa_wl);
@@ -646,12 +1151,46 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
             Inst::Load { dst, ty, ptr, off } => {
                 let l = match lat[ptr.index()] {
                     Lat::Top => Lat::Top,
-                    Lat::DataAddr(base) if matches!(ty, Ty::Ptr | Ty::I64) => {
-                        if let Some(vt) = vtable_fns
+                    Lat::DataAddr(base) => {
+                        if matches!(ty, Ty::Ptr | Ty::I64)
+                            && let Some(vt) = vtable_fns
                             && let Some(slot_off) = (base as i64).checked_add(off as i64).and_then(|v| u32::try_from(v).ok())
                             && let Some(&fid) = vt.get(&slot_off)
                         {
                             Lat::FuncAddr(fid)
+                        } else if let Some(val) = ro_data.and_then(|ro| ro.load_const(base, off as i64, ty)) {
+                            Lat::Const(val)
+                        } else {
+                            Lat::Overdefined
+                        }
+                    }
+                    Lat::RodataAddr(base) => rodata
+                        .and_then(|ro| load_rodata_const(ro, base, off as i64, ty))
+                        .map_or(Lat::Overdefined, Lat::Const),
+                    _ => Lat::Overdefined,
+                };
+                set_lat(dst, l, lat, ssa_wl);
+            }
+            Inst::LoadIdx { dst, ty, base, idx, scale } => {
+                let l = match (lat[base.index()], lat[idx.index()]) {
+                    (Lat::Top, _) | (_, Lat::Top) => Lat::Top,
+                    (Lat::RodataAddr(b_off), Lat::Const(i)) if scale <= 4 => (i as i64)
+                        .checked_mul(1i64 << scale)
+                        .and_then(|disp| rodata.and_then(|ro| load_rodata_const(ro, b_off, disp, ty)))
+                        .map_or(Lat::Overdefined, Lat::Const),
+                    (Lat::DataAddr(b_off), Lat::Const(i)) if scale <= 4 => {
+                        if let Some(disp) = (i as i64).checked_mul(1i64 << scale) {
+                            if matches!(ty, Ty::Ptr | Ty::I64)
+                                && let Some(vt) = vtable_fns
+                                && let Some(slot_off) = (b_off as i64).checked_add(disp).and_then(|v| u32::try_from(v).ok())
+                                && let Some(&fid) = vt.get(&slot_off)
+                            {
+                                Lat::FuncAddr(fid)
+                            } else if let Some(val) = ro_data.and_then(|ro| ro.load_const(b_off, disp, ty)) {
+                                Lat::Const(val)
+                            } else {
+                                Lat::Overdefined
+                            }
                         } else {
                             Lat::Overdefined
                         }
@@ -755,6 +1294,10 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                         mark_edge(src, then_bb.0, exec_edges, cfg_wl);
                         mark_edge(src, else_bb.0, exec_edges, cfg_wl);
                     }
+                }
+                s if s.is_nonnull_sym() && *imm == 0 && matches!(*op, ICmpOp::Eq | ICmpOp::Ne) && matches!(*ty, Ty::Ptr | Ty::I64) => {
+                    let target = if *op == ICmpOp::Ne { then_bb.0 } else { else_bb.0 };
+                    mark_edge(src, target, exec_edges, cfg_wl);
                 }
                 _ => {
                     mark_edge(src, then_bb.0, exec_edges, cfg_wl);
@@ -910,6 +1453,12 @@ fn run_sccp(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>) -> bool {
                     Some(Terminator::Jump(*then_bb))
                 } else if let Lat::Const(a) = lat[lhs.index()] {
                     fold_icmp(*ty, *op, a, *imm).map(|c| Terminator::Jump(if c != 0 { *then_bb } else { *else_bb }))
+                } else if lat[lhs.index()].is_nonnull_sym()
+                    && *imm == 0
+                    && matches!(*op, ICmpOp::Eq | ICmpOp::Ne)
+                    && matches!(*ty, Ty::Ptr | Ty::I64)
+                {
+                    Some(Terminator::Jump(if *op == ICmpOp::Ne { *then_bb } else { *else_bb }))
                 } else {
                     None
                 }
@@ -1382,6 +1931,182 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, Inst::Const { dst, val, .. } if *dst == sel && *val == (i64::MIN as u64))),
             "Select on constant IntOvf ovf=1 must fold to wrapped i64::MIN!"
+        );
+    }
+
+    #[test]
+    fn wave74_sccp_folds_immutable_rodata_layout_loads_and_dead_panic() {
+        // Simulates Rust `const LAYOUT: Layout = Layout { align: 8, size: 24 }` in `.rodata`!
+        let mut rodata = Vec::new();
+        rodata.extend_from_slice(&8u64.to_le_bytes()); // offset 0: align = 8
+        rodata.extend_from_slice(&24u64.to_le_bytes()); // offset 8: size = 24
+        rodata.extend_from_slice(&0x1234_5678u32.to_le_bytes()); // offset 16: extra u32
+
+        let mut f = SsaFn::new(0, "rodata_layout".into());
+        let b0 = f.new_block();
+        let b_panic = f.new_block();
+        let b_ok = f.new_block();
+
+        let p_ro = f.new_val(Ty::Ptr);
+        let align = f.new_val(Ty::I64);
+        let size = f.new_val(Ty::I64);
+        let idx2 = f.new_val(Ty::I64);
+        let extra = f.new_val(Ty::I32);
+        let extra64 = f.new_val(Ty::I64);
+        let align_m1 = f.new_val(Ty::I64);
+        let rounded_sum = f.new_val(Ty::I64);
+        let inv_mask = f.new_val(Ty::I64);
+        let aligned_sz = f.new_val(Ty::I64);
+        let total = f.new_val(Ty::I64);
+
+        f.blocks[b0.index()].insts = vec![
+            Inst::GlobalAddr { dst: p_ro, kind: GlobalKind::Rodata(0) },
+            Inst::Load { dst: align, ty: Ty::I64, ptr: p_ro, off: 0 },
+            Inst::Load { dst: size, ty: Ty::I64, ptr: p_ro, off: 8 },
+        ];
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: size,
+            imm: 0,
+            then_bb: b_panic,
+            else_bb: b_ok,
+        };
+        f.blocks[b_panic.index()].term = Terminator::Trap;
+        f.blocks[b_ok.index()].insts = vec![
+            Inst::IntBinImm { dst: align_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
+            Inst::IntBin { dst: rounded_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: size, rhs: align_m1 },
+            Inst::IntUn { dst: inv_mask, ty: Ty::I64, op: IntUnOp::Not, src: align_m1 },
+            Inst::IntBin { dst: aligned_sz, ty: Ty::I64, op: IntBinOp::And, lhs: rounded_sum, rhs: inv_mask },
+            Inst::Const { dst: idx2, ty: Ty::I64, val: 4 },
+            Inst::LoadIdx { dst: extra, ty: Ty::I32, base: p_ro, idx: idx2, scale: 2 },
+            Inst::ZExt { dst: extra64, dst_ty: Ty::I64, src_ty: Ty::I32, src: extra },
+            Inst::IntBin { dst: total, ty: Ty::I64, op: IntBinOp::Add, lhs: aligned_sz, rhs: extra64 },
+        ];
+        f.blocks[b_ok.index()].term = Terminator::Ret(vec![(crate::ir::AbiReg::Gpr(0), Ty::I64, total)]);
+
+        assert!(run_with_module_data(&mut f, None, Some(&rodata)));
+        assert!(f.verify().is_ok());
+        assert_eq!(f.blocks.len(), 1, "dead size==0 panic block must be deleted!");
+        assert!(
+            !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Load { .. } | Inst::LoadIdx { .. })),
+            "all immutable .rodata loads must fold to constants: {:?}",
+            f.blocks[0].insts
+        );
+        assert!(
+            f.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::Const { dst, val, .. } if *dst == total && *val == 24 + 0x1234_5678)),
+            "folded total must equal 24 + 0x1234_5678: {:?}",
+            f.blocks[0].insts
+        );
+    }
+
+    #[test]
+    fn wave75_readonly_data_folds_const_layout_and_preserves_mutable_and_relocated_statics() {
+        use concorde_codegen::ir::{Caps, FuncId, Reloc};
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 2, blocks: 4 }).expect("ModuleBuf");
+        m.n_funcs = 2;
+        m.names = vec!["_reader".into(), "_writer".into()];
+
+        // Item 0 (off 0, 16B): immutable `const LAYOUT = { align: 8, size: 24 }` in `m.data`!
+        let mut data = Vec::new();
+        data.extend_from_slice(&8u64.to_le_bytes());
+        data.extend_from_slice(&24u64.to_le_bytes());
+        // Item 1 (off 16, 8B): mutable static `COUNTER = 10` (written by `_writer`!)
+        data.extend_from_slice(&10u64.to_le_bytes());
+        // Item 2 (off 24, 16B): read-only static `{ fn_ptr_reloc @24, len: 42 @32 }`
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&42u64.to_le_bytes());
+        m.data = data;
+        m.data_items = vec![(0, 16), (16, 8), (24, 16)];
+        m.relocs.push(Reloc { at: 24, target: RelocTarget::Func(FuncId(0)), addend: 0 });
+
+        // fn 0 (`_reader`): loads Layout(0, 8), checks size == 0 -> Trap, loads COUNTER(16), loads reloc_slot(24) & len(32).
+        let mut f0 = SsaFn::new(0, "_reader".into());
+        let b0 = f0.new_block();
+        let b_trap = f0.new_block();
+        let b_ok = f0.new_block();
+        let p_lay = f0.new_val(Ty::Ptr);
+        let p_cnt = f0.new_val(Ty::Ptr);
+        let p_st = f0.new_val(Ty::Ptr);
+        let align = f0.new_val(Ty::I64);
+        let size = f0.new_val(Ty::I64);
+        let cnt = f0.new_val(Ty::I64);
+        let fn_ptr = f0.new_val(Ty::I64);
+        let st_len = f0.new_val(Ty::I64);
+        let s1 = f0.new_val(Ty::I64);
+        let s2 = f0.new_val(Ty::I64);
+        let s3 = f0.new_val(Ty::I64);
+        let s4 = f0.new_val(Ty::I64);
+
+        f0.blocks[b0.index()].insts = vec![
+            Inst::GlobalAddr { dst: p_lay, kind: GlobalKind::Data(0) },
+            Inst::Load { dst: align, ty: Ty::I64, ptr: p_lay, off: 0 },
+            Inst::Load { dst: size, ty: Ty::I64, ptr: p_lay, off: 8 },
+        ];
+        f0.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: size,
+            imm: 0,
+            then_bb: b_trap,
+            else_bb: b_ok,
+        };
+        f0.blocks[b_trap.index()].term = Terminator::Trap;
+        f0.blocks[b_ok.index()].insts = vec![
+            Inst::GlobalAddr { dst: p_cnt, kind: GlobalKind::Data(16) },
+            Inst::Load { dst: cnt, ty: Ty::I64, ptr: p_cnt, off: 0 },
+            Inst::GlobalAddr { dst: p_st, kind: GlobalKind::Data(24) },
+            Inst::Load { dst: fn_ptr, ty: Ty::I64, ptr: p_st, off: 0 },
+            Inst::Load { dst: st_len, ty: Ty::I64, ptr: p_st, off: 8 },
+            Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: align, rhs: size },
+            Inst::IntBin { dst: s2, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: st_len },
+            Inst::IntBin { dst: s3, ty: Ty::I64, op: IntBinOp::Add, lhs: s2, rhs: cnt },
+            Inst::IntBin { dst: s4, ty: Ty::I64, op: IntBinOp::Add, lhs: s3, rhs: fn_ptr },
+        ];
+        f0.blocks[b_ok.index()].term = Terminator::Ret(vec![(crate::ir::AbiReg::Gpr(0), Ty::I64, s4)]);
+
+        // fn 1 (`_writer`): mutates COUNTER(16) -> must keep Item 1 mutable!
+        let mut f1 = SsaFn::new(1, "_writer".into());
+        let wb0 = f1.new_block();
+        let wp = f1.new_val(Ty::Ptr);
+        let wv = f1.new_val(Ty::I64);
+        f1.blocks[wb0.index()].insts = vec![
+            Inst::GlobalAddr { dst: wp, kind: GlobalKind::Data(16) },
+            Inst::Const { dst: wv, ty: Ty::I64, val: 99 },
+            Inst::Store { ty: Ty::I64, ptr: wp, off: 0, val: wv },
+        ];
+        f1.blocks[wb0.index()].term = Terminator::Ret(vec![]);
+
+        let fns = vec![Some(f0.clone()), Some(f1)];
+        let ro_data = ReadOnlyData::analyze(&m, &fns, None);
+        assert!(!ro_data.is_empty());
+        assert_eq!(ro_data.load_const(0, 0, Ty::I64), Some(8));
+        assert_eq!(ro_data.load_const(0, 8, Ty::I64), Some(24));
+        assert_eq!(ro_data.load_const(16, 0, Ty::I64), None, "mutable static COUNTER must NEVER fold!");
+        assert_eq!(ro_data.load_const(24, 0, Ty::I64), None, "relocated word at off 24 must NEVER fold!");
+        assert_eq!(ro_data.load_const(24, 8, Ty::I64), Some(42), "non-relocated field at off 32 must fold!");
+
+        assert!(run_with_all_data(&mut f0, None, None, Some(&ro_data)));
+        f0.verify().expect("valid SSA after read-only m.data SCCP");
+        assert_eq!(f0.blocks.len(), 1, "dead size==0 Trap must be eliminated!");
+        assert!(
+            f0.blocks[0].insts.iter().any(|i| matches!(i, Inst::Const { dst, val: 74, .. } if *dst == s2)),
+            "align(8) + size(24) + st_len(42) must constant-fold to 74: {:?}",
+            f0.blocks[0].insts
+        );
+        assert!(
+            f0.blocks[0].insts.iter().any(|i| matches!(i, Inst::Load { dst, .. } if *dst == cnt)),
+            "mutable COUNTER load must remain live!"
+        );
+        assert!(
+            f0.blocks[0].insts.iter().any(|i| matches!(i, Inst::Load { dst, .. } if *dst == fn_ptr)),
+            "relocated fn_ptr load must remain live!"
         );
     }
 }

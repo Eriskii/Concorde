@@ -10,7 +10,6 @@
 //!    vtable/indirect non-cold functions next, and segregates ALL cold panic/abort/error functions to the very tail.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 
 use concorde_codegen::ir::ModuleBuf;
 use concorde_codegen::opcodes::{OP_CALL, OP_FUNCADDR, OP_TAILCALL};
@@ -284,14 +283,18 @@ pub fn order_blocks(f: &mut SsaFn) {
     }
 }
 
-/// Computes BOLT-style whole-program hot/cold `__TEXT.__text` function order (`ModuleBuf::func_order`) returning a
-/// complete permutation of `0..m.n_funcs as u32`.
+/// Computes BOLT / C³-style whole-program hot/cold `__TEXT.__text` function order (`ModuleBuf::func_order`) returning
+/// a complete permutation of `0..m.n_funcs as u32`.
 ///
-/// - **Tier 1 (Front of `__TEXT.__text`)**: hot non-cold functions reachable from `entry_func` / `exports`, clustered
-///   so hot callers sit immediately adjacent to their hottest callees (loop-depth weighted `8^depth`).
-/// - **Tier 2 (Middle)**: remaining non-cold functions (vtable/indirect targets), clustered by descending hot degree.
-/// - **Tier 3 (Tail)**: ALL cold panic/abort/error functions segregated at the end so cold bytes never pollute L1i!
+/// Uses Pettis-Hansen / C³ bottom-up edge-weight call-chain clustering capped at Apple Silicon's 128 KiB L1i working
+/// set, then orders surviving non-cold clusters with `entry_func`'s cluster first, followed by descending hot-density
+/// (`cluster_heat / est_bytes`) so dense hot query/arena/hash-table kernels pack into the first 16 KiB iTLB pages,
+/// and segregates ALL cold panic/abort/error functions strictly to the tail.
 pub fn compute_func_order(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<u32> {
+    const MAX_CLUSTER_BYTES: u64 = 128 * 1024;
+    const MAX_CLUSTER_FUNCS: usize = 256;
+    const PAGE_DENSE_BYTES: u64 = 16 * 1024;
+
     let n = m.n_funcs;
     if n == 0 {
         return Vec::new();
@@ -318,16 +321,23 @@ pub fn compute_func_order(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<u32> {
         }
     }
 
-    // 2. Build weighted outgoing call graph in parallel across `shared_pool()`.
+    // 2. Build weighted outgoing call graph + estimated hot code bytes in parallel across `shared_pool()`.
     let mut adj: Vec<Vec<(u32, u64)>> = vec![Vec::new(); n];
+    let mut est_bytes: Vec<u64> = vec![16; n];
     let ops = m.ops.as_slice();
     let fn_ranges = compute_fn_op_ranges(m);
     let fn_ranges_ref: &[(u32, u32)] = &fn_ranges;
     let adj_raw = DisjointMut::new(&mut adj);
+    let bytes_raw = DisjointMut::new(&mut est_bytes);
     shared_pool().for_each_claimed(n, 64, |fid| {
         let mut weights: FxMap<u32, u64> = FxMap::default();
+        let mut sz: u64 = 16;
         if let Some(Some(f)) = fns.get(fid) {
+            let mut hot_insts = 0u64;
             for b in &f.blocks {
+                if !b.is_cold {
+                    hot_insts += (b.insts.len() as u64) + 1;
+                }
                 let w: u64 = if b.is_cold { 0 } else { 1u64 << (b.loop_depth.min(4) * 3) };
                 for inst in &b.insts {
                     match inst {
@@ -354,9 +364,11 @@ pub fn compute_func_order(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<u32> {
                     *weights.entry(c).or_insert(0) += w.max(1);
                 }
             }
+            sz = (hot_insts * 4).clamp(16, 65_536);
         } else if let Some(&(st, en)) = fn_ranges_ref.get(fid)
             && en > st
         {
+            sz = (((en - st) as u64) * 8).clamp(16, 65_536);
             for op in &ops[st as usize..en as usize] {
                 match op.code {
                     OP_CALL | OP_TAILCALL => {
@@ -376,115 +388,140 @@ pub fn compute_func_order(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<u32> {
             }
         }
         let mut edges: Vec<(u32, u64)> = weights.into_iter().collect();
-        // Sort deterministically: hottest callee first, tie-break by smaller FuncId.
         edges.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         // SAFETY: disjoint `fid`.
         unsafe {
             *adj_raw.get_mut(fid) = edges;
+            *bytes_raw.get_mut(fid) = sz;
         }
     });
 
-    // Compute total incoming hot weight per function (for tie-breaking & Tier 2 ordering).
-    let mut in_weight = vec![0u64; n];
+    // 3. Compute per-function hot weight (`in_weight + out_weight`) and collect all non-cold directed call edges.
+    let mut fn_heat = vec![0u64; n];
+    let mut all_edges: Vec<(u32, u32, u64)> = Vec::new();
     for (u, edges) in adj.iter().enumerate() {
         if is_cold[u] {
             continue;
         }
         for &(v, w) in edges {
-            if !is_cold[v as usize] {
-                in_weight[v as usize] = in_weight[v as usize].saturating_add(w);
+            let vi = v as usize;
+            if !is_cold[vi] {
+                fn_heat[u] = fn_heat[u].saturating_add(w);
+                fn_heat[vi] = fn_heat[vi].saturating_add(w);
+                all_edges.push((u as u32, v, w));
             }
         }
     }
-
-    // 3. Tier 1: Hot-chain + weighted max-heap BFS from `entry_func` + `exports` (non-cold ONLY).
-    let mut placed = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-    // Heap item: `(priority_weight, Reverse(fid))` encoded as `(u64, u32)` with inverted fid for deterministic ties.
-    let mut heap: BinaryHeap<(u64, u32)> = BinaryHeap::new();
-
-    let push_seed = |fid: u32, prio: u64, heap: &mut BinaryHeap<(u64, u32)>, is_cold: &[bool]| {
-        if (fid as usize) < n && !is_cold[fid as usize] {
-            heap.push((prio, u32::MAX - fid));
-        }
-    };
-    push_seed(m.entry_func, u64::MAX, &mut heap, &is_cold);
+    let entry_u32 = m.entry_func;
+    if (entry_u32 as usize) < n {
+        fn_heat[entry_u32 as usize] = fn_heat[entry_u32 as usize].saturating_add(16);
+    }
     for &(_, fid) in &m.exports {
-        push_seed(fid, u64::MAX / 2, &mut heap, &is_cold);
-    }
-
-    // Greedy hot-chain expansion: when popping a hot function `u`, follow its hottest unplaced non-cold callee chain
-    // directly so caller and hottest callees share the exact same 16 KiB L1i page, pushing sibling callees into `heap`.
-    let place_hot_chain = |start: u32,
-                           order: &mut Vec<u32>,
-                           placed: &mut [bool],
-                           heap: &mut BinaryHeap<(u64, u32)>,
-                           adj: &[Vec<(u32, u64)>],
-                           is_cold: &[bool],
-                           in_weight: &[u64]| {
-        let mut cur = start;
-        let mut chain_steps = 0usize;
-        loop {
-            let ui = cur as usize;
-            if placed[ui] || is_cold[ui] {
-                break;
-            }
-            placed[ui] = true;
-            order.push(cur);
-
-            let mut best_next: Option<u32> = None;
-            for &(v, w) in &adj[ui] {
-                let vi = v as usize;
-                if placed[vi] || is_cold[vi] {
-                    continue;
-                }
-                if best_next.is_none() && chain_steps < 16 {
-                    best_next = Some(v);
-                } else {
-                    let prio = w.saturating_add(in_weight[vi] / 4);
-                    heap.push((prio, u32::MAX - v));
-                }
-            }
-            match best_next {
-                Some(nxt) => {
-                    cur = nxt;
-                    chain_steps += 1;
-                }
-                None => break,
-            }
-        }
-    };
-
-    while let Some((_, inv_fid)) = heap.pop() {
-        let fid = u32::MAX - inv_fid;
-        if !placed[fid as usize] {
-            place_hot_chain(fid, &mut order, &mut placed, &mut heap, &adj, &is_cold, &in_weight);
+        if (fid as usize) < n && !is_cold[fid as usize] {
+            fn_heat[fid as usize] = fn_heat[fid as usize].saturating_add(8);
         }
     }
 
-    // 4. Tier 2: Remaining non-cold functions (vtable / indirect / unreached) ordered by descending hot weight.
-    let mut rem_warm: Vec<u32> = (0..n as u32).filter(|&u| !placed[u as usize] && !is_cold[u as usize]).collect();
-    rem_warm.sort_unstable_by(|&a, &b| {
-        let wa = in_weight[a as usize] + adj[a as usize].first().map_or(0, |x| x.1);
-        let wb = in_weight[b as usize] + adj[b as usize].first().map_or(0, |x| x.1);
-        wb.cmp(&wa).then_with(|| a.cmp(&b))
+    // Sort edges descending by call weight (tie-broken by caller+callee heat, then deterministic `(u, v)`).
+    all_edges.sort_unstable_by(|&(u1, v1, w1), &(u2, v2, w2)| {
+        w2.cmp(&w1)
+            .then_with(|| {
+                let h1 = fn_heat[u1 as usize].saturating_add(fn_heat[v1 as usize]);
+                let h2 = fn_heat[u2 as usize].saturating_add(fn_heat[v2 as usize]);
+                h2.cmp(&h1)
+            })
+            .then_with(|| u1.cmp(&u2))
+            .then_with(|| v1.cmp(&v2))
     });
-    for fid in rem_warm {
-        if !placed[fid as usize] {
-            place_hot_chain(fid, &mut order, &mut placed, &mut heap, &adj, &is_cold, &in_weight);
-            while let Some((_, inv_f)) = heap.pop() {
-                let f2 = u32::MAX - inv_f;
-                if !placed[f2 as usize] {
-                    place_hot_chain(f2, &mut order, &mut placed, &mut heap, &adj, &is_cold, &in_weight);
+
+    // 4. C³ / Pettis-Hansen bottom-up edge-weight clustering over non-cold functions.
+    struct Cluster {
+        members: Vec<u32>,
+        bytes: u64,
+        heat: u64,
+        has_entry: bool,
+    }
+    let mut clusters: Vec<Cluster> = (0..n as u32)
+        .map(|u| {
+            let ui = u as usize;
+            if is_cold[ui] {
+                Cluster { members: Vec::new(), bytes: 0, heat: 0, has_entry: false }
+            } else {
+                Cluster {
+                    members: vec![u],
+                    bytes: est_bytes[ui],
+                    heat: fn_heat[ui],
+                    has_entry: u == entry_u32,
                 }
             }
+        })
+        .collect();
+    let mut cluster_of: Vec<u32> = (0..n as u32).collect();
+
+    for (u, v, w) in all_edges {
+        let cu = cluster_of[u as usize] as usize;
+        let cv = cluster_of[v as usize] as usize;
+        if cu == cv {
+            continue;
         }
+        // Keep `entry_func` strictly at the front of its cluster (never prepend a caller in front of `entry_func`).
+        if clusters[cv].has_entry {
+            continue;
+        }
+        let merged_bytes = clusters[cu].bytes.saturating_add(clusters[cv].bytes);
+        let merged_len = clusters[cu].members.len() + clusters[cv].members.len();
+        if merged_bytes > MAX_CLUSTER_BYTES || merged_len > MAX_CLUSTER_FUNCS {
+            continue;
+        }
+        // Avoid diluting a >16 KiB hot cluster with low-affinity (`w == 1`) `GlobalAddr` edges.
+        if w <= 1 && clusters[cu].bytes >= PAGE_DENSE_BYTES {
+            continue;
+        }
+        let mut moved = std::mem::take(&mut clusters[cv].members);
+        let moved_bytes = clusters[cv].bytes;
+        let moved_heat = clusters[cv].heat;
+        clusters[cv].bytes = 0;
+        clusters[cv].heat = 0;
+        for &m_fid in &moved {
+            cluster_of[m_fid as usize] = cu as u32;
+        }
+        clusters[cu].members.append(&mut moved);
+        clusters[cu].bytes = clusters[cu].bytes.saturating_add(moved_bytes);
+        clusters[cu].heat = clusters[cu].heat.saturating_add(moved_heat);
     }
 
-    // 5. Tier 3: Cold panic/abort/error slow paths segregated at the very tail of `__TEXT.__text`!
+    // 5. Order surviving non-cold clusters:
+    //    - `entry_func`'s cluster first (guaranteed `order[0] == entry_func` + its hottest call chain!)
+    //    - All hot clusters (`heat > 0`) by descending hot-density (`heat / bytes`) via exact `u128` cross-multiply!
+    //    - Remaining non-cold zero-heat clusters in deterministic ascending `fid` order.
+    let mut active_clusters: Vec<usize> = clusters
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, c)| (!c.members.is_empty()).then_some(ci))
+        .collect();
+    active_clusters.sort_unstable_by(|&a, &b| {
+        let ca = &clusters[a];
+        let cb = &clusters[b];
+        cb.has_entry
+            .cmp(&ca.has_entry)
+            .then_with(|| (cb.heat > 0).cmp(&(ca.heat > 0)))
+            .then_with(|| {
+                let da = (ca.heat as u128).saturating_mul(cb.bytes.max(1) as u128);
+                let db = (cb.heat as u128).saturating_mul(ca.bytes.max(1) as u128);
+                db.cmp(&da)
+            })
+            .then_with(|| cb.heat.cmp(&ca.heat))
+            .then_with(|| ca.members[0].cmp(&cb.members[0]))
+    });
+
+    let mut order = Vec::with_capacity(n);
+    for ci in active_clusters {
+        order.extend_from_slice(&clusters[ci].members);
+    }
+
+    // 6. Segregate ALL cold panic/abort/error slow paths strictly at the tail of `__TEXT.__text`!
     for fid in 0..n as u32 {
-        if !placed[fid as usize] {
-            placed[fid as usize] = true;
+        if is_cold[fid as usize] {
             order.push(fid);
         }
     }
@@ -916,5 +953,60 @@ mod tests {
         for x in [-500i64, -17, -1, 0, 1, 7, 42, 123, 999] {
             assert_eq!(entry(x), oracle(x), "bit-exact mismatch for x={x}");
         }
+    }
+
+    #[test]
+    fn wave74_c3_density_clusters_indirect_hot_kernels_before_bloated_warm() {
+        let mut m = empty_mod(5, 0);
+        m.names[0] = "_main".into();
+        m.names[1] = "_huge_warm".into();
+        m.names[2] = "_query_caller".into();
+        m.names[3] = "_query_leaf".into();
+        m.names[4] = "_ZN4core9panicking9panic_fmtE".into();
+
+        // fn 0: entry (standalone)
+        let mut f0 = SsaFn::new(0, "_main".into());
+        let b0 = f0.new_block();
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
+
+        // fn 1: huge function (200 insts) with small weight (1 warm edge from itself? no, called via export)
+        let mut f1 = SsaFn::new(1, "_huge_warm".into());
+        let b1 = f1.new_block();
+        for _ in 0..200 {
+            let v = f1.new_val(Ty::I64);
+            f1.blocks[b1.index()].insts.push(Inst::Const { dst: v, ty: Ty::I64, val: 1 });
+        }
+        f1.blocks[b1.index()].term = Terminator::Ret(vec![]);
+        m.exports.push(("_huge_warm".into(), 1));
+
+        // fn 2 & fn 3: tiny indirect hot query pair (`f2` calls `f3` at loop depth 2 -> huge heat/byte density!)
+        let mut f2 = SsaFn::new(2, "_query_caller".into());
+        let b2 = f2.new_block();
+        f2.blocks[b2.index()].loop_depth = 2;
+        f2.blocks[b2.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(3),
+            args: vec![],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        }))];
+        f2.blocks[b2.index()].term = Terminator::Ret(vec![]);
+
+        let mut f3 = SsaFn::new(3, "_query_leaf".into());
+        let b3 = f3.new_block();
+        f3.blocks[b3.index()].term = Terminator::Ret(vec![]);
+
+        let mut f4 = SsaFn::new(4, m.names[4].to_string());
+        let b4 = f4.new_block();
+        f4.blocks[b4.index()].term = Terminator::Trap;
+
+        let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), Some(f4)];
+        crate::inline::mark_cold_fns(&mut fns, &m);
+        let order = compute_func_order(&fns, &m);
+
+        assert_eq!(order[0], 0, "entry must stay first: {order:?}");
+        assert_eq!(&order[1..3], &[2, 3], "C3 must cluster dense hot query pair [2, 3] ahead of huge warm fn 1: {order:?}");
+        assert_eq!(order[3], 1, "huge low-density warm fn 1 follows dense hot cluster: {order:?}");
+        assert_eq!(order[4], 4, "cold panic fn 4 must stay at tail: {order:?}");
     }
 }

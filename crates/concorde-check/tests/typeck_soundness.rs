@@ -474,3 +474,169 @@ pub fn bad_try_opt_in_unit(x: Option<u32>) { let _ = x?; }
         );
     }
 }
+
+/// Wave 74 regression suite covering the 3 `res2.json` type-inference & trait-bound fixes:
+/// 1. `smallvec`: `From<&[A::Item]>`, `From<Vec<A::Item>>`, and `FromIterator<A::Item>` with `{integer}` literals.
+/// 2. `anyhow`: `anyhow!({ 0 })` autoref specialization rejecting `TraitKind` (`{integer}: core::error::Error` -> `No`)
+///    so `AdhocKind` wins.
+/// 3. `bytemuck`: `from_bytes(bytes) as *const NonZeroU32 as *const u32` ref-to-ptr cast inference on pending `Call`.
+#[test]
+fn wave74_inference_smallvec_anyhow_bytemuck() {
+    let src = r#"extern crate alloc;
+use alloc::vec::Vec;
+use core::fmt::{Debug, Display};
+use core::num::NonZeroU32;
+
+// === 1. SmallVec From<&[A::Item]> / From<Vec<A::Item>> / FromIterator<A::Item> ===
+pub trait Array {
+    type Item;
+}
+impl<T> Array for [T; 1] { type Item = T; }
+impl<T> Array for [T; 2] { type Item = T; }
+impl<T> Array for [T; 3] { type Item = T; }
+impl<T> Array for [T; 16] { type Item = T; }
+
+pub struct SmallVec<A: Array>(core::marker::PhantomData<A>);
+impl<'a, A: Array> From<&'a [A::Item]> for SmallVec<A> where A::Item: Clone {
+    fn from(_: &'a [A::Item]) -> Self { SmallVec(core::marker::PhantomData) }
+}
+impl<A: Array> From<Vec<A::Item>> for SmallVec<A> {
+    fn from(_: Vec<A::Item>) -> Self { SmallVec(core::marker::PhantomData) }
+}
+impl<A: Array> From<A> for SmallVec<A> {
+    fn from(_: A) -> Self { SmallVec(core::marker::PhantomData) }
+}
+impl<A: Array> core::iter::FromIterator<A::Item> for SmallVec<A> {
+    fn from_iter<I: IntoIterator<Item = A::Item>>(_: I) -> Self { SmallVec(core::marker::PhantomData) }
+}
+
+pub fn ok_smallvec_from_slice() -> SmallVec<[u32; 2]> {
+    SmallVec::<[u32; 2]>::from(&[1, 2, 3][..])
+}
+pub fn ok_smallvec_from_vec() -> SmallVec<[u8; 3]> {
+    let v = alloc::vec![1, 2, 3, 4, 5];
+    let sv: SmallVec<[u8; 3]> = SmallVec::from(v);
+    sv
+}
+pub fn ok_smallvec_from_iter(len: usize) -> SmallVec<[usize; 16]> {
+    let actual: SmallVec<[_; 16]> = (0..len).collect();
+    actual
+}
+pub fn bad_smallvec_from_bool_slice() -> SmallVec<[bool; 2]> {
+    SmallVec::<[bool; 2]>::from(&[1, 2][..])
+}
+
+// === 2. Anyhow autoref specialization on `{integer}` ===
+pub struct MyError;
+impl<E: core::error::Error + Send + Sync + 'static> From<E> for MyError {
+    fn from(_: E) -> Self { MyError }
+}
+pub struct Adhoc;
+pub trait AdhocKind: Sized {
+    fn anyhow_kind(&self) -> Adhoc { Adhoc }
+}
+impl<T: ?Sized + Display + Debug + Send + Sync + 'static> AdhocKind for &T {}
+impl Adhoc {
+    pub fn new<M: Display + Debug + Send + Sync + 'static>(self, _: M) -> MyError { MyError }
+}
+pub struct Trait;
+pub trait TraitKind: Sized {
+    fn anyhow_kind(&self) -> Trait { Trait }
+}
+impl<E: Into<MyError>> TraitKind for E {}
+impl Trait {
+    pub fn new<E: Into<MyError>>(self, e: E) -> MyError { e.into() }
+}
+
+pub fn ok_anyhow_int_expr() -> MyError {
+    let error = match { 0 } {
+        error => (&error).anyhow_kind().new(error),
+    };
+    error
+}
+
+// === 3. Bytemuck `from_bytes(aligned_bytes) as *const NonZeroU32 as *const u32` ===
+pub trait CheckedBitPattern {}
+impl CheckedBitPattern for NonZeroU32 {}
+pub fn from_bytes<T: CheckedBitPattern>(_s: &[u8]) -> &T { loop {} }
+
+pub fn ok_bytemuck_ref_to_ptr_cast(aligned_bytes: &[u8], abcd: &u32) -> bool {
+    core::ptr::eq(
+        from_bytes(aligned_bytes) as *const NonZeroU32 as *const u32,
+        abcd,
+    )
+}
+pub fn bad_bytemuck_missing_bound(aligned_bytes: &[u8]) -> *const bool {
+    from_bytes(aligned_bytes) as *const bool
+}
+"#;
+
+    let positives = &[
+        "ok_smallvec_from_slice",
+        "ok_smallvec_from_vec",
+        "ok_smallvec_from_iter",
+        "ok_anyhow_int_expr",
+        "ok_bytemuck_ref_to_ptr_cast",
+    ];
+    let negatives = &[
+        "bad_smallvec_from_bool_slice",
+        "bad_bytemuck_missing_bound",
+    ];
+
+    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let library = PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+    let path = std::env::temp_dir().join(format!("concorde_w74_inference_{}.rs", std::process::id()));
+    std::fs::write(&path, src).expect("write temp crate");
+    let mut opts = concorde_front::Options::new(library);
+    opts.lazy = true;
+    opts.bodies = true;
+    opts.lazy_std_bodies = true;
+    opts.user = Some(concorde_load::UserCrate {
+        name: "w74_inference".into(),
+        root: path.clone(),
+        edition: 2021,
+        debug: true,
+        features: vec![],
+        cfgs: vec![],
+    });
+    let mut world = concorde_front::run(&opts, std::time::Instant::now())
+        .expect("front")
+        .into_world()
+        .expect("world");
+    let want: Vec<String> = positives
+        .iter()
+        .chain(negatives.iter())
+        .map(|f| format!("w74_inference::{f}"))
+        .collect();
+    let prep = prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+    let _ = std::fs::remove_file(&path);
+    drop(world);
+
+    let lang = Lang::new(&prep.facts);
+    let body_refs: Vec<&Body> = prep.bodies.iter().collect();
+    let mut chk = Chk::new(&prep.facts, &prep.sworld, Solver::new(&prep.sworld, prep.tcx), &lang, body_refs);
+    chk.run();
+    let (_, verdicts) = chk.typed_with_verdicts(false);
+    let results: Vec<(String, Verdict)> = prep.body_paths.into_iter().zip(verdicts).collect();
+
+    let find_verdict = |pat: &str| -> (&str, &Verdict) {
+        let m: Vec<_> = results.iter().filter(|(p, _)| p.ends_with(pat)).collect();
+        assert_eq!(m.len(), 1, "expected unique body ending with `{pat}`, got {m:?}");
+        (m[0].0.as_str(), &m[0].1)
+    };
+
+    for &ok in positives {
+        let suffix = format!("::{ok}");
+        let (path, v) = find_verdict(&suffix);
+        assert_eq!(v, &Verdict::Clean, "positive case `{path}` must be Clean, got {v:?}");
+    }
+    for &bad in negatives {
+        let suffix = format!("::{bad}");
+        let (path, v) = find_verdict(&suffix);
+        assert!(
+            matches!(v, Verdict::TypeError(_)),
+            "negative case `{path}` MUST report TypeError, got {v:?}"
+        );
+    }
+}

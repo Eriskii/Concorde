@@ -397,17 +397,17 @@ impl Solver<'_> {
     }
 
     /// Whether `a` is an unnormalized rigid projection (no inference variable, survived `NORM`) and `b` a type of
-    /// another non-alias head.
+    /// another non-alias head (or an integer/float class var, which can only bind to primitive numbers).
     fn rigid_against_other(&self, a: u32, b: u32) -> bool {
         if a == UNSET || b == UNSET || a == 0 || b == 0 || (a | b) & CONST_TAG != 0 {
             return false;
         }
         self.tcx.kind(a) == tk::ALIAS_PROJ
             && self.tcx.flags(a) & tf::HAS_INFER == 0
-            && !matches!(
+            && (!matches!(
                 self.tcx.kind(b),
                 tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE | tk::INFER | tk::ERROR
-            )
+            ) || matches!(self.tcx.as_infer(b), Some((_, 1 | 2))))
     }
 
     /// Whether `t` is a projection whose arguments still hold inference variables (it may normalize once they are known).
@@ -427,7 +427,10 @@ impl Solver<'_> {
         match w.obls[i].clone() {
             Obl::Trait { def, args } => {
                 let mut elems: Vec<u32> = args.iter().map(|&a| self.resolved(w, a)).collect();
-                if self.tcx.as_infer(elems[0]).is_some() {
+                // Only a general inference variable (`class == 0`) is stuck; integer / float class variables
+                // (`{integer}`, `{float}`) evaluate against the primitive impls (matching `step_trait`), so
+                // e.g. `{integer}: core::error::Error` rejects with `Status::No` instead of staying `Ambig`.
+                if matches!(self.tcx.as_infer(elems[0]), Some((_, 0))) {
                     return OblRes::Stuck;
                 }
                 // `<char as Pattern>::Searcher: DoubleEndedSearcher` (an impl's associated-type bound) is about
@@ -437,7 +440,7 @@ impl Solver<'_> {
                 }
                 // A projection that cannot normalize yet (`<?B as ToOwned>::Owned: Default`) is undecided, as rustc's
                 // ambiguous projection, not false.
-                if self.tcx.as_infer(elems[0]).is_some() || self.open_alias(elems[0]) {
+                if matches!(self.tcx.as_infer(elems[0]), Some((_, 0))) || self.open_alias(elems[0]) {
                     return OblRes::Stuck;
                 }
                 let (canon, vars) = self.tcx.canonicalize(&elems);
@@ -553,6 +556,7 @@ impl Solver<'_> {
                 }
                 // Re-queue deferred projections whose inference vars were bound by `unify_tgt` above so they normalize
                 // before checking rigidity; reject rigid projections matched against another concrete/param head.
+                let mut stuck_class_proj = false;
                 for k in before..w.st.deferred.len() {
                     let (dx, dy, _) = w.st.deferred[k];
                     let (x, y) = (self.resolved(w, dx), self.resolved(w, dy));
@@ -572,8 +576,13 @@ impl Solver<'_> {
                     if self.rigid_against_other(x, y) || self.rigid_against_other(y, x) {
                         return OblRes::Fail(Answer::of(Status::No));
                     }
+                    if (self.open_alias(x) && matches!(self.tcx.as_infer(y), Some((_, 1 | 2))))
+                        || (self.open_alias(y) && matches!(self.tcx.as_infer(x), Some((_, 1 | 2))))
+                    {
+                        stuck_class_proj = true;
+                    }
                 }
-                OblRes::Done
+                if stuck_class_proj { OblRes::Stuck } else { OblRes::Done }
             }
         }
     }
@@ -1250,5 +1259,109 @@ mod tests {
         let sol_gen_err = s.project(12, &[gen_mf_closed, gp_t], env_new);
         assert_eq!(sol_gen_err.ans.status, Status::Ok);
         assert_eq!(s.term(&sol_gen_err), gp_e);
+    }
+
+    /// Wave 74 (`smallvec` `From<&[A::Item]>` / `From<Vec<A::Item>>` / `FromIterator<A::Item>`):
+    /// An integer class variable (`{integer}`) matched against an unnormalized projection (`A::Item`) in an impl
+    /// header must defer normalization instead of immediately failing `class_ok`, then bind `{integer} = u32` once
+    /// `<[u32; 2] as Array>::Item` normalizes to `u32` (and cleanly reject when it normalizes to `bool`!).
+    #[test]
+    fn class_var_matches_impl_header_projection_and_normalizes() {
+        let mut tcx = tcx();
+        let u32_ty = ty::UINT0 + 2;
+        let bool_ty = ty::BOOL;
+        let c2 = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, 2, 0]);
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+
+        // Defs: 0=mod, 1=trait Array, 2=assoc Array::Item (name=2), 3=trait From<T>, 4=struct SmallVec<A>,
+        //       5=impl<T> Array for [T; 2], 6=impl<A: Array> From<&[A::Item]> for SmallVec<A>,
+        //       7=impl Array::Item for [T; 2]
+        let arr_p0_2 = tcx.mk(tk::ARRAY, p0, c2);
+        let arr_u32_2 = tcx.mk(tk::ARRAY, u32_ty, c2);
+        let arr_bool_2 = tcx.mk(tk::ARRAY, bool_ty, c2);
+        let sv_a = tcx.adt(4, &[p0]);
+        let sv_u32 = tcx.adt(4, &[arr_u32_2]);
+        let sv_bool = tcx.adt(4, &[arr_bool_2]);
+        let a_item = tcx.alias(2, &[p0]);
+        let slice_a_item = tcx.mk(tk::SLICE, a_item, 0);
+        let ref_slice_a_item = tcx.mk(tk::REF, slice_a_item, 0);
+
+        let tref_arr_impl = tcx.intern_list(&[arr_p0_2]);
+        let tref_from_impl = tcx.intern_list(&[sv_a, ref_slice_a_item]);
+        let pred_a_array = tcx.intern_list(&[p0]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),
+                (dk::ASSOC_TY, 1, 2),
+                (dk::TRAIT, 0, 3),
+                (dk::STRUCT, 0, 4),
+                (dk::IMPL, 0, 5),
+                (dk::IMPL, 0, 6),
+                (dk::ASSOC_TY, 5, 2),
+            ],
+            &[0, 1, 1, 2, 1, 1, 1, 1],
+        );
+        wb.imp(imp(&tcx, 5, 1, arr_p0_2, tref_arr_impl, 0));
+        wb.w.assoc.insert((5, concorde_resolve::consts::NS_TYPE | 2), 7);
+        wb.w.ty_of[7] = p0;
+        wb.pred(6, pk::TRAIT, pk::TAG_PRED, pred_a_array, 1);
+        wb.imp(imp(&tcx, 6, 3, sv_a, tref_from_impl, 0));
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let int_var = s.tcx.infer(7, 1);
+        let slice_int = s.tcx.mk(tk::SLICE, int_var, 0);
+        let ref_slice_int = s.tcx.mk(tk::REF, slice_int, 0);
+
+        // `SmallVec<[u32; 2]>: From<&[{integer}]>` -> Ok, binding `?7 = u32`!
+        let sol_ok = s.eval(3, &[sv_u32, ref_slice_int], 0);
+        assert_eq!(sol_ok.ans.status, Status::Ok);
+        assert_eq!(s.bindings(&sol_ok), vec![(7, u32_ty)]);
+
+        // `SmallVec<[bool; 2]>: From<&[{integer}]>` -> No (`bool` fails integer `class_ok`)!
+        let sol_no = s.eval(3, &[sv_bool, ref_slice_int], 0);
+        assert_eq!(sol_no.ans.status, Status::No);
+    }
+
+    /// Wave 74 (`anyhow!({ 0 })` autoref specialization):
+    /// A nested trait obligation `{integer}: StdError` inside `CANDEVAL` (e.g. `TraitKind` -> `Into<Error>` ->
+    /// `Error: From<{integer}>` -> `{integer}: StdError`) must evaluate against integer primitive impls and return
+    /// `Status::No` (not `OblRes::Stuck` -> `Status::Ambig`) when no integer primitive implements `StdError`!
+    #[test]
+    fn class_var_nested_trait_obl_rejects_unsatisfied_error_bound() {
+        let mut tcx = tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let ref_p0 = tcx.mk(tk::REF, p0, 0);
+
+        // Defs: 0=mod, 1=trait StdError, 2=trait TraitKind, 3=impl<E: StdError> TraitKind for E,
+        //       4=impl<T: StdError> StdError for &T
+        let tref_tk = tcx.intern_list(&[p0]);
+        let tref_ref_err = tcx.intern_list(&[ref_p0]);
+        let pred_p0_err = tcx.intern_list(&[p0]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::TRAIT, 0, 0),
+                (dk::IMPL, 0, 0),
+                (dk::IMPL, 0, 0),
+            ],
+            &[0, 1, 1, 1, 1],
+        );
+        wb.pred(3, pk::TRAIT, pk::TAG_PRED, pred_p0_err, 1);
+        wb.imp(imp(&tcx, 3, 2, p0, tref_tk, 0));
+        wb.pred(4, pk::TRAIT, pk::TAG_PRED, pred_p0_err, 1);
+        wb.imp(imp(&tcx, 4, 1, ref_p0, tref_ref_err, 0));
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let int_var = s.tcx.infer(0, 1);
+        let ref_int = s.tcx.mk(tk::REF, int_var, 0);
+
+        assert_eq!(s.eval(2, &[int_var], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[ref_int], 0).ans.status, Status::No);
     }
 }

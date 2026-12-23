@@ -1429,6 +1429,22 @@ fn try_vectorize_loop(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
     let uf_usize = uf as usize;
     let mut vmaps: Vec<FxMap<u32, Val>> = vec![FxMap::default(); uf_usize];
     let mut cmp_inverted: Vec<FxSet<u32>> = vec![FxSet::default(); uf_usize];
+    // Defer single-purpose `ICmp`/`ICmpImm`/`FCmp` instructions until their `Select` consumer so:
+    // 1) `abs`/`min`/`max` selects emit zero dead compares, and
+    // 2) `VecBsl` pairs `(cmp[u], bsl[u])` tightly per lane `u` (keeping only 1 live mask vector at a time —
+    //    eliminating XMM spills on 16-reg x86_64 SSE4.1 AND cutting live-range pressure on ARM64 NEON!).
+    let mut non_select_uses: FxSet<u32> = FxSet::default();
+    for inst in &orig_body {
+        if let Inst::Select { tval, fval, .. } = *inst {
+            non_select_uses.insert(tval.0);
+            non_select_uses.insert(fval.0);
+        } else {
+            inst.for_each_use(|v| {
+                non_select_uses.insert(v.0);
+            });
+        }
+    }
+    let mut pending_cmp: FxMap<u32, Inst> = FxMap::default();
 
     for inst in &orig_body {
         if let Some(d) = inst.dst()
@@ -1579,43 +1595,55 @@ fn try_vectorize_loop(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
                 }
             }
             Inst::ICmp { dst, op, lhs, rhs, .. } => {
-                for u in 0..uf_usize {
-                    let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                    let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
-                    let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
-                    vmaps[u].insert(dst.0, vm);
-                    if inv {
-                        cmp_inverted[u].insert(dst.0);
+                if !non_select_uses.contains(&dst.0) {
+                    pending_cmp.insert(dst.0, inst.clone());
+                } else {
+                    for u in 0..uf_usize {
+                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
+                        let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
+                        let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
+                        vmaps[u].insert(dst.0, vm);
+                        if inv {
+                            cmp_inverted[u].insert(dst.0);
+                        }
                     }
                 }
             }
             Inst::ICmpImm { dst, op, lhs, imm, .. } => {
-                let vr = get_splat_const(f, &mut const_splat_cache, imm);
-                for u in 0..uf_usize {
-                    let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                    let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
-                    vmaps[u].insert(dst.0, vm);
-                    if inv {
-                        cmp_inverted[u].insert(dst.0);
+                if !non_select_uses.contains(&dst.0) {
+                    pending_cmp.insert(dst.0, inst.clone());
+                } else {
+                    let vr = get_splat_const(f, &mut const_splat_cache, imm);
+                    for u in 0..uf_usize {
+                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
+                        let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
+                        vmaps[u].insert(dst.0, vm);
+                        if inv {
+                            cmp_inverted[u].insert(dst.0);
+                        }
                     }
                 }
             }
             Inst::FCmp { dst, op, lhs, rhs, .. } => {
-                let (vop, inv) = match op {
-                    crate::ir::FCmpOp::Eq => (VecBinOp::CmEq, false),
-                    crate::ir::FCmpOp::Ne => (VecBinOp::CmEq, true),
-                    crate::ir::FCmpOp::Gt => (VecBinOp::CmGtS, false),
-                    crate::ir::FCmpOp::Lt => (VecBinOp::CmLtS, false),
-                    _ => unreachable!(),
-                };
-                for u in 0..uf_usize {
-                    let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                    let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
-                    let vd = f.new_val(Ty::V128);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vd, elem: vec_elem, op: vop, lhs: vl, rhs: vr });
-                    vmaps[u].insert(dst.0, vd);
-                    if inv {
-                        cmp_inverted[u].insert(dst.0);
+                if !non_select_uses.contains(&dst.0) {
+                    pending_cmp.insert(dst.0, inst.clone());
+                } else {
+                    let (vop, inv) = match op {
+                        crate::ir::FCmpOp::Eq => (VecBinOp::CmEq, false),
+                        crate::ir::FCmpOp::Ne => (VecBinOp::CmEq, true),
+                        crate::ir::FCmpOp::Gt => (VecBinOp::CmGtS, false),
+                        crate::ir::FCmpOp::Lt => (VecBinOp::CmLtS, false),
+                        _ => unreachable!(),
+                    };
+                    for u in 0..uf_usize {
+                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
+                        let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
+                        let vd = f.new_val(Ty::V128);
+                        f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vd, elem: vec_elem, op: vop, lhs: vl, rhs: vr });
+                        vmaps[u].insert(dst.0, vd);
+                        if inv {
+                            cmp_inverted[u].insert(dst.0);
+                        }
                     }
                 }
             }
@@ -1700,6 +1728,48 @@ fn try_vectorize_loop(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
                         if let Some(mm) = minmax_op {
                             f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vd, elem: vec_elem, op: mm, lhs: vt, rhs: vf });
                         } else {
+                            if !vmaps[u].contains_key(&cond.0)
+                                && let Some(cmp_inst) = pending_cmp.get(&cond.0).cloned()
+                            {
+                                match cmp_inst {
+                                    Inst::ICmp { op, lhs, rhs, .. } => {
+                                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
+                                        let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
+                                        let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
+                                        vmaps[u].insert(cond.0, vm);
+                                        if inv {
+                                            cmp_inverted[u].insert(cond.0);
+                                        }
+                                    }
+                                    Inst::ICmpImm { op, lhs, imm, .. } => {
+                                        let vr = get_splat_const(f, &mut const_splat_cache, imm);
+                                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
+                                        let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
+                                        vmaps[u].insert(cond.0, vm);
+                                        if inv {
+                                            cmp_inverted[u].insert(cond.0);
+                                        }
+                                    }
+                                    Inst::FCmp { op, lhs, rhs, .. } => {
+                                        let (vop, inv) = match op {
+                                            crate::ir::FCmpOp::Eq => (VecBinOp::CmEq, false),
+                                            crate::ir::FCmpOp::Ne => (VecBinOp::CmEq, true),
+                                            crate::ir::FCmpOp::Gt => (VecBinOp::CmGtS, false),
+                                            crate::ir::FCmpOp::Lt => (VecBinOp::CmLtS, false),
+                                            _ => unreachable!(),
+                                        };
+                                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
+                                        let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
+                                        let vm = f.new_val(Ty::V128);
+                                        f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vm, elem: vec_elem, op: vop, lhs: vl, rhs: vr });
+                                        vmaps[u].insert(cond.0, vm);
+                                        if inv {
+                                            cmp_inverted[u].insert(cond.0);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             let vm = vmaps[u][&cond.0];
                             let (t_arg, f_arg) = if cmp_inverted[u].contains(&cond.0) { (vf, vt) } else { (vt, vf) };
                             f.blocks[vec_body.index()].insts.push(Inst::VecBsl { dst: vd, mask: vm, tval: t_arg, fval: f_arg });
@@ -5565,14 +5635,17 @@ mod tests {
             "NEON vec_body must terminate with countdown `BrICmpImm(Ne, 0)`: {:?}",
             vec_blk.1.term
         );
-        // Wave 72 Lane 2: verify 4-wide NEON stages are emitted INTERLEAVED (`4×VecLoad -> 4×CmGtS -> 4×VecBsl -> 4×Add`)!
+        // Wave 74: verify 4-wide NEON stages emit `4×VecLoad -> 4×(CmGtS, VecBsl) -> 4×Add` (1 live mask reg at a time
+        // so 16-XMM x86_64 SSE4.1 stays 0B frameless while ARM64 `sched_a64` overlaps all 4 lanes 4-wide!).
         assert!(
             vec_blk.1.insts.len() >= 16
                 && vec_blk.1.insts[0..4].iter().all(|i| matches!(i, Inst::VecLoad { .. }))
-                && vec_blk.1.insts[4..8].iter().all(|i| matches!(i, Inst::VecBin { op: VecBinOp::CmGtS, .. }))
-                && vec_blk.1.insts[8..12].iter().all(|i| matches!(i, Inst::VecBsl { .. }))
+                && (0..4).all(|k| {
+                    matches!(vec_blk.1.insts[4 + k * 2], Inst::VecBin { op: VecBinOp::CmGtS, .. })
+                        && matches!(vec_blk.1.insts[5 + k * 2], Inst::VecBsl { .. })
+                })
                 && vec_blk.1.insts[12..16].iter().all(|i| matches!(i, Inst::VecBin { op: VecBinOp::Add, .. })),
-            "4x NEON vec_body must interleave stages (4×VecLoad -> 4×CmGtS -> 4×VecBsl -> 4×Add): {:?}",
+            "4x NEON vec_body must pair (CmGtS, VecBsl) per lane between 4×VecLoad and 4×Add: {:?}",
             vec_blk.1.insts
         );
 

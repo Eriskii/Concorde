@@ -684,14 +684,21 @@ pub fn lower_all<'a>(
         let attr_bits = cx.sh.snapshot_attr_bits();
         st.prior = Some(Box::new(crate::prior::Prior::of(k, tcx, &st, m.n_funcs, settings, adts, attr_bits)));
     }
-    // Offload heavy owned `Cx` tables (`Arc<Shared>`, `Tcx`, `LayoutCx` cache, `BaseMap`s, `ceval` scratch) to a
-    // `Qos::Utility` thread so `lower_all` never stalls 2–3 ms freeing them synchronously on the critical path.
+    // Free heavy owned `Cx` tables (`Arc<Shared>`, `Tcx`, `LayoutCx` cache, `BaseMap`s, `ceval` scratch):
+    // synchronously on large graphs (`> 120k` defs) so memory is reclaimed before `concorde-opt` + `concorde-codegen`,
+    // and on a `Qos::Utility` thread on small builds so `lower_all` never stalls 2–3 ms on the critical path.
+    let sync_drop = cx.w.defs.len() > crate::shards::SYNC_DROP_MIN_DEFS;
     let garbage = cx.take_garbage();
-    std::thread::spawn(move || {
-        concorde_cpu::Qos::Utility.set_current();
-        let _s = concorde_cpu::trace::span("lower: free main cx");
+    if sync_drop {
+        let _s = concorde_cpu::trace::span("lower: free main cx (sync)");
         drop(garbage);
-    });
+    } else {
+        std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            let _s = concorde_cpu::trace::span("lower: free main cx");
+            drop(garbage);
+        });
+    }
     Ok((m, st))
 }
 

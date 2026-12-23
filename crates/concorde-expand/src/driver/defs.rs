@@ -165,6 +165,7 @@ impl Expander {
     }
 
     pub(crate) fn push_attr(&self, cx: &CfgCx, cr: usize, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+        let (lo, hi) = self.strip_invis_parens(lo, hi);
         if lo + 2 < hi
             && self.toks.kind[lo] == kind::IDENT
             && self.toks.flags[lo] & F_RAW == 0
@@ -215,6 +216,7 @@ impl Expander {
         lo: usize,
         hi: usize,
     ) -> Result<bool, crate::cfg::CfgError> {
+        let (lo, hi) = self.strip_invis_parens(lo, hi);
         let t = &self.toks;
         if lo + 2 >= hi || t.kind[lo] != kind::IDENT || t.flags[lo] & F_RAW != 0 || !kind::is_open(t.kind[lo + 1]) {
             return Ok(true);

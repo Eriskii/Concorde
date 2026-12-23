@@ -256,6 +256,9 @@ impl<'a> B<'a, '_> {
         if fl & k::F_PAT_REF != 0 {
             return if fl & k::F_PAT_MUT != 0 { 2 } else { 1 };
         }
+        if fl & k::F_PAT_MUT != 0 && !self.edition_2024 {
+            return 0;
+        }
         match self.tb.bm[b as usize] {
             255 => self.dbm,
             m => m,

@@ -668,10 +668,10 @@ impl InlineBudget {
     }
 }
 
-const TINY_LEAF_MAX_COST: usize = 6;
-/// Explicit `#[inline]` / `#[inline(always)]` leaf wrappers (e.g. `core::ptr::write::<T>` for large structs,
-/// `core::ptr::read::<T>`, `SmallVec` accessors) qualify for tiny-leaf bypass up to 10 hot cost points.
-const TINY_INLINE_LEAF_MAX_COST: usize = 10;
+const TINY_LEAF_MAX_COST: usize = 8;
+/// Explicit `#[inline]` / `#[inline(always)]` leaf wrappers (e.g. `core::ptr::write::<TraitItem>` for large structs,
+/// `core::ptr::read::<T>`, `SmallVec` accessors) qualify for tiny-leaf bypass up to 14 hot cost points.
+const TINY_INLINE_LEAF_MAX_COST: usize = 14;
 const TINY_LEAF_MAX_TOTAL_INSTS: usize = 64;
 const TINY_LEAF_MAX_DEPTH: u8 = 12;
 const TINY_LEAF_MAX_CALLER_INSTS: usize = 12_000;
@@ -681,6 +681,7 @@ const TINY_LEAF_MAX_INLINES_PER_CALLER: usize = 256;
 /// visitors (`FnCtxt::resolve_type_vars_in_body`) don't absorb 20+ drop pads and bloat `__text`!
 const CHAINED_LPAD_MAX_CALLER_INSTS: usize = 900;
 const CHAINED_LPAD_MAX_PER_CALLER: usize = 6;
+const CHAINED_LPAD_SMALL_INLINE_MAX_PER_CALLER: usize = 10;
 const INLINE_SMALL_MAX_COST: usize = 48;
 
 /// Precomputed summary for one candidate callee (recomputed after its SCC level finishes).
@@ -1178,8 +1179,8 @@ pub fn run(fns: &mut [Option<SsaFn>], m: &ModuleBuf, cfg: &OptConfig) -> usize {
             let mut caller_slot_bytes: u32 =
                 caller.slots.iter().filter(|s| !s.dead).map(|s| s.size).fold(0u32, u32::saturating_add);
 
-            // Track constants / fn-ptrs and `StackAddr`s defined in `caller` for specialization & SROA bonuses.
-            let (mut const_vals, mut stack_vals) = collect_const_and_stack_vals(caller);
+            // Track constants, fn-ptr/rodata specialization args, and `StackAddr`s defined in `caller`.
+            let (mut const_vals, mut spec_vals, mut stack_vals) = collect_const_and_stack_vals(caller);
 
             let mut bi = 0usize;
             while bi < caller.blocks.len() {
@@ -1228,11 +1229,18 @@ pub fn run(fns: &mut [Option<SsaFn>], m: &ModuleBuf, cfg: &OptConfig) -> usize {
                     // `CHAINED_LPAD_MAX_CALLER_INSTS` (900) and `CHAINED_LPAD_MAX_PER_CALLER` (6), staying conservative
                     // on `catch_unwind` pads and giant visitors (`FnCtxt::resolve_type_vars_in_body`)!
                     let is_chained_lpad = ci.lpad.is_some() && sum.has_lpad;
+                    let small_inline_lpad =
+                        sum.eff_cost <= 30 && (sum.hint & (FN_HINT_INLINE | FN_HINT_INLINE_ALWAYS)) != 0;
+                    let lpad_max_cnt = if small_inline_lpad {
+                        CHAINED_LPAD_SMALL_INLINE_MAX_PER_CALLER
+                    } else {
+                        CHAINED_LPAD_MAX_PER_CALLER
+                    };
                     if is_chained_lpad
                         && (ci.lpad_catch
                             || sum.has_catch_lpad
                             || caller_insts >= CHAINED_LPAD_MAX_CALLER_INSTS
-                            || chained_lpad_inlines >= CHAINED_LPAD_MAX_PER_CALLER)
+                            || chained_lpad_inlines >= lpad_max_cnt)
                     {
                         continue;
                     }
@@ -1256,7 +1264,19 @@ pub fn run(fns: &mut [Option<SsaFn>], m: &ModuleBuf, cfg: &OptConfig) -> usize {
                     {
                         continue;
                     }
-                    let n_const_args = ci.args.iter().filter(|(_, _, v)| const_vals.contains(&v.0)).count();
+                    let n_const_args: usize = ci
+                        .args
+                        .iter()
+                        .map(|(_, _, v)| {
+                            if spec_vals.contains(&v.0) {
+                                2
+                            } else if const_vals.contains(&v.0) {
+                                1
+                            } else {
+                                0
+                            }
+                        })
+                        .sum();
                     let has_stack_arg = ci.args.iter().any(|(_, _, v)| stack_vals.contains(&v.0));
                     if !use_tiny_bypass
                         && !should_inline(
@@ -1320,7 +1340,13 @@ pub fn run(fns: &mut [Option<SsaFn>], m: &ModuleBuf, cfg: &OptConfig) -> usize {
                                 blk_depth[b] = caller.blocks[b].loop_depth.max(loop_d);
                                 blk_cold[b] = bi_is_cold || caller.blocks[b].is_cold;
                             }
-                            record_const_and_stack_in_block(&caller.blocks[b], &mut const_vals, &mut stack_vals, before_vals);
+                            record_const_and_stack_in_block(
+                                &caller.blocks[b],
+                                &mut const_vals,
+                                &mut spec_vals,
+                                &mut stack_vals,
+                                before_vals,
+                            );
                         }
                         caller_insts = caller.inst_count();
                         caller_slot_bytes =
@@ -1349,7 +1375,18 @@ pub fn run(fns: &mut [Option<SsaFn>], m: &ModuleBuf, cfg: &OptConfig) -> usize {
                             let is_inline_small = (sum.hint & FN_HINT_INLINE) != 0 && sum.eff_cost <= INLINE_SMALL_MAX_COST;
                             let use_tiny_bypass = sum.is_tiny_leaf() && allow_tiny;
                             let allow_here = allow_normal || ((is_always_hint || is_inline_small) && allow_always);
-                            let n_const_args = args.iter().filter(|(_, _, v)| const_vals.contains(&v.0)).count();
+                            let n_const_args: usize = args
+                                .iter()
+                                .map(|(_, _, v)| {
+                                    if spec_vals.contains(&v.0) {
+                                        2
+                                    } else if const_vals.contains(&v.0) {
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                })
+                                .sum();
                             let has_stack_arg = args.iter().any(|(_, _, v)| stack_vals.contains(&v.0));
                             let is_single_caller = call_cnt_ref[cid] == 1 && !addr_ref[cid];
                             let max_cap = if use_tiny_bypass {
@@ -1413,7 +1450,13 @@ pub fn run(fns: &mut [Option<SsaFn>], m: &ModuleBuf, cfg: &OptConfig) -> usize {
                         for b in before_blks..new_blks {
                             blk_depth[b] = caller.blocks[b].loop_depth.max(loop_d);
                             blk_cold[b] = bi_is_cold || caller.blocks[b].is_cold;
-                            record_const_and_stack_in_block(&caller.blocks[b], &mut const_vals, &mut stack_vals, before_vals);
+                            record_const_and_stack_in_block(
+                                &caller.blocks[b],
+                                &mut const_vals,
+                                &mut spec_vals,
+                                &mut stack_vals,
+                                before_vals,
+                            );
                         }
                         caller_insts = caller.inst_count();
                         caller_slot_bytes =
@@ -1663,36 +1706,43 @@ fn estimate_loop_info(f: &SsaFn, cold_fns: &[bool], imports: &[String], n: usize
     (depth, loop_has_sibling_call)
 }
 
-fn collect_const_and_stack_vals(f: &SsaFn) -> (FxSet<u32>, FxSet<u32>) {
+fn collect_const_and_stack_vals(f: &SsaFn) -> (FxSet<u32>, FxSet<u32>, FxSet<u32>) {
     let mut cset = FxSet::default();
+    let mut spec = FxSet::default();
     let mut sset = FxSet::default();
     for b in &f.blocks {
-        record_const_and_stack_in_block(b, &mut cset, &mut sset, 0);
+        record_const_and_stack_in_block(b, &mut cset, &mut spec, &mut sset, 0);
     }
-    (cset, sset)
+    (cset, spec, sset)
 }
 
 fn record_const_and_stack_in_block(
     b: &crate::ir::Block,
     cset: &mut FxSet<u32>,
+    spec: &mut FxSet<u32>,
     sset: &mut FxSet<u32>,
     min_val: usize,
 ) {
     for inst in &b.insts {
         match *inst {
-            Inst::Const { dst, .. }
-            | Inst::Const128 { dst, .. }
-            | Inst::GlobalAddr { dst, kind: GlobalKind::Func(_) }
-            | Inst::GlobalAddr { dst, kind: GlobalKind::Rodata(_) }
-            | Inst::GlobalAddr { dst, kind: GlobalKind::Data(_) } => {
+            Inst::Const { dst, .. } | Inst::Const128 { dst, .. } | Inst::GlobalAddr { dst, kind: GlobalKind::Data(_) } => {
                 if dst.index() >= min_val {
                     cset.insert(dst.0);
+                }
+            }
+            Inst::GlobalAddr { dst, kind: GlobalKind::Func(_) | GlobalKind::Rodata(_) } => {
+                if dst.index() >= min_val {
+                    cset.insert(dst.0);
+                    spec.insert(dst.0);
                 }
             }
             Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. } => {
                 if dst.index() >= min_val {
                     if cset.contains(&src.0) {
                         cset.insert(dst.0);
+                    }
+                    if spec.contains(&src.0) {
+                        spec.insert(dst.0);
                     }
                     if sset.contains(&src.0) {
                         sset.insert(dst.0);

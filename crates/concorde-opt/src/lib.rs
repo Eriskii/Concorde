@@ -150,6 +150,7 @@ where
     let lift_view = lift::LiftView::from_module(m);
     let vtable_fns = sccp::build_vtable_fn_map(m);
     let vt_opt = (!vtable_fns.is_empty()).then_some(&vtable_fns);
+    let rodata_opt = (!m.rodata.is_empty()).then_some(m.rodata.as_slice());
     let mem_ids = mem_opt::MemImportIds::from_module(m);
     let mut fns: Vec<Option<SsaFn>> = vec![None; n_funcs];
     let lifted_cnt = AtomicUsize::new(0);
@@ -177,7 +178,7 @@ where
                     break;
                 }
             }
-            sccp::run_with_vtables(&mut f, vt_opt);
+            sccp::run_with_module_data(&mut f, vt_opt, rodata_opt);
             gvn::run(&mut f, cfg.opt_mode);
             // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
             unsafe {
@@ -192,6 +193,30 @@ where
     // dead landing-pad pruning BEFORE inlining (frees dead cleanup pads & unlocks inlining of formerly `has_lpad` callees!).
     let (mut fn_attrs, _) = attrs::analyze_and_prune(&mut fns, m);
 
+    // Stage 1.6: Whole-program sound read-only `m.data` constant folding BEFORE inlining!
+    // Folds immutable `const LAYOUT: Layout`, tables, and statics in `m.data` (in addition to `m.rodata`) so
+    // `Arena::alloc`, `Vec::with_capacity`, `RawVec`, and `Global::alloc` drop 40-100 dead instructions before
+    // `inline::run` measures callee costs!
+    {
+        let ro_data = sccp::ReadOnlyData::analyze(m, &fns, Some(&fn_attrs));
+        if !ro_data.is_empty() {
+            let fn_attrs_ref: &[attrs::FnAttrs] = &fn_attrs;
+            let ro_ref = Some(&ro_data);
+            let fns_raw = DisjointMut::new(&mut fns);
+            pool.for_each_claimed(n_funcs, 16, |fid| {
+                // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
+                let slot = unsafe { fns_raw.get_mut(fid) };
+                let Some(f) = slot.as_mut() else { return };
+                let has_data = f.blocks.iter().any(|b| {
+                    b.insts.iter().any(|i| matches!(i, Inst::GlobalAddr { kind: ir::GlobalKind::Data(_), .. }))
+                });
+                if has_data && sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_ref) {
+                    gvn::run_with_attrs(f, 1, Some(fn_attrs_ref));
+                }
+            });
+        }
+    }
+
     // Stage 2: Cold detection + Whole-Program Fat-LTO Cross-Crate Inlining.
     // At `-O3`/`-O4`, run 2 iterative `inline -> simplify -> inline` rounds: Round 1 inlines tiny
     // `Deref`/`Index`/`Option`/`Result`/`TyCtxt` wrappers -> mid-round SROA+SCCP(devirt)+MemOpt+Switch+GVN shrinks
@@ -202,6 +227,8 @@ where
         let inl1 = inline::run(&mut fns, m, &cfg);
         stats.inlined_calls = inl1;
         if inl1 > 0 && matches!(cfg.opt_mode, 3 | 4) {
+            let ro_data_mid = sccp::ReadOnlyData::analyze(m, &fns, Some(&fn_attrs));
+            let ro_mid_opt = (!ro_data_mid.is_empty()).then_some(&ro_data_mid);
             let fn_attrs_ref: &[attrs::FnAttrs] = &fn_attrs;
             let fns_raw = DisjointMut::new(&mut fns);
             pool.for_each_claimed(n_funcs, 8, |fid| {
@@ -209,9 +236,10 @@ where
                 let slot = unsafe { fns_raw.get_mut(fid) };
                 let Some(f) = slot.as_mut() else { return };
                 let mut p_tot = mem2reg::run(f);
+                let mut mid_ch = mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
                 let mut s_tot = 0usize;
                 for _ in 0..2 {
-                    let s = sroa::run(f);
+                    let s = sroa::run_with_attrs(f, Some(fn_attrs_ref));
                     if s == 0 {
                         break;
                     }
@@ -228,15 +256,15 @@ where
                 if p_tot > 0 {
                     prom_cnt.fetch_add(p_tot, Ordering::Relaxed);
                 }
-                sccp::run_with_vtables(f, vt_opt);
-                let mut mid_ch = mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
+                sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
+                mid_ch |= mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
                 mid_ch |= mem_opt::run_with_attrs(f, Some(fn_attrs_ref));
                 // Collapse dense `if/else` & `bsearch_tree` switches BEFORE Round-2 inlining perturbs arms!
                 mid_ch |= gvn::fold_switch_chains(f);
                 // Fast clean GVN+DCE (mode 1 skips branchy if-convert before round 2 inlining) + SCCP devirt/tag fold.
                 mid_ch |= gvn::run_with_attrs(f, 1, Some(fn_attrs_ref));
                 if mid_ch {
-                    sccp::run_with_vtables(f, vt_opt);
+                    sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
                 }
             });
             stats.inlined_calls += inline::run(&mut fns, m, &cfg);
@@ -255,17 +283,23 @@ where
     let vec_cnt = AtomicUsize::new(0);
     let bce_cnt = AtomicUsize::new(0);
     let tce_cnt = AtomicUsize::new(0);
+    let ro_data_post = sccp::ReadOnlyData::analyze(m, &fns, Some(&fn_attrs));
+    let ro_post_opt = (!ro_data_post.is_empty()).then_some(&ro_data_post);
     let fn_attrs_ref: &[attrs::FnAttrs] = &fn_attrs;
     let fns_raw = DisjointMut::new(&mut fns);
     pool.for_each_claimed(n_funcs, 8, |fid| {
         // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
         let slot = unsafe { fns_raw.get_mut(fid) };
         let Some(f) = slot.as_mut() else { return };
-        // Post-inline `mem2reg -> (sroa -> mem2reg)x2` unlocks cross-crate struct/slice/Option/Iter scalarization!
+        // Post-inline `mem2reg -> lower_mem_intrinsics -> (sroa(with copy-elision) -> mem2reg)x2` eliminates
+        // `Arena::alloc` 56B/64B stack bounces AND unlocks cross-crate struct/slice/Option/Iter scalarization!
         let mut p_tot = mem2reg::run(f);
+        if cfg.opt_mode >= 2 {
+            mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
+        }
         let mut s_tot = 0usize;
         for _ in 0..2 {
-            let s = sroa::run(f);
+            let s = sroa::run_with_attrs(f, Some(fn_attrs_ref));
             if s == 0 {
                 break;
             }
@@ -285,7 +319,7 @@ where
         let rounds = if cfg.opt_mode >= 3 { 2 } else { 1 };
         for _ in 0..rounds {
             let mut ch = false;
-            ch |= sccp::run_with_vtables(f, vt_opt);
+            ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
             ch |= mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
             ch |= gvn::run_with_attrs(f, cfg.opt_mode, Some(fn_attrs_ref));
             ch |= mem_opt::run_with_attrs(f, Some(fn_attrs_ref));
@@ -299,7 +333,7 @@ where
             }
         }
         if cfg.opt_mode >= 2 {
-            sccp::run_with_vtables(f, vt_opt);
+            sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
             gvn::run_with_attrs(f, cfg.opt_mode, Some(fn_attrs_ref));
         }
         layout::order_blocks(f);

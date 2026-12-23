@@ -50,7 +50,7 @@ struct Dead(
     Vec<crate::cx::CxGarbage>,
     Pool,
     ClaimOrder,
-    ModuleBuf,
+    Option<ModuleBuf>,
 );
 
 // SAFETY: plain memory and Metal buffers (whose release is thread-safe) that nothing references any more.
@@ -252,6 +252,17 @@ pub(super) fn merged(
             crate::refs::replay(n_funcs, start, base_statics, &lowered, &logs, |d| init_of.get(&d).copied());
         (reached, statics, init_of, lowered)
     };
+    let shard_buf_bytes: usize = apps
+        .iter()
+        .map(|a| {
+            caps_bytes(Caps {
+                ops: a.m.ops.len(),
+                funcs: a.m.func_first_op.len(),
+                blocks: a.m.block_first_op.len(),
+            })
+        })
+        .sum();
+    let sync_drop = cx.w.defs.len() > SYNC_DROP_MIN_DEFS || shard_buf_bytes >= SYNC_DROP_MIN_SHARD_BYTES;
     let is_x86 = cx.target.arch == concorde_load::Arch::X86_64;
     let (merged, (reached, statics, init_of, lowered)) =
         merge::merge_for_arch(m, Some(ctx), is_x86, base, &apps, &order, ro, opts.import_check, replay)?;
@@ -264,6 +275,20 @@ pub(super) fn merged(
     let keep_ext = keep_start.as_ref().map(|_| ext_calls.clone());
     st.missing_imports = merged.missing.map(|h| (h, ext_calls, m.n_ops));
     drop(span);
+    // On large graphs (`> 120k` defs or `>= 256 MiB` of shard Metal buffers), release all shard `ModuleBuf`s, `bm`,
+    // and per-shard `CxGarbage` synchronously right after merge so `1–4.5 GiB` of GPU/heap memory is freed BEFORE
+    // symbol mangling, `concorde-opt`, and `concorde-codegen` allocate their buffers.
+    let bm = if sync_drop {
+        let _s = trace::span("lower: free shard modules (sync)");
+        apps.clear();
+        apps.shrink_to_fit();
+        garbages.clear();
+        garbages.shrink_to_fit();
+        drop(bm);
+        None
+    } else {
+        Some(bm)
+    };
     let t_merge = t0.elapsed().as_secs_f64() * 1e3;
     // A static whose value is data has no initializer to run: the merge kept one shard's room, so every shard that gave
     // it room must have its value there (they all evaluate it the same way). Its initializer stays in the replay above:
@@ -378,11 +403,16 @@ pub(super) fn merged(
     };
     let namer = Namer::new(named, shifts);
     let dead = Dead(cevals, apps, logs, spans, garbages, pool, claim_order, bm);
-    std::thread::spawn(move || {
-        concorde_cpu::Qos::Utility.set_current();
-        let _s = trace::span("lower: free the shards' scratch and modules");
+    if sync_drop {
+        let _s = trace::span("lower: free the shards' scratch and logs (sync)");
         drop(dead);
-    });
+    } else {
+        std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            let _s = trace::span("lower: free the shards' scratch and modules");
+            drop(dead);
+        });
+    }
     Ok(Lowered { names, inits, namer, kept })
 }
 
@@ -578,6 +608,7 @@ impl Namer {
         // shards simultaneously without pre-scanning 400k+ keys serially.
         let mut ranked = shards;
         ranked.sort_unstable_by(|a, b| b.0.2.len().cmp(&a.0.2.len()));
+        let sync_drop = cx.w.defs.len() > SYNC_DROP_MIN_DEFS;
         let shared = SymShared::of(cx);
         let slots: Vec<Mutex<Option<(NamerShard, Shift)>>> =
             ranked.into_iter().map(|s| Mutex::new(Some(s))).collect();
@@ -598,8 +629,15 @@ impl Namer {
                     unsafe { names_ptr.set(mf as usize, sym) };
                 },
             );
-            *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some((sh, shift));
+            // On large worlds, drop each shard's interner + mangle cache + key table in parallel right here so
+            // hundreds of MiB are reclaimed before `concorde-opt` + `concorde-codegen`.
+            if !sync_drop {
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some((sh, shift));
+            }
         });
+        if sync_drop {
+            return;
+        }
         let mut dead_vec = Vec::with_capacity(slots.len());
         for slot in slots {
             if let Some(pair) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {

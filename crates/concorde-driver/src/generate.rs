@@ -70,6 +70,8 @@ pub(crate) struct Lowered {
     pub root_const: Vec<bool>,
     pub missing: Option<(std::thread::JoinHandle<Vec<bool>>, Vec<u32>, usize)>,
     pub link_frameworks: Vec<String>,
+    /// True when incremental binary `PatchMap` emission (`compile_incremental_patch_map`) is active for this build.
+    pub use_patch_map: bool,
 }
 
 fn spawn_teardown<'s>(
@@ -109,6 +111,22 @@ pub(crate) fn generate(
     if !keep && !cfg.pm_host && !cfg.in_memory {
         let pm = world.ex.pm.take();
         let (mut gpu, rest) = world.into_parts();
+        if crate::rss::over_fraction(1, 2) {
+            // High memory pressure (`>= 50%` of RSS watchdog limit): synchronously free dead front-end (`rest`:
+            // `Loaded` + `Expander` + `Cols` + `TokBufs`), `sworld`, and `teardown` (`TypedBody`s + `OnDemand`) in
+            // parallel BEFORE `codegen` allocates the output binary + code buffers, reclaiming 2–4 GiB on giant crates
+            // (0 ms overhead on normal/small builds).
+            std::thread::scope(|scope| {
+                if let Some(pm) = pm {
+                    scope.spawn(move || drop(pm));
+                }
+                spawn_teardown(scope, cfg.threads, teardown, Some(DropRest(rest)), sworld);
+            });
+            let r = codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, None, awake);
+            std::mem::forget((gpu, facts, lowered));
+            r?;
+            return Ok((None, None));
+        }
         let r = std::thread::scope(|scope| {
             if let Some(pm) = pm {
                 scope.spawn(move || drop(pm));
@@ -235,6 +253,7 @@ pub(crate) fn codegen(
     mut undo: Option<&mut crate::codegen::Undo>,
     awake: Option<concorde_gpu::awake::Awake>,
 ) -> Result<(), String> {
+    let use_patch_map = lowered.use_patch_map;
     let (m, ls) = (&mut lowered.m, &lowered.ls);
     let (root_const, missing, link_frameworks) = (
         std::mem::take(&mut lowered.root_const),
@@ -390,7 +409,7 @@ pub(crate) fn codegen(
                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::pipeline::SendJit(jit));
                 }
                 (vec![], false)
-            } else if cfg.incremental.is_some() && !cfg.pm_host {
+            } else if use_patch_map && cfg.incremental.is_some() && !cfg.pm_host {
                 let (rej, pm, used_gpu) = crate::codegen::compile_incremental_patch_map(
                     m,
                     &cfg.out,

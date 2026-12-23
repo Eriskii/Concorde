@@ -173,6 +173,7 @@ pub struct Front {
 }
 
 /// Room for what expansion adds, in tenths of the loaded count: `(allocated, faulted in)`.
+#[derive(Clone, Copy)]
 struct Growth {
     nodes: (usize, usize),
     toks: (usize, usize),
@@ -482,32 +483,10 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // graphs while only faulting `touch` pages (zero extra RSS on small targets).
     let (nt, ns) = (ld.n_tokens, ld.src_len);
     let has_pm = opts.pm.is_some();
-    let cols_cap = if opts.bodies && has_pm {
-        est.max(ld.n_nodes * 7 + (1 << 17))
-    } else if opts.bodies {
-        est.max(ld.n_nodes * 45 / 10 + (1 << 16))
-    } else {
-        est
-    };
-    let tok_cap = if opts.bodies && has_pm {
-        (nt * 7 + (1 << 17)).max(nt * g.toks.0 / 10 + (1 << 16))
-    } else if opts.bodies {
-        (nt * 4 + (1 << 16)).max(nt * g.toks.0 / 10 + (1 << 16))
-    } else {
-        nt * g.toks.0 / 10 + (1 << 16)
-    };
-    let src_cap = if opts.bodies && has_pm {
-        ns * 5 + (8 << 20)
-    } else if opts.bodies {
-        ns * 2 + (2 << 20)
-    } else {
-        ns + ns / 4 + (1 << 20)
-    };
-    let cols_touch = if opts.bodies && has_pm { (ld.n_nodes * 4).min(cols_cap) } else { ld.n_nodes * g.nodes.1 / 10 };
-    let tok_touch = if opts.bodies && has_pm { (nt * 3).min(tok_cap) } else { nt * g.toks.1 / 10 };
-    let src_touch = if opts.bodies && has_pm { (ns * 2).min(src_cap) } else { ns + ns / 8 };
-    let prefault = splice::Cols::alloc(&ctx, cols_cap)?.prefault_async(cols_touch);
-    let prefault_toks = upload::TokBufs::alloc_cap(&ctx, tok_cap, src_cap)?.prefault_async(tok_touch, src_touch);
+    let mc = front_metal_caps(ld.n_nodes, nt, ns, est, g, opts.bodies, has_pm, concorde_cpu::host_memory_bytes());
+    let prefault = splice::Cols::alloc(&ctx, mc.cols_cap)?.prefault_async(mc.cols_touch);
+    let prefault_toks =
+        upload::TokBufs::alloc_cap(&ctx, mc.tok_cap, mc.src_cap)?.prefault_async(mc.tok_touch, mc.src_touch);
 
     // The type stage's tables, allocated now for an upper bound of the node count (expansion adds about 0.55x the
     // nodes) and handed to the GPU driver, which makes them resident (wires and maps them; several ms of kernel
@@ -716,4 +695,172 @@ pub(crate) fn lazy_std_crates(opts: &Options, map: &CrateMap, n_crates: usize) -
     (0..n_crates)
         .map(|c| map.to_load.get(c).is_some_and(|&ld_c| (ld_c as usize) < std_n))
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrontMetalCaps {
+    cols_cap: usize,
+    tok_cap: usize,
+    src_cap: usize,
+    cols_touch: usize,
+    tok_touch: usize,
+    src_touch: usize,
+}
+
+const COL_BYTES_PER_NODE: u64 = 28; // 7 × u32 (`Cols`)
+const TOK_BYTES_PER_TOK: u64 = 17; // 4 × u32 + 1 × u8 (`TokBufs`)
+
+#[inline]
+fn front_metal_bytes(cols: usize, toks: usize, src: usize) -> u64 {
+    (cols as u64)
+        .saturating_mul(COL_BYTES_PER_NODE)
+        .saturating_add((toks as u64).saturating_mul(TOK_BYTES_PER_TOK))
+        .saturating_add(src as u64)
+}
+
+/// Computes pre-allocated Metal `Cols` / `TokBufs` / `src` capacities and background prefault touch counts.
+///
+/// Small proc-macro crates keep generous headroom (`7×`/`7×`/`5×`) to avoid `fit()` reallocations, while large
+/// graphs (`n_nodes > 500K` or `n_tokens > 2.5M`) use Wave 55's lean multipliers (`4.5×`/`4.0×`/`2.0×`) and cap
+/// total wired Metal reservation against physical RAM (`<= 20%` of `host_mem_bytes`, min 512 MiB) and prefault
+/// touches (`<= 10%` of `host_mem_bytes`, `<= 1.6×`/`1.5×`/`1.125×`) so `prefault_async` + `make_resident` never
+/// wire multi-GiB unused Metal buffers (`Cols::alloc` and `TokBufs::fit` grow on demand if macro expansion overflows).
+fn front_metal_caps(
+    n_nodes: usize,
+    n_tokens: usize,
+    src_len: usize,
+    est: usize,
+    g: Growth,
+    bodies: bool,
+    has_pm: bool,
+    host_mem_bytes: u64,
+) -> FrontMetalCaps {
+    let small_pm = has_pm && n_nodes <= 500_000 && n_tokens <= 2_500_000;
+    let mut cols_cap = if bodies && small_pm {
+        est.max(n_nodes * 7 + (1 << 17))
+    } else if bodies {
+        est.max(n_nodes * 45 / 10 + (1 << 16))
+    } else {
+        est
+    };
+    let mut tok_cap = if bodies && small_pm {
+        (n_tokens * 7 + (1 << 17)).max(n_tokens * g.toks.0 / 10 + (1 << 16))
+    } else if bodies {
+        (n_tokens * 4 + (1 << 16)).max(n_tokens * g.toks.0 / 10 + (1 << 16))
+    } else {
+        n_tokens * g.toks.0 / 10 + (1 << 16)
+    };
+    let mut src_cap = if bodies && small_pm {
+        src_len * 5 + (8 << 20)
+    } else if bodies {
+        src_len * 2 + (2 << 20)
+    } else {
+        src_len + src_len / 4 + (1 << 20)
+    };
+
+    // Floor: loaded graph + modest headroom (`Cols::alloc` / `TokBufs::fit` grow cleanly on actual overflow).
+    let min_cols = (n_nodes * 15 / 10 + (1 << 16)).min(cols_cap);
+    let min_toks = (n_tokens * 15 / 10 + (1 << 16)).min(tok_cap);
+    let min_src = (src_len + src_len / 4 + (1 << 20)).min(src_cap);
+
+    let budget_bytes = if host_mem_bytes > 0 {
+        (host_mem_bytes / 5).max(512u64 << 20)
+    } else {
+        3200u64 << 20
+    };
+    let want_bytes = front_metal_bytes(cols_cap, tok_cap, src_cap);
+    if want_bytes > budget_bytes {
+        let floor_bytes = front_metal_bytes(min_cols, min_toks, min_src);
+        if floor_bytes >= budget_bytes {
+            cols_cap = min_cols;
+            tok_cap = min_toks;
+            src_cap = min_src;
+        } else {
+            let extra_want = want_bytes - floor_bytes;
+            let extra_allow = budget_bytes - floor_bytes;
+            cols_cap = min_cols + (((cols_cap - min_cols) as u128 * extra_allow as u128) / extra_want as u128) as usize;
+            tok_cap = min_toks + (((tok_cap - min_toks) as u128 * extra_allow as u128) / extra_want as u128) as usize;
+            src_cap = min_src + (((src_cap - min_src) as u128 * extra_allow as u128) / extra_want as u128) as usize;
+        }
+    }
+
+    let large_graph = n_nodes > 500_000 || n_tokens > 2_500_000;
+    let (mut cols_touch, mut tok_touch, mut src_touch) = if bodies && small_pm {
+        ((n_nodes * 25 / 10).min(cols_cap), (n_tokens * 2).min(tok_cap), (src_len * 3 / 2).min(src_cap))
+    } else if large_graph {
+        (
+            (n_nodes * g.nodes.1.min(16) / 10).min(cols_cap),
+            (n_tokens * g.toks.1.min(15) / 10).min(tok_cap),
+            (src_len + src_len / 8).min(src_cap),
+        )
+    } else {
+        (
+            (n_nodes * g.nodes.1 / 10).min(cols_cap),
+            (n_tokens * g.toks.1 / 10).min(tok_cap),
+            (src_len + src_len / 8).min(src_cap),
+        )
+    };
+    let touch_budget = budget_bytes / 2;
+    let touch_bytes = front_metal_bytes(cols_touch, tok_touch, src_touch);
+    if touch_bytes > touch_budget && touch_bytes > 0 {
+        cols_touch = ((cols_touch as u128 * touch_budget as u128) / touch_bytes as u128) as usize;
+        tok_touch = ((tok_touch as u128 * touch_budget as u128) / touch_bytes as u128) as usize;
+        src_touch = ((src_touch as u128 * touch_budget as u128) / touch_bytes as u128) as usize;
+    }
+
+    FrontMetalCaps { cols_cap, tok_cap, src_cap, cols_touch, tok_touch, src_touch }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn front_metal_caps_bounds_large_pm_graphs_without_hurting_small_crates() {
+        let g_lazy = Growth { nodes: (36, 24), toks: (24, 17) };
+        let gib = 1u64 << 30;
+
+        // 1. Giant proc-macro workspace (`makima`-scale: 12M nodes, 65M tokens, 180 MiB src) on a 16 GiB Mac:
+        //    previously allocated ~11.0 GiB and touched ~5.0 GiB; now capped <= 3.2 GiB cap and <= 1.6 GiB touch!
+        let n_nodes = 12_000_000;
+        let n_tokens = 65_000_000;
+        let src_len = 180 << 20;
+        let est = n_nodes * g_lazy.nodes.0 / 10 + (1 << 16);
+        let big = front_metal_caps(n_nodes, n_tokens, src_len, est, g_lazy, true, true, 16 * gib);
+        let big_cap_bytes = front_metal_bytes(big.cols_cap, big.tok_cap, big.src_cap);
+        let big_touch_bytes = front_metal_bytes(big.cols_touch, big.tok_touch, big.src_touch);
+        assert!(
+            big_cap_bytes <= 16 * gib / 5 + 64,
+            "large PM Metal cap must stay <= 20% of 16 GiB RAM, got {} MiB",
+            big_cap_bytes >> 20
+        );
+        assert!(
+            big_touch_bytes <= 16 * gib / 10 + 64,
+            "large PM prefault touch must stay <= 10% of 16 GiB RAM, got {} MiB",
+            big_touch_bytes >> 20
+        );
+        assert!(big.cols_cap >= n_nodes * 15 / 10 && big.tok_cap >= n_tokens * 15 / 10);
+        assert!(big.cols_touch <= big.cols_cap && big.tok_touch <= big.tok_cap && big.src_touch <= big.src_cap);
+
+        // 2. Small proc-macro crate (200K nodes, 1M tokens, 4 MiB src) on 16 GiB Mac keeps generous 7×/7×/5× caps.
+        let small = front_metal_caps(200_000, 1_000_000, 4 << 20, 720_000 + (1 << 16), g_lazy, true, true, 16 * gib);
+        assert_eq!(small.cols_cap, 200_000 * 7 + (1 << 17));
+        assert_eq!(small.tok_cap, 1_000_000 * 7 + (1 << 17));
+        assert_eq!(small.src_cap, (4 << 20) * 5 + (8 << 20));
+        assert_eq!(small.cols_touch, 200_000 * 25 / 10);
+        assert_eq!(small.tok_touch, 1_000_000 * 2);
+
+        // 3. Medium non-PM build (2M nodes, 10M tokens, 40 MiB src) on 32 GiB Mac keeps full 4.5×/4×/2× caps.
+        let med = front_metal_caps(2_000_000, 10_000_000, 40 << 20, 7_200_000 + (1 << 16), g_lazy, true, false, 32 * gib);
+        assert_eq!(med.cols_cap, 2_000_000 * 45 / 10 + (1 << 16));
+        assert_eq!(med.tok_cap, 10_000_000 * 4 + (1 << 16));
+        assert_eq!(med.src_cap, (40 << 20) * 2 + (2 << 20));
+        assert_eq!(med.cols_touch, 2_000_000 * 16 / 10);
+        assert_eq!(med.tok_touch, 10_000_000 * 15 / 10);
+
+        // 4. Low-memory 8 GiB Mac (4M nodes, 20M tokens, 60 MiB src) stays bounded at <= 1.6 GiB cap, <= 800 MiB touch.
+        let low = front_metal_caps(4_000_000, 20_000_000, 60 << 20, 14_400_000 + (1 << 16), g_lazy, true, true, 8 * gib);
+        assert!(front_metal_bytes(low.cols_cap, low.tok_cap, low.src_cap) <= 8 * gib / 5 + 64);
+        assert!(front_metal_bytes(low.cols_touch, low.tok_touch, low.src_touch) <= 8 * gib / 10 + 64);
+    }
 }

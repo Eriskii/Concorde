@@ -72,6 +72,9 @@ pub struct Cfg {
     pub std_pack: Option<String>,
     pub precompiled_std: bool,
     pub incremental: Option<std::path::PathBuf>,
+    /// True when incremental mode was explicitly requested via `--incremental[=<dir>]` CLI flag (vs automatic
+    /// `concorde cargo` dev incremental via `CONCORDE_INCREMENTAL=1` + `-C incremental=<dir>`).
+    pub incremental_explicit: bool,
     pub in_memory: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
@@ -94,6 +97,8 @@ pub struct Cfg {
     pub threads: usize,
     /// Unpinned Cargo `build_script_build` (caps threads/shards and releases GPU lock after `front`).
     pub build_script: bool,
+    /// `-Z force-unstable-if-unmarked` (sysroot/rustc bootstrap build marker).
+    pub force_unstable_if_unmarked: bool,
     pub pm_host: bool,
     pub pm_decls: Option<std::sync::mpsc::Sender<Vec<(u32, concorde_expand::procmacro::PmDecl)>>>,
     /// Output sink for `--in-memory` (`concorde run --in-memory` / `concorde watch --in-memory`, 0 disk writes).
@@ -102,6 +107,8 @@ pub struct Cfg {
     pub patch_map_out: Option<std::sync::Arc<std::sync::Mutex<Option<concorde_codegen::patch::PatchMap>>>>,
     /// Resident incremental capture sink (`watch --in-memory` & `--incremental` cold builds; `None` on cold defaults).
     pub inc_capture_out: Option<std::sync::Arc<std::sync::Mutex<Option<crate::inc_patch::SendIncCapture>>>>,
+    /// Lightweight incremental capture sink for `check_only` (`concorde cargo check` / `concorde check --incremental`).
+    pub check_inc_out: Option<std::sync::Arc<std::sync::Mutex<Option<crate::inc_patch::CheckIncCapture>>>>,
 }
 
 impl Cfg {
@@ -193,24 +200,34 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
     }
     if let Ok(files) = &r
         && cfg.incremental.is_some()
-        && !cfg.check_only
         && !cfg.pm_host
         && !cfg.in_memory
-        && !cfg.out.is_empty()
     {
         if tracked_inputs.is_empty() {
             tracked_inputs = files.clone();
         }
-        let cap = cfg
-            .inc_capture_out
-            .as_ref()
-            .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take())
-            .map(|s| s.0);
-        let pm = cfg.patch_map_out.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
-        if let Err(e) = crate::inc::record_success_with_capture(cfg, &tracked_inputs, files, cap.as_ref(), pm.as_ref())
-            && cfg.timings
-        {
-            eprintln!("[incremental] record_success skipped: {e}");
+        if cfg.check_only {
+            let cap = cfg
+                .check_inc_out
+                .as_ref()
+                .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
+            if let Err(e) = crate::inc::record_check_success(cfg, &tracked_inputs, files, cap.as_ref())
+                && cfg.timings
+            {
+                eprintln!("[incremental] record_check_success skipped: {e}");
+            }
+        } else if !cfg.out.is_empty() {
+            let cap = cfg
+                .inc_capture_out
+                .as_ref()
+                .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take())
+                .map(|s| s.0);
+            let pm = cfg.patch_map_out.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
+            if let Err(e) = crate::inc::record_success_with_capture(cfg, &tracked_inputs, files, cap.as_ref(), pm.as_ref())
+                && cfg.timings
+            {
+                eprintln!("[incremental] record_success skipped: {e}");
+            }
         }
     }
     sc.total_ms = ms(t0);
@@ -380,9 +397,10 @@ fn stages(
     let cr = Crates { abs, shown, name, strip, libs: graph.libs.iter().enumerate().collect(), host_only_libs: vec![] };
     let mut opts = front_options(cfg, &cr, user_src, &libs, graph.user.clone());
     opts.pm = pm.as_ref().map(|p| p.setup.clone());
-    // With std bodies checked on demand, the front leaves std's pure-expression fn bodies unparsed (`OnDemand`
-    // parses one when lowering first reaches it); `CONCORDE_LAZY_STD_BODIES=0` parses every body up front.
-    opts.lazy_std_bodies = crate::back::use_on_demand(cfg, false, false)
+    // With `eager_own_only` (`use_on_demand` binary builds AND `concorde check` / `concorde cargo check`), the front
+    // leaves std's pure-expression fn bodies unparsed (`OnDemand` parses one when lowering first reaches it, and
+    // `check_only` never checks std fn bodies); `CONCORDE_LAZY_STD_BODIES=0` parses every body up front.
+    opts.lazy_std_bodies = crate::back::eager_own_only(cfg, false, false)
         && std::env::var_os("CONCORDE_LAZY_STD_BODIES").is_none_or(|v| v != "0");
     if cfg.pm_host {
         opts.proc_macro = true;
@@ -394,7 +412,9 @@ fn stages(
     let span = trace::span("front");
     let skip_preflat = crate::back::eager_own_only(cfg, false, false);
     let sj = side_job(cfg.threads, !skip_preflat);
-    let (mut front, side) = if let Some((snap, _pack_path)) = crate::inc::load_front_snapshot_for(cfg, &opts) {
+    let mut used_std_pack: Option<std::path::PathBuf> = None;
+    let (mut front, side) = if let Some((snap, pack_path)) = crate::inc::load_front_snapshot_for(cfg, &opts) {
+        used_std_pack = Some(pack_path);
         let p = snap.header.prefix_lib_count as usize;
         let extra = opts.libs.get(p..).unwrap_or(&[]);
         let res = concorde_front::run_from_snapshot_with(&snap, extra, &opts, t0, |ex| sj(ex, None))?;
@@ -421,7 +441,14 @@ fn stages(
     } else {
         None
     };
-    let res = back(cfg, sc, &cr, front, side, None, None).map(|b| (b.user_files, b.tracked_inputs));
+    let res = back(cfg, sc, &cr, front, side, None, None).map(|mut b| {
+        if let Some(pack) = used_std_pack
+            && !b.tracked_inputs.is_empty()
+        {
+            b.tracked_inputs.push(pack);
+        }
+        (b.user_files, b.tracked_inputs)
+    });
     if let Some(h) = pm_cleanup {
         let _ = h.join();
     }

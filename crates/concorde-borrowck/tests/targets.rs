@@ -1846,6 +1846,69 @@ pub fn invalid_struct_wrapped_mut_ref_param_store_local<'a, 'b>(h: MutRefHolder<
     let local = 42i32;
     *h.out = &local;
 }
+
+#[derive(Clone, Copy)]
+pub struct PairNum<U, B>(pub U, pub B);
+
+// 108. Valid (`typenum 1.20.1` `GetBit`/`PrivateDivIf` pattern): `where PairNum<Ui, Bi>: Copy`
+//      makes `PairNum<Ui, Bi>` `Copy` even when `Ui`/`Bi` are unconstrained type params.
+pub fn valid_typenum_compound_adt_copy_where_bound<Ui, Bi>(i: &PairNum<Ui, Bi>) -> (PairNum<Ui, Bi>, PairNum<Ui, Bi>)
+where
+    PairNum<Ui, Bi>: Copy,
+{
+    let a = *i;
+    (a, a)
+}
+
+// 109. Unsound: without `where PairNum<Ui, Bi>: Copy`, deref-moving `*i` fails -> E0507.
+pub fn invalid_typenum_compound_adt_deref_without_copy<Ui, Bi>(i: &PairNum<Ui, Bi>) -> PairNum<Ui, Bi> {
+    *i
+}
+
+// 110. Unsound: without `where PairNum<Ui, Bi>: Copy`, reusing `i` after move fails -> E0382.
+pub fn invalid_typenum_compound_adt_reuse_without_copy<Ui, Bi>(i: PairNum<Ui, Bi>) -> (PairNum<Ui, Bi>, PairNum<Ui, Bi>) {
+    (i, i)
+}
+
+pub enum ChainState<'a> {
+    Linked { next: Option<&'a str> },
+    Buffered { rest: std::vec::IntoIter<&'a str> },
+}
+
+pub struct Chain<'a> {
+    pub state: ChainState<'a>,
+}
+
+// 111. Valid (`anyhow 1.0.105` `Chain::next_back` pattern): `match &mut c.state { Linked { mut next } => ... }`
+//      binds `next` by value in edition 2021, releasing `&mut c.state` before `c.state = Buffered { rest }`.
+pub fn valid_anyhow_chain_next_back_mut_field_rebind<'a>(c: &mut Chain<'a>) -> Option<&'a str> {
+    match &mut c.state {
+        ChainState::Linked { mut next } => {
+            let mut rest = Vec::new();
+            while let Some(s) = next {
+                next = s.strip_prefix("a");
+                rest.push(s);
+            }
+            let mut rest = rest.into_iter();
+            let last = rest.next_back();
+            c.state = ChainState::Buffered { rest };
+            last
+        }
+        ChainState::Buffered { rest } => rest.next_back(),
+    }
+}
+
+// 112. Unsound: without `mut`, `Linked { next }` binds `ref mut` on `c.state`, so assigning `c.state` while
+//      `next` is still used afterwards must fail -> E0506.
+pub fn invalid_match_mut_ref_field_assign_while_borrowed<'a>(c: &mut Chain<'a>) -> Option<&'a str> {
+    match &mut c.state {
+        ChainState::Linked { next } => {
+            c.state = ChainState::Buffered { rest: Vec::new().into_iter() };
+            *next
+        }
+        ChainState::Buffered { rest } => rest.next_back(),
+    }
+}
 "#;
 
     let tmp_dir = std::env::temp_dir().join(format!("concorde_bck_52o_{}", std::process::id()));
@@ -2050,6 +2113,11 @@ pub fn invalid_struct_wrapped_mut_ref_param_store_local<'a, 'b>(h: MutRefHolder<
         ("wave52o_bck_reg::invalid_mut_ref_param_store_local", &[597]),
         ("wave52o_bck_reg::valid_covariant_mut_param_reassign_shorter_ref", &[]),
         ("wave52o_bck_reg::invalid_struct_wrapped_mut_ref_param_store_local", &[597]),
+        ("wave52o_bck_reg::valid_typenum_compound_adt_copy_where_bound", &[]),
+        ("wave52o_bck_reg::invalid_typenum_compound_adt_deref_without_copy", &[507]),
+        ("wave52o_bck_reg::invalid_typenum_compound_adt_reuse_without_copy", &[382]),
+        ("wave52o_bck_reg::valid_anyhow_chain_next_back_mut_field_rebind", &[]),
+        ("wave52o_bck_reg::invalid_match_mut_ref_field_assign_while_borrowed", &[506]),
     ];
     for &(name, want) in expected {
         let actual = got.get(name).map_or(&[][..], Vec::as_slice);

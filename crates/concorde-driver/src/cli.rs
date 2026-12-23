@@ -230,11 +230,29 @@ pub(crate) fn apply_cargo_concurrency(rargs: &[String], build_script: bool) {
 pub(crate) fn apply_strip_symbols(args: &[String], build_script: bool) {
     // Incremental (`PatchMap`) and resident `watch --in-memory` (`JitImage`) hot-patching match functions by mangled
     // symbol name (`m.names` -> `sym_hash`), so never auto-strip local symbols when either mode is active.
+    // Cargo does not pass `-C incremental` to `build_script_build`, so unpinned build scripts still auto-strip even
+    // when `concorde cargo` exports `CONCORDE_INCREMENTAL=1` for primary dev crates.
+    let cg = codegen_opts(args);
+    let mut explicit_inc = false;
+    let mut explicit_no_inc = false;
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "--incremental" || a.starts_with("--incremental=") {
+            explicit_inc = true;
+            explicit_no_inc = false;
+        } else if a == "--no-incremental" {
+            explicit_inc = false;
+            explicit_no_inc = true;
+        }
+    }
+    let has_cg_inc = cg.last("incremental").flatten().is_some_and(|d| !d.is_empty());
+    let env_inc = std::env::var_os("CONCORDE_INCREMENTAL").is_some_and(|v| v == "1");
     let needs_syms = args.get(1).is_some_and(|a| a == "watch")
-        || args.iter().any(|a| a == "--incremental" || a.starts_with("--incremental="))
-        || std::env::var_os("CONCORDE_INCREMENTAL").is_some_and(|v| v == "1");
+        || (!explicit_no_inc && (explicit_inc || (env_inc && has_cg_inc && !build_script)));
     if !needs_syms
-        && codegen_opts(args).effective_strip_symbols(build_script)
+        && cg.effective_strip_symbols(build_script)
         && std::env::var_os("CONCORDE_STRIP_SYMS").is_none()
     {
         // SAFETY: called strictly single-threaded in `wants_gpu()` (`__mod_init_func`) or in `main()` before
@@ -505,23 +523,34 @@ impl CodegenOpts {
     }
 }
 
-/// Resolves `--incremental[=<dir>]` and `-C incremental=<dir>`. Under Cargo, `-C incremental=<dir>` is only honored
-/// when explicit `--incremental` (e.g. `concorde cargo --incremental`) or `CONCORDE_INCREMENTAL=1` is active so cold
-/// default `cargo build` / `cargo_corpus.py` runs remain 100% zero-cache.
+/// Resolves `--incremental[=<dir>]`, `--no-incremental`, and `-C incremental=<dir>`. Under Cargo (`RUSTC=concorde`),
+/// `-C incremental=<dir>` is only honored when explicit `--incremental` or `CONCORDE_INCREMENTAL=1` (exported
+/// automatically by `concorde cargo` on dev profiles unless `--no-incremental` / `CONCORDE_INCREMENTAL=0` is set) is
+/// active so raw `RUSTC=concorde` / `cargo_corpus.py` runs remain 100% zero-cache.
 fn parse_incremental_dir(args: &[String], cg: &CodegenOpts, under_cargo: bool) -> Option<std::path::PathBuf> {
     let mut explicit_flag = false;
+    let mut explicit_off = false;
     let mut explicit_dir: Option<String> = None;
     for a in args {
         if a == "--" {
             break;
         }
-        if a == "--incremental" {
+        if a == "--no-incremental" {
+            explicit_flag = false;
+            explicit_off = true;
+            explicit_dir = None;
+        } else if a == "--incremental" {
             explicit_flag = true;
+            explicit_off = false;
             explicit_dir = None;
         } else if let Some(dir) = a.strip_prefix("--incremental=") {
             explicit_flag = true;
+            explicit_off = false;
             explicit_dir = Some(dir.to_string());
         }
+    }
+    if explicit_off {
+        return None;
     }
     if let Some(dir) = explicit_dir {
         return Some(std::path::PathBuf::from(dir));
@@ -530,8 +559,12 @@ fn parse_incremental_dir(args: &[String], cg: &CodegenOpts, under_cargo: bool) -
     if explicit_flag {
         return Some(cg_inc.map(std::path::PathBuf::from).unwrap_or_default());
     }
+    let env_inc = std::env::var_os("CONCORDE_INCREMENTAL");
+    if env_inc.as_deref() == Some(std::ffi::OsStr::new("0")) {
+        return None;
+    }
     if let Some(dir) = cg_inc
-        && (!under_cargo || std::env::var_os("CONCORDE_INCREMENTAL").is_some_and(|v| v == "1"))
+        && (!under_cargo || env_inc.as_deref() == Some(std::ffi::OsStr::new("1")))
     {
         return Some(std::path::PathBuf::from(dir));
     }
@@ -564,7 +597,7 @@ pub(crate) fn cfg_of(args: &[String], edition: u16, target: concorde_load::Targe
         })
         .collect();
     let cg = codegen_opts(args);
-    // `-Z ub-checks` (default: as debug assertions), the only `-Z` option that changes what is built here.
+    // `-Z ub-checks` (default: as debug assertions) and `-Z force-unstable-if-unmarked` (sysroot/rustc build marker).
     let z = flag_values(args, "-Z");
     let ub_checks = z
         .iter()
@@ -574,6 +607,10 @@ pub(crate) fn cfg_of(args: &[String], edition: u16, target: concorde_load::Targe
             (k.replace('_', "-") == "ub-checks").then_some(!matches!(v, "n" | "no" | "off" | "false"))
         })
         .unwrap_or_else(|| cg.debug_assertions());
+    let force_unstable_if_unmarked = z.iter().any(|z| {
+        let (k, v) = z.split_once('=').unwrap_or((z.as_str(), "yes"));
+        k.replace('_', "-") == "force-unstable-if-unmarked" && !matches!(v, "n" | "no" | "off" | "false")
+    });
     let (lib_dirs, framework_dirs) = parse_lib_search(args);
     let (libs, frameworks) = parse_link_libs(args);
     let build_script = is_cargo_build_script(args);
@@ -605,6 +642,17 @@ pub(crate) fn cfg_of(args: &[String], edition: u16, target: concorde_load::Targe
     }
     let under_cargo = std::env::var_os("CARGO_MAKEFLAGS").is_some() || std::env::var_os("CARGO_PKG_NAME").is_some();
     let incremental = parse_incremental_dir(args, &cg, under_cargo);
+    let mut incremental_explicit = false;
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "--incremental" || a.starts_with("--incremental=") {
+            incremental_explicit = true;
+        } else if a == "--no-incremental" {
+            incremental_explicit = false;
+        }
+    }
     let superopt_budget_arg = long_values(args, "--superopt-budget").pop();
     let superopt_budget = superopt_budget_arg
         .as_deref()
@@ -655,7 +703,9 @@ pub(crate) fn cfg_of(args: &[String], edition: u16, target: concorde_load::Targe
         precompiled_std: args.iter().any(|a| a == "--precompiled-std"),
         patch_map_out: incremental.as_ref().map(|_| std::sync::Arc::new(std::sync::Mutex::new(None))),
         inc_capture_out: incremental.as_ref().map(|_| std::sync::Arc::new(std::sync::Mutex::new(None))),
+        check_inc_out: incremental.as_ref().map(|_| std::sync::Arc::new(std::sync::Mutex::new(None))),
         incremental,
+        incremental_explicit,
         in_memory: args.iter().any(|a| a == "--in-memory" || a == "--mem"),
         edition,
         cfgs,
@@ -684,6 +734,7 @@ pub(crate) fn cfg_of(args: &[String], edition: u16, target: concorde_load::Targe
         metadata: cg.iter().filter(|(k, _)| k == "metadata").filter_map(|(_, v)| v.clone()).collect(),
         threads,
         build_script,
+        force_unstable_if_unmarked,
         static_pie,
         ..Default::default()
     }
@@ -699,7 +750,7 @@ Usage:
   concorde watch --in-memory <file.rs> [OPTIONS] [-- <args...>]
   concorde precompile-std [--target <triple>] [--out <path>] [--sysroot <dir>]
   concorde precompile <lib.rs> [--crate-type lib] [-o <path.cpack>] [OPTIONS]
-  concorde cargo [--fast] [--incremental] <cargo-args...>
+  concorde cargo [--fast] [--incremental | --no-incremental] <cargo-args...>
   concorde --chip-test [file.rs] [-o report.txt | --out report.txt] [--no-cross]
   concorde scoreboard [file.rs] [-o out]
   concorde [rustc] <rustc-args...>
@@ -739,6 +790,7 @@ Options:
   --compact-eh                 Compact/deduplicate EH & LSDA tables (default in -Oz)
   -C <opt>[=<val>]             Codegen options (opt-level, panic, strip, incremental, target-feature, ...)
   --incremental[=<dir>]        Enable incremental session caching & No-Op fast path
+  --no-incremental             Disable incremental session caching
   --precompiled-std            Use cached precompiled std.cpack if available
   --std-pack <path>            Explicit precompiled std.cpack path
   --in-memory, --mem           Zero-disk-write in-memory compilation/execution mode
@@ -906,18 +958,152 @@ pub(crate) fn handle_rustdoc_test(args: &[String]) -> ! {
     crate::exit_rustc(0);
 }
 
+/// Resolves the Cargo target directory for `concorde cargo` auto-shared `std.cpack` storage:
+/// 1. Explicit `--target-dir <dir>` / `--target-dir=<dir>` before `--`
+/// 2. `CARGO_TARGET_DIR` environment variable
+/// 3. Outermost `[workspace]` `Cargo.toml` root (or nearest `Cargo.toml` root) starting from `--manifest-path` or `cwd`,
+///    returning `<root>/target`
+/// 4. Fallback: `<cwd>/target`.
+fn resolve_cargo_target_dir(
+    cargo_args: &[String],
+    cwd: &std::path::Path,
+    env_target_dir: Option<&str>,
+) -> std::path::PathBuf {
+    let mut target_dir: Option<String> = None;
+    let mut manifest_path: Option<String> = None;
+    let mut i = 0;
+    while i < cargo_args.len() {
+        let a = cargo_args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--target-dir" {
+            if let Some(v) = cargo_args.get(i + 1) {
+                target_dir = Some(v.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--target-dir=") {
+            target_dir = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--manifest-path" {
+            if let Some(v) = cargo_args.get(i + 1) {
+                manifest_path = Some(v.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--manifest-path=") {
+            manifest_path = Some(v.to_string());
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    let resolve_rel = |raw: &str| {
+        let p = std::path::PathBuf::from(raw);
+        if p.is_absolute() { p } else { cwd.join(p) }
+    };
+    if let Some(td) = target_dir.filter(|s| !s.is_empty()) {
+        return resolve_rel(&td);
+    }
+    if let Some(td) = env_target_dir.filter(|s| !s.is_empty()) {
+        return resolve_rel(td);
+    }
+    let start_dir = manifest_path
+        .filter(|s| !s.is_empty())
+        .map(|mp| {
+            let p = resolve_rel(&mp);
+            p.parent().map(std::path::Path::to_path_buf).unwrap_or_else(|| cwd.to_path_buf())
+        })
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let mut nearest_pkg: Option<std::path::PathBuf> = None;
+    let mut workspace_root: Option<std::path::PathBuf> = None;
+    for anc in start_dir.ancestors() {
+        let toml = anc.join("Cargo.toml");
+        if toml.is_file() {
+            if nearest_pkg.is_none() {
+                nearest_pkg = Some(anc.to_path_buf());
+            }
+            if let Ok(text) = std::fs::read_to_string(&toml)
+                && text.lines().any(|l| {
+                    let t = l.trim();
+                    t == "[workspace]" || t.starts_with("[workspace.")
+                })
+            {
+                workspace_root = Some(anc.to_path_buf());
+            }
+        }
+    }
+    workspace_root.or(nearest_pkg).unwrap_or_else(|| cwd.to_path_buf()).join("target")
+}
+
+/// Whether `cargo_args` (before `--`) requests a release/bench profile (`--release`, `-r`, `--profile=release|bench`,
+/// `cargo bench`, `cargo install`), where Cargo does not run dev incremental sessions.
+fn is_release_cargo_args(cargo_args: &[String]) -> bool {
+    let mut subcmd: Option<&str> = None;
+    let mut i = 0;
+    while i < cargo_args.len() {
+        let a = cargo_args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "--release" | "-r") {
+            return true;
+        }
+        if a == "--profile" {
+            if let Some(v) = cargo_args.get(i + 1)
+                && matches!(v.as_str(), "release" | "bench")
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--profile=")
+            && matches!(v, "release" | "bench")
+        {
+            return true;
+        }
+        if subcmd.is_none() {
+            if a.starts_with('+') {
+                i += 1;
+                continue;
+            }
+            if matches!(a, "-C" | "--color" | "--config" | "-Z" | "--explain") {
+                i += 2;
+                continue;
+            }
+            if !a.starts_with('-') {
+                subcmd = Some(a);
+            }
+        }
+        i += 1;
+    }
+    matches!(subcmd, Some("bench" | "install"))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct CargoExec {
     args: Vec<String>,
-    /// Optional `(env_var, value)` override for forwarding `--fast` via `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS`.
+    /// Optional `(env_var, value)` override for forwarding Concorde-only flags via `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS`.
     rustflags_env: Option<(&'static str, String)>,
     /// `Some(explicit_doc)` when invoking `cargo test` / `cargo t`.
     test_mode: Option<bool>,
     /// Explicit Cargo job count (`-j N` / `--jobs N`) parsed before `--`.
     cargo_jobs: Option<usize>,
+    /// True when the user passed `--no-incremental` (suppresses auto dev incremental mode).
+    no_incremental: bool,
+    /// True when the user explicitly supplied `--std-pack` or `--precompiled-std`.
+    has_explicit_std_pack: bool,
+    /// True for `--release` / `--profile release|bench` / `bench` / `install`.
+    is_release: bool,
 }
 
-/// Prepares `concorde cargo [--fast] [--incremental[=<dir>]] [--precompiled-std] [--std-pack=<path>]
+/// Prepares `concorde cargo [--fast] [--incremental[=<dir>] | --no-incremental] [--precompiled-std] [--std-pack=<path>]
 /// [--superopt] [--superopt-stats] [--merge-rodata] [--compact-eh] <cargo-args...>`: strips Concorde-only flags
 /// (only before `--`, never as the value of a Cargo option), forwards them into `CARGO_ENCODED_RUSTFLAGS` (if set,
 /// preserving `\x1f` encoding) or `RUSTFLAGS` (preserving user flags), and detects `cargo test` doc-test handling.
@@ -933,6 +1119,13 @@ fn prepare_cargo_invocation(
     ];
     let mut args = Vec::with_capacity(cargo_args.len());
     let mut forwarded: Vec<String> = Vec::new();
+    let mut no_incremental = false;
+    let mut has_explicit_std_pack = encoded_rustflags.is_some_and(|e| {
+        e.split('\x1f').any(|t| t == "--precompiled-std" || t == "--std-pack" || t.starts_with("--std-pack="))
+    }) || (encoded_rustflags.is_none()
+        && rustflags.is_some_and(|r| {
+            r.split_whitespace().any(|t| t == "--precompiled-std" || t == "--std-pack" || t.starts_with("--std-pack="))
+        }));
     let mut after_sep = false;
     let mut i = 0;
     while i < cargo_args.len() {
@@ -941,6 +1134,12 @@ fn prepare_cargo_invocation(
             if a == "--" {
                 after_sep = true;
                 args.push(cargo_args[i].clone());
+                i += 1;
+                continue;
+            }
+            if a == "--no-incremental" {
+                no_incremental = true;
+                forwarded.retain(|f| f != "--incremental" && !f.starts_with("--incremental="));
                 i += 1;
                 continue;
             }
@@ -954,11 +1153,20 @@ fn prepare_cargo_invocation(
                 || a.starts_with("--superopt-budget=")
                 || a.starts_with("--superopt-cache=")
             {
+                if a == "--incremental" || a.starts_with("--incremental=") {
+                    no_incremental = false;
+                }
+                if a == "--precompiled-std" || a.starts_with("--std-pack=") {
+                    has_explicit_std_pack = true;
+                }
                 forwarded.push(cargo_args[i].clone());
                 i += 1;
                 continue;
             }
             if matches!(a, "--std-pack" | "--superopt-budget" | "--superopt-cache") && i + 1 < cargo_args.len() {
+                if a == "--std-pack" {
+                    has_explicit_std_pack = true;
+                }
                 forwarded.push(format!("{a}={}", cargo_args[i + 1]));
                 i += 2;
                 continue;
@@ -1000,13 +1208,16 @@ fn prepare_cargo_invocation(
     };
     let test_mode = cargo_test_mode(&args);
     let cargo_jobs = parse_cargo_jobs(&args);
-    CargoExec { args, rustflags_env, test_mode, cargo_jobs }
+    let is_release = is_release_cargo_args(&args);
+    CargoExec { args, rustflags_env, test_mode, cargo_jobs, no_incremental, has_explicit_std_pack, is_release }
 }
 
-/// `concorde cargo [--fast] <args...>`: sets `RUSTC=<current_exe>` (forwarding `--fast` through `RUSTFLAGS` /
-/// `CARGO_ENCODED_RUSTFLAGS` when passed, propagating `-j N` via `CONCORDE_CARGO_JOBS`, and setting
-/// `RUSTDOC=<current_exe>` for `cargo test` when `RUSTDOC` is unset so Cargo's trailing `Doc-tests` step doesn't fail
-/// with `E0786` on Concorde `.rlib`s) and `exec`s `cargo`.
+/// `concorde cargo [--fast] [--no-incremental] <args...>`: sets `RUSTC=<current_exe>`, enables shared per-target
+/// auto-precompiled `std.cpack` via `CONCORDE_CARGO_STD_PACK_DIR` (honoring `CONCORDE_NO_STD_PACK=1` and explicit
+/// `--std-pack`), enables dev-profile incremental caching via `CONCORDE_INCREMENTAL=1` (honoring `--no-incremental`,
+/// `CONCORDE_INCREMENTAL=0`, and skipping `--release`), forwards Concorde-only flags through `RUSTFLAGS` /
+/// `CARGO_ENCODED_RUSTFLAGS`, propagates `-j N` via `CONCORDE_CARGO_JOBS`, sets `RUSTDOC=<current_exe>` for
+/// `cargo test` when `RUSTDOC` is unset, and `exec`s `cargo`.
 pub(crate) fn exec_cargo(cargo_args: &[String]) -> ! {
     let exe = std::env::current_exe().unwrap_or_else(|e| {
         eprintln!("concorde: error: cannot locate concorde executable: {e}");
@@ -1018,6 +1229,19 @@ pub(crate) fn exec_cargo(cargo_args: &[String]) -> ! {
     let cargo = find_cargo();
     let mut cmd = std::process::Command::new(&cargo);
     cmd.args(&prep.args).env("RUSTC", &exe);
+    if crate::inc::no_std_pack_env() || prep.has_explicit_std_pack {
+        cmd.env_remove("CONCORDE_CARGO_STD_PACK_DIR");
+    } else if std::env::var_os("CONCORDE_CARGO_STD_PACK_DIR").is_none() {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let env_td = std::env::var("CARGO_TARGET_DIR").ok();
+        let td = resolve_cargo_target_dir(&prep.args, &cwd, env_td.as_deref());
+        cmd.env("CONCORDE_CARGO_STD_PACK_DIR", &td);
+    }
+    if prep.no_incremental {
+        cmd.env("CONCORDE_INCREMENTAL", "0");
+    } else if !prep.is_release && std::env::var_os("CONCORDE_INCREMENTAL").is_none() {
+        cmd.env("CONCORDE_INCREMENTAL", "1");
+    }
     if let Some(j) = prep.cargo_jobs
         && std::env::var_os("CONCORDE_CARGO_JOBS").is_none()
     {
@@ -1403,5 +1627,75 @@ mod tests {
                 "--superopt-budget=10m --superopt-cache=/tmp/c.db --superopt-oracle --superopt-progress --no-superopt-cache".into()
             ))
         );
+    }
+
+    #[test]
+    fn cargo_auto_std_pack_and_dev_incremental_with_escape_hatches() {
+        // `--no-incremental` disables incremental caching (last flag wins against `--incremental`).
+        let cg = codegen_opts(&args(&["-C", "incremental=/tmp/cargo-inc"]));
+        assert_eq!(parse_incremental_dir(&args(&["--no-incremental", "-C", "incremental=/tmp/cargo-inc"]), &cg, false), None);
+        assert_eq!(
+            parse_incremental_dir(&args(&["--incremental", "--no-incremental", "-C", "incremental=/tmp/cargo-inc"]), &cg, false),
+            None
+        );
+        assert_eq!(
+            parse_incremental_dir(&args(&["--no-incremental", "--incremental", "-C", "incremental=/tmp/cargo-inc"]), &cg, true),
+            Some(std::path::PathBuf::from("/tmp/cargo-inc"))
+        );
+
+        // Release/bench detection vs dev builds (never fooled by `-- --release` after separator).
+        assert!(is_release_cargo_args(&args(&["build", "--release"])));
+        assert!(is_release_cargo_args(&args(&["build", "-r"])));
+        assert!(is_release_cargo_args(&args(&["build", "--profile", "release"])));
+        assert!(is_release_cargo_args(&args(&["build", "--profile=bench"])));
+        assert!(is_release_cargo_args(&args(&["bench"])));
+        assert!(!is_release_cargo_args(&args(&["build"])));
+        assert!(!is_release_cargo_args(&args(&["check", "--workspace"])));
+        assert!(!is_release_cargo_args(&args(&["test"])));
+        assert!(!is_release_cargo_args(&args(&["run", "--", "--release"])));
+
+        // `prepare_cargo_invocation` tracks `--no-incremental`, explicit `--std-pack`, and `--release` cleanly.
+        let dev = prepare_cargo_invocation(&args(&["check", "--workspace"]), None, None);
+        assert!(!dev.no_incremental && !dev.has_explicit_std_pack && !dev.is_release);
+        let no_inc = prepare_cargo_invocation(&args(&["--no-incremental", "build"]), None, None);
+        assert_eq!(no_inc.args, args(&["build"]));
+        assert!(no_inc.no_incremental);
+        assert_eq!(no_inc.rustflags_env, None);
+        let explicit_pack = prepare_cargo_invocation(&args(&["build", "--std-pack=/tmp/s.cpack"]), None, None);
+        assert!(explicit_pack.has_explicit_std_pack);
+        let rel = prepare_cargo_invocation(&args(&["build", "--release"]), None, None);
+        assert!(rel.is_release && !rel.no_incremental);
+
+        // `resolve_cargo_target_dir` respects `--target-dir`, `CARGO_TARGET_DIR`, workspace root, and `--manifest-path`.
+        let dir = std::env::temp_dir().join(format!("concorde-cargo-td-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws_sub = dir.join("crates").join("app");
+        std::fs::create_dir_all(&ws_sub).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/app\"]\n").unwrap();
+        std::fs::write(ws_sub.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap();
+
+        assert_eq!(
+            resolve_cargo_target_dir(&args(&["build", "--target-dir", "/tmp/custom-td"]), &ws_sub, Some("/tmp/env-td")),
+            std::path::PathBuf::from("/tmp/custom-td")
+        );
+        assert_eq!(
+            resolve_cargo_target_dir(&args(&["build", "--target-dir=rel-td"]), &ws_sub, None),
+            ws_sub.join("rel-td")
+        );
+        assert_eq!(
+            resolve_cargo_target_dir(&args(&["build"]), &ws_sub, Some("/tmp/env-td")),
+            std::path::PathBuf::from("/tmp/env-td")
+        );
+        assert_eq!(resolve_cargo_target_dir(&args(&["build"]), &ws_sub, None), dir.join("target"));
+        assert_eq!(
+            resolve_cargo_target_dir(
+                &args(&["build", "--manifest-path", ws_sub.join("Cargo.toml").to_str().unwrap()]),
+                std::path::Path::new("/tmp"),
+                None,
+            ),
+            dir.join("target")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

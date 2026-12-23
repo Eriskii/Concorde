@@ -1130,6 +1130,112 @@ fn defines_zext_bits(inst: &MInst, reg: VReg, bits: u8) -> bool {
     }
 }
 
+#[inline]
+fn inst_touches_flags_or_barrier(inst: &MInst) -> bool {
+    matches!(
+        inst,
+        MInst::CmpReg { .. }
+            | MInst::CmpImm { .. }
+            | MInst::TstImm { .. }
+            | MInst::TstReg { .. }
+            | MInst::FCmp { .. }
+            | MInst::AddSubFlags { .. }
+            | MInst::AddSubImmFlags { .. }
+            | MInst::AdcSbc { .. }
+            | MInst::Cset { .. }
+            | MInst::CSel { .. }
+            | MInst::FCSel { .. }
+            | MInst::IntOvf { .. }
+            | MInst::Call { .. }
+            | MInst::TlsAddr { .. }
+            | MInst::Jump(_)
+            | MInst::BCond { .. }
+            | MInst::Cbz { .. }
+            | MInst::Tbz { .. }
+            | MInst::Ret { .. }
+            | MInst::TailCall { .. }
+            | MInst::Trap
+            | MInst::ParCopy(_)
+    )
+}
+
+/// Fuses a preceding `sub d, a, b` + `cmp a, b` (or `sub d, a, #imm` + `cmp a, #imm`) within a 4-insn window
+/// into a single flag-setting `subs d, a, b` / `subs d, a, #imm` (eliminating 1 insn per `checked_sub` / `Arena::alloc`!).
+fn try_fuse_sub_cmp(out: &mut [MInst], cmp: &MInst, slot_offs: &[u32]) -> bool {
+    let lo = out.len().saturating_sub(4);
+    match *cmp {
+        MInst::CmpReg { is64, lhs: a, rhs: b, amt: 0, .. } if a.is_phys() && b.is_phys() => {
+            let a_num = a.phys_num();
+            let b_num = b.phys_num();
+            for j in (lo..out.len()).rev() {
+                if let MInst::AluShift { dst: d, is64: s64, op: AluOp::Sub, lhs: a2, rhs: b2, amt: 0, .. } = out[j]
+                    && s64 == is64
+                    && a2 == a
+                    && b2 == b
+                    && d != a
+                    && d != b
+                    && d.is_phys()
+                {
+                    out[j] = MInst::AddSubFlags { dst: d, is64, is_sub: true, lhs: a, rhs: b };
+                    return true;
+                }
+                if inst_touches_flags_or_barrier(&out[j]) {
+                    break;
+                }
+                let mut clobbers_ab = false;
+                for_each_phys_def(&out[j], |r, is_gpr| {
+                    if is_gpr && ((a_num < 31 && r == a_num) || (b_num < 31 && r == b_num)) {
+                        clobbers_ab = true;
+                    }
+                });
+                if !clobbers_ab
+                    && ((15..=17).contains(&a_num) || (15..=17).contains(&b_num))
+                    && inst_clobbers_scratch_gpr(&out[j], slot_offs)
+                {
+                    clobbers_ab = true;
+                }
+                if clobbers_ab {
+                    break;
+                }
+            }
+            false
+        }
+        MInst::CmpImm { is64, lhs: a, imm12, is_cmn: false } if a.is_phys() && a.phys_num() < 31 && imm12 > 0 => {
+            let a_num = a.phys_num();
+            for j in (lo..out.len()).rev() {
+                if let MInst::AddSubImm { dst: d, is64: s64, is_sub: true, lhs: a2, imm12: i2, shift12: false } = out[j]
+                    && s64 == is64
+                    && a2 == a
+                    && i2 == imm12
+                    && d != a
+                    && d.is_phys()
+                    && d.phys_num() < 31
+                {
+                    out[j] = MInst::AddSubImmFlags { dst: d, is64, is_sub: true, lhs: a, imm12, shift12: false };
+                    return true;
+                }
+                if inst_touches_flags_or_barrier(&out[j]) {
+                    break;
+                }
+                let mut clobbers_a = false;
+                for_each_phys_def(&out[j], |r, is_gpr| {
+                    if is_gpr && r == a_num {
+                        clobbers_a = true;
+                    }
+                });
+                if !clobbers_a && (15..=17).contains(&a_num) && inst_clobbers_scratch_gpr(&out[j], slot_offs) {
+                    clobbers_a = true;
+                }
+                if clobbers_a {
+                    break;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Returns `Some((dst, size, base, off))` if `inst` is a pairable load (general `[base, #off]` or `[sp, #off]`).
 #[inline]
 fn as_pairable_ldr(inst: &MInst, slot_offs: &[u32]) -> Option<(VReg, MemSize, VReg, i32)> {
@@ -1532,6 +1638,9 @@ pub fn run(mf: &mut MFunc) {
                         &mut sp_cache,
                     );
                     out.push(ldp);
+                }
+                MInst::CmpReg { .. } | MInst::CmpImm { .. } if try_fuse_sub_cmp(&mut out, &inst, &slot_offs) => {
+                    continue;
                 }
                 // Fuse `AluShift(Add/Sub, amt=0) + CmpImm(#0) + BCond(Eq/Ne)` -> `AddSubFlags(adds/subs) + BCond`
                 // (1 macro-fused uop on Apple Silicon!), or `CmpImm(#0) + BCond(Eq/Ne)` -> `Cbz`/`Cbnz` whenever
@@ -2781,6 +2890,39 @@ mod tests {
         assert!(
             insts.iter().any(|i| matches!(i, MInst::Mov { dst, src, class: RegClass::Gpr } if *dst == x0 && *src == x2)),
             "cross-reg redundant LogicImm(And, #0xFFFF_FFFF) must fold to Mov x0, x2: {insts:?}"
+        );
+    }
+
+    #[test]
+    fn wave74_sub_cmp_fuses_to_subs() {
+        let (x0, x1, x2) = (VReg::phys(0), VReg::phys(1), VReg::phys(2));
+        let mut mf = make_mfunc(vec![
+            MInst::AluShift {
+                dst: x2,
+                is64: true,
+                op: AluOp::Sub,
+                lhs: x0,
+                rhs: x1,
+                shift: ShiftKind::Lsl,
+                amt: 0,
+            },
+            MInst::CmpReg { is64: true, lhs: x0, rhs: x1, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::CSel { dst: x0, is64: true, op: CsOp::Csel, cond: Cond::Lo, tval: x1, fval: x2 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf);
+        let insts = &mf.blocks[0].insts;
+        assert!(
+            !insts.iter().any(|i| matches!(i, MInst::CmpReg { .. })),
+            "redundant CmpReg after matching Sub must be eliminated: {insts:?}"
+        );
+        assert!(
+            insts.iter().any(|i| matches!(
+                i,
+                MInst::AddSubFlags { dst, is64: true, is_sub: true, lhs, rhs }
+                    if *dst == x2 && *lhs == x0 && *rhs == x1
+            )),
+            "Sub + CmpReg must fuse into AddSubFlags (subs): {insts:?}"
         );
     }
 }

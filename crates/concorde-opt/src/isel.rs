@@ -681,6 +681,11 @@ impl<'a> SelCx<'a> {
             Inst::IntBinImm { ty, op: IntBinOp::And, imm, .. } => {
                 ty.is_scalar_gpr() && ty != Ty::I128 && ((imm & ty.mask_u64()) & !mask) == 0
             }
+            Inst::IntBinImm { ty, op: IntBinOp::LShr, imm, .. } if ty.is_scalar_gpr() && ty != Ty::I128 => {
+                let w = ty.bits();
+                let sh = (imm as u32) & (w - 1);
+                w - sh <= bits
+            }
             Inst::ZExt { dst_ty, src_ty, .. } => dst_ty != Ty::I128 && src_ty.bits() <= bits,
             Inst::IntOvf { dst_ovf, .. } => val == dst_ovf,
             Inst::AtomicCas { dst_ok, .. } => val == dst_ok,
@@ -1996,8 +2001,7 @@ impl<'a> SelCx<'a> {
             }
             Inst::Trunc { dst, dst_ty, src_ty, src } => {
                 let s = self.vreg(src); // for I128, `vreg(src)` is the low 64-bit word!
-                let _ = src_ty;
-                if dst_ty == Ty::I32 {
+                if dst_ty == Ty::I32 && !(src_ty != Ty::I128 && self.is_known_zext(src, 32)) {
                     out.push(MInst::Extend { dst: self.vreg(dst), dst_64: false, src_bits: 32, signed: false, src: s });
                 } else {
                     out.push(MInst::Mov { dst: self.vreg(dst), src: s, class: RegClass::Gpr });

@@ -319,7 +319,8 @@ __attribute__((noinline)) ResF block_use_ool(
                 uint cont = t.d1[res_payload(g.res)].y;
                 if (cont == NONE) continue;
                 Look l = look_in(t, cont, ns, name, NONE, uint3(NONE, NONE, NONE), m, ovf);
-                if (l.status == LK_FOUND && l.res != 0u && l.res != ABSENT && res_class(l.res) != RC_ERR)
+                if (l.status == LK_FOUND && l.res != 0u && l.res != ABSENT && res_class(l.res) != RC_ERR
+                    && vis_accessible(t.cinfo, l.vis, m, ovf))
                     return resf(l.res, ovf);
                 continue;
             }

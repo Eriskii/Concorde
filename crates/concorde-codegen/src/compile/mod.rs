@@ -14,7 +14,7 @@ use crate::ir::{FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, Op, op_bound};
 use crate::macho::plan_image_with_far;
 use crate::opcodes::{
     LF_FILE_SIZE, LF_TEXT_WORDS, LF_TVARS_REL, N_LAYOUT, OP_BR, OP_BR_OVF, OP_CALL, OP_CALLEXT, OP_CALLIND, OP_COPYN,
-    OP_JMP_EQ, OP_JMP_SLE, OP_JMPNZ, OP_JMPZ, OP_MEMCPY, OP_TAILCALL,
+    OP_JMP_EQ, OP_JMP_SLE, OP_JMPNZ, OP_JMPZ, OP_MEMCPY,
 };
 use crate::strip::Funcs;
 
@@ -115,6 +115,7 @@ struct Scratch {
     c_ops: Option<GpuBuffer<Op>>,
     c_func_first: Option<GpuBuffer<u32>>,
     c_block_first: Option<GpuBuffer<u32>>,
+    raw_a64: Option<GpuBuffer<u32>>,
 }
 
 /// `&ModuleBuf` for a scoped thread reading only its CPU-side memory before GPU dispatch.
@@ -239,10 +240,7 @@ fn set_bit(bits: &mut [u32], idx: usize) {
     bits[idx >> 5] |= 1u32 << (idx & 31);
 }
 
-#[inline]
-fn is_near_call(op: &Op) -> bool {
-    matches!(op.code, OP_CALL | OP_TAILCALL) && (op.flags & 7) == 0
-}
+use crate::ir::is_near_call;
 
 #[inline(always)]
 fn visit_op_bh(op: &Op, n: usize, orig_blocks: &[u32], acc: &mut (u64, u32, u64, u64), mut mark: impl FnMut(usize)) {
@@ -897,6 +895,18 @@ impl Backend {
         touch: bool,
         strip: bool,
     ) -> Result<CompileTimes, String> {
+        if m.has_native_fns() || !m.func_order.is_empty() {
+            let ctm = crate::cpu::CpuBackend::new()
+                .dead_strip(strip)
+                .far_call_threshold(self.far_threshold)
+                .compile(m, path)?;
+            return Ok(CompileTimes {
+                total_ms: ctm.total_ms,
+                file_bytes: ctm.file_bytes,
+                text_bytes: ctm.text_bytes,
+                ..Default::default()
+            });
+        }
         let t_all = Instant::now();
         let mut tm = CompileTimes::default();
         let ident = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("concorde_out");
@@ -929,6 +939,7 @@ impl Backend {
             c_ops: sc_c_ops,
             c_func_first: sc_c_func_first,
             c_block_first: sc_c_block_first,
+            raw_a64: sc_raw_a64,
         } = &mut *sc_guard;
 
         // Overlap Mach-O static image planning (`plan_image_with_far`) with op compaction / liveness & block-head
@@ -1085,6 +1096,11 @@ impl Backend {
         tm.buffers_ms = prep_ms + t_buf.elapsed().as_secs_f64() * 1e3;
 
         let _ = ensure_cap(sc_far_bits, ctx, 1)?;
+        let raw_a64_len = m.raw_a64.len() as u32;
+        let raw_a64_buf = ensure_cap(sc_raw_a64, ctx, m.raw_a64.len().max(1))?;
+        if !m.raw_a64.is_empty() {
+            raw_a64_buf.as_mut_slice()[..m.raw_a64.len()].copy_from_slice(&m.raw_a64);
+        }
         let budget = self.chunk_target_ms.min(concorde_gpu::safety::TARGET_MS);
         // If the module could reach `far_threshold` (128 MiB by default), measure and scan once to check whether
         // actual `.text` words cross the ARM64 `BL` range. When `safe_far_reach > 0`, selectively widen only calls
@@ -1314,6 +1330,8 @@ impl Backend {
             op_live: sc_op_live.as_ref().unwrap(),
             block_head: sc_block_head.as_ref().unwrap(),
             far_bits: sc_far_bits.as_ref().unwrap(),
+            raw_a64: sc_raw_a64.as_ref().unwrap(),
+            raw_a64_len,
             strip: gpu_strip,
             far_mode,
         };

@@ -48,6 +48,8 @@ pub struct Funcs {
     /// Sorted data offsets of `tk::DYN` vtable method relocations pruned by whole-program VFE. Empty when VFE is
     /// inactive or on `Funcs::all`.
     pub(crate) vfe_dead: Vec<u32>,
+    /// Per `FuncId`: whether a `NativeFn` in `m.native_fns` is reachable (empty when `!m.has_native_fns()`).
+    pub(crate) native_live: Vec<bool>,
 }
 
 /// Sorted data offsets of `tk::DYN` vtable method relocations whose trait method is never virtually called in the
@@ -98,11 +100,12 @@ impl Funcs {
     pub fn reachable(m: &ModuleBuf) -> Funcs {
         let mut f = Funcs::of(m);
         f.of_id = functions_of_ids(m, &f);
-        let (live, item_live, tlv_live, vfe_dead) = walk(m, &f);
+        let (live, item_live, tlv_live, vfe_dead, native_live) = walk(m, &f);
         f.live = live;
         f.item_live = item_live;
         f.tlv_live = tlv_live;
         f.vfe_dead = vfe_dead;
+        f.native_live = native_live;
         f
     }
 
@@ -209,6 +212,8 @@ impl Out {
 struct Marks {
     live: Vec<bool>,
     funcs: Vec<u32>,
+    native_live: Vec<bool>,
+    native_q: Vec<u32>,
     item_live: Vec<bool>,
     items: Vec<u32>,
     tlv_live: Vec<bool>,
@@ -292,7 +297,7 @@ fn functions_of_ids(m: &ModuleBuf, f: &Funcs) -> Vec<u32> {
 
 /// Which functions (indices into `f.starts`), data items, and TLVs the image keeps: a worklist from the roots over
 /// what each function it reaches refers to and the relocations of each reachable data item or thread-local variable.
-fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>) {
+fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>, Vec<bool>) {
     let ops = m.ops();
     let n = ops.len() as u32;
     let of_id = &f.of_id;
@@ -345,25 +350,71 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>)
         trels.sort_by_key(|r| r.0);
     }
     let refs = m.measured.as_deref().map_or(&[][..], |ms| &ms.refs[..]);
+    let has_native = m.has_native_fns();
+    // Map each `f.starts` rank `r` (for `ffo[fid] > 0`) to its canonical lowest-id `NativeFn` so ICF-aliased
+    // `FuncId`s sharing the same `OP_PROLOGUE` redirect straight to the `NativeFn` without keeping a duplicate stencil.
+    let native_of_rank: Vec<u32> = if has_native && !f.starts.is_empty() {
+        let mut map = vec![u32::MAX; f.starts.len()];
+        let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+        for (fid, nf) in m.native_fns.iter().enumerate().take(m.n_funcs) {
+            if nf.is_some() && ffo[fid] > 0 {
+                let r = of_id[fid];
+                if r != u32::MAX && map[r as usize] == u32::MAX {
+                    map[r as usize] = fid as u32;
+                }
+            }
+        }
+        map
+    } else {
+        Vec::new()
+    };
     let mut w = Marks {
         live: vec![false; f.starts.len()],
         funcs: vec![],
+        native_live: if has_native { vec![false; m.n_funcs] } else { vec![] },
+        native_q: vec![],
         item_live: vec![false; items.len()],
         items: vec![],
         tlv_live: vec![false; m.tlvs.len()],
         tlvs: vec![],
     };
+    let mark_fn = |w: &mut Marks, fid: u32| {
+        if has_native {
+            if m.native_fns.get(fid as usize).is_some_and(Option::is_some) {
+                let fi = fid as usize;
+                if fi < w.native_live.len() && !w.native_live[fi] {
+                    w.native_live[fi] = true;
+                    w.native_q.push(fid);
+                }
+                return;
+            }
+            if !native_of_rank.is_empty()
+                && let Some(r) = id(fid)
+            {
+                let canon = native_of_rank[r];
+                if canon != u32::MAX {
+                    let ci = canon as usize;
+                    if ci < w.native_live.len() && !w.native_live[ci] {
+                        w.native_live[ci] = true;
+                        w.native_q.push(canon);
+                    }
+                    return;
+                }
+            }
+        }
+        w.func(id(fid), f);
+    };
     let follow = |w: &mut Marks, t: RelocTarget| match t {
-        RelocTarget::Func(x) => w.func(id(x.0), f),
+        RelocTarget::Func(x) => mark_fn(w, x.0),
         RelocTarget::Data(o) => w.item(item_of(o)),
         RelocTarget::Rodata(_) => {}
     };
-    w.func(id(m.entry_func), f);
+    mark_fn(&mut w, m.entry_func);
     if let Some((x, _)) = m.personality {
-        w.func(id(x.0), f);
+        mark_fn(&mut w, x.0);
     }
     for &(_, x) in &m.exports {
-        w.func(id(x), f);
+        mark_fn(&mut w, x);
     }
     for &(_, off) in &m.data_exports {
         w.item(item_of(off));
@@ -408,6 +459,26 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>)
             }
             continue;
         }
+        if let Some(fid) = w.native_q.pop() {
+            if let Some(Some(nf)) = m.native_fns.get(fid as usize) {
+                for r in &nf.relocs {
+                    match *r {
+                        crate::ir::NativeReloc::CallFunc { func, .. }
+                        | crate::ir::NativeReloc::FuncAddr { func, .. }
+                        | crate::ir::NativeReloc::X64Rel32Func { func, .. } => mark_fn(&mut w, func),
+                        crate::ir::NativeReloc::DataAddr { off, .. }
+                        | crate::ir::NativeReloc::X64Rel32Data { data_off: off, .. } => w.item(item_of(off)),
+                        crate::ir::NativeReloc::TlsAddr { tlv, .. }
+                        | crate::ir::NativeReloc::Arm64TlsLocalExec { tlv, .. }
+                        | crate::ir::NativeReloc::Arm64TlsDescGot { tlv, .. }
+                        | crate::ir::NativeReloc::X64TlsLocalExec { tlv, .. }
+                        | crate::ir::NativeReloc::X64TlsDescGot { tlv, .. } => w.tlv(tlv),
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
         let Some(&i) = w.funcs.get(next) else { break };
         next += 1;
         // The references (or the first ops) of a function the walk takes soon.
@@ -428,7 +499,7 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>)
                 } else if x & REF_TLV != 0 {
                     w.tlv(x & !REF_TLV);
                 } else {
-                    w.func(id(x), f);
+                    mark_fn(&mut w, x);
                 }
             }
             continue;
@@ -436,7 +507,7 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>)
         let (s, e) = (f.starts[i as usize], f.starts.get(i as usize + 1).copied().unwrap_or(n));
         for op in &ops[s as usize..e as usize] {
             match op.code {
-                OP_CALL | OP_TAILCALL | OP_FUNCADDR => w.func(id(op.a), f),
+                OP_CALL | OP_TAILCALL | OP_FUNCADDR => mark_fn(&mut w, op.a),
                 // (`sub` 1 is rodata, 2 an import.)
                 OP_GLOBALADDR if op.flags & 7 == 0 => w.item(item_of(op.a)),
                 // (`sub` 1/2 are already-lowered ELF Local-Exec TPREL offsets.)
@@ -445,7 +516,7 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>)
             }
         }
     }
-    (w.live, w.item_live, w.tlv_live, vfe_dead)
+    (w.live, w.item_live, w.tlv_live, vfe_dead, w.native_live)
 }
 
 /// Raw pointer for parallel per-element writes in `fold_identical`.
@@ -748,4 +819,227 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
         }
     }
     folds.len()
+}
+
+/// Statistics returned by [`merge_rodata`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RodataMergeStats {
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+    pub items_total: usize,
+    pub exact_deduped: usize,
+    pub suffix_merged: usize,
+}
+
+/// Deduplicates identical read-only data items and performs O(N log N) string-suffix / tail merging on 1-byte-aligned
+/// rodata slices (gated on `-Os` / `-Oz` / `--merge-rodata`). Remaps every `OP_GLOBALADDR(sub = 1)` and every
+/// `RelocTarget::Rodata` in `m.relocs` and `m.tdata_relocs`, preserving exact alignment for all `align > 1` items.
+pub fn merge_rodata(m: &mut ModuleBuf) -> RodataMergeStats {
+    let before_bytes = m.rodata.len();
+    if before_bytes == 0 {
+        return RodataMergeStats::default();
+    }
+    let old_ro = &m.rodata;
+    let ops = m.ops();
+
+    // 1. Collect all referenced rodata offsets (ops + data relocs + tdata relocs).
+    let mut ref_offs: Vec<u32> = Vec::new();
+    let mut span_guards: Vec<(u32, u32)> = Vec::new();
+    for op in ops {
+        if op.code == OP_GLOBALADDR && (op.flags & 7) == 1 && (op.a as usize) <= before_bytes {
+            ref_offs.push(op.a);
+        }
+    }
+    for r in m.relocs.iter().chain(m.tdata_relocs.iter()) {
+        if let RelocTarget::Rodata(off) = r.target
+            && (off as usize) <= before_bytes
+        {
+            ref_offs.push(off);
+            if r.addend > 0 {
+                let end = off.saturating_add(r.addend).min(before_bytes as u32);
+                span_guards.push((off, end));
+            }
+        }
+    }
+    if ref_offs.is_empty() {
+        m.rodata.clear();
+        m.rodata_items.clear();
+        return RodataMergeStats { before_bytes, after_bytes: 0, ..Default::default() };
+    }
+    ref_offs.sort_unstable();
+    ref_offs.dedup();
+
+    // 2. Partition `old_ro` into disjoint `(off, len, align)` items.
+    //    Use `m.rodata_items` when complete & sorted; otherwise infer clean contiguous spans from `ref_offs`.
+    let items_valid = !m.rodata_items.is_empty()
+        && m.rodata_items.windows(2).all(|w| w[0].0.saturating_add(w[0].1) <= w[1].0)
+        && m.rodata_items.last().is_some_and(|&(o, l, _)| (o as usize + l as usize) == before_bytes)
+        && ref_offs.iter().all(|&ro| {
+            if ro as usize == before_bytes {
+                return true;
+            }
+            let i = m.rodata_items.partition_point(|it| it.0 <= ro);
+            i > 0 && {
+                let (o, l, _) = m.rodata_items[i - 1];
+                ro < o + l || (l == 0 && ro == o)
+            }
+        })
+        && span_guards.iter().all(|&(lo, hi)| {
+            let i = m.rodata_items.partition_point(|it| it.0 <= lo);
+            i > 0 && {
+                let (o, l, _) = m.rodata_items[i - 1];
+                hi <= o + l
+            }
+        });
+
+    let mut items: Vec<(u32, u32, u32)> = Vec::new(); // (old_off, len, align)
+    if items_valid {
+        // Keep only referenced items (plus exact bounds).
+        for &(o, l, al2) in &m.rodata_items {
+            let end = o + l;
+            let p = ref_offs.partition_point(|&x| x < o);
+            if p < ref_offs.len() && (ref_offs[p] < end || (l == 0 && ref_offs[p] == o)) {
+                items.push((o, l, 1u32 << (al2 as u32).min(12)));
+            }
+        }
+    } else {
+        // Infer items from sorted `ref_offs`, merging any interval spanned by a non-zero reloc addend.
+        let n_ref = ref_offs.len();
+        let mut idx = 0usize;
+        while idx < n_ref {
+            let start = ref_offs[idx];
+            if start as usize >= before_bytes {
+                break;
+            }
+            let mut end = ref_offs.get(idx + 1).copied().unwrap_or(before_bytes as u32).min(before_bytes as u32);
+            loop {
+                let mut grew = false;
+                for &(glo, ghi) in &span_guards {
+                    if glo >= start && glo < end && ghi > end {
+                        end = ghi;
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            items.push((start, end - start, 1));
+            idx += 1;
+            while idx < n_ref && ref_offs[idx] < end {
+                idx += 1;
+            }
+        }
+    }
+    let items_total = items.len();
+    if items_total == 0 {
+        m.rodata.clear();
+        m.rodata_items.clear();
+        return RodataMergeStats { before_bytes, after_bytes: 0, ..Default::default() };
+    }
+
+    // 3. Exact content deduplication keyed by `(align, bytes)`.
+    let mut uniq_by_content: FxMap<(u32, &[u8]), usize> =
+        FxMap::with_capacity_and_hasher(items_total, Default::default());
+    let mut uniq_items: Vec<(u32, u32, u32)> = Vec::with_capacity(items_total); // (old_off, len, align)
+    let mut item_to_uniq: Vec<usize> = Vec::with_capacity(items_total);
+    let mut exact_deduped = 0usize;
+    for &(o, l, align) in &items {
+        let slice = &old_ro[o as usize..(o + l) as usize];
+        if let Some(&u) = uniq_by_content.get(&(align, slice)) {
+            item_to_uniq.push(u);
+            exact_deduped += 1;
+        } else {
+            let u = uniq_items.len();
+            uniq_by_content.insert((align, slice), u);
+            uniq_items.push((o, l, align));
+            item_to_uniq.push(u);
+        }
+    }
+
+    // 4. O(N log N) Reversed-Byte Sort Suffix / Tail Merging for `align == 1` non-empty items:
+    //    `A` is a suffix of `B` iff `rev(A)` is a prefix of `rev(B)`. In ascending reversed-lexicographical order,
+    //    every suffix-mergeable item is a suffix of the immediately following element!
+    let n_uniq = uniq_items.len();
+    let mut host_of: Vec<Option<(usize, u32)>> = vec![None; n_uniq]; // Some((root_uniq_idx, delta_from_root_start))
+    let mut str_idxs: Vec<usize> = (0..n_uniq).filter(|&u| uniq_items[u].2 == 1 && uniq_items[u].1 > 0).collect();
+    str_idxs.sort_unstable_by(|&a, &b| {
+        let sa = &old_ro[uniq_items[a].0 as usize..(uniq_items[a].0 + uniq_items[a].1) as usize];
+        let sb = &old_ro[uniq_items[b].0 as usize..(uniq_items[b].0 + uniq_items[b].1) as usize];
+        sa.iter().rev().cmp(sb.iter().rev())
+    });
+    let mut suffix_merged = 0usize;
+    if str_idxs.len() >= 2 {
+        // Walk backwards so each element resolves immediately to its final longest host!
+        for k in (0..str_idxs.len() - 1).rev() {
+            let u = str_idxs[k];
+            let next_u = str_idxs[k + 1];
+            let su = &old_ro[uniq_items[u].0 as usize..(uniq_items[u].0 + uniq_items[u].1) as usize];
+            let (root, root_len) = match host_of[next_u] {
+                Some((r, _)) => (r, uniq_items[r].1),
+                None => (next_u, uniq_items[next_u].1),
+            };
+            let sr = &old_ro[uniq_items[root].0 as usize..(uniq_items[root].0 + root_len) as usize];
+            if sr.len() >= su.len() && sr.ends_with(su) {
+                host_of[u] = Some((root, (sr.len() - su.len()) as u32));
+                suffix_merged += 1;
+            }
+        }
+    }
+
+    // 5. Emit surviving roots (`align > 1` descending by alignment first to minimize padding, then `align == 1`).
+    let mut roots: Vec<usize> = (0..n_uniq).filter(|&u| host_of[u].is_none()).collect();
+    roots.sort_unstable_by(|&a, &b| uniq_items[b].2.cmp(&uniq_items[a].2).then_with(|| a.cmp(&b)));
+
+    let mut new_rodata = Vec::with_capacity(before_bytes);
+    let mut new_ro_items = Vec::with_capacity(roots.len());
+    let mut uniq_new_off = vec![0u32; n_uniq];
+    for &u in &roots {
+        let (o, l, align) = uniq_items[u];
+        let a = align.max(1) as usize;
+        while !new_rodata.len().is_multiple_of(a) {
+            new_rodata.push(0);
+        }
+        let noff = new_rodata.len() as u32;
+        new_rodata.extend_from_slice(&old_ro[o as usize..(o + l) as usize]);
+        uniq_new_off[u] = noff;
+        new_ro_items.push((noff, l, a.trailing_zeros().min(12) as u8));
+    }
+    for u in 0..n_uniq {
+        if let Some((root, delta)) = host_of[u] {
+            uniq_new_off[u] = uniq_new_off[root] + delta;
+        }
+    }
+
+    // 6. Remap every `OP_GLOBALADDR(sub = 1)` and every `RelocTarget::Rodata` in `relocs` and `tdata_relocs`.
+    let item_new_off: Vec<u32> = item_to_uniq.iter().map(|&u| uniq_new_off[u]).collect();
+    let new_end = new_rodata.len() as u32;
+    let remap = |old_off: u32| -> u32 {
+        if old_off as usize >= before_bytes {
+            return new_end;
+        }
+        let i = items.partition_point(|it| it.0 <= old_off);
+        if i > 0 {
+            let (io, il, _) = items[i - 1];
+            if old_off < io + il || (il == 0 && old_off == io) {
+                return item_new_off[i - 1] + (old_off - io);
+            }
+        }
+        old_off
+    };
+    let n_ops = m.n_ops;
+    for op in &mut m.ops.as_mut_slice()[..n_ops] {
+        if op.code == OP_GLOBALADDR && (op.flags & 7) == 1 {
+            op.a = remap(op.a);
+        }
+    }
+    for r in m.relocs.iter_mut().chain(m.tdata_relocs.iter_mut()) {
+        if let RelocTarget::Rodata(off) = &mut r.target {
+            *off = remap(*off);
+        }
+    }
+    let after_bytes = new_rodata.len();
+    m.rodata = new_rodata;
+    m.rodata_items = new_ro_items;
+    RodataMergeStats { before_bytes, after_bytes, items_total, exact_deduped, suffix_merged }
 }

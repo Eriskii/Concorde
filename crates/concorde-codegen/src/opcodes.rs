@@ -64,6 +64,29 @@ numbered! {
     // Bitwise XOR with 16-bit immediate (`b < 65536`; `1w` direct-reg `eor w/x{rd}, w/x{ra}, #imm` for bitmask `b`,
     // `0w`/`1w` `mov` for `b == 0`).
     OP_XORI = 118,
+    // Branchless conditional select (`csel`/`fcsel` ARM64, `cmovnz` x86_64):
+    // - `sub = 0`: `d = (cond_byte(a) != 0) ? *(ty*)(b) : *(ty*)(b + sizeof(ty))` (adjacent pair at `b`,
+    //   `ty in [I8, I16, I32, I64, PTR, F32, F64]`, write-only `d`).
+    // - `sub = 1`: `d = (cond_byte(a) != 0) ? slot(b) : 0` (`ty in [I8, I16, I32, I64, PTR]`, write-only `d`).
+    OP_SELECT = 119,
+    // High-half integer multiply (`umulh`/`smulh` ARM64, `mul`/`imul` -> `rdx`/`edx` x86_64):
+    // `d = ((a * b) >> width) as ty`, `ty in [I32, I64]`, `sub = 0`.
+    OP_MULHU = 120,
+    OP_MULHS = 121,
+    // Fused multiply-add / multiply-sub (`madd`/`msub` int, `fmadd`/`fmsub` float on ARM64; SSE2/imul on x86_64):
+    // `d = acc(b) +/- lhs(a) * rhs(a + sizeof(ty))` (adjacent `{lhs, rhs}` pair at `a`, acc at `b`, write-only `d`,
+    // `ty in [I32, I64, F32, F64]`, `sub = 0`).
+    OP_MADD = 122,
+    OP_MSUB = 123,
+    // Table-backed raw ARM64 instruction sequence from `ModuleBuf::raw_a64[a .. a + b]` (`ty = TY_I8`, `flags = 0`,
+    // `d = 0`, `b in 1..=64`). Emitted verbatim on ARM64 CPU & Metal GPU (bit-exact); ARM64-only.
+    OP_RAW_A64 = 124,
+    // 1-instruction hardware bit ops (`clz`/`rbit`/`rev`/`rorv`/`ror` ARM64 + x86_64 equivalents):
+    // - `sub = 0`: `clz` (`leading_zeros`, `ty in [I32, I64]`, unary `a`)
+    // - `sub = 1`: `rbit` (`reverse_bits`, `ty in [I32, I64]`, unary `a`)
+    // - `sub = 2`: `rev` (`swap_bytes`, `ty in [I16, I32, I64]`, unary `a`)
+    // - `sub = 3`: `ror` (`rotate_right` by slot `b`, `ty in [I32, I64]`, binary `a, b`)
+    OP_BITOP = 125,
 }
 
 // Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.

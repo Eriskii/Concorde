@@ -18,8 +18,12 @@ impl Vis<'_, '_> {
         e[0] == tk::ADT && self.c.f.variants.get(&e[1]).is_some_and(|v| v.len() > 1)
     }
 
-    /// Def of the ctor/struct a pattern path resolves to.
+    /// Def of the ctor/struct/const a pattern path resolves to (`callee` first for type aliases, `Self`, and
+    /// type-relative paths recorded by `fire_pat`).
     fn pat_def(&self, path: u32) -> Option<u32> {
+        if let Some(cal) = self.c.callee.get(&self.g(path)) {
+            return Some(cal.def);
+        }
         let r = self.b.res[path as usize];
         (res::class(r) == res::DEF).then(|| res::payload(r))
     }
@@ -237,7 +241,8 @@ impl Vis<'_, '_> {
                 match mode {
                     1 => self.borrow(&pl, IMM),
                     2 => self.borrow(&pl, MUT),
-                    _ => self.consume_place(&pl),
+                    0 => self.consume_place(&pl),
+                    _ => {}
                 }
             } else if self.reads(&pl, p) {
                 self.borrow(&pl, IMM);

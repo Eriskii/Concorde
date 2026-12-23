@@ -447,7 +447,7 @@ impl Walk<'_> {
         std::fs::File::open(p)
             .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
             .is_ok()
-            && head == *MAGIC.as_bytes()
+            && (head == *MAGIC.as_bytes() || head.starts_with(crate::inc::CPACK_MAGIC))
     }
 
     /// Indexes unhashed `lib<name>.{rlib,rmeta,dylib,so}` concorde manifests in directory `dir` once.
@@ -461,10 +461,11 @@ impl Walk<'_> {
                     let Some(rest) = s.strip_prefix("lib") else { continue };
                     let Some((stem, ext)) = rest.rsplit_once('.') else { continue };
                     let rank = match ext {
-                        "rlib" => 0u8,
-                        "rmeta" => 1,
-                        "dylib" => 2,
-                        "so" => 3,
+                        "cpack" => 0u8,
+                        "rlib" => 1,
+                        "rmeta" => 2,
+                        "dylib" => 3,
+                        "so" => 4,
                         _ => continue,
                     };
                     // Cargo hashed artifacts (`libfoo-0123456789abcdef.rlib`) contain `-` and can never match
@@ -492,12 +493,21 @@ impl Walk<'_> {
         search.iter().any(|d| !self.index_dir(d).is_empty())
     }
 
-    /// The manifest at `path`: a manifest file, or a `.rs` source taken as a library with the main crate's settings.
+    /// The manifest at `path`: a `.cpack` precompiled pack, a `concorde-lib 1` manifest file, or a `.rs` source taken
+    /// as a library with the main crate's settings.
     fn manifest(&self, path: &Path) -> Result<Manifest, String> {
+        if path.extension().is_some_and(|e| e == "cpack") {
+            return crate::inc::PackFile::read_manifest_only(path)
+                .map_err(|e| format!("--extern {}: {e}", path.display()));
+        }
         let text = match std::fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 let bytes = std::fs::read(path).map_err(|e| format!("--extern {}: {e}", path.display()))?;
+                if bytes.starts_with(crate::inc::CPACK_MAGIC) {
+                    return crate::inc::PackFile::parse_manifest_bytes(&bytes)
+                        .map_err(|e| format!("--extern {}: {e}", path.display()));
+                }
                 String::from_utf8_lossy(&bytes).into_owned()
             }
             Err(e) => return Err(format!("--extern {}: {e}", path.display())),
@@ -914,6 +924,36 @@ mod tests {
         for i in 0..8 {
             assert_eq!(g.user[i], (format!("c{i}"), i));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extern_cpack_loads_embedded_manifest_in_graph() {
+        let dir = std::env::temp_dir().join(format!("concorde-libs-cpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_rs = dir.join("lib.rs");
+        let main_rs = dir.join("main.rs");
+        std::fs::write(&lib_rs, "pub fn greeting() -> u32 { 7 }\n").unwrap();
+        std::fs::write(&main_rs, "fn main() { let _ = mypack::greeting(); }\n").unwrap();
+        let pack_path = dir.join("libmypack.cpack");
+        let lib_cfg = Cfg {
+            file: lib_rs.to_string_lossy().into_owned(),
+            edition: 2021,
+            crate_name: Some("mypack".into()),
+            crate_type: Some("lib".into()),
+            ..Default::default()
+        };
+        crate::inc::run_precompile_lib(&lib_cfg, Some(pack_path.to_str().unwrap())).unwrap();
+
+        let cfg = Cfg {
+            externs: vec![("mypack".into(), Some(pack_path.to_string_lossy().into_owned()))],
+            ..Default::default()
+        };
+        let g = graph(&main_rs, Some("fn main() { let _ = mypack::greeting(); }"), &cfg).unwrap();
+        assert_eq!(g.libs.len(), 1);
+        assert_eq!(g.libs[0].name, "mypack");
+        assert_eq!(g.libs[0].root, std::fs::canonicalize(&lib_rs).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

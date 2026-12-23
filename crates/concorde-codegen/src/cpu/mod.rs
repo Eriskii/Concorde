@@ -17,11 +17,11 @@ use crate::macho::{Shape, build_image_with_far};
 use crate::opcodes::*;
 use crate::strip::Funcs;
 
-mod emit;
-mod link;
-mod reloc;
+pub(crate) mod emit;
+pub(crate) mod link;
+pub(crate) mod reloc;
 mod sha;
-mod tables;
+pub(crate) mod tables;
 
 pub use sha::sha256;
 use tables::Tables;
@@ -66,7 +66,8 @@ impl StencilCheck {
             return ops.iter().position(|op| xt.stencil_id(op) == crate::x86::table::X86_NO_STENCIL);
         }
         ops.iter().position(|op| {
-            !matches!(op.code, OP_CONST | OP_COPYN | OP_MEMCPY) && self.t.stencil_id(op) == tables::NO_STENCIL
+            !matches!(op.code, OP_CONST | OP_COPYN | OP_MEMCPY | OP_RAW_A64)
+                && self.t.stencil_id(op) == tables::NO_STENCIL
         })
     }
 }
@@ -94,8 +95,8 @@ pub struct CpuTimes {
 
 /// The produced executable (word buffer, so the stages can write words directly).
 pub struct CpuImage {
-    words: Vec<u32>,
-    len: usize,
+    pub(crate) words: Vec<u32>,
+    pub(crate) len: usize,
 }
 
 impl CpuImage {
@@ -105,7 +106,7 @@ impl CpuImage {
 }
 
 /// Where the executable goes: memory (`CpuImage`), or the output file (written from memory on the pool's threads).
-enum Sink<'p> {
+pub(crate) enum Sink<'p> {
     Memory,
     File(&'p Path),
 }
@@ -184,10 +185,10 @@ impl CompileError {
 }
 
 pub struct CpuBackend {
-    tables: Tables,
-    pool: &'static Pool,
-    strip: bool,
-    far_threshold: u32,
+    pub(crate) tables: Tables,
+    pub(crate) pool: &'static Pool,
+    pub(crate) strip: bool,
+    pub(crate) far_threshold: u32,
 }
 
 impl Default for CpuBackend {
@@ -291,7 +292,7 @@ impl CodePlan {
 }
 
 #[inline]
-fn is_bit(bits: &[u32], idx: usize) -> bool {
+pub(crate) fn is_bit(bits: &[u32], idx: usize) -> bool {
     (bits[idx >> 5] >> (idx & 31)) & 1 != 0
 }
 
@@ -314,7 +315,7 @@ fn mark_op_targets(ops: &[crate::ir::Op], bfo: &[u32], lo: usize, hi: usize, ran
 
 /// 1-bit-per-op bitset marking op 0, referenced branch/landing-pad targets, and live function starts (matching
 /// `compile/mod.rs` bit-for-bit, ignoring dead/unsealed `block_first_op` entries).
-fn block_heads(pool: &Pool, m: &ModuleBuf, funcs: Option<&Funcs>) -> Vec<u32> {
+pub(crate) fn block_heads(pool: &Pool, m: &ModuleBuf, funcs: Option<&Funcs>) -> Vec<u32> {
     let ops = m.ops();
     let n = ops.len();
     let nwords = n.div_ceil(32).max(1);
@@ -388,7 +389,7 @@ fn block_heads(pool: &Pool, m: &ModuleBuf, funcs: Option<&Funcs>) -> Vec<u32> {
 /// elision, `x12..x15` / `x19..x26` register-cache mirrors, and `far_calls`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn measure_op_at(
+pub(crate) fn measure_op_at(
     ops: &[crate::ir::Op],
     tab: &Tables,
     bh: &[u32],
@@ -431,9 +432,10 @@ fn measure_op_at(
         } else {
             0
         };
-        return (id, w, mc_mask, false, 0, false);
+        let out_w = if mc_mask == 1 || mc_mask == 2 { w - 1 } else { w };
+        return (id, out_w, mc_mask, false, 0, false);
     }
-    if op_i.code == OP_COPYN || id == tables::NO_STENCIL {
+    if op_i.code == OP_COPYN || op_i.code == OP_RAW_A64 || id == tables::NO_STENCIL {
         return (id, w, 0, false, 0, false);
     }
     let drw = tables::direct_reg_words(&op_i, id);
@@ -442,18 +444,31 @@ fn measure_op_at(
     }
     let info1 = tab.info(id).1;
     let can_prev = idx > start && !is_bit(bh, idx);
+    let is_mem_x9 = matches!(op_i.code, OP_LOAD | OP_LOAD_IDX | OP_STORE | OP_STORE_IDX);
     let x9_reg = tables::skip_x9_base_reg(&op_i);
-    let skip_mask: u32 = if x9_reg != 0 {
-        if can_prev && tab.can_forward_store_val(&ops[idx - 1], &op_i) { 3 } else { 1 }
+    let skip_mask: u32 = if is_mem_x9 {
+        let fwd_x9_d = x9_reg == 0
+            && can_prev
+            && tables::can_fwd_x9_direct(&op_i)
+            && tab.can_forward_x9(&ops[idx - 1], &op_i, id);
+        let skip_w0 = x9_reg != 0 || fwd_x9_d;
+        let skip_w1 = tables::store_val_cache_reg(&op_i) != 0
+            || tables::load_idx_cache_reg(&op_i) != 0
+            || (x9_reg != 0 && can_prev && tab.can_forward_store_val(&ops[idx - 1], &op_i));
+        let skip_w2 = tables::store_idx_cache_reg(&op_i) != 0;
+        u32::from(skip_w0)
+            | (u32::from(skip_w1) << 1)
+            | (u32::from(skip_w2) << 2)
+            | (u32::from(fwd_x9_d) << 4)
     } else {
         let ra_p = tables::patch_ra_reg(&op_i, info1);
         let rb_p = tables::patch_rb_reg(&op_i, info1);
         let fwd_w3 = ra_p == 0 && can_prev && tables::can_forward_ovf_w3(&ops[idx - 1], &op_i);
         let skip_w0 = ra_p != 0 || fwd_w3 || (can_prev && tab.can_forward(&ops[idx - 1], &op_i, id));
         let skip_w1 = rb_p != 0;
-        u32::from(skip_w0) | (u32::from(skip_w1) << 1) | (u32::from(fwd_w3) << 2)
+        u32::from(skip_w0) | (u32::from(skip_w1) << 1) | (u32::from(fwd_w3) << 3)
     };
-    let n_skip = (skip_mask & 1) + ((skip_mask >> 1) & 1);
+    let n_skip = (skip_mask & 1) + ((skip_mask >> 1) & 1) + ((skip_mask >> 2) & 1);
     let mov_d = tab.fill_d_mov(&op_i);
     let skip_st = (mov_d != 0 && (op_i.flags & FLAG_REG_ONLY_D) != 0)
         || (can_next && tab.can_skip_store(&op_i, &ops[idx + 1]));
@@ -652,6 +667,9 @@ impl CpuBackend {
         ident: &str,
         sink: Sink<'_>,
     ) -> Result<(Option<CpuImage>, CpuTimes), CompileError> {
+        if m.has_native_fns() || !m.func_order.is_empty() {
+            return crate::native::compile_native_macho(self, m, ident, sink);
+        }
         crate::macho::check_ids(m).map_err(CompileError::Other)?;
         let mr = ModRef(m);
         let t = Instant::now();
@@ -983,6 +1001,8 @@ impl CpuBackend {
             layout: l,
             func_off,
             local: None,
+            raw_a64: &m.raw_a64,
+            extra_rodata: None,
         };
         let bh = &plan.bh;
         let far_calls = plan.far_calls;

@@ -171,7 +171,13 @@ impl Chk<'_> {
                 if self.is_infer(fp) && self.phase == 0 {
                     return Fire::Wait;
                 }
-                if !matches!(self.kind(fp), tk::DYN | tk::ERROR | tk::NEVER) {
+                if self.kind(fp) == tk::DYN {
+                    if fp != tp && !self.upcast_unify(bi, fp, tp) && !self.drops_autos(fp, tp) {
+                        // Same principal & auto traits (e.g. `dyn Assoc<A = u32> as dyn Assoc<A = bool>` or `_` holes):
+                        // unify the two `dyn` types; otherwise reject unrelated traits / downcasts / added auto traits.
+                        self.unify(fp, tp);
+                    }
+                } else if !matches!(self.kind(fp), tk::ERROR | tk::NEVER) {
                     let mut src = fp;
                     if matches!(self.kind(from), tk::REF | tk::REF_MUT)
                         && matches!(self.kind(target), tk::REF | tk::REF_MUT)
@@ -225,7 +231,13 @@ impl Chk<'_> {
                     if self.kind(sy) == tk::SLICE {
                         self.unify_array_slice(sx, sy);
                     } else if self.kind(sy) == tk::DYN {
-                        self.unsize_hint(bi, sx, sy);
+                        if self.kind(sx) == tk::DYN {
+                            if !self.upcast_unify(bi, sx, sy) {
+                                let _ = self.drops_autos(sx, sy);
+                            }
+                        } else {
+                            self.unsize_hint(bi, sx, sy);
+                        }
                     }
                 } else if !self.adt_coerces(et[1]) {
                     self.unify(from, target);
@@ -235,11 +247,17 @@ impl Chk<'_> {
                     let (sf, st) = (self.shallow(fa), self.shallow(ta));
                     if self.kind(sf) == tk::ARRAY && self.kind(st) == tk::SLICE {
                         self.unify_array_slice(sf, st);
-                    } else if self.kind(st) == tk::DYN && self.kind(sf) != tk::DYN {
-                        if self.is_infer(sf) && self.phase == 0 {
-                            return Fire::Wait;
+                    } else if self.kind(st) == tk::DYN {
+                        if self.kind(sf) == tk::DYN {
+                            if sf != st && !self.upcast_unify(bi, sf, st) && !self.drops_autos(sf, st) {
+                                self.unify(sf, st);
+                            }
+                        } else {
+                            if self.is_infer(sf) && self.phase == 0 {
+                                return Fire::Wait;
+                            }
+                            self.unsize_hint(bi, sf, st);
                         }
-                        self.unsize_hint(bi, sf, st);
                     }
                 }
             }

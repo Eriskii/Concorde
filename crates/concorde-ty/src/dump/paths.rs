@@ -266,6 +266,19 @@ impl DefPaths {
         }
     }
 
+    /// Raw backing tables `(parent, seg, text, hash)` for zero-loss serialization (preserves `LISTED_BIT` in `seg`).
+    pub fn raw_parts(&self) -> (&[u32], &[(u32, u32)], &[u8], &[u64]) {
+        (&self.parent, &self.seg, &self.text, &self.hash)
+    }
+
+    /// Reconstructs `DefPaths` directly from `raw_parts()` without re-hashing or losing `LISTED_BIT`.
+    pub fn from_raw_parts(parent: Vec<u32>, seg: Vec<(u32, u32)>, text: Vec<u8>, hash: Vec<u64>) -> DefPaths {
+        let n_chunks = parent.len().div_ceil(MADE_CHUNK);
+        let mut made = Vec::with_capacity(n_chunks);
+        made.resize_with(n_chunks, OnceLock::new);
+        DefPaths { parent, seg, text, hash, made, index: OnceLock::new(), find_calls: AtomicU32::new(0) }
+    }
+
     fn get_or_build_index(&self) -> &(Vec<u64>, Vec<u32>) {
         self.index.get_or_init(|| {
             let n = self.seg.len();

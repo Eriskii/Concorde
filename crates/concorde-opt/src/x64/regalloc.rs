@@ -1,0 +1,2989 @@
+//! Full 13-GPR (`rax, rcx, rdx, rsi, rdi, r8..r10, rbx, r12..r15`) + 15-XMM (`xmm0..xmm14`)
+//! CFG-Exact, Hole-Aware Linear-Scan Register Allocator & 2-Address Lowering for x86_64 (`X64Func`).
+//!
+//! Features:
+//! - Exact backward dataflow liveness over bitsets + `100^loop_depth`-weighted live intervals
+//! - Exact per-physical-register fixed-range interference (`RAX`/`RDX` on `DivMod`/`MulHi`/`AtomicCas`,
+//!   `RCX` on `ShiftCl`, `arg_gpr_mask`/`ret_gpr_mask` on `Call`/`Ret`/`TailCall`)
+//! - Exact CFG-aware `crosses_call` (including landing-pad `live_in[lpad]` propagation!)
+//! - Pre-regalloc RFLAGS-safe backedge Phi sinking + exact SSA `ParCopy` Phi coalescing
+//! - Tied 2-address coalescing + alias-safe lowering (commutative operand swap, `CMov` cc-inversion,
+//!   scratch fallback for non-commutative `dst == rhs` hazards, and `Alu -> AluMem` spill folding)
+//! - Rematerialization (`MovImm`, `Lea(Slot/StackParam)`, non-GOT `GlobalAddr`) with RFLAGS protection
+//!   so `MovImm(0)` (`xor r32, r32`) is never rematerialized right before flag consumers (`CMov`/`AdcSbb`)
+//! - General `ParCopy` cycle resolver + deadlock-free multi-spill lowering via lazy emergency temp slots
+//!   using a single reserved `SCRATCH_GPR` (`R11`) and `SCRATCH_XMM` (`XMM15`)
+//! - Zero-byte frameless leaf promotion (`frame_bytes = 0`, 0 prologue insns) + SysV AMD64 16-byte stack
+//!   alignment and `X64Unwind` metadata matching DWARF `.eh_frame`.
+
+use crate::ir::{AtomicRmwOp, FltBinOp, GlobalKind, SlotId, VecBinOp};
+use crate::x64::mir::{
+    ALLOC_XMMS, CALLEE_SAVED_GPRS, R10, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP,
+    SCRATCH_GPR, SCRATCH_XMM, X64AluOp, X64CallTarget, X64CopyMove, X64Func, X64Inst, X64Mem, X64MemSize, X64Reg,
+    X64RegClass, X64UnaryOp, callee_saved_bit,
+};
+
+/// Allocatable caller-saved GPRs (`rax, rcx, rdx, rsi, rdi, r8, r9, r10`, 8 regs; `r11` is `SCRATCH_GPR`).
+const CALLER_GPRS: &[u8] = &[RAX, RCX, RDX, RSI, RDI, R8, R9, R10];
+/// Allocatable callee-saved GPRs (`rbx, r12, r13, r14, r15`, 5 regs; matches `CALLEE_SAVED_GPRS`).
+const CALLEE_GPRS: &[u8] = &CALLEE_SAVED_GPRS;
+/// Emergency GPR temp preference order (excludes `RSP`, `RBP`, `R11`; caller-saved first).
+const EMER_GPR_ORDER: [u8; 13] = [R10, R9, R8, RDI, RSI, RCX, RDX, RAX, RBX, R12, R13, R14, R15];
+
+/// Rematerializable constant, stack/param address, or RIP-relative global address (recomputed in 1 insn instead of spilling).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RematDef {
+    MovImm { is64: bool, val: u64 },
+    LeaSlot { slot: SlotId, disp: i32 },
+    LeaStackParam { off: u32 },
+    GlobalAddr { kind: GlobalKind },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Loc {
+    Reg(u8),
+    Spill(i32),
+    Remat(RematDef),
+}
+
+#[inline]
+fn is_small_imm32(val: u64, is64: bool) -> bool {
+    if !is64 {
+        true
+    } else {
+        val <= u32::MAX as u64 || (val as i64 >= i32::MIN as i64 && val as i64 <= i32::MAX as i64)
+    }
+}
+
+#[inline]
+fn emit_remat(dst: u8, rd: RematDef, out: &mut Vec<X64Inst>) {
+    match rd {
+        RematDef::MovImm { is64, val } => {
+            out.push(X64Inst::MovImm { dst: X64Reg::phys(dst), is64, val });
+        }
+        RematDef::LeaSlot { slot, disp } => {
+            out.push(X64Inst::Lea { dst: X64Reg::phys(dst), mem: X64Mem::Slot { slot, disp } });
+        }
+        RematDef::LeaStackParam { off } => {
+            out.push(X64Inst::Lea { dst: X64Reg::phys(dst), mem: X64Mem::StackParam { off } });
+        }
+        RematDef::GlobalAddr { kind } => {
+            out.push(X64Inst::GlobalAddr { dst: X64Reg::phys(dst), kind });
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Interval {
+    vreg: u32,
+    class: X64RegClass,
+    start: u32,
+    end: u32,
+    range_off: u32,
+    range_len: u32,
+    weight: f64,
+    crosses_call: bool,
+    used_in_hot: bool,
+    hint: u8,
+    forbidden_mask: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveEntry {
+    end: u32,
+    range_off: u32,
+    range_len: u32,
+    reg: u8,
+    vreg: u32,
+    weight: f64,
+    class: X64RegClass,
+}
+
+/// Exact two-pointer half-open `[lo, hi)` overlap check between two sorted disjoint live-range lists.
+#[inline]
+fn ranges_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.len() == 1 && b.len() == 1 {
+        return a[0].0 < b[0].1 && b[0].0 < a[0].1;
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (a0, a1) = a[i];
+        let (b0, b1) = b[j];
+        if a0 < b1 && b0 < a1 {
+            return true;
+        }
+        if a1 <= b0 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+/// Visits every virtual register READ by `inst`.
+#[inline]
+fn for_each_vreg_use(inst: &X64Inst, mut f: impl FnMut(X64Reg)) {
+    inst.for_each_use(|r| {
+        if !r.is_phys() && r.is_valid() {
+            f(r);
+        }
+    });
+}
+
+/// Visits every virtual register DEFINED by `inst`.
+#[inline]
+fn for_each_vreg_def(inst: &X64Inst, mut f: impl FnMut(X64Reg)) {
+    inst.for_each_def(|r| {
+        if !r.is_phys() && r.is_valid() {
+            f(r);
+        }
+    });
+}
+
+/// Visits every virtual register operand (def or use) mutably.
+#[inline]
+fn for_each_vreg_mut(inst: &mut X64Inst, mut f: impl FnMut(&mut X64Reg)) {
+    inst.for_each_use_mut(|r| {
+        if !r.is_phys() && r.is_valid() {
+            f(r);
+        }
+    });
+    inst.for_each_def_mut(|r| {
+        if !r.is_phys() && r.is_valid() {
+            f(r);
+        }
+    });
+}
+
+/// Visits every physical register READ by `inst` with its bank (`is_gpr`: true for GPR, false for XMM).
+fn for_each_phys_use(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
+    match inst {
+        X64Inst::Call { target, arg_gpr_mask, arg_xmm_mask, .. }
+        | X64Inst::TailCall { target, arg_gpr_mask, arg_xmm_mask } => {
+            if let X64CallTarget::Indirect(r) = *target
+                && r.is_phys()
+            {
+                f(true, r.phys_num());
+            }
+            for r in 0..16u8 {
+                if (arg_gpr_mask & (1 << r)) != 0 {
+                    f(true, r);
+                }
+                if (arg_xmm_mask & (1 << r)) != 0 {
+                    f(false, r);
+                }
+            }
+        }
+        X64Inst::Ret { ret_gpr_mask, ret_xmm_mask } => {
+            for r in 0..16u8 {
+                if (ret_gpr_mask & (1 << r)) != 0 {
+                    f(true, r);
+                }
+                if (ret_xmm_mask & (1 << r)) != 0 {
+                    f(false, r);
+                }
+            }
+        }
+        X64Inst::ParCopy(moves) => {
+            for m in moves {
+                if m.src.is_phys() {
+                    f(m.class == X64RegClass::Gpr, m.src.phys_num());
+                }
+            }
+        }
+        X64Inst::Mov { src, class, .. } => {
+            if src.is_phys() {
+                f(*class == X64RegClass::Gpr, src.phys_num());
+            }
+        }
+        X64Inst::FltBin { lhs, rhs, .. } | X64Inst::UComi { lhs, rhs, .. } | X64Inst::VecBin { lhs, rhs, .. } => {
+            if lhs.is_phys() {
+                f(false, lhs.phys_num());
+            }
+            if rhs.is_phys() {
+                f(false, rhs.phys_num());
+            }
+        }
+        X64Inst::FltUn { src, .. }
+        | X64Inst::FltToInt { src, .. }
+        | X64Inst::FpCvt { src, .. }
+        | X64Inst::VecUn { src, .. }
+        | X64Inst::VecExtract { vec: src, .. }
+        | X64Inst::VecReduceAdd { vec: src, .. } => {
+            if src.is_phys() {
+                f(false, src.phys_num());
+            }
+        }
+        X64Inst::MovGprXmm { src, to_xmm, .. } => {
+            if src.is_phys() {
+                f(*to_xmm, src.phys_num());
+            }
+        }
+        X64Inst::VecSplat { elem, src, .. } => {
+            if src.is_phys() {
+                let is_gpr = !matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64);
+                f(is_gpr, src.phys_num());
+            }
+        }
+        X64Inst::VecInsert { elem, vec, val, .. } => {
+            if vec.is_phys() {
+                f(false, vec.phys_num());
+            }
+            if val.is_phys() {
+                let is_gpr = !matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64);
+                f(is_gpr, val.phys_num());
+            }
+        }
+        X64Inst::VecBsl { mask, tval, fval, .. } => {
+            if mask.is_phys() {
+                f(false, mask.phys_num());
+            }
+            if tval.is_phys() {
+                f(false, tval.phys_num());
+            }
+            if fval.is_phys() {
+                f(false, fval.phys_num());
+            }
+        }
+        X64Inst::Store { src, size, mem } => {
+            if src.is_phys() {
+                f(size.class() == X64RegClass::Gpr, src.phys_num());
+            }
+            mem.for_each_use(|r| {
+                if r.is_phys() {
+                    f(true, r.phys_num());
+                }
+            });
+        }
+        _ => {
+            inst.for_each_use(|r| {
+                if r.is_phys() {
+                    f(true, r.phys_num());
+                }
+            });
+        }
+    }
+}
+
+/// Visits every physical register DEFINED by `inst` with its bank (`is_gpr`: true for GPR, false for XMM).
+fn for_each_phys_def(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
+    match inst {
+        X64Inst::Call { ret_gpr_mask, ret_xmm_mask, .. } => {
+            for r in 0..16u8 {
+                if (ret_gpr_mask & (1 << r)) != 0 {
+                    f(true, r);
+                }
+                if (ret_xmm_mask & (1 << r)) != 0 {
+                    f(false, r);
+                }
+            }
+        }
+        X64Inst::ParCopy(moves) => {
+            for m in moves {
+                if m.dst.is_phys() {
+                    f(m.class == X64RegClass::Gpr, m.dst.phys_num());
+                }
+            }
+        }
+        X64Inst::Mov { dst, class, .. } => {
+            if dst.is_phys() {
+                f(*class == X64RegClass::Gpr, dst.phys_num());
+            }
+        }
+        X64Inst::FltBin { dst, .. }
+        | X64Inst::FltUn { dst, .. }
+        | X64Inst::IntToFlt { dst, .. }
+        | X64Inst::FpCvt { dst, .. }
+        | X64Inst::VecSplat { dst, .. }
+        | X64Inst::VecBin { dst, .. }
+        | X64Inst::VecUn { dst, .. }
+        | X64Inst::VecBsl { dst, .. }
+        | X64Inst::VecInsert { dst, .. } => {
+            if dst.is_phys() {
+                f(false, dst.phys_num());
+            }
+        }
+        X64Inst::MovGprXmm { dst, to_xmm, .. } => {
+            if dst.is_phys() {
+                f(!*to_xmm, dst.phys_num());
+            }
+        }
+        X64Inst::VecExtract { dst, elem, .. } | X64Inst::VecReduceAdd { dst, elem, .. } => {
+            if dst.is_phys() {
+                let is_gpr = !matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64);
+                f(is_gpr, dst.phys_num());
+            }
+        }
+        X64Inst::Load { dst, size, .. } => {
+            if dst.is_phys() {
+                f(size.class() == X64RegClass::Gpr, dst.phys_num());
+            }
+        }
+        _ => {
+            inst.for_each_def(|r| {
+                if r.is_phys() {
+                    f(true, r.phys_num());
+                }
+            });
+        }
+    }
+}
+
+/// Computes exact per-block bitset liveness (`live_in`, `live_out`) for virtual registers in `mf`.
+fn compute_liveness(mf: &X64Func, n_vregs: usize, n_words: usize) -> (Vec<u64>, Vec<u64>) {
+    let n_blocks = mf.blocks.len();
+    let mut use_sets = vec![0u64; n_blocks * n_words];
+    let mut def_sets = vec![0u64; n_blocks * n_words];
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        let base = bi * n_words;
+        for inst in &blk.insts {
+            for_each_vreg_use(inst, |v| {
+                let idx = v.index();
+                if idx < n_vregs {
+                    let w = idx >> 6;
+                    let bit = 1u64 << (idx & 63);
+                    if (def_sets[base + w] & bit) == 0 {
+                        use_sets[base + w] |= bit;
+                    }
+                }
+            });
+            for_each_vreg_def(inst, |v| {
+                let idx = v.index();
+                if idx < n_vregs {
+                    let w = idx >> 6;
+                    let bit = 1u64 << (idx & 63);
+                    def_sets[base + w] |= bit;
+                }
+            });
+        }
+    }
+
+    let mut live_in = vec![0u64; n_blocks * n_words];
+    let mut live_out = vec![0u64; n_blocks * n_words];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n_blocks).rev() {
+            let base = bi * n_words;
+            for &succ in &mf.blocks[bi].succs {
+                let si = succ as usize;
+                if si < n_blocks {
+                    let sbase = si * n_words;
+                    for w in 0..n_words {
+                        let old = live_out[base + w];
+                        let nw = old | live_in[sbase + w];
+                        if nw != old {
+                            live_out[base + w] = nw;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for w in 0..n_words {
+                let old = live_in[base + w];
+                let nw = use_sets[base + w] | (live_out[base + w] & !def_sets[base + w]);
+                if nw != old {
+                    live_in[base + w] = nw;
+                    changed = true;
+                }
+            }
+        }
+    }
+    (live_in, live_out)
+}
+
+/// Exact interference check between two virtual registers `a` and `b` using precomputed `live_out` bitsets.
+fn vregs_interfere(mf: &X64Func, live_out: &[u64], n_words: usize, a: u32, b: u32) -> bool {
+    let a_vr = X64Reg(a);
+    let b_vr = X64Reg(b);
+    let (aw, ab) = ((a as usize) >> 6, 1u64 << ((a as usize) & 63));
+    let (bw, bb) = ((b as usize) >> 6, 1u64 << ((b as usize) & 63));
+
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        let base = bi * n_words;
+        let mut la = (live_out[base + aw] & ab) != 0;
+        let mut lb = (live_out[base + bw] & bb) != 0;
+        if la && lb {
+            return true;
+        }
+        for inst in blk.insts.iter().rev() {
+            match inst {
+                X64Inst::ParCopy(moves) => {
+                    let (mut def_a, mut def_b, mut use_a, mut use_b) = (false, false, false, false);
+                    let (mut a_from_b, mut b_from_a) = (false, false);
+                    for m in moves {
+                        if m.dst == a_vr {
+                            def_a = true;
+                            if m.src == b_vr {
+                                a_from_b = true;
+                            }
+                        }
+                        if m.dst == b_vr {
+                            def_b = true;
+                            if m.src == a_vr {
+                                b_from_a = true;
+                            }
+                        }
+                        if m.src == a_vr {
+                            use_a = true;
+                        }
+                        if m.src == b_vr {
+                            use_b = true;
+                        }
+                    }
+                    if def_a && def_b {
+                        return true;
+                    }
+                    if (def_a && lb && !a_from_b) || (def_b && la && !b_from_a) {
+                        return true;
+                    }
+                    if def_a {
+                        la = false;
+                    }
+                    if def_b {
+                        lb = false;
+                    }
+                    if use_a {
+                        la = true;
+                    }
+                    if use_b {
+                        lb = true;
+                    }
+                    if la && lb {
+                        return true;
+                    }
+                }
+                _ => {
+                    let (mut def_a, mut def_b, mut use_a, mut use_b) = (false, false, false, false);
+                    for_each_vreg_def(inst, |v| {
+                        if v == a_vr {
+                            def_a = true;
+                        }
+                        if v == b_vr {
+                            def_b = true;
+                        }
+                    });
+                    for_each_vreg_use(inst, |v| {
+                        if v == a_vr {
+                            use_a = true;
+                        }
+                        if v == b_vr {
+                            use_b = true;
+                        }
+                    });
+                    if def_a && def_b {
+                        return true;
+                    }
+                    let a_from_b = matches!(inst, X64Inst::Mov { dst, src, .. } if *dst == a_vr && *src == b_vr);
+                    let b_from_a = matches!(inst, X64Inst::Mov { dst, src, .. } if *dst == b_vr && *src == a_vr);
+                    if (def_a && lb && !a_from_b) || (def_b && la && !b_from_a) {
+                        return true;
+                    }
+                    if def_a {
+                        la = false;
+                    }
+                    if def_b {
+                        lb = false;
+                    }
+                    if use_a {
+                        la = true;
+                    }
+                    if use_b {
+                        lb = true;
+                    }
+                    if la && lb {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_sinkable_pure_vreg_alu(inst: &X64Inst) -> bool {
+    let ok_op = matches!(
+        inst,
+        X64Inst::Lea { mem: X64Mem::BaseDisp { .. } | X64Mem::Sib { .. }, .. }
+            | X64Inst::Alu { .. }
+            | X64Inst::AluImm { .. }
+            | X64Inst::Imul { .. }
+            | X64Inst::ImulImm { .. }
+            | X64Inst::ShiftImm { .. }
+            | X64Inst::Extend { .. }
+            | X64Inst::Unary { op: X64UnaryOp::Neg | X64UnaryOp::Not | X64UnaryOp::Bswap | X64UnaryOp::Bswap16, .. }
+    );
+    if !ok_op {
+        return false;
+    }
+    let mut any_phys = false;
+    inst.for_each_use(|v| {
+        if v.is_phys() {
+            any_phys = true;
+        }
+    });
+    inst.for_each_def(|v| {
+        if v.is_phys() {
+            any_phys = true;
+        }
+    });
+    !any_phys
+}
+
+#[inline]
+fn is_sink_barrier(inst: &X64Inst) -> bool {
+    // Stop before any terminator, ParCopy, or RFLAGS producer/consumer so sinking an Alu never clobbers RFLAGS!
+    inst.is_terminator()
+        || matches!(
+            inst,
+            X64Inst::ParCopy(_)
+                | X64Inst::Cmp { .. }
+                | X64Inst::CmpImm { .. }
+                | X64Inst::Test { .. }
+                | X64Inst::TestImm { .. }
+                | X64Inst::UComi { .. }
+                | X64Inst::SetCc { .. }
+                | X64Inst::SetFcc { .. }
+                | X64Inst::CMov { .. }
+                | X64Inst::AdcSbb { .. }
+                | X64Inst::IntOvf { .. }
+        )
+}
+
+/// RFLAGS-safe sinking of pure loop-backedge Phi-update instructions past the last intra-block use of `phi_v`
+/// so `coalesce_parcopies` can coalesce `next_v` directly onto `phi_v` with zero backedge `mov`s!
+fn sink_backedge_phi_defs(mf: &mut X64Func, n_vregs: usize, n_words: usize, live_out: &[u64]) {
+    if n_vregs > 8192 || mf.blocks.len() > 1024 {
+        return;
+    }
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for blk in &mf.blocks {
+        let mut depth = blk.loop_depth;
+        for &s in &blk.succs {
+            if (s as usize) < mf.blocks.len() {
+                depth = depth.max(mf.blocks[s as usize].loop_depth);
+            }
+        }
+        if depth == 0 {
+            continue;
+        }
+        for inst in &blk.insts {
+            if let X64Inst::ParCopy(moves) = inst {
+                for m in moves {
+                    if !m.dst.is_phys() && !m.src.is_phys() && m.dst != m.src {
+                        pairs.push((m.dst.0, m.src.0));
+                    }
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+
+    let mut def_blk = vec![u32::MAX; n_vregs];
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            for_each_vreg_def(inst, |v| {
+                let i = v.index();
+                if i < n_vregs {
+                    if def_blk[i] == u32::MAX {
+                        def_blk[i] = bi as u32;
+                    } else {
+                        def_blk[i] = u32::MAX - 1;
+                    }
+                }
+            });
+        }
+    }
+
+    for (phi_v, next_v) in pairs {
+        if (phi_v as usize) >= n_vregs || (next_v as usize) >= n_vregs {
+            continue;
+        }
+        let bi = def_blk[next_v as usize];
+        if bi >= mf.blocks.len() as u32 {
+            continue;
+        }
+        let bi = bi as usize;
+        let pw = (phi_v as usize) >> 6;
+        let pb = 1u64 << ((phi_v as usize) & 63);
+        if (live_out[bi * n_words + pw] & pb) != 0 {
+            continue;
+        }
+
+        let blk = &mut mf.blocks[bi];
+        let end_lim = blk.insts.iter().position(is_sink_barrier).unwrap_or(blk.insts.len());
+        let next_vr = X64Reg(next_v);
+        let phi_vr = X64Reg(phi_v);
+
+        let mut def_idx = None;
+        for (idx, inst) in blk.insts[..end_lim].iter().enumerate() {
+            let mut defs_next = false;
+            for_each_vreg_def(inst, |v| {
+                if v == next_vr {
+                    defs_next = true;
+                }
+            });
+            if defs_next {
+                def_idx = Some(idx);
+                break;
+            }
+        }
+        let Some(def_idx) = def_idx else {
+            continue;
+        };
+        if !is_sinkable_pure_vreg_alu(&blk.insts[def_idx]) {
+            continue;
+        }
+
+        let mut last_phi_use = def_idx;
+        for (idx, inst) in blk.insts[..end_lim].iter().enumerate().skip(def_idx + 1) {
+            let mut uses_phi = false;
+            for_each_vreg_use(inst, |v| {
+                if v == phi_vr {
+                    uses_phi = true;
+                }
+            });
+            if uses_phi {
+                last_phi_use = idx;
+            }
+        }
+        if last_phi_use <= def_idx {
+            continue;
+        }
+
+        let mut srcs = [X64Reg::INVALID; 4];
+        let mut n_srcs = 0usize;
+        for_each_vreg_use(&blk.insts[def_idx], |v| {
+            if n_srcs < 4 {
+                srcs[n_srcs] = v;
+                n_srcs += 1;
+            }
+        });
+
+        let mut safe = true;
+        for inst in &blk.insts[(def_idx + 1)..=last_phi_use] {
+            for_each_vreg_use(inst, |v| {
+                if v == next_vr {
+                    safe = false;
+                }
+            });
+            for_each_vreg_def(inst, |v| {
+                if srcs[..n_srcs].contains(&v) {
+                    safe = false;
+                }
+            });
+            if !safe {
+                break;
+            }
+        }
+        if safe {
+            blk.insts[def_idx..=last_phi_use].rotate_left(1);
+        }
+    }
+}
+
+/// Pre-regalloc exact SSA `ParCopy` Phi coalescing: eliminates loop-carried `Phi` back-edge copies (both GPR and XMM)
+/// even when linear-scan `[start, end]` spans would falsely overlap across trampoline blocks!
+fn coalesce_parcopies(mf: &mut X64Func, n_vregs: usize, n_words: usize, live_in: &mut [u64], live_out: &mut [u64]) -> bool {
+    let n_blocks = mf.blocks.len();
+    if n_vregs > 8192 || n_blocks > 1024 {
+        return false;
+    }
+
+    // Track which XMM vregs cross a call so we never merge a non-call-crossing XMM with a call-crossing one.
+    let mut xmm_crosses_call = vec![false; n_vregs];
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        if !blk.insts.iter().any(X64Inst::is_call_like) {
+            continue;
+        }
+        let base = bi * n_words;
+        let mut live = live_out[base..base + n_words].to_vec();
+        for inst in blk.insts.iter().rev() {
+            if inst.is_call_like() {
+                for (w, &bits) in live.iter().enumerate() {
+                    let mut m = bits;
+                    while m != 0 {
+                        let tz = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let v = (w << 6) + tz;
+                        if v < n_vregs && mf.vreg_class[v] == X64RegClass::Xmm {
+                            xmm_crosses_call[v] = true;
+                        }
+                    }
+                }
+            }
+            for_each_vreg_def(inst, |v| {
+                let i = v.index();
+                if i < n_vregs {
+                    live[i >> 6] &= !(1u64 << (i & 63));
+                }
+            });
+            for_each_vreg_use(inst, |v| {
+                let i = v.index();
+                if i < n_vregs {
+                    live[i >> 6] |= 1u64 << (i & 63);
+                }
+            });
+        }
+    }
+
+    let mut cands: Vec<(u16, u32, u32)> = Vec::new();
+    for blk in &mf.blocks {
+        let mut depth = blk.loop_depth;
+        for &s in &blk.succs {
+            if (s as usize) < n_blocks {
+                depth = depth.max(mf.blocks[s as usize].loop_depth);
+            }
+        }
+        for inst in &blk.insts {
+            if let X64Inst::ParCopy(moves) = inst {
+                for m in moves {
+                    if !m.dst.is_phys() && !m.src.is_phys() && m.dst != m.src {
+                        let (d, s) = (m.dst.0, m.src.0);
+                        if mf.vreg_class[d as usize] == mf.vreg_class[s as usize] {
+                            cands.push((depth, d, s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+    let mut uf: Vec<u32> = (0..n_vregs as u32).collect();
+    let find = |uf: &mut [u32], mut x: u32| -> u32 {
+        while uf[x as usize] != x {
+            uf[x as usize] = uf[uf[x as usize] as usize];
+            x = uf[x as usize];
+        }
+        x
+    };
+
+    let mut any = false;
+    for (depth, raw_d, raw_s) in cands {
+        let a = find(&mut uf, raw_d);
+        let b = find(&mut uf, raw_s);
+        if a == b {
+            continue;
+        }
+        let ha = mf.vreg_hint[a as usize];
+        let hb = mf.vreg_hint[b as usize];
+        if depth == 0 && ha != u8::MAX && hb != u8::MAX && ha != hb {
+            continue;
+        }
+        if mf.vreg_class[a as usize] == X64RegClass::Xmm && xmm_crosses_call[a as usize] != xmm_crosses_call[b as usize]
+        {
+            continue;
+        }
+        if vregs_interfere(mf, live_out, n_words, a, b) {
+            continue;
+        }
+        uf[b as usize] = a;
+        if ha == u8::MAX && hb != u8::MAX {
+            mf.vreg_hint[a as usize] = hb;
+        }
+        let a_vr = X64Reg(a);
+        let b_vr = X64Reg(b);
+        for blk in &mut mf.blocks {
+            for inst in &mut blk.insts {
+                for_each_vreg_mut(inst, |v| {
+                    if *v == b_vr {
+                        *v = a_vr;
+                    }
+                });
+                if let X64Inst::ParCopy(moves) = inst {
+                    moves.retain(|m| m.dst != m.src);
+                }
+            }
+            blk.insts.retain(|inst| match inst {
+                X64Inst::ParCopy(moves) => !moves.is_empty(),
+                X64Inst::Mov { dst, src, .. } => dst != src,
+                _ => true,
+            });
+        }
+        let (aw, ab) = ((a as usize) >> 6, 1u64 << ((a as usize) & 63));
+        let (bw, bb) = ((b as usize) >> 6, 1u64 << ((b as usize) & 63));
+        for bi in 0..n_blocks {
+            let base = bi * n_words;
+            if (live_in[base + bw] & bb) != 0 {
+                live_in[base + aw] |= ab;
+                live_in[base + bw] &= !bb;
+            }
+            if (live_out[base + bw] & bb) != 0 {
+                live_out[base + aw] |= ab;
+                live_out[base + bw] &= !bb;
+            }
+        }
+        any = true;
+    }
+    any
+}
+
+/// Computes exact natural loop depths on `mf.blocks` via iterative RPO back-edge reachability.
+fn compute_loop_depths(mf: &X64Func) -> Vec<u16> {
+    let n = mf.blocks.len();
+    let mut depths: Vec<u16> = mf.blocks.iter().map(|b| b.loop_depth).collect();
+    if n == 0 || n > 4096 {
+        return depths;
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        for &s in &blk.succs {
+            let si = s as usize;
+            if si < n {
+                preds[si].push(bi);
+            }
+        }
+    }
+    let mut visited = vec![false; n];
+    let mut post = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    visited[0] = true;
+    while let Some((u, idx)) = stack.last_mut() {
+        let cur = *u;
+        if *idx < mf.blocks[cur].succs.len() {
+            let v = mf.blocks[cur].succs[*idx] as usize;
+            *idx += 1;
+            if v < n && !visited[v] {
+                visited[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            post.push(cur);
+            stack.pop();
+        }
+    }
+    let mut rpo_idx = vec![usize::MAX; n];
+    for (ri, &b) in post.iter().rev().enumerate() {
+        rpo_idx[b] = ri;
+    }
+
+    let mut latches_by_hdr: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        if rpo_idx[bi] == usize::MAX {
+            continue;
+        }
+        for &s in &blk.succs {
+            let h = s as usize;
+            if h < n && rpo_idx[h] != usize::MAX && rpo_idx[h] <= rpo_idx[bi] {
+                latches_by_hdr[h].push(bi);
+            }
+        }
+    }
+
+    let mut computed = vec![0u16; n];
+    let mut in_loop = vec![false; n];
+    let mut wl = Vec::new();
+    for (h, latches) in latches_by_hdr.iter().enumerate() {
+        if latches.is_empty() {
+            continue;
+        }
+        in_loop.fill(false);
+        in_loop[h] = true;
+        wl.clear();
+        for &l in latches {
+            if !in_loop[l] {
+                in_loop[l] = true;
+                wl.push(l);
+            }
+        }
+        while let Some(u) = wl.pop() {
+            for &p in &preds[u] {
+                if rpo_idx[p] != usize::MAX && rpo_idx[p] >= rpo_idx[h] && !in_loop[p] {
+                    in_loop[p] = true;
+                    wl.push(p);
+                }
+            }
+        }
+        for bi in 0..n {
+            if in_loop[bi] {
+                computed[bi] = computed[bi].saturating_add(1);
+            }
+        }
+    }
+    for bi in 0..n {
+        depths[bi] = depths[bi].max(computed[bi]);
+    }
+    depths
+}
+
+fn push_range_merged(segs: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
+    if lo >= hi {
+        return;
+    }
+    if let Some(last) = segs.last_mut()
+        && last.1 >= lo
+    {
+        last.1 = last.1.max(hi);
+    } else {
+        segs.push((lo, hi));
+    }
+}
+
+/// Allocates physical x86_64 registers for every virtual `X64Reg` in `mf`, enforces all x86_64 2-address
+/// `tied_operand()` constraints, resolves all `ParCopy` groups (with cycle breaking), inserts spill reloads/stores
+/// and rematerializations, and computes exact SysV AMD64 stack frame & `X64Unwind` metadata.
+///
+/// Returns `true` on success, or `false` if the function exceeds the 16 MiB stack frame cap (clean stencil fallback).
+pub fn allocate(mf: &mut X64Func) -> bool {
+    let n_vregs = mf.vreg_class.len();
+    let n_blocks = mf.blocks.len();
+    if n_blocks == 0 {
+        return false;
+    }
+
+    // 1. Propagate ABI hints across `Mov` / `ParCopy` / 2-address tied edges for zero-copy coalescing!
+    for _ in 0..2 {
+        for blk in &mf.blocks {
+            for inst in &blk.insts {
+                match inst {
+                    X64Inst::Mov { dst, src, .. } => propagate_hint(&mut mf.vreg_hint, *dst, *src),
+                    X64Inst::ParCopy(moves) => {
+                        for m in moves {
+                            propagate_hint(&mut mf.vreg_hint, m.dst, m.src);
+                        }
+                    }
+                    _ => {
+                        if let Some((dst, tied)) = inst.tied_operand() {
+                            propagate_hint(&mut mf.vreg_hint, dst, tied);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Exact backward dataflow liveness + RFLAGS-safe backedge Phi sinking + pre-regalloc `ParCopy` coalescing!
+    let n_words = n_vregs.div_ceil(64).max(1);
+    let (mut live_in, mut live_out) = compute_liveness(mf, n_vregs, n_words);
+    sink_backedge_phi_defs(mf, n_vregs, n_words, &live_out);
+    if coalesce_parcopies(mf, n_vregs, n_words, &mut live_in, &mut live_out) {
+        let (li, lo) = compute_liveness(mf, n_vregs, n_words);
+        live_in = li;
+        live_out = lo;
+    }
+
+    // 3. Number instructions globally.
+    let mut blk_start = vec![0u32; n_blocks];
+    let mut blk_end = vec![0u32; n_blocks];
+    let mut cur_pos = 0u32;
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        blk_start[bi] = cur_pos;
+        cur_pos += blk.insts.len() as u32;
+        blk_end[bi] = cur_pos.max(blk_start[bi] + 1);
+        cur_pos = blk_end[bi];
+    }
+
+    // 4. Build exact hole-aware live-range segments (`vreg_ranges`), per-physical-register fixed live ranges,
+    //    exact CFG-aware `crosses_call`, `forbidden_gpr` masks, RFLAGS-safety flags, and remat candidates!
+    let loop_depths = compute_loop_depths(mf);
+    let mut iv_start = vec![u32::MAX; n_vregs];
+    let mut iv_end = vec![0u32; n_vregs];
+    let mut iv_weight = vec![0.0f64; n_vregs];
+    let mut crosses_call = vec![false; n_vregs];
+    let mut used_in_hot = vec![false; n_vregs];
+    let mut forbidden_gpr = vec![0u16; n_vregs];
+    let mut used_by_flag_consumer = vec![false; n_vregs];
+    let mut vreg_ranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_vregs];
+    let mut fixed_gpr_ranges: [Vec<(u32, u32)>; 16] = std::array::from_fn(|_| Vec::new());
+    let mut fixed_xmm_ranges: [Vec<(u32, u32)>; 16] = std::array::from_fn(|_| Vec::new());
+
+    let mut def_count = vec![0u32; n_vregs];
+    let mut remat_cand: Vec<Option<RematDef>> = vec![None; n_vregs];
+
+    let mut cur_end = vec![u32::MAX; n_vregs];
+    let mut active_in_blk: Vec<u32> = Vec::with_capacity(64);
+    let mut blk_segs: Vec<(u32, u32, u32)> = Vec::with_capacity(64);
+    let mut phys_gpr_segs: Vec<(u8, u32, u32)> = Vec::with_capacity(32);
+    let mut phys_xmm_segs: Vec<(u8, u32, u32)> = Vec::with_capacity(32);
+
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        let base = bi * n_words;
+        let b_lo = blk_start[bi];
+        let b_hi = blk_end[bi];
+        let is_cold_blk = blk.is_cold || matches!(blk.insts.last(), Some(X64Inst::Trap));
+        let w_factor = if is_cold_blk {
+            0.01
+        } else {
+            100.0f64.powi(loop_depths[bi].min(3) as i32)
+        };
+
+        // Forward pass: weights, def_count, remat candidates, fixed-reg forbidden masks, and flag-consumer uses.
+        for inst in &blk.insts {
+            match *inst {
+                X64Inst::MovImm { dst, is64, val } if !dst.is_phys() => {
+                    remat_cand[dst.index()] = Some(RematDef::MovImm { is64, val });
+                }
+                X64Inst::Lea { dst, mem: X64Mem::Slot { slot, disp } } if !dst.is_phys() => {
+                    remat_cand[dst.index()] = Some(RematDef::LeaSlot { slot, disp });
+                }
+                X64Inst::Lea { dst, mem: X64Mem::StackParam { off } } if !dst.is_phys() => {
+                    remat_cand[dst.index()] = Some(RematDef::LeaStackParam { off });
+                }
+                X64Inst::GlobalAddr { dst, kind }
+                    if !dst.is_phys() && !matches!(kind, GlobalKind::ExtDataGot(_)) =>
+                {
+                    remat_cand[dst.index()] = Some(RematDef::GlobalAddr { kind });
+                }
+                X64Inst::DivMod { rhs, .. } | X64Inst::MulHi { rhs, .. } => {
+                    if !rhs.is_phys() && rhs.is_valid() {
+                        forbidden_gpr[rhs.index()] |= (1 << RAX) | (1 << RDX);
+                    }
+                }
+                X64Inst::ShiftCl { dst, lhs, .. } => {
+                    if !dst.is_phys() && dst.is_valid() {
+                        forbidden_gpr[dst.index()] |= 1 << RCX;
+                    }
+                    if !lhs.is_phys() && lhs.is_valid() {
+                        forbidden_gpr[lhs.index()] |= 1 << RCX;
+                    }
+                }
+                X64Inst::AtomicCas { dst_ok, ptr, desired, .. } => {
+                    for r in [dst_ok, ptr, desired] {
+                        if !r.is_phys() && r.is_valid() {
+                            forbidden_gpr[r.index()] |= 1 << RAX;
+                        }
+                    }
+                }
+                X64Inst::AtomicRmw { dst, op, ptr, val, .. } => {
+                    if !matches!(op, AtomicRmwOp::Xchg | AtomicRmwOp::Add | AtomicRmwOp::Sub) {
+                        for r in [dst, ptr, val] {
+                            if !r.is_phys() && r.is_valid() {
+                                forbidden_gpr[r.index()] |= 1 << RAX;
+                            }
+                        }
+                    }
+                }
+                X64Inst::CMov { fval, tval, .. } => {
+                    for r in [fval, tval] {
+                        if !r.is_phys() && r.is_valid() {
+                            used_by_flag_consumer[r.index()] = true;
+                        }
+                    }
+                }
+                X64Inst::AdcSbb { lhs, rhs, .. } => {
+                    for r in [lhs, rhs] {
+                        if !r.is_phys() && r.is_valid() {
+                            used_by_flag_consumer[r.index()] = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for_each_vreg_use(inst, |v| {
+                let i = v.index();
+                iv_weight[i] += w_factor;
+                if !is_cold_blk {
+                    used_in_hot[i] = true;
+                }
+            });
+            for_each_vreg_def(inst, |v| {
+                let i = v.index();
+                iv_weight[i] += w_factor;
+                def_count[i] = def_count[i].saturating_add(1);
+                if !is_cold_blk {
+                    used_in_hot[i] = true;
+                }
+            });
+        }
+
+        // Exact backward liveness walk over `bi` (virtual registers + physical register fixed ranges).
+        for w in 0..n_words {
+            let mut lout = live_out[base + w];
+            while lout != 0 {
+                let tz = lout.trailing_zeros() as usize;
+                lout &= lout - 1;
+                let v = (w << 6) + tz;
+                if v < n_vregs && cur_end[v] == u32::MAX {
+                    cur_end[v] = b_hi;
+                    active_in_blk.push(v as u32);
+                }
+            }
+        }
+
+        let mut phys_gpr_end = [u32::MAX; 16];
+        let mut phys_xmm_end = [u32::MAX; 16];
+
+        for (ii, inst) in blk.insts.iter().enumerate().rev() {
+            let pos = b_lo + ii as u32;
+
+            // Landing pad liveness: any vreg live into `lpad` is live across this `Call`!
+            if let X64Inst::Call { lpad: Some(lp), .. } = *inst {
+                let lpi = lp as usize;
+                if lpi < n_blocks {
+                    let lp_base = lpi * n_words;
+                    for w in 0..n_words {
+                        let mut lp_in = live_in[lp_base + w];
+                        while lp_in != 0 {
+                            let tz = lp_in.trailing_zeros() as usize;
+                            lp_in &= lp_in - 1;
+                            let v = (w << 6) + tz;
+                            if v < n_vregs {
+                                if cur_end[v] == u32::MAX {
+                                    cur_end[v] = pos + 1;
+                                    active_in_blk.push(v as u32);
+                                } else if cur_end[v] < pos + 1 {
+                                    cur_end[v] = pos + 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Virtual defs end their backward live segment at `pos`.
+            for_each_vreg_def(inst, |v| {
+                let vi = v.index();
+                if vi < n_vregs {
+                    if cur_end[vi] != u32::MAX {
+                        let e = cur_end[vi].max(pos + 1);
+                        blk_segs.push((v.0, pos, e));
+                        cur_end[vi] = u32::MAX;
+                    } else {
+                        blk_segs.push((v.0, pos, pos + 1));
+                    }
+                }
+            });
+
+            // Physical defs flush their fixed-reg range `[pos, end)`.
+            for_each_phys_def(inst, |is_gpr, r| {
+                let ri = r as usize;
+                if is_gpr {
+                    let e = if phys_gpr_end[ri] != u32::MAX { phys_gpr_end[ri].max(pos + 1) } else { pos + 1 };
+                    phys_gpr_segs.push((r, pos, e));
+                    phys_gpr_end[ri] = u32::MAX;
+                } else {
+                    let e = if phys_xmm_end[ri] != u32::MAX { phys_xmm_end[ri].max(pos + 1) } else { pos + 1 };
+                    phys_xmm_segs.push((r, pos, e));
+                    phys_xmm_end[ri] = u32::MAX;
+                }
+            });
+
+            // Non-call clobbers (`MulHi`, `DivMod`, `AtomicCas`, `AtomicRmw`) occupy `[pos, pos + 1)`
+            // so any vreg live across `pos` cannot live in the clobbered physical reg!
+            if !inst.is_call_like() {
+                let cg = inst.clobber_gpr_mask();
+                if cg != 0 {
+                    for r in 0..16u8 {
+                        if (cg & (1 << r)) != 0 {
+                            phys_gpr_segs.push((r, pos, pos + 1));
+                        }
+                    }
+                }
+            } else {
+                // Exact CFG-aware `crosses_call`: every vreg still live BEFORE `Call`'s defs crosses this call!
+                for &v in &active_in_blk {
+                    if cur_end[v as usize] != u32::MAX {
+                        crosses_call[v as usize] = true;
+                    }
+                }
+            }
+
+            // Early-clobber protection on `AtomicRmw { dst, ptr, val }` and `AtomicCas { dst_ok, ptr, desired }`:
+            // `ptr` and `val`/`desired` must stay alive through `pos + 1` so `dst`/`dst_ok` never aliases `ptr`!
+            if matches!(inst, X64Inst::AtomicRmw { .. } | X64Inst::AtomicCas { .. }) {
+                for_each_vreg_use(inst, |v| {
+                    let vi = v.index();
+                    if vi < n_vregs {
+                        if cur_end[vi] == u32::MAX {
+                            cur_end[vi] = pos + 1;
+                            active_in_blk.push(v.0);
+                        } else if cur_end[vi] < pos + 1 {
+                            cur_end[vi] = pos + 1;
+                        }
+                    }
+                });
+            } else {
+                for_each_vreg_use(inst, |v| {
+                    let vi = v.index();
+                    if vi < n_vregs && cur_end[vi] == u32::MAX {
+                        cur_end[vi] = pos;
+                        active_in_blk.push(v.0);
+                    }
+                });
+            }
+
+            // Physical uses start a backward fixed-reg range ending at `pos`.
+            for_each_phys_use(inst, |is_gpr, r| {
+                let ri = r as usize;
+                if is_gpr {
+                    if phys_gpr_end[ri] == u32::MAX {
+                        phys_gpr_end[ri] = pos;
+                    }
+                } else if phys_xmm_end[ri] == u32::MAX {
+                    phys_xmm_end[ri] = pos;
+                }
+            });
+        }
+
+        for &v in &active_in_blk {
+            let vi = v as usize;
+            let e = cur_end[vi];
+            if e != u32::MAX {
+                cur_end[vi] = u32::MAX;
+                if e > b_lo {
+                    blk_segs.push((v, b_lo, e));
+                } else if bi == 0 {
+                    blk_segs.push((v, b_lo, b_lo + 1));
+                }
+            }
+        }
+        active_in_blk.clear();
+
+        for r in 0..16u8 {
+            if phys_gpr_end[r as usize] != u32::MAX {
+                let e = phys_gpr_end[r as usize];
+                if e > b_lo {
+                    phys_gpr_segs.push((r, b_lo, e));
+                }
+            }
+            if phys_xmm_end[r as usize] != u32::MAX {
+                let e = phys_xmm_end[r as usize];
+                if e > b_lo {
+                    phys_xmm_segs.push((r, b_lo, e));
+                }
+            }
+        }
+
+        for (v, lo, hi) in blk_segs.drain(..).rev() {
+            push_range_merged(&mut vreg_ranges[v as usize], lo, hi);
+        }
+        for (r, lo, hi) in phys_gpr_segs.drain(..).rev() {
+            push_range_merged(&mut fixed_gpr_ranges[r as usize], lo, hi);
+        }
+        for (r, lo, hi) in phys_xmm_segs.drain(..).rev() {
+            push_range_merged(&mut fixed_xmm_ranges[r as usize], lo, hi);
+        }
+    }
+
+    // Flatten virtual live-range segments into one cache-friendly array `all_ranges`.
+    let mut all_ranges: Vec<(u32, u32)> = Vec::with_capacity(n_vregs * 2);
+    let mut range_slice: Vec<(u32, u32)> = vec![(0, 0); n_vregs];
+    for (v, segs) in vreg_ranges.iter().enumerate() {
+        if segs.is_empty() {
+            continue;
+        }
+        let off = all_ranges.len() as u32;
+        all_ranges.extend_from_slice(segs);
+        range_slice[v] = (off, segs.len() as u32);
+        iv_start[v] = segs[0].0;
+        iv_end[v] = segs[segs.len() - 1].1;
+    }
+
+    // Finalize rematerialization candidates (single-def, non-entry-live GPRs; protect `MovImm(0)` from RFLAGS consumers!).
+    let mut remat_def: Vec<Option<RematDef>> = vec![None; n_vregs];
+    let raw_weight = iv_weight.clone();
+    for v in 0..n_vregs {
+        let live_in_entry = (live_in[v >> 6] & (1u64 << (v & 63))) != 0;
+        if def_count[v] == 1
+            && !live_in_entry
+            && mf.vreg_class[v] == X64RegClass::Gpr
+            && let Some(rd) = remat_cand[v]
+        {
+            if matches!(rd, RematDef::MovImm { val: 0, .. }) && used_by_flag_consumer[v] {
+                continue;
+            }
+            remat_def[v] = Some(rd);
+            let cap = match rd {
+                RematDef::MovImm { val: 0, .. } => 0.5,
+                RematDef::MovImm { is64, val } if is_small_imm32(val, is64) => 1.0,
+                RematDef::LeaSlot { .. } | RematDef::LeaStackParam { .. } | RematDef::GlobalAddr { .. } => 1.5,
+                RematDef::MovImm { .. } => 2.0,
+            };
+            iv_weight[v] = iv_weight[v].min(cap);
+        }
+    }
+
+    // Collect coalescing buddies (`Mov`, `ParCopy`, and 2-address `tied_operand()`!).
+    let mut buddy = vec![u32::MAX; n_vregs];
+    let mut set_buddy = |a: X64Reg, b: X64Reg| {
+        if !a.is_phys() && !b.is_phys() && a.is_valid() && b.is_valid() && a != b {
+            if buddy[a.index()] == u32::MAX {
+                buddy[a.index()] = b.0;
+            }
+            if buddy[b.index()] == u32::MAX {
+                buddy[b.index()] = a.0;
+            }
+        }
+    };
+    for blk in &mf.blocks {
+        for inst in &blk.insts {
+            match inst {
+                X64Inst::Mov { dst, src, .. } => set_buddy(*dst, *src),
+                X64Inst::ParCopy(moves) => {
+                    for m in moves {
+                        set_buddy(m.dst, m.src);
+                    }
+                }
+                _ => {
+                    if let Some((dst, tied)) = inst.tied_operand() {
+                        set_buddy(dst, tied);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut alloc: Vec<Option<Loc>> = vec![None; n_vregs];
+    let mut gpr_ivs: Vec<Interval> = Vec::new();
+    let mut xmm_ivs: Vec<Interval> = Vec::new();
+    for v in 0..n_vregs {
+        if iv_start[v] == u32::MAX {
+            continue;
+        }
+        let s = iv_start[v];
+        let e = iv_end[v];
+        let xcall = crosses_call[v];
+        // Eagerly rematerialize zero-cost `MovImm(0)` (when safe from RFLAGS consumers) and single-use depth-0
+        // call-crossing remats so they never dirty a callee-saved GPR or allocate a stack spill slot!
+        if let Some(rd) = remat_def[v]
+            && (matches!(rd, RematDef::MovImm { val: 0, .. }) || (xcall && raw_weight[v] <= 2.0))
+        {
+            alloc[v] = Some(Loc::Remat(rd));
+            continue;
+        }
+        let (range_off, range_len) = range_slice[v];
+        let iv = Interval {
+            vreg: v as u32,
+            class: mf.vreg_class[v],
+            start: s,
+            end: e,
+            range_off,
+            range_len,
+            weight: iv_weight[v],
+            crosses_call: xcall,
+            used_in_hot: used_in_hot[v],
+            hint: mf.vreg_hint[v],
+            forbidden_mask: if mf.vreg_class[v] == X64RegClass::Gpr { forbidden_gpr[v] } else { 0 },
+        };
+        if iv.class == X64RegClass::Gpr {
+            gpr_ivs.push(iv);
+        } else {
+            xmm_ivs.push(iv);
+        }
+    }
+
+    // 5. Run hole-aware Linear-Scan allocation on GPR (13 regs: 8 caller + 5 callee) and XMM (15 caller regs).
+    let mut spill_bytes: Vec<(u32, u32)> = Vec::new();
+    let mut used_callee_gpr = 0u16; // bits 0..=4 -> [RBX, R12, R13, R14, R15]
+
+    linear_scan_bank(
+        &mut gpr_ivs,
+        &all_ranges,
+        &fixed_gpr_ranges,
+        CALLER_GPRS,
+        CALLEE_GPRS,
+        &buddy,
+        &mut alloc,
+        &mut spill_bytes,
+        &mut used_callee_gpr,
+        true,
+    );
+    linear_scan_bank(
+        &mut xmm_ivs,
+        &all_ranges,
+        &fixed_xmm_ranges,
+        &ALLOC_XMMS,
+        &[],
+        &buddy,
+        &mut alloc,
+        &mut spill_bytes,
+        &mut used_callee_gpr,
+        false,
+    );
+
+    // 6. Compute stack offsets for `out_args`, local `slots`, and hole-reused spill slots!
+    let mut cur_off = mf.out_args.next_multiple_of(8);
+    let mut slot_offs = vec![0u32; mf.slots.len()];
+    for (si, &(size, align, dead)) in mf.slots.iter().enumerate() {
+        if dead || size == 0 {
+            continue;
+        }
+        let a = align.max(1);
+        cur_off = cur_off.next_multiple_of(a);
+        slot_offs[si] = cur_off;
+        cur_off += size;
+    }
+
+    // Hole-aware spill slot reuse: disjoint spilled intervals share the exact same `[rsp + off]` slot!
+    spill_bytes.sort_unstable_by_key(|&(v, _)| (iv_start[v as usize], iv_end[v as usize], v));
+    let mut spill_slots_8: Vec<(i32, u32, Vec<(u32, u32)>)> = Vec::new();
+    let mut spill_slots_16: Vec<(i32, u32, Vec<(u32, u32)>)> = Vec::new();
+    for (v, sz) in spill_bytes {
+        if let Some(rd) = remat_def[v as usize] {
+            alloc[v as usize] = Some(Loc::Remat(rd));
+            continue;
+        }
+        let vi = v as usize;
+        let s = iv_start[vi];
+        let e = iv_end[vi];
+        let (roff, rlen) = range_slice[vi];
+        let v_ranges = &all_ranges[roff as usize..(roff + rlen) as usize];
+        let pool = if sz <= 8 { &mut spill_slots_8 } else { &mut spill_slots_16 };
+        let reusable = pool.iter_mut().find(|(_, max_end, members)| {
+            if *max_end <= s {
+                return true;
+            }
+            if rlen == 0 {
+                return false;
+            }
+            members.iter().all(|&(moff, mlen)| {
+                let m_ranges = &all_ranges[moff as usize..(moff + mlen) as usize];
+                !ranges_overlap(m_ranges, v_ranges)
+            })
+        });
+        if let Some((off, max_end, members)) = reusable {
+            *max_end = (*max_end).max(e);
+            if rlen > 0 {
+                members.push((roff, rlen));
+            }
+            alloc[vi] = Some(Loc::Spill(*off));
+        } else {
+            let a = sz.max(8);
+            cur_off = cur_off.next_multiple_of(a);
+            let off = cur_off as i32;
+            cur_off += sz;
+            let mut members = Vec::with_capacity(4);
+            if rlen > 0 {
+                members.push((roff, rlen));
+            }
+            pool.push((off, e, members));
+            alloc[vi] = Some(Loc::Spill(off));
+        }
+    }
+
+    // Reserve lazy emergency save-slot offsets (allocated into `cur_off` ONLY if any instruction needs them!).
+    let emer_gpr_base = cur_off.next_multiple_of(8);
+    let emer_xmm_base = (emer_gpr_base + 24).next_multiple_of(16);
+    let mut emer_state = EmerState {
+        gpr_base: emer_gpr_base as i32,
+        xmm_base: emer_xmm_base as i32,
+        max_gpr: 0,
+        max_xmm: 0,
+    };
+
+    // 7. Rewrite every instruction: virtual -> physical regs, 2-address lowering, `ParCopy` resolution, spills!
+    for blk in &mut mf.blocks {
+        let old = std::mem::take(&mut blk.insts);
+        let mut new_insts = Vec::with_capacity(old.len() + 4);
+        for inst in old {
+            rewrite_inst(inst, &alloc, &mf.vreg_class, &mut emer_state, &mut new_insts);
+        }
+        blk.insts = new_insts;
+    }
+
+    if emer_state.max_xmm > 0 {
+        cur_off = emer_xmm_base + emer_state.max_xmm * 16;
+    } else if emer_state.max_gpr > 0 {
+        cur_off = emer_gpr_base + emer_state.max_gpr * 8;
+    }
+
+    // 8. Finalize SysV AMD64 stack frame layout (`rsp % 16 == 0` at every `call` and for every 16B spill/slot!).
+    let local_bytes = cur_off;
+    let is_frameless = !mf.has_calls && !mf.uses_fp && used_callee_gpr == 0;
+    let has_fp = !is_frameless;
+    let frame_bytes = if is_frameless {
+        // Entry `rsp % 16 == 8`. Zero-byte leaf stays 0; non-empty leaf pads to `8 (mod 16)` so `rsp % 16 == 0`!
+        if local_bytes == 0 {
+            0
+        } else {
+            ((local_bytes.max(8) + 7) & !15) + 8
+        }
+    } else {
+        // Entry `rsp % 16 == 8` -> `push rbp` (`%16 == 0`) -> `n_saved` pushes -> `sub rsp, frame_bytes`.
+        // Need `(n_saved * 8 + frame_bytes) % 16 == 0`!
+        let n_saved = used_callee_gpr.count_ones();
+        if (n_saved & 1) == 0 {
+            local_bytes.next_multiple_of(16)
+        } else if local_bytes == 0 {
+            8
+        } else {
+            ((local_bytes + 7) & !15) + 8
+        }
+    };
+
+    if frame_bytes > (16 << 20) {
+        return false;
+    }
+
+    mf.slot_offs = slot_offs;
+    mf.local_bytes = local_bytes;
+    mf.frame_bytes = frame_bytes;
+    mf.saved_gpr_mask = used_callee_gpr;
+    mf.has_fp = has_fp;
+    mf.frameless = is_frameless;
+    true
+}
+
+fn propagate_hint(hints: &mut [u8], a: X64Reg, b: X64Reg) {
+    if !a.is_valid() || !b.is_valid() {
+        return;
+    }
+    if a.is_phys() && !b.is_phys() {
+        let bi = b.index();
+        if bi < hints.len() && hints[bi] == u8::MAX {
+            hints[bi] = a.phys_num();
+        }
+    } else if b.is_phys() && !a.is_phys() {
+        let ai = a.index();
+        if ai < hints.len() && hints[ai] == u8::MAX {
+            hints[ai] = b.phys_num();
+        }
+    } else if !a.is_phys() && !b.is_phys() {
+        let (ai, bi) = (a.index(), b.index());
+        if ai < hints.len() && bi < hints.len() {
+            if hints[ai] != u8::MAX && hints[bi] == u8::MAX {
+                hints[bi] = hints[ai];
+            } else if hints[bi] != u8::MAX && hints[ai] == u8::MAX {
+                hints[ai] = hints[bi];
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_scan_bank(
+    ivs: &mut [Interval],
+    all_ranges: &[(u32, u32)],
+    fixed_ranges: &[Vec<(u32, u32)>; 16],
+    caller_regs: &[u8],
+    callee_regs: &[u8],
+    buddy: &[u32],
+    alloc: &mut [Option<Loc>],
+    spill_bytes: &mut Vec<(u32, u32)>,
+    used_callee_gpr: &mut u16,
+    is_gpr: bool,
+) {
+    ivs.sort_unstable_by_key(|iv| (iv.start, iv.end, iv.vreg));
+    let mut active: Vec<ActiveEntry> = Vec::with_capacity(64);
+
+    let mark_callee = |r: u8, used_gpr: &mut u16| {
+        if is_gpr
+            && let Some(bit) = callee_saved_bit(r)
+        {
+            *used_gpr |= 1u16 << bit;
+        }
+    };
+    let is_fresh_callee = |r: u8, used_gpr: u16| -> bool {
+        if is_gpr
+            && let Some(bit) = callee_saved_bit(r)
+        {
+            (used_gpr & (1u16 << bit)) == 0
+        } else {
+            false
+        }
+    };
+
+    for iv in ivs.iter() {
+        // Expire intervals whose `end <= iv.start`.
+        let mut keep = 0;
+        for i in 0..active.len() {
+            if active[i].end > iv.start {
+                active[keep] = active[i];
+                keep += 1;
+            }
+        }
+        active.truncate(keep);
+
+        // SysV AMD64: all 16 XMMs are caller-saved, so any XMM interval crossing a call MUST spill (16 bytes)!
+        if !is_gpr && iv.crosses_call {
+            spill_bytes.push((iv.vreg, 16));
+            continue;
+        }
+
+        let iv_ranges = &all_ranges[iv.range_off as usize..(iv.range_off + iv.range_len) as usize];
+
+        // Exact hole-aware interference bitmask: combine active virtual intervals, fixed physical register ranges,
+        // and instruction-level forbidden registers (`RCX` on `ShiftCl`, `RAX`/`RDX` on `DivMod`/`MulHi`, etc.)!
+        let mut fixed_blocked = iv.forbidden_mask;
+        for &r in caller_regs.iter().chain(callee_regs.iter()) {
+            let fr = &fixed_ranges[r as usize];
+            if !fr.is_empty() && ranges_overlap(fr, iv_ranges) {
+                fixed_blocked |= 1u16 << r;
+            }
+        }
+        let mut blocked = fixed_blocked;
+        for a in &active {
+            if (blocked & (1u16 << a.reg)) != 0 {
+                continue;
+            }
+            let overlaps = if a.range_len == 1 && iv.range_len == 1 {
+                true
+            } else {
+                let a_ranges = &all_ranges[a.range_off as usize..(a.range_off + a.range_len) as usize];
+                ranges_overlap(a_ranges, iv_ranges)
+            };
+            if overlaps {
+                blocked |= 1u16 << a.reg;
+            }
+        }
+
+        // Preferred hint (ABI hint or already-allocated coalescing/2-address buddy).
+        let mut pref = iv.hint;
+        if pref == u8::MAX {
+            let b = buddy[iv.vreg as usize];
+            if b != u32::MAX
+                && let Some(Loc::Reg(r)) = alloc[b as usize]
+            {
+                pref = r;
+            }
+        }
+
+        let reg_allowed = |r: u8| -> bool {
+            if (fixed_blocked & (1u16 << r)) != 0 {
+                return false;
+            }
+            if iv.crosses_call {
+                callee_regs.contains(&r)
+            } else {
+                caller_regs.contains(&r) || callee_regs.contains(&r)
+            }
+        };
+
+        // 1. Try preferred hint register if free & allowed (without dirtying a fresh callee-saved reg unnecessarily).
+        let mut chosen: Option<u8> = None;
+        if pref != u8::MAX && reg_allowed(pref) && (blocked & (1u16 << pref)) == 0 {
+            let dirty_fresh_callee = (!iv.crosses_call || !iv.used_in_hot) && is_fresh_callee(pref, *used_callee_gpr);
+            if !dirty_fresh_callee {
+                chosen = Some(pref);
+            }
+        }
+        // 2. Try free caller-saved regs first (zero callee-save push/pop cost!).
+        if chosen.is_none() && !iv.crosses_call {
+            for &r in caller_regs {
+                if (blocked & (1u16 << r)) == 0 {
+                    chosen = Some(r);
+                    break;
+                }
+            }
+        }
+        // 3. Try free callee-saved regs (cold-only intervals reuse already-dirty callee-saved regs only).
+        if chosen.is_none() {
+            for &r in callee_regs {
+                if (blocked & (1u16 << r)) == 0 && (iv.used_in_hot || !is_fresh_callee(r, *used_callee_gpr)) {
+                    chosen = Some(r);
+                    break;
+                }
+            }
+        }
+
+        if let Some(r) = chosen {
+            alloc[iv.vreg as usize] = Some(Loc::Reg(r));
+            mark_callee(r, used_callee_gpr);
+            active.push(ActiveEntry {
+                end: iv.end,
+                range_off: iv.range_off,
+                range_len: iv.range_len,
+                reg: r,
+                vreg: iv.vreg,
+                weight: iv.weight,
+                class: iv.class,
+            });
+        } else {
+            // Hole-aware eviction heuristic: pick lowest total overlapping spill weight among allowed registers.
+            let mut sum_w = [0.0f64; 16];
+            let mut max_end = [0u32; 16];
+            let mut cnt = [0u32; 16];
+            for a in &active {
+                if !reg_allowed(a.reg) {
+                    continue;
+                }
+                let overlaps = if a.range_len == 1 && iv.range_len == 1 {
+                    true
+                } else {
+                    let a_ranges = &all_ranges[a.range_off as usize..(a.range_off + a.range_len) as usize];
+                    ranges_overlap(a_ranges, iv_ranges)
+                };
+                if overlaps {
+                    let ri = a.reg as usize;
+                    sum_w[ri] += a.weight;
+                    max_end[ri] = max_end[ri].max(a.end);
+                    cnt[ri] += 1;
+                }
+            }
+
+            let mut best_reg: Option<u8> = None;
+            let mut best_weight = f64::INFINITY;
+            let mut best_end = 0u32;
+            let consider = |r: u8, best_reg: &mut Option<u8>, best_weight: &mut f64, best_end: &mut u32| {
+                let ri = r as usize;
+                if cnt[ri] == 0 {
+                    return;
+                }
+                let w = sum_w[ri];
+                let e = max_end[ri];
+                if w < *best_weight || (w == *best_weight && e > *best_end) {
+                    *best_weight = w;
+                    *best_end = e;
+                    *best_reg = Some(r);
+                }
+            };
+            if !iv.crosses_call {
+                for &r in caller_regs {
+                    if (fixed_blocked & (1u16 << r)) == 0 {
+                        consider(r, &mut best_reg, &mut best_weight, &mut best_end);
+                    }
+                }
+            }
+            for &r in callee_regs {
+                if (fixed_blocked & (1u16 << r)) == 0 {
+                    consider(r, &mut best_reg, &mut best_weight, &mut best_end);
+                }
+            }
+
+            let should_evict = best_reg.is_some()
+                && (best_weight < iv.weight || (best_weight == iv.weight && best_end > iv.end));
+            if should_evict {
+                let r = best_reg.unwrap();
+                let mut keep = 0;
+                for i in 0..active.len() {
+                    let a = active[i];
+                    let evict_this = a.reg == r
+                        && if a.range_len == 1 && iv.range_len == 1 {
+                            true
+                        } else {
+                            let a_ranges = &all_ranges[a.range_off as usize..(a.range_off + a.range_len) as usize];
+                            ranges_overlap(a_ranges, iv_ranges)
+                        };
+                    if evict_this {
+                        let sz = if a.class == X64RegClass::Xmm { 16 } else { 8 };
+                        spill_bytes.push((a.vreg, sz));
+                    } else {
+                        active[keep] = a;
+                        keep += 1;
+                    }
+                }
+                active.truncate(keep);
+                alloc[iv.vreg as usize] = Some(Loc::Reg(r));
+                mark_callee(r, used_callee_gpr);
+                active.push(ActiveEntry {
+                    end: iv.end,
+                    range_off: iv.range_off,
+                    range_len: iv.range_len,
+                    reg: r,
+                    vreg: iv.vreg,
+                    weight: iv.weight,
+                    class: iv.class,
+                });
+            } else {
+                let sz = if iv.class == X64RegClass::Xmm { 16 } else { 8 };
+                spill_bytes.push((iv.vreg, sz));
+            }
+        }
+    }
+}
+
+#[inline]
+fn loc_of(v: X64Reg, alloc: &[Option<Loc>]) -> Loc {
+    if v.is_phys() {
+        Loc::Reg(v.phys_num())
+    } else if !v.is_valid() {
+        Loc::Reg(RAX)
+    } else {
+        alloc[v.index()].unwrap_or(Loc::Reg(RAX))
+    }
+}
+
+#[inline]
+fn spill_mem_size(class: X64RegClass) -> X64MemSize {
+    match class {
+        X64RegClass::Gpr => X64MemSize::U64,
+        X64RegClass::Xmm => X64MemSize::V128,
+    }
+}
+
+/// Tracks lazy emergency temp save slots used ONLY when an instruction has 2+ simultaneous spilled operands
+/// of the same register bank or needs a temp distinct from `SCRATCH_GPR`/`SCRATCH_XMM`.
+struct EmerState {
+    gpr_base: i32,
+    xmm_base: i32,
+    max_gpr: u32,
+    max_xmm: u32,
+}
+
+impl EmerState {
+    fn gpr_slot(&mut self, idx: u32) -> i32 {
+        self.max_gpr = self.max_gpr.max(idx + 1);
+        self.gpr_base + (idx as i32) * 8
+    }
+
+    fn xmm_slot(&mut self, idx: u32) -> i32 {
+        self.max_xmm = self.max_xmm.max(idx + 1);
+        self.xmm_base + (idx as i32) * 16
+    }
+}
+
+fn pick_clean_gpr(avoid_mask: u16) -> u8 {
+    for r in EMER_GPR_ORDER {
+        if (avoid_mask & (1u16 << r)) == 0 {
+            return r;
+        }
+    }
+    R10
+}
+
+fn pick_clean_xmm(avoid_mask: u16) -> u8 {
+    for r in ALLOC_XMMS.into_iter().rev() {
+        if (avoid_mask & (1u16 << r)) == 0 {
+            return r;
+        }
+    }
+    14
+}
+
+/// Resolves a simultaneous parallel copy group (including arbitrary `Reg`/`Spill`/`Remat` cycles!) using
+/// `SCRATCH_GPR` (`R11`) / `SCRATCH_XMM` (`XMM15`), borrowing an emergency temp ONLY on `Spill <-> Spill` cycles.
+fn emit_par_copy(moves: &[X64CopyMove], alloc: &[Option<Loc>], emer: &mut EmerState, out: &mut Vec<X64Inst>) {
+    let mut gpr_pending: Vec<(Loc, Loc)> = Vec::new();
+    let mut xmm_pending: Vec<(Loc, Loc)> = Vec::new();
+    for m in moves {
+        let d = loc_of(m.dst, alloc);
+        let s = loc_of(m.src, alloc);
+        if d == s {
+            continue;
+        }
+        if m.class == X64RegClass::Gpr {
+            gpr_pending.push((d, s));
+        } else {
+            xmm_pending.push((d, s));
+        }
+    }
+    resolve_bank_copies(&mut gpr_pending, X64RegClass::Gpr, SCRATCH_GPR, emer, out);
+    resolve_bank_copies(&mut xmm_pending, X64RegClass::Xmm, SCRATCH_XMM, emer, out);
+}
+
+fn emit_loc_move(
+    dst: Loc,
+    src: Loc,
+    class: X64RegClass,
+    scratch: u8,
+    scratch_busy: bool,
+    avoid_mask: u16,
+    emer: &mut EmerState,
+    out: &mut Vec<X64Inst>,
+) {
+    let sz = spill_mem_size(class);
+    match (dst, src) {
+        (Loc::Reg(d), Loc::Reg(s)) if d != s => {
+            out.push(X64Inst::Mov { dst: X64Reg::phys(d), src: X64Reg::phys(s), class });
+        }
+        (Loc::Reg(d), Loc::Spill(off)) => {
+            out.push(X64Inst::Load { dst: X64Reg::phys(d), size: sz, mem: X64Mem::Spill { off } });
+        }
+        (Loc::Reg(d), Loc::Remat(rd)) => {
+            emit_remat(d, rd, out);
+        }
+        (Loc::Spill(off), Loc::Reg(s)) => {
+            out.push(X64Inst::Store { src: X64Reg::phys(s), size: sz, mem: X64Mem::Spill { off } });
+        }
+        (Loc::Spill(off), Loc::Remat(rd)) => {
+            if !scratch_busy {
+                emit_remat(scratch, rd, out);
+                out.push(X64Inst::Store { src: X64Reg::phys(scratch), size: sz, mem: X64Mem::Spill { off } });
+            } else {
+                let tmp = pick_clean_gpr(avoid_mask | (1 << scratch) | (1 << RSP) | (1 << RBP));
+                let eslot = emer.gpr_slot(0);
+                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+                emit_remat(tmp, rd, out);
+                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off } });
+                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+            }
+        }
+        (Loc::Spill(od), Loc::Spill(os)) if od != os => {
+            if !scratch_busy {
+                out.push(X64Inst::Load { dst: X64Reg::phys(scratch), size: sz, mem: X64Mem::Spill { off: os } });
+                out.push(X64Inst::Store { src: X64Reg::phys(scratch), size: sz, mem: X64Mem::Spill { off: od } });
+            } else if class == X64RegClass::Gpr {
+                let tmp = pick_clean_gpr(avoid_mask | (1 << scratch) | (1 << RSP) | (1 << RBP));
+                let eslot = emer.gpr_slot(0);
+                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: os } });
+                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: od } });
+                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+            } else {
+                let tmp = pick_clean_xmm(avoid_mask | (1 << scratch));
+                let eslot = emer.xmm_slot(0);
+                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::V128, mem: X64Mem::Spill { off: eslot } });
+                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: os } });
+                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: od } });
+                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::V128, mem: X64Mem::Spill { off: eslot } });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_bank_copies(
+    pending: &mut Vec<(Loc, Loc)>,
+    class: X64RegClass,
+    scratch: u8,
+    emer: &mut EmerState,
+    out: &mut Vec<X64Inst>,
+) {
+    pending.retain(|&(d, s)| d != s);
+    while !pending.is_empty() {
+        let mut ready = None;
+        for i in 0..pending.len() {
+            let d = pending[i].0;
+            if !pending.iter().any(|&(_, s)| s == d) {
+                ready = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = ready {
+            let (d, s) = pending.swap_remove(i);
+            let scratch_busy = pending.iter().any(|&(_, ps)| ps == Loc::Reg(scratch));
+            let mut avoid = 0u16;
+            if scratch_busy {
+                for &(pd, ps) in pending.iter() {
+                    if let Loc::Reg(r) = pd {
+                        avoid |= 1u16 << r;
+                    }
+                    if let Loc::Reg(r) = ps {
+                        avoid |= 1u16 << r;
+                    }
+                }
+            }
+            emit_loc_move(d, s, class, scratch, scratch_busy, avoid, emer, out);
+        } else {
+            // Pure cycle: save `pending[0].1` (`src`) into `scratch`, redirect all reads of `src` to `scratch`.
+            let (_, s) = pending[0];
+            emit_loc_move(Loc::Reg(scratch), s, class, scratch, false, 0, emer, out);
+            for item in pending.iter_mut() {
+                if item.1 == s {
+                    item.1 = Loc::Reg(scratch);
+                }
+            }
+        }
+    }
+}
+
+struct RewriteCx<'a> {
+    alloc: &'a [Option<Loc>],
+    classes: &'a [X64RegClass],
+    emer: &'a mut EmerState,
+    avoid_gpr_mask: u16,
+    avoid_xmm_mask: u16,
+    scratch_gpr_free: bool,
+    scratch_xmm_free: bool,
+    emer_gpr_cnt: u32,
+    emer_xmm_cnt: u32,
+    loaded_gpr: [(X64Reg, X64Reg); 4],
+    loaded_gpr_len: usize,
+    loaded_xmm: [(X64Reg, X64Reg); 4],
+    loaded_xmm_len: usize,
+    pre: Vec<X64Inst>,
+    post_store: Vec<X64Inst>,
+    post_restore: Vec<X64Inst>,
+}
+
+impl<'a> RewriteCx<'a> {
+    fn new(
+        inst: &X64Inst,
+        alloc: &'a [Option<Loc>],
+        classes: &'a [X64RegClass],
+        emer: &'a mut EmerState,
+        avoid_scratch_gpr: bool,
+        avoid_scratch_xmm: bool,
+    ) -> Self {
+        let mut avoid_gpr_mask: u16 = (1 << RSP) | (1 << RBP) | (1 << SCRATCH_GPR);
+        let mut avoid_xmm_mask: u16 = 1 << SCRATCH_XMM;
+        avoid_gpr_mask |= inst.clobber_gpr_mask();
+        // Mark every physical register already allocated to any operand (use or def) of `inst` so an emergency
+        // temp never collides with another operand of the same instruction!
+        inst.for_each_use(|r| {
+            if r.is_phys() {
+                avoid_gpr_mask |= 1u16 << r.phys_num();
+            } else if r.is_valid()
+                && let Loc::Reg(p) = loc_of(r, alloc)
+            {
+                if classes[r.index()] == X64RegClass::Gpr {
+                    avoid_gpr_mask |= 1u16 << p;
+                } else {
+                    avoid_xmm_mask |= 1u16 << p;
+                }
+            }
+        });
+        inst.for_each_def(|r| {
+            if r.is_phys() {
+                avoid_gpr_mask |= 1u16 << r.phys_num();
+            } else if r.is_valid()
+                && let Loc::Reg(p) = loc_of(r, alloc)
+            {
+                if classes[r.index()] == X64RegClass::Gpr {
+                    avoid_gpr_mask |= 1u16 << p;
+                } else {
+                    avoid_xmm_mask |= 1u16 << p;
+                }
+            }
+        });
+        for_each_phys_use(inst, |is_gpr, r| {
+            if is_gpr {
+                avoid_gpr_mask |= 1u16 << r;
+            } else {
+                avoid_xmm_mask |= 1u16 << r;
+            }
+        });
+        for_each_phys_def(inst, |is_gpr, r| {
+            if is_gpr {
+                avoid_gpr_mask |= 1u16 << r;
+            } else {
+                avoid_xmm_mask |= 1u16 << r;
+            }
+        });
+
+        Self {
+            alloc,
+            classes,
+            emer,
+            avoid_gpr_mask,
+            avoid_xmm_mask,
+            scratch_gpr_free: !avoid_scratch_gpr,
+            scratch_xmm_free: !avoid_scratch_xmm,
+            emer_gpr_cnt: 0,
+            emer_xmm_cnt: 0,
+            loaded_gpr: [(X64Reg::INVALID, X64Reg::INVALID); 4],
+            loaded_gpr_len: 0,
+            loaded_xmm: [(X64Reg::INVALID, X64Reg::INVALID); 4],
+            loaded_xmm_len: 0,
+            pre: Vec::new(),
+            post_store: Vec::new(),
+            post_restore: Vec::new(),
+        }
+    }
+
+    fn class_of(&self, v: X64Reg) -> X64RegClass {
+        if v.is_phys() || !v.is_valid() {
+            X64RegClass::Gpr
+        } else {
+            self.classes[v.index()]
+        }
+    }
+
+    /// Allocates a clean physical temporary register of `cls` (`SCRATCH_GPR`/`SCRATCH_XMM` first if free,
+    /// otherwise saves a clean victim register to a lazy emergency slot and schedules its restore after the inst!).
+    fn take_temp(&mut self, cls: X64RegClass) -> u8 {
+        if cls == X64RegClass::Gpr {
+            if self.scratch_gpr_free {
+                self.scratch_gpr_free = false;
+                return SCRATCH_GPR;
+            }
+            let r = pick_clean_gpr(self.avoid_gpr_mask);
+            self.avoid_gpr_mask |= 1u16 << r;
+            let eslot = self.emer.gpr_slot(self.emer_gpr_cnt);
+            self.emer_gpr_cnt += 1;
+            self.pre.push(X64Inst::Store {
+                src: X64Reg::phys(r),
+                size: X64MemSize::U64,
+                mem: X64Mem::Spill { off: eslot },
+            });
+            self.post_restore.push(X64Inst::Load {
+                dst: X64Reg::phys(r),
+                size: X64MemSize::U64,
+                mem: X64Mem::Spill { off: eslot },
+            });
+            r
+        } else {
+            if self.scratch_xmm_free {
+                self.scratch_xmm_free = false;
+                return SCRATCH_XMM;
+            }
+            let r = pick_clean_xmm(self.avoid_xmm_mask);
+            self.avoid_xmm_mask |= 1u16 << r;
+            let eslot = self.emer.xmm_slot(self.emer_xmm_cnt);
+            self.emer_xmm_cnt += 1;
+            self.pre.push(X64Inst::Store {
+                src: X64Reg::phys(r),
+                size: X64MemSize::V128,
+                mem: X64Mem::Spill { off: eslot },
+            });
+            self.post_restore.push(X64Inst::Load {
+                dst: X64Reg::phys(r),
+                size: X64MemSize::V128,
+                mem: X64Mem::Spill { off: eslot },
+            });
+            r
+        }
+    }
+
+    /// Rewrites a read operand `v` to a physical `X64Reg` (reloading/rematerializing into a temp if needed,
+    /// deduplicating repeated reads of the same vreg within one instruction).
+    fn r(&mut self, v: X64Reg) -> X64Reg {
+        match loc_of(v, self.alloc) {
+            Loc::Reg(r) => X64Reg::phys(r),
+            Loc::Spill(off) => {
+                let cls = self.class_of(v);
+                if cls == X64RegClass::Gpr {
+                    for &(prev, phys) in &self.loaded_gpr[..self.loaded_gpr_len] {
+                        if prev == v {
+                            return phys;
+                        }
+                    }
+                    let tr = self.take_temp(cls);
+                    let phys = X64Reg::phys(tr);
+                    self.pre.push(X64Inst::Load {
+                        dst: phys,
+                        size: X64MemSize::U64,
+                        mem: X64Mem::Spill { off },
+                    });
+                    if self.loaded_gpr_len < 4 {
+                        self.loaded_gpr[self.loaded_gpr_len] = (v, phys);
+                        self.loaded_gpr_len += 1;
+                    }
+                    phys
+                } else {
+                    for &(prev, phys) in &self.loaded_xmm[..self.loaded_xmm_len] {
+                        if prev == v {
+                            return phys;
+                        }
+                    }
+                    let tr = self.take_temp(cls);
+                    let phys = X64Reg::phys(tr);
+                    self.pre.push(X64Inst::Load {
+                        dst: phys,
+                        size: X64MemSize::V128,
+                        mem: X64Mem::Spill { off },
+                    });
+                    if self.loaded_xmm_len < 4 {
+                        self.loaded_xmm[self.loaded_xmm_len] = (v, phys);
+                        self.loaded_xmm_len += 1;
+                    }
+                    phys
+                }
+            }
+            Loc::Remat(rd) => {
+                for &(prev, phys) in &self.loaded_gpr[..self.loaded_gpr_len] {
+                    if prev == v {
+                        return phys;
+                    }
+                }
+                let tr = self.take_temp(X64RegClass::Gpr);
+                let phys = X64Reg::phys(tr);
+                emit_remat(tr, rd, &mut self.pre);
+                if self.loaded_gpr_len < 4 {
+                    self.loaded_gpr[self.loaded_gpr_len] = (v, phys);
+                    self.loaded_gpr_len += 1;
+                }
+                phys
+            }
+        }
+    }
+
+    fn r_mem(&mut self, mem: X64Mem) -> X64Mem {
+        match mem {
+            X64Mem::BaseDisp { base, disp } => X64Mem::BaseDisp { base: self.r(base), disp },
+            X64Mem::Sib { base, idx, scale, disp } => {
+                let b = self.r(base);
+                let i = self.r(idx);
+                X64Mem::Sib { base: b, idx: i, scale, disp }
+            }
+            other => other,
+        }
+    }
+
+    /// Rewrites an untied write operand `v` to a physical `X64Reg`, scheduling a spill store after the instruction.
+    fn w(&mut self, v: X64Reg) -> X64Reg {
+        match loc_of(v, self.alloc) {
+            Loc::Reg(r) => X64Reg::phys(r),
+            Loc::Spill(off) => {
+                let cls = self.class_of(v);
+                let tr = self.take_temp(cls);
+                let phys = X64Reg::phys(tr);
+                self.post_store.push(X64Inst::Store {
+                    src: phys,
+                    size: spill_mem_size(cls),
+                    mem: X64Mem::Spill { off },
+                });
+                phys
+            }
+            Loc::Remat(_) => {
+                let tr = self.take_temp(X64RegClass::Gpr);
+                X64Reg::phys(tr)
+            }
+        }
+    }
+
+    /// Prepares a 2-address tied pair `(dst, tied_src)` where `other_phys_conflict` is `true` iff `dst`'s
+    /// allocated physical register aliases another read operand of the SAME instruction!
+    ///
+    /// Returns the single physical register `reg` to use for BOTH `dst` and `tied_src` on the instruction itself,
+    /// emitting any required setup `Mov`/`Load`/`Remat` into `self.pre` and any required result `Mov`/`Store`
+    /// into `self.post_store`!
+    fn prepare_tied(&mut self, dst: X64Reg, tied_src: X64Reg, cls: X64RegClass, conflict_mask: u16) -> X64Reg {
+        let dloc = loc_of(dst, self.alloc);
+        let sloc = loc_of(tied_src, self.alloc);
+
+        match dloc {
+            Loc::Reg(d) => {
+                let d_phys = X64Reg::phys(d);
+                if sloc == Loc::Reg(d) {
+                    // Already coalesced (`dst == tied_src`): zero extra moves!
+                    return d_phys;
+                }
+                if (conflict_mask & (1u16 << d)) == 0 {
+                    // Safe to load/copy `tied_src` directly into `d` before the instruction!
+                    match sloc {
+                        Loc::Reg(s) => {
+                            self.pre.push(X64Inst::Mov { dst: d_phys, src: X64Reg::phys(s), class: cls });
+                        }
+                        Loc::Spill(off) => {
+                            self.pre.push(X64Inst::Load {
+                                dst: d_phys,
+                                size: spill_mem_size(cls),
+                                mem: X64Mem::Spill { off },
+                            });
+                        }
+                        Loc::Remat(rd) => emit_remat(d, rd, &mut self.pre),
+                    }
+                    d_phys
+                } else {
+                    // `d` aliases another read operand of this instruction: compute into a clean temp `t`, then `Mov(d, t)`!
+                    let t = self.take_temp(cls);
+                    let t_phys = X64Reg::phys(t);
+                    match sloc {
+                        Loc::Reg(s) => {
+                            self.pre.push(X64Inst::Mov { dst: t_phys, src: X64Reg::phys(s), class: cls });
+                        }
+                        Loc::Spill(off) => {
+                            self.pre.push(X64Inst::Load {
+                                dst: t_phys,
+                                size: spill_mem_size(cls),
+                                mem: X64Mem::Spill { off },
+                            });
+                        }
+                        Loc::Remat(rd) => emit_remat(t, rd, &mut self.pre),
+                    }
+                    self.post_store.push(X64Inst::Mov { dst: d_phys, src: t_phys, class: cls });
+                    t_phys
+                }
+            }
+            Loc::Spill(dst_off) => {
+                // `dst` is spilled: compute into a clean temp `t`, then store `t -> [rsp + dst_off]`!
+                let t = self.take_temp(cls);
+                let t_phys = X64Reg::phys(t);
+                match sloc {
+                    Loc::Reg(s) => {
+                        self.pre.push(X64Inst::Mov { dst: t_phys, src: X64Reg::phys(s), class: cls });
+                    }
+                    Loc::Spill(off) => {
+                        self.pre.push(X64Inst::Load {
+                            dst: t_phys,
+                            size: spill_mem_size(cls),
+                            mem: X64Mem::Spill { off },
+                        });
+                    }
+                    Loc::Remat(rd) => emit_remat(t, rd, &mut self.pre),
+                }
+                self.post_store.push(X64Inst::Store {
+                    src: t_phys,
+                    size: spill_mem_size(cls),
+                    mem: X64Mem::Spill { off: dst_off },
+                });
+                t_phys
+            }
+            Loc::Remat(_) => {
+                let t = self.take_temp(cls);
+                let t_phys = X64Reg::phys(t);
+                match sloc {
+                    Loc::Reg(s) => {
+                        self.pre.push(X64Inst::Mov { dst: t_phys, src: X64Reg::phys(s), class: cls });
+                    }
+                    Loc::Spill(off) => {
+                        self.pre.push(X64Inst::Load {
+                            dst: t_phys,
+                            size: spill_mem_size(cls),
+                            mem: X64Mem::Spill { off },
+                        });
+                    }
+                    Loc::Remat(rd) => emit_remat(t, rd, &mut self.pre),
+                }
+                t_phys
+            }
+        }
+    }
+
+    fn flush(self, rewritten: X64Inst, out: &mut Vec<X64Inst>) {
+        out.extend(self.pre);
+        out.push(rewritten);
+        out.extend(self.post_store);
+        out.extend(self.post_restore.into_iter().rev());
+    }
+}
+
+#[inline]
+fn is_commutative_alu(op: X64AluOp) -> bool {
+    matches!(op, X64AluOp::Add | X64AluOp::And | X64AluOp::Or | X64AluOp::Xor)
+}
+
+#[inline]
+fn is_commutative_flt(op: FltBinOp) -> bool {
+    matches!(op, FltBinOp::FAdd | FltBinOp::FMul)
+}
+
+#[inline]
+fn is_commutative_vec(op: VecBinOp) -> bool {
+    matches!(
+        op,
+        VecBinOp::Add
+            | VecBinOp::Mul
+            | VecBinOp::And
+            | VecBinOp::Or
+            | VecBinOp::Xor
+            | VecBinOp::MinS
+            | VecBinOp::MinU
+            | VecBinOp::MaxS
+            | VecBinOp::MaxU
+            | VecBinOp::CmEq
+    )
+}
+
+#[inline]
+fn mem_reg_mask(mem: &X64Mem) -> u16 {
+    let mut m = 0u16;
+    mem.for_each_use(|r| {
+        if r.is_phys() {
+            m |= 1u16 << r.phys_num();
+        }
+    });
+    m
+}
+
+/// Returns `(avoid_scratch_gpr, avoid_scratch_xmm)` when `emit.rs` uses `SCRATCH_GPR` (`R11`) / `SCRATCH_XMM` (`XMM15`)
+/// internally to expand this instruction!
+fn scratch_hazards(inst: &X64Inst) -> (bool, bool) {
+    match inst {
+        X64Inst::TlsAddr { .. }
+        | X64Inst::JmpTable { .. }
+        | X64Inst::AtomicCas { .. }
+        | X64Inst::AtomicRmw { .. }
+        | X64Inst::IntOvf { .. }
+        | X64Inst::Unary { op: X64UnaryOp::BitRev, .. } => (true, false),
+        X64Inst::MemCpy { .. } | X64Inst::IntToFlt { .. } | X64Inst::FltToInt { .. } => (true, true),
+        X64Inst::FltUn { .. }
+        | X64Inst::VecSplat { .. }
+        | X64Inst::VecBin { .. }
+        | X64Inst::VecUn { .. }
+        | X64Inst::VecBsl { .. }
+        | X64Inst::VecExtract { .. }
+        | X64Inst::VecInsert { .. }
+        | X64Inst::VecReduceAdd { .. } => (false, true),
+        _ => (false, false),
+    }
+}
+
+fn rewrite_inst(
+    inst: X64Inst,
+    alloc: &[Option<Loc>],
+    classes: &[X64RegClass],
+    emer: &mut EmerState,
+    out: &mut Vec<X64Inst>,
+) {
+    if let X64Inst::ParCopy(moves) = inst {
+        emit_par_copy(&moves, alloc, emer, out);
+        return;
+    }
+
+    // Drop pure rematerialized definitions completely (recomputed directly at each use site!).
+    match &inst {
+        X64Inst::MovImm { dst, .. }
+        | X64Inst::Lea { dst, mem: X64Mem::Slot { .. } | X64Mem::StackParam { .. } }
+        | X64Inst::GlobalAddr { dst, .. }
+            if matches!(loc_of(*dst, alloc), Loc::Remat(_)) =>
+        {
+            return;
+        }
+        X64Inst::Mov { dst, src, class } => {
+            let dl = loc_of(*dst, alloc);
+            let sl = loc_of(*src, alloc);
+            if dl == sl {
+                return;
+            }
+            let scratch = if *class == X64RegClass::Gpr { SCRATCH_GPR } else { SCRATCH_XMM };
+            emit_loc_move(dl, sl, *class, scratch, false, 0, emer, out);
+            return;
+        }
+        _ => {}
+    }
+
+    let (avoid_sg, avoid_sx) = scratch_hazards(&inst);
+    let mut cx = RewriteCx::new(&inst, alloc, classes, emer, avoid_sg, avoid_sx);
+
+    let rewritten = match inst {
+        X64Inst::Nop => X64Inst::Nop,
+        X64Inst::MovImm { dst, is64, val } => X64Inst::MovImm { dst: cx.w(dst), is64, val },
+        X64Inst::Mov { .. } | X64Inst::ParCopy(_) => unreachable!(),
+        X64Inst::Lea { dst, mem } => {
+            let m = cx.r_mem(mem);
+            X64Inst::Lea { dst: cx.w(dst), mem: m }
+        }
+        X64Inst::GlobalAddr { dst, kind } => X64Inst::GlobalAddr { dst: cx.w(dst), kind },
+        X64Inst::TlsAddr { dst, tlv } => X64Inst::TlsAddr { dst: cx.w(dst), tlv },
+
+        // ---- 2-address Integer ALU (with commutative swap + `Alu -> AluMem` spill folding!) ----
+        X64Inst::Alu { dst, is64, op, mut lhs, mut rhs } => {
+            if is_commutative_alu(op) {
+                let dl = loc_of(dst, alloc);
+                let ll = loc_of(lhs, alloc);
+                let rl = loc_of(rhs, alloc);
+                // Prefer `dst == lhs`, else prefer spilling `rhs` into `AluMem`!
+                if (dl != ll && dl == rl) || (matches!(ll, Loc::Spill(_)) && matches!(rl, Loc::Reg(_))) {
+                    std::mem::swap(&mut lhs, &mut rhs);
+                }
+            }
+            if let Loc::Spill(rhs_off) = loc_of(rhs, alloc) {
+                let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 0);
+                X64Inst::AluMem { dst: d, is64, op, lhs: d, mem: X64Mem::Spill { off: rhs_off } }
+            } else {
+                let r_phys = cx.r(rhs);
+                let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 1u16 << r_phys.phys_num());
+                X64Inst::Alu { dst: d, is64, op, lhs: d, rhs: r_phys }
+            }
+        }
+        X64Inst::AluImm { dst, is64, op, lhs, imm } => {
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 0);
+            X64Inst::AluImm { dst: d, is64, op, lhs: d, imm }
+        }
+        X64Inst::AluMem { dst, is64, op, lhs, mem } => {
+            let m = cx.r_mem(mem);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, mem_reg_mask(&m));
+            X64Inst::AluMem { dst: d, is64, op, lhs: d, mem: m }
+        }
+        X64Inst::Imul { dst, is64, mut lhs, mut rhs } => {
+            if loc_of(dst, alloc) != loc_of(lhs, alloc) && loc_of(dst, alloc) == loc_of(rhs, alloc) {
+                std::mem::swap(&mut lhs, &mut rhs);
+            }
+            let r_phys = cx.r(rhs);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 1u16 << r_phys.phys_num());
+            X64Inst::Imul { dst: d, is64, lhs: d, rhs: r_phys }
+        }
+        X64Inst::ImulImm { dst, is64, src, imm } => {
+            let s = cx.r(src);
+            X64Inst::ImulImm { dst: cx.w(dst), is64, src: s, imm }
+        }
+        X64Inst::MulHi { is64, signed, rhs } => X64Inst::MulHi { is64, signed, rhs: cx.r(rhs) },
+        X64Inst::DivMod { is64, signed, rhs } => X64Inst::DivMod { is64, signed, rhs: cx.r(rhs) },
+        X64Inst::ShiftImm { dst, is64, op, lhs, amt } => {
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 0);
+            X64Inst::ShiftImm { dst: d, is64, op, lhs: d, amt }
+        }
+        X64Inst::ShiftCl { dst, is64, op, lhs } => {
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 1u16 << RCX);
+            X64Inst::ShiftCl { dst: d, is64, op, lhs: d }
+        }
+        X64Inst::Unary { dst, is64, op, src } => {
+            if matches!(op, X64UnaryOp::Neg | X64UnaryOp::Not | X64UnaryOp::Bswap | X64UnaryOp::Bswap16) {
+                let d = cx.prepare_tied(dst, src, X64RegClass::Gpr, 0);
+                X64Inst::Unary { dst: d, is64, op, src: d }
+            } else {
+                let s = cx.r(src);
+                X64Inst::Unary { dst: cx.w(dst), is64, op, src: s }
+            }
+        }
+        X64Inst::Extend { dst, dst_64, src_bits, signed, src } => {
+            let s = cx.r(src);
+            X64Inst::Extend { dst: cx.w(dst), dst_64, src_bits, signed, src: s }
+        }
+        X64Inst::AdcSbb { dst, is64, is_sub, mut lhs, mut rhs } => {
+            if !is_sub && loc_of(dst, alloc) != loc_of(lhs, alloc) && loc_of(dst, alloc) == loc_of(rhs, alloc) {
+                std::mem::swap(&mut lhs, &mut rhs);
+            }
+            let r_phys = cx.r(rhs);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 1u16 << r_phys.phys_num());
+            X64Inst::AdcSbb { dst: d, is64, is_sub, lhs: d, rhs: r_phys }
+        }
+        X64Inst::IntOvf { dst_val, dst_ovf, ty, op, mut lhs, mut rhs } => {
+            let comm = matches!(op, crate::ir::OvfOp::AddU | crate::ir::OvfOp::AddS | crate::ir::OvfOp::MulU | crate::ir::OvfOp::MulS);
+            if comm && loc_of(dst_val, alloc) != loc_of(lhs, alloc) && loc_of(dst_val, alloc) == loc_of(rhs, alloc) {
+                std::mem::swap(&mut lhs, &mut rhs);
+            }
+            let r_phys = cx.r(rhs);
+            let ovf_phys = cx.w(dst_ovf);
+            let d_val = cx.prepare_tied(
+                dst_val,
+                lhs,
+                X64RegClass::Gpr,
+                (1u16 << r_phys.phys_num()) | (1u16 << ovf_phys.phys_num()),
+            );
+            X64Inst::IntOvf { dst_val: d_val, dst_ovf: ovf_phys, ty, op, lhs: d_val, rhs: r_phys }
+        }
+
+        // ---- Compare & Conditional ----
+        X64Inst::Cmp { is64, lhs, rhs } => {
+            let l = cx.r(lhs);
+            let r = cx.r(rhs);
+            X64Inst::Cmp { is64, lhs: l, rhs: r }
+        }
+        X64Inst::CmpImm { is64, lhs, imm } => X64Inst::CmpImm { is64, lhs: cx.r(lhs), imm },
+        X64Inst::Test { is64, lhs, rhs } => {
+            let l = cx.r(lhs);
+            let r = cx.r(rhs);
+            X64Inst::Test { is64, lhs: l, rhs: r }
+        }
+        X64Inst::TestImm { is64, lhs, imm } => X64Inst::TestImm { is64, lhs: cx.r(lhs), imm },
+        X64Inst::SetCc { dst, cc } => X64Inst::SetCc { dst: cx.w(dst), cc },
+        X64Inst::CMov { dst, is64, mut cc, mut fval, mut tval } => {
+            // If `dst == tval` and `dst != fval`, invert `cc` and swap `(fval, tval)` for ZERO extra `mov`s!
+            if loc_of(dst, alloc) != loc_of(fval, alloc) && loc_of(dst, alloc) == loc_of(tval, alloc) {
+                cc = cc.invert();
+                std::mem::swap(&mut fval, &mut tval);
+            }
+            let t_phys = cx.r(tval);
+            let d = cx.prepare_tied(dst, fval, X64RegClass::Gpr, 1u16 << t_phys.phys_num());
+            X64Inst::CMov { dst: d, is64, cc, fval: d, tval: t_phys }
+        }
+
+        // ---- Floating-Point (SSE2 / SSE4.1) ----
+        X64Inst::FltBin { dst, is64, op, mut lhs, mut rhs } => {
+            if is_commutative_flt(op) && loc_of(dst, alloc) != loc_of(lhs, alloc) && loc_of(dst, alloc) == loc_of(rhs, alloc) {
+                std::mem::swap(&mut lhs, &mut rhs);
+            }
+            let r_phys = cx.r(rhs);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 1u16 << r_phys.phys_num());
+            X64Inst::FltBin { dst: d, is64, op, lhs: d, rhs: r_phys }
+        }
+        X64Inst::FltUn { dst, is64, op, src } => {
+            let s = cx.r(src);
+            X64Inst::FltUn { dst: cx.w(dst), is64, op, src: s }
+        }
+        X64Inst::UComi { is64, lhs, rhs } => {
+            let l = cx.r(lhs);
+            let r = cx.r(rhs);
+            X64Inst::UComi { is64, lhs: l, rhs: r }
+        }
+        X64Inst::SetFcc { dst, op } => X64Inst::SetFcc { dst: cx.w(dst), op },
+        X64Inst::IntToFlt { dst, dst_64, src_64, signed, src } => {
+            let s = cx.r(src);
+            X64Inst::IntToFlt { dst: cx.w(dst), dst_64, src_64, signed, src: s }
+        }
+        X64Inst::FltToInt { dst, dst_64, src_64, signed, src } => {
+            let s = cx.r(src);
+            X64Inst::FltToInt { dst: cx.w(dst), dst_64, src_64, signed, src: s }
+        }
+        X64Inst::FpCvt { dst, to_64, src } => {
+            let s = cx.r(src);
+            X64Inst::FpCvt { dst: cx.w(dst), to_64, src: s }
+        }
+        X64Inst::MovGprXmm { dst, src, is64, to_xmm } => {
+            let s = cx.r(src);
+            X64Inst::MovGprXmm { dst: cx.w(dst), src: s, is64, to_xmm }
+        }
+
+        // ---- Memory ----
+        X64Inst::Load { dst, size, mem } => {
+            let m = cx.r_mem(mem);
+            X64Inst::Load { dst: cx.w(dst), size, mem: m }
+        }
+        X64Inst::Store { src, size, mem } => {
+            let s = cx.r(src);
+            let m = cx.r_mem(mem);
+            X64Inst::Store { src: s, size, mem: m }
+        }
+        X64Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+            X64Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len }
+        }
+        X64Inst::MemCpy { dst, src, len } => {
+            let d = cx.r(dst);
+            let s = cx.r(src);
+            X64Inst::MemCpy { dst: d, src: s, len }
+        }
+
+        // ---- Atomics ----
+        X64Inst::AtomicLoad { dst, ty, ord, ptr } => {
+            let p = cx.r(ptr);
+            X64Inst::AtomicLoad { dst: cx.w(dst), ty, ord, ptr: p }
+        }
+        X64Inst::AtomicStore { ty, ord, ptr, val } => {
+            let p = cx.r(ptr);
+            let v = cx.r(val);
+            X64Inst::AtomicStore { ty, ord, ptr: p, val: v }
+        }
+        X64Inst::AtomicRmw { dst, ty, op, ord, ptr, val } => {
+            let p = cx.r(ptr);
+            let v = cx.r(val);
+            X64Inst::AtomicRmw { dst: cx.w(dst), ty, op, ord, ptr: p, val: v }
+        }
+        X64Inst::AtomicCas { dst_ok, ty, ord, ptr, desired } => {
+            let p = cx.r(ptr);
+            let d = cx.r(desired);
+            X64Inst::AtomicCas { dst_ok: cx.w(dst_ok), ty, ord, ptr: p, desired: d }
+        }
+        X64Inst::Fence { ord } => X64Inst::Fence { ord },
+
+        // ---- 128-bit SSE2 / SSE4.1 SIMD (`V128`) ----
+        X64Inst::VecSplat { dst, elem, src } => {
+            let s = cx.r(src);
+            X64Inst::VecSplat { dst: cx.w(dst), elem, src: s }
+        }
+        X64Inst::VecBin { dst, elem, op, mut lhs, mut rhs } => {
+            if is_commutative_vec(op) && loc_of(dst, alloc) != loc_of(lhs, alloc) && loc_of(dst, alloc) == loc_of(rhs, alloc) {
+                std::mem::swap(&mut lhs, &mut rhs);
+            }
+            let r_phys = cx.r(rhs);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 1u16 << r_phys.phys_num());
+            X64Inst::VecBin { dst: d, elem, op, lhs: d, rhs: r_phys }
+        }
+        X64Inst::VecUn { dst, elem, op, src } => {
+            let d = cx.prepare_tied(dst, src, X64RegClass::Xmm, 0);
+            X64Inst::VecUn { dst: d, elem, op, src: d }
+        }
+        X64Inst::VecBsl { dst, mask, tval, fval } => {
+            let m_phys = cx.r(mask);
+            let t_phys = cx.r(tval);
+            let d = cx.prepare_tied(
+                dst,
+                fval,
+                X64RegClass::Xmm,
+                (1u16 << m_phys.phys_num()) | (1u16 << t_phys.phys_num()),
+            );
+            X64Inst::VecBsl { dst: d, mask: m_phys, tval: t_phys, fval: d }
+        }
+        X64Inst::VecExtract { dst, elem, vec, lane } => {
+            let v = cx.r(vec);
+            X64Inst::VecExtract { dst: cx.w(dst), elem, vec: v, lane }
+        }
+        X64Inst::VecInsert { dst, elem, vec, lane, val } => {
+            let v_phys = cx.r(val);
+            let conflict = if matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64) {
+                1u16 << v_phys.phys_num()
+            } else {
+                0
+            };
+            let d = cx.prepare_tied(dst, vec, X64RegClass::Xmm, conflict);
+            X64Inst::VecInsert { dst: d, elem, vec: d, lane, val: v_phys }
+        }
+        X64Inst::VecReduceAdd { dst, elem, vec } => {
+            let v = cx.r(vec);
+            X64Inst::VecReduceAdd { dst: cx.w(dst), elem, vec: v }
+        }
+
+        // ---- Calls & Control Flow ----
+        X64Inst::Call { target, arg_gpr_mask, arg_xmm_mask, ret_gpr_mask, ret_xmm_mask, lpad, lpad_catch } => {
+            let target = match target {
+                X64CallTarget::Indirect(v) => X64CallTarget::Indirect(cx.r(v)),
+                other => other,
+            };
+            X64Inst::Call { target, arg_gpr_mask, arg_xmm_mask, ret_gpr_mask, ret_xmm_mask, lpad, lpad_catch }
+        }
+        X64Inst::TailCall { target, arg_gpr_mask, arg_xmm_mask } => {
+            // Epilogue restores callee-saved GPRs (`RBX, R12..R15, RBP`) BEFORE `jmp target`!
+            // If `target` is indirect in a callee-saved reg, spilled, or in `arg_gpr_mask`, move into `SCRATCH_GPR` (`R11`)!
+            let target = match target {
+                X64CallTarget::Indirect(v) => {
+                    let p = cx.r(v);
+                    let pn = p.phys_num();
+                    let unsafe_for_tail = callee_saved_bit(pn).is_some()
+                        || pn == RBP
+                        || pn == RSP
+                        || (arg_gpr_mask & (1u16 << pn)) != 0;
+                    if unsafe_for_tail && pn != SCRATCH_GPR {
+                        cx.pre.push(X64Inst::Mov {
+                            dst: X64Reg::phys(SCRATCH_GPR),
+                            src: p,
+                            class: X64RegClass::Gpr,
+                        });
+                        X64CallTarget::Indirect(X64Reg::phys(SCRATCH_GPR))
+                    } else {
+                        X64CallTarget::Indirect(p)
+                    }
+                }
+                other => other,
+            };
+            X64Inst::TailCall { target, arg_gpr_mask, arg_xmm_mask }
+        }
+        X64Inst::Jmp(t) => X64Inst::Jmp(t),
+        X64Inst::Jcc { cc, target } => X64Inst::Jcc { cc, target },
+        X64Inst::JmpFcc { op, target } => X64Inst::JmpFcc { op, target },
+        X64Inst::JmpTable { idx, targets } => X64Inst::JmpTable { idx: cx.r(idx), targets },
+        X64Inst::Ret { ret_gpr_mask, ret_xmm_mask } => X64Inst::Ret { ret_gpr_mask, ret_xmm_mask },
+        X64Inst::Trap => X64Inst::Trap,
+    };
+
+    cx.flush(rewritten, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::x64::mir::{X64Block, X64Cc};
+
+    fn empty_fn() -> X64Func {
+        X64Func {
+            func_id: 0,
+            blocks: Vec::new(),
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            has_fp: false,
+            frameless: false,
+        }
+    }
+
+    fn assert_all_phys_and_tied(mf: &X64Func) {
+        for (bi, blk) in mf.blocks.iter().enumerate() {
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                assert!(!matches!(inst, X64Inst::ParCopy(_)), "bb{bi}:{ii} leftover ParCopy");
+                inst.for_each_use(|r| assert!(r.is_phys(), "bb{bi}:{ii} unallocated use {r:?} in {inst:?}"));
+                inst.for_each_def(|r| assert!(r.is_phys(), "bb{bi}:{ii} unallocated def {r:?} in {inst:?}"));
+                if let Some((dst, tied)) = inst.tied_operand() {
+                    assert_eq!(dst, tied, "bb{bi}:{ii} violated x86_64 2-address tying in {inst:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn x64_frameless_zero_byte_leaf_and_2addr_lowering() {
+        // Leaf `f(a: rdi, b: rsi) -> (a - b) + (b if a < b else a)`:
+        // Tests 0-byte frameless leaf, non-commutative `Sub` where `dst` gets `rhs` (forces scratch without clobbering),
+        // and `CMov` cc-inversion when `dst == tval`.
+        let mut mf = empty_fn();
+        let a = mf.new_vreg(X64RegClass::Gpr);
+        let b = mf.new_vreg(X64RegClass::Gpr);
+        let diff = mf.new_vreg(X64RegClass::Gpr);
+        let sel = mf.new_vreg(X64RegClass::Gpr);
+        let sum = mf.new_vreg(X64RegClass::Gpr);
+        mf.set_hint(a, RDI);
+        mf.set_hint(b, RSI);
+        mf.set_hint(diff, RSI); // force `dst == rhs` on `Sub`!
+        mf.set_hint(sel, RDI); // force `dst == tval` on `CMov`!
+        mf.set_hint(sum, RAX);
+
+        mf.blocks.push(X64Block {
+            insts: vec![
+                X64Inst::ParCopy(vec![
+                    X64CopyMove { dst: a, src: X64Reg::phys(RDI), class: X64RegClass::Gpr },
+                    X64CopyMove { dst: b, src: X64Reg::phys(RSI), class: X64RegClass::Gpr },
+                ]),
+                X64Inst::Alu { dst: diff, is64: true, op: X64AluOp::Sub, lhs: a, rhs: b },
+                X64Inst::Cmp { is64: true, lhs: a, rhs: b },
+                X64Inst::CMov { dst: sel, is64: true, cc: X64Cc::L, fval: b, tval: a },
+                X64Inst::Alu { dst: sum, is64: true, op: X64AluOp::Add, lhs: diff, rhs: sel },
+                X64Inst::Mov { dst: X64Reg::phys(RAX), src: sum, class: X64RegClass::Gpr },
+                X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
+            ],
+            succs: vec![],
+            loop_depth: 0,
+            is_cold: false,
+        });
+
+        assert!(allocate(&mut mf));
+        assert_all_phys_and_tied(&mf);
+        assert!(mf.frameless && !mf.has_fp, "leaf must be frameless");
+        assert_eq!(mf.frame_bytes, 0, "zero-byte frameless leaf expected");
+        assert_eq!(mf.saved_gpr_mask, 0, "leaf must dirty 0 callee-saved GPRs");
+    }
+
+    #[test]
+    fn x64_cfg_exact_crosses_call_and_fixed_regs_shift_div_cas() {
+        // Hot path does NOT cross the call on the cold branch -> hot-only vreg stays in caller-saved reg;
+        // real call-crossing GPR gets callee-saved reg; real call-crossing XMM spills cleanly;
+        // `ShiftCl` (`RCX`), `DivMod` (`RAX`/`RDX`), and `AtomicCas` (`RAX`) respect fixed-reg interference!
+        let mut mf = empty_fn();
+        mf.has_calls = true;
+
+        let x = mf.new_vreg(X64RegClass::Gpr);
+        let y = mf.new_vreg(X64RegClass::Gpr);
+        let sh = mf.new_vreg(X64RegClass::Gpr);
+        let q = mf.new_vreg(X64RegClass::Gpr);
+        let xf = mf.new_vreg(X64RegClass::Xmm);
+        let yf = mf.new_vreg(X64RegClass::Xmm);
+
+        // bb0: entry -> branch to cold call (bb1) or hot shift+div (bb2)
+        mf.blocks.push(X64Block {
+            insts: vec![
+                X64Inst::ParCopy(vec![
+                    X64CopyMove { dst: x, src: X64Reg::phys(RDI), class: X64RegClass::Gpr },
+                    X64CopyMove { dst: y, src: X64Reg::phys(RSI), class: X64RegClass::Gpr },
+                    X64CopyMove { dst: xf, src: X64Reg::phys(0), class: X64RegClass::Xmm },
+                ]),
+                X64Inst::CmpImm { is64: true, lhs: x, imm: 0 },
+                X64Inst::Jcc { cc: X64Cc::E, target: 1 },
+                X64Inst::Jmp(2),
+            ],
+            succs: vec![1, 2],
+            loop_depth: 0,
+            is_cold: false,
+        });
+        // bb1 (cold): calls helper(x), then returns `xf + ret_xmm`
+        mf.blocks.push(X64Block {
+            insts: vec![
+                X64Inst::Mov { dst: X64Reg::phys(RDI), src: x, class: X64RegClass::Gpr },
+                X64Inst::Call {
+                    target: X64CallTarget::Direct(1),
+                    arg_gpr_mask: 1 << RDI,
+                    arg_xmm_mask: 0,
+                    ret_gpr_mask: 1 << RAX,
+                    ret_xmm_mask: 1 << 0,
+                    lpad: None,
+                    lpad_catch: false,
+                },
+                X64Inst::Mov { dst: yf, src: X64Reg::phys(0), class: X64RegClass::Xmm },
+                X64Inst::FltBin { dst: yf, is64: true, op: FltBinOp::FAdd, lhs: yf, rhs: xf },
+                X64Inst::Mov { dst: X64Reg::phys(0), src: yf, class: X64RegClass::Xmm },
+                X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 1 << 0 },
+            ],
+            succs: vec![],
+            loop_depth: 0,
+            is_cold: true,
+        });
+        // bb2 (hot): `sh = x << y; q = sh / y`
+        mf.blocks.push(X64Block {
+            insts: vec![
+                X64Inst::Mov { dst: X64Reg::phys(RCX), src: y, class: X64RegClass::Gpr },
+                X64Inst::ShiftCl { dst: sh, is64: true, op: crate::x64::mir::X64ShiftOp::Shl, lhs: x },
+                X64Inst::Mov { dst: X64Reg::phys(RAX), src: sh, class: X64RegClass::Gpr },
+                X64Inst::DivMod { is64: true, signed: false, rhs: y },
+                X64Inst::Mov { dst: q, src: X64Reg::phys(RAX), class: X64RegClass::Gpr },
+                X64Inst::Mov { dst: X64Reg::phys(RAX), src: q, class: X64RegClass::Gpr },
+                X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
+            ],
+            succs: vec![],
+            loop_depth: 0,
+            is_cold: false,
+        });
+
+        assert!(allocate(&mut mf));
+        assert_all_phys_and_tied(&mf);
+        assert!(mf.has_fp && !mf.frameless);
+        // Verify `ShiftCl` lhs/dst is NOT `RCX` and `DivMod` rhs is NOT `RAX`/`RDX`!
+        for inst in &mf.blocks[2].insts {
+            if let X64Inst::ShiftCl { dst, lhs, .. } = *inst {
+                assert_ne!(dst.phys_num(), RCX);
+                assert_ne!(lhs.phys_num(), RCX);
+            }
+            if let X64Inst::DivMod { rhs, .. } = *inst {
+                assert_ne!(rhs.phys_num(), RAX);
+                assert_ne!(rhs.phys_num(), RDX);
+            }
+        }
+        // Stack alignment at Call: `(n_saved * 8 + frame_bytes) % 16 == 0`!
+        assert_eq!((mf.saved_gpr_mask.count_ones() * 8 + mf.frame_bytes) % 16, 0);
+    }
+
+    #[test]
+    fn x64_heavy_spill_3way_sib_store_vec_bsl_and_spill_parcopy_cycle() {
+        // Force 18 simultaneously live GPRs + 18 simultaneously live XMMs (exceeding 13 GPR + 15 XMM!),
+        // then execute:
+        // - `Store { src: Spill, mem: Sib { base: Spill, idx: Spill } }` (3 simultaneous spilled GPRs!)
+        // - `VecBsl { dst: Spill, mask: Spill, tval: Spill, fval: Spill }` (3 spilled XMMs + internal `SCRATCH_XMM`!)
+        // - `ParCopy` swapping two spilled GPRs (`Spill <-> Spill` cycle with single `SCRATCH_GPR`!)
+        let mut mf = empty_fn();
+        let mut gprs = Vec::new();
+        let mut xmms = Vec::new();
+        let mut insts = Vec::new();
+        for i in 0..18u32 {
+            let g = mf.new_vreg(X64RegClass::Gpr);
+            let x = mf.new_vreg(X64RegClass::Xmm);
+            gprs.push(g);
+            xmms.push(x);
+            // Non-rematerializable loads so all 18 GPRs & 18 XMMs occupy real regs/spills!
+            insts.push(X64Inst::Load {
+                dst: g,
+                size: X64MemSize::U64,
+                mem: X64Mem::BaseDisp { base: X64Reg::phys(RDI), disp: (i * 8) as i32 },
+            });
+            insts.push(X64Inst::Load {
+                dst: x,
+                size: X64MemSize::V128,
+                mem: X64Mem::BaseDisp { base: X64Reg::phys(RSI), disp: (i * 16) as i32 },
+            });
+        }
+        // Use the last 3 GPRs (which spilled!) in a single 3-operand SIB store, and last 3 XMMs in VecBsl!
+        insts.push(X64Inst::Store {
+            src: gprs[15],
+            size: X64MemSize::U64,
+            mem: X64Mem::Sib { base: gprs[16], idx: gprs[17], scale: 8, disp: 0 },
+        });
+        let bsl_out = mf.new_vreg(X64RegClass::Xmm);
+        insts.push(X64Inst::VecBsl { dst: bsl_out, mask: xmms[15], tval: xmms[16], fval: xmms[17] });
+        insts.push(X64Inst::Store {
+            src: bsl_out,
+            size: X64MemSize::V128,
+            mem: X64Mem::BaseDisp { base: X64Reg::phys(RSI), disp: 0 },
+        });
+        // Parallel copy swap between two spilled GPRs (`gprs[16] <-> gprs[17]`)!
+        insts.push(X64Inst::ParCopy(vec![
+            X64CopyMove { dst: gprs[16], src: gprs[17], class: X64RegClass::Gpr },
+            X64CopyMove { dst: gprs[17], src: gprs[16], class: X64RegClass::Gpr },
+        ]));
+        // Keep all 18 GPRs & 18 XMMs live to the end.
+        let mut acc = gprs[0];
+        for &g in &gprs[1..] {
+            let n = mf.new_vreg(X64RegClass::Gpr);
+            insts.push(X64Inst::Alu { dst: n, is64: true, op: X64AluOp::Add, lhs: acc, rhs: g });
+            acc = n;
+        }
+        let mut xacc = xmms[0];
+        for &x in &xmms[1..] {
+            let n = mf.new_vreg(X64RegClass::Xmm);
+            insts.push(X64Inst::VecBin { dst: n, elem: crate::ir::VecElem::I32, op: VecBinOp::Add, lhs: xacc, rhs: x });
+            xacc = n;
+        }
+        insts.push(X64Inst::Mov { dst: X64Reg::phys(RAX), src: acc, class: X64RegClass::Gpr });
+        insts.push(X64Inst::Mov { dst: X64Reg::phys(0), src: xacc, class: X64RegClass::Xmm });
+        insts.push(X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 1 << 0 });
+
+        mf.blocks.push(X64Block { insts, succs: vec![], loop_depth: 0, is_cold: false });
+
+        assert!(allocate(&mut mf));
+        assert_all_phys_and_tied(&mf);
+        // Verify `VecBsl` NEVER uses `SCRATCH_XMM` (`XMM15`) as any operand!
+        for inst in &mf.blocks[0].insts {
+            if let X64Inst::VecBsl { dst, mask, tval, fval } = *inst {
+                for r in [dst, mask, tval, fval] {
+                    assert_ne!(r.phys_num(), SCRATCH_XMM, "VecBsl operand must not clobber SCRATCH_XMM");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn x64_remat_protects_rflags_before_cmov_zero() {
+        // `MovImm(0)` used as `fval` of `CMov` must NOT be rematerialized right between `Cmp` and `CMov`
+        // (because `MovImm(0)` emits `xor r32, r32` which clobbers RFLAGS!).
+        let mut mf = empty_fn();
+        let x = mf.new_vreg(X64RegClass::Gpr);
+        let z = mf.new_vreg(X64RegClass::Gpr);
+        let out = mf.new_vreg(X64RegClass::Gpr);
+        mf.blocks.push(X64Block {
+            insts: vec![
+                X64Inst::Mov { dst: x, src: X64Reg::phys(RDI), class: X64RegClass::Gpr },
+                X64Inst::MovImm { dst: z, is64: true, val: 0 },
+                X64Inst::CmpImm { is64: true, lhs: x, imm: 5 },
+                X64Inst::CMov { dst: out, is64: true, cc: X64Cc::G, fval: z, tval: x },
+                X64Inst::Mov { dst: X64Reg::phys(RAX), src: out, class: X64RegClass::Gpr },
+                X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
+            ],
+            succs: vec![],
+            loop_depth: 0,
+            is_cold: false,
+        });
+
+        assert!(allocate(&mut mf));
+        assert_all_phys_and_tied(&mf);
+        let insts = &mf.blocks[0].insts;
+        let cmp_pos = insts.iter().position(|i| matches!(i, X64Inst::CmpImm { .. })).expect("CmpImm");
+        let cmov_pos = insts.iter().position(|i| matches!(i, X64Inst::CMov { .. })).expect("CMov");
+        assert!(
+            !insts[cmp_pos + 1..cmov_pos].iter().any(|i| matches!(i, X64Inst::MovImm { val: 0, .. })),
+            "MovImm(0) must NEVER be inserted between Cmp and CMov (would clobber RFLAGS!): {insts:?}"
+        );
+    }
+}

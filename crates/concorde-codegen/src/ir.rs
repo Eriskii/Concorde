@@ -51,6 +51,149 @@ pub struct Tlv {
     pub off: u32,
 }
 
+/// One relocation inside a [`NativeFn`]'s ARM64 instruction stream (`NativeFn::words`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeReloc {
+    /// 1-word direct branch (`bl` when `!is_tail`, `b` when `is_tail`) at `words[word]` targeting `FuncId(func)`.
+    /// If `|target - pc| >= ±128 MiB`, the linker automatically routes through an auto-synthesized far veneer
+    /// (`adrp x16; add x16; br x16`) within ±128 MiB.
+    CallFunc { word: u32, func: u32, is_tail: bool },
+    /// 3-word GOT external call starting at `words[word]` (`adrp x16; ldr x16, [x16, #got_lo]; blr/br x16`).
+    /// Linker patches `K_ADRP` at `words[word]` and `K_PAGEOFF3` at `words[word + 1]` against `got_vm + 8 * import`.
+    CallExt { word: u32, import: u32, is_tail: bool },
+    /// 2-word `adrp x{rd}; add x{rd}, x{rd}, #lo` starting at `words[word]` targeting `FuncId(func)`.
+    FuncAddr { word: u32, func: u32 },
+    /// 2-word `adrp x{rd}; add x{rd}, x{rd}, #lo` starting at `words[word]` targeting `rodata_vm + off`.
+    RodataAddr { word: u32, off: u32 },
+    /// 2-word `adrp x{rd}; add x{rd}, x{rd}, #lo` starting at `words[word]` targeting `data_vm + off`.
+    DataAddr { word: u32, off: u32 },
+    /// 2-word GOT load `adrp x{rd}; ldr x{rd}, [x{rd}, #lo]` starting at `words[word]` targeting `got_vm + 8 * import`.
+    ExtDataGot { word: u32, import: u32 },
+    /// 2-word `adrp x{rd}; add x{rd}, x{rd}, #lo` starting at `words[word]` targeting `data_vm + tvars_rel + 24 * tlv`.
+    TlsAddr { word: u32, tlv: u32 },
+    /// 2-word `adrp x{rd}; add x{rd}, x{rd}, #lo` starting at `words[word]` targeting `rodata_vm + jmptab`.
+    JumpTable { word: u32, jmptab: u32 },
+    /// Linux ARM64 ELF Local-Exec Variant-I TLS: patches 2-word `add x{rd}, x{rd}, #tpoff_hi, lsl #12; add x{rd}, x{rd}, #tpoff_lo`
+    /// starting at `words[word]` (immediately after `mrs x{rd}, tpidr_el0`).
+    Arm64TlsLocalExec { word: u32, tlv: u32 },
+    /// Linux ARM64 ELF `.so` GNU2 TLSDESC GOT pair (`adrp x0; ldr x1, [x0, #lo]; add x0, x0, #lo; blr x1`) at `words[word]`.
+    Arm64TlsDescGot { word: u32, tlv: u32 },
+    /// x86_64 byte-offset `call`/`jmp`/`lea [rip+disp32]` at `bytes[off..off+4]` targeting `FuncId(func)`.
+    X64Rel32Func { off: u32, func: u32, is_tail: bool },
+    /// x86_64 byte-offset GOT `call`/`jmp`/`mov [rip+disp32]` at `bytes[off..off+4]` targeting `got_vm + 8 * import`.
+    X64GotRel32Ext { off: u32, import: u32, is_tail: bool },
+    /// x86_64 byte-offset RIP-relative `lea reg, [rip+disp32]` at `bytes[off..off+4]` targeting `rodata_vm + ro_off`.
+    X64Rel32Rodata { off: u32, ro_off: u32 },
+    /// x86_64 byte-offset RIP-relative `lea reg, [rip+disp32]` at `bytes[off..off+4]` targeting `data_vm + data_off`.
+    X64Rel32Data { off: u32, data_off: u32 },
+    /// x86_64 byte-offset RIP-relative `lea reg, [rip+disp32]` at `bytes[off..off+4]` targeting `rodata_vm + jmptab`.
+    X64Rel32JumpTable { off: u32, jmptab: u32 },
+    /// Linux x86_64 ELF Local-Exec Variant-II TLS 32-bit TPREL offset at `bytes[off..off+4]`.
+    X64TlsLocalExec { off: u32, tlv: u32 },
+    /// Linux x86_64 ELF `.so` GNU2 TLSDESC GOT `disp32` at `bytes[off..off+4]`.
+    X64TlsDescGot { off: u32, tlv: u32 },
+}
+
+/// Unwind metadata for a [`NativeFn`], directly encoding Apple ARM64 `__unwind_info` compact unwind and DWARF CFI.
+///
+/// For `has_fp_lr == true` (`UNWIND_ARM64_MODE_FRAME`), libunwind expects every enabled callee-saved pair to be saved
+/// contiguously below `x29` in exact Darwin order: `x19/x20` (`stp x20, x19, [x29, #-16]`), `x21/x22`, `x23/x24`,
+/// `x25/x26`, `x27/x28`, then `d8/d9` (`stp d9, d8, [x29, #-next]`), `d10/d11`, `d12/d13`, `d14/d15`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeUnwind {
+    /// Stack allocation size in bytes (16-byte aligned; used for `UNWIND_ARM64_MODE_FRAMELESS` stack size).
+    pub frame_bytes: u32,
+    /// Bitmask of saved callee-saved GPRs `x19..=x28` (bits `0..=9`, where bit `i` = `x{19+i}`).
+    pub saved_gpr_mask: u16,
+    /// Bitmask of saved callee-saved FPRs `d8..=d15` (bits `0..=7`, where bit `i` = `d{8+i}`).
+    pub saved_fpr_mask: u8,
+    /// Function establishes a frame pointer chain (`stp x29, x30, [sp, #-16]!; mov x29, sp`).
+    pub has_fp_lr: bool,
+    /// Function is a frameless leaf (`!has_fp_lr`; `LR` remains in `x30`, `frame_bytes` is the `sub sp` size).
+    pub frameless: bool,
+}
+
+impl NativeUnwind {
+    /// Apple ARM64 compact unwind encoding (`mach-o/compact_unwind_encoding.h`) for this function.
+    #[inline]
+    pub fn compact_unwind_encoding(&self, has_lsda: bool) -> u32 {
+        let mut enc = if self.frameless && !self.has_fp_lr {
+            // `UNWIND_ARM64_MODE_FRAMELESS`: bits 23..12 hold `stack_size / 16` (max 4095 * 16 = 65520 B).
+            let units = (self.frame_bytes >> 4).min(0xFFF);
+            0x0200_0000 | (units << 12)
+        } else {
+            // `UNWIND_ARM64_MODE_FRAME`: bits 0..4 = X19_X20..X27_X28 pairs, bits 8..11 = D8_D9..D14_D15 pairs.
+            let mut e = 0x0400_0000u32;
+            let gm = self.saved_gpr_mask;
+            if (gm & 0b00_0000_0011) != 0 { e |= 0x0001; } // x19_x20
+            if (gm & 0b00_0000_1100) != 0 { e |= 0x0002; } // x21_x22
+            if (gm & 0b00_0011_0000) != 0 { e |= 0x0004; } // x23_x24
+            if (gm & 0b00_1100_0000) != 0 { e |= 0x0008; } // x25_x26
+            if (gm & 0b11_0000_0000) != 0 { e |= 0x0010; } // x27_x28
+            let fm = self.saved_fpr_mask;
+            if (fm & 0b0000_0011) != 0 { e |= 0x0100; } // d8_d9
+            if (fm & 0b0000_1100) != 0 { e |= 0x0200; } // d10_d11
+            if (fm & 0b0011_0000) != 0 { e |= 0x0400; } // d12_d13
+            if (fm & 0b1100_0000) != 0 { e |= 0x0800; } // d14_d15
+            e
+        };
+        if has_lsda {
+            enc |= 0x5000_0000; // `UNWIND_HAS_LSDA | UNWIND_PERSONALITY_MASK(1)`
+        }
+        enc
+    }
+}
+
+/// One unwinding call site inside a [`NativeFn`], for Apple `__gcc_except_tab` LSDA generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeCallSite {
+    /// Word index of the call instruction (`bl` / `blr`) inside `NativeFn::words`.
+    pub call_word: u32,
+    /// Word index of the landing pad entry inside `NativeFn::words`.
+    pub lpad_word: u32,
+    /// `true` for a catching landing pad (`catch_unwind`, `LPAD_CATCH` action = 1), `false` for cleanup (action = 0).
+    pub is_catch: bool,
+}
+
+/// Pre-compiled native machine code for one function, emitted by `concorde-opt` straight into `concorde-codegen`'s
+/// linker (bypassing stencil emission for that function while seamlessly coexisting with stencil-emitted functions).
+///
+/// - On ARM64 (`aarch64-apple-darwin`, `aarch64-unknown-linux-*`): instructions live in `words` (`bytes` is empty).
+/// - On x86_64 (`x86_64-unknown-linux-*`, `x86_64-apple-darwin`): instructions live in `bytes` (`words` is empty).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeFn {
+    pub words: Vec<u32>,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<NativeReloc>,
+    pub unwind: NativeUnwind,
+    pub call_sites: Vec<NativeCallSite>,
+}
+
+impl NativeFn {
+    /// Returns `true` when this native function holds byte-granular machine code (e.g. x86_64) rather than ARM64 words.
+    #[inline]
+    pub fn is_byte_code(&self) -> bool {
+        !self.bytes.is_empty()
+    }
+
+    /// Exact machine-code length in bytes (`bytes.len()` for x86_64, `4 * words.len()` for ARM64).
+    #[inline]
+    pub fn code_byte_len(&self) -> u32 {
+        if !self.bytes.is_empty() {
+            self.bytes.len() as u32
+        } else {
+            (self.words.len() * 4) as u32
+        }
+    }
+}
+
+/// Per-function compiler attribute hints (`ModuleBuf::fn_hints[fid]`), populated under `-O1+` (`mid_opt.any()`).
+/// Empty (`0` bytes / `0` ns overhead) on `-O0` / `--fast` / proc-macro hosts.
+pub const FN_HINT_INLINE: u8 = 1 << 0;
+pub const FN_HINT_INLINE_ALWAYS: u8 = 1 << 1;
+pub const FN_HINT_INLINE_NEVER: u8 = 1 << 2;
+pub const FN_HINT_COLD: u8 = 1 << 3;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {
     pub ops: usize,
@@ -124,6 +267,33 @@ pub struct ModuleBuf {
     /// Indexed by `trait_method_def`: whether any code in the closed program invokes or reifies that virtual trait
     /// method. Empty when VFE is inactive.
     pub virt_called: Vec<bool>,
+    /// Table of raw ARM64 instruction words referenced by `OP_RAW_A64` (`op.a = start`, `op.b = len`).
+    /// Uploaded to Metal GPU on demand (zero overhead when empty).
+    pub raw_a64: Vec<u32>,
+    /// Optional `(offset, len, align_log2)` items recorded by `add_rodata` for exact alignment-preserving
+    /// `strip::merge_rodata` deduplication and string-tail merging.
+    pub rodata_items: Vec<(u32, u32, u8)>,
+    /// Enable compact EH / LSDA deduplication (`-Oz` / `--compact-eh`). Off by default (zero `-O0` overhead).
+    pub compact_eh: bool,
+    /// Optional per-function native ARM64 machine code indexed by `FuncId.0`, populated by `concorde-opt` under
+    /// `-O1..-O4`/`-Os`/`-Oz`. Empty on `-O0`/`--fast` (`0` overhead). Any `None` slot falls back seamlessly to
+    /// `concorde-codegen`'s stencil emitter.
+    pub native_fns: Vec<Option<NativeFn>>,
+    /// Optional BOLT-style hot/cold `__TEXT.__text` placement order (slice of `FuncId.0`s). Empty on `-O0`/`--fast`.
+    pub func_order: Vec<u32>,
+    /// Optional per-function stack-frame object boundaries `(off, size)` recorded during lowering under `-O1+`
+    /// (`-O1..-O4`/`-Os`/`-Oz`), indexed by `func_frame_objs`. Empty on `-O0`/`--fast` (`0` bytes / `0` ns overhead).
+    pub frame_objs: Vec<(u32, u32)>,
+    /// Per-function slice `(start, len, orig_frame)` into `frame_objs`, indexed by `FuncId.0`.
+    /// `orig_frame` is the prologue frame size at recording time so `concorde-opt` can validate in O(1) that no
+    /// frame-compaction pass moved object offsets. Empty on `-O0`/`--fast`.
+    pub func_frame_objs: Vec<(u32, u32, u32)>,
+    /// Whether `FuncBuilder::new` records stack-frame object boundaries by default (used by tests; `Fx::new` also
+    /// enables recording per-function under `-O1+`). `false` on `-O0`/`--fast`.
+    pub record_frame_objs: bool,
+    /// Per-function Rust attribute hints (`FN_HINT_INLINE*` / `FN_HINT_COLD`), indexed by `FuncId.0`.
+    /// Empty on `-O0` / `--fast` (`0` bytes / `0` ns overhead).
+    pub fn_hints: Vec<u8>,
 }
 
 /// The functions whose ops fill `ops[lo..hi]` (one after the other, each from its `Prologue`), measured by the frontend
@@ -205,7 +375,55 @@ impl ModuleBuf {
             strip_plan: None,
             vtable_method_relocs: Vec::new(),
             virt_called: Vec::new(),
+            raw_a64: Vec::new(),
+            rodata_items: Vec::new(),
+            compact_eh: false,
+            native_fns: Vec::new(),
+            func_order: Vec::new(),
+            frame_objs: Vec::new(),
+            func_frame_objs: Vec::new(),
+            record_frame_objs: false,
+            fn_hints: Vec::new(),
         })
+    }
+
+    /// Records Rust attribute hint bits (`FN_HINT_*`) for `fid` (zero allocation when `hints == 0`).
+    #[inline]
+    pub fn set_fn_hint(&mut self, fid: u32, hints: u8) {
+        if hints == 0 {
+            return;
+        }
+        let fi = fid as usize;
+        if self.fn_hints.len() <= fi {
+            self.fn_hints.resize(fi + 1, 0);
+        }
+        self.fn_hints[fi] |= hints;
+    }
+
+    /// Returns Rust attribute hint bits (`FN_HINT_*`) for `fid` (`0` when unrecorded).
+    #[inline]
+    pub fn fn_hint(&self, fid: u32) -> u8 {
+        self.fn_hints.get(fid as usize).copied().unwrap_or(0)
+    }
+
+    /// Records exact stack-frame object boundaries `(off, size)` and final prologue frame size for `fid`.
+    pub fn set_func_frame_objs(&mut self, fid: u32, objs: &[(u32, u32)], orig_frame: u32) {
+        if objs.is_empty() {
+            return;
+        }
+        let fi = fid as usize;
+        if self.func_frame_objs.len() <= fi {
+            self.func_frame_objs.resize(fi + 1, (0, 0, 0));
+        }
+        let start = self.frame_objs.len() as u32;
+        self.frame_objs.extend_from_slice(objs);
+        self.func_frame_objs[fi] = (start, objs.len() as u32, orig_frame);
+    }
+
+    /// Returns `true` if any function in this module carries pre-compiled native ARM64 code (`concorde-opt`).
+    #[inline]
+    pub fn has_native_fns(&self) -> bool {
+        self.native_fns.iter().any(Option::is_some)
     }
 
     #[inline]
@@ -255,11 +473,14 @@ impl ModuleBuf {
 
     /// Append read-only data (aligned to `align`), returning its offset in the rodata image.
     pub fn add_rodata(&mut self, bytes: &[u8], align: usize) -> u32 {
+        let align = align.max(1);
         while !self.rodata.len().is_multiple_of(align) {
             self.rodata.push(0);
         }
         let off = self.rodata.len() as u32;
         self.rodata.extend_from_slice(bytes);
+        let align_log2 = align.trailing_zeros().min(12) as u8;
+        self.rodata_items.push((off, bytes.len() as u32, align_log2));
         off
     }
 
@@ -319,6 +540,14 @@ impl ModuleBuf {
         &self.ops.as_slice()[..self.n_ops]
     }
 
+    /// Appends raw ARM64 instruction words to `self.raw_a64` for `OP_RAW_A64`, returning `(start_idx, word_count)`.
+    pub fn add_raw_a64(&mut self, words: &[u32]) -> (u32, u32) {
+        assert!(!words.is_empty() && words.len() <= 64, "OP_RAW_A64 word count must be 1..=64");
+        let start = self.raw_a64.len() as u32;
+        self.raw_a64.extend_from_slice(words);
+        (start, words.len() as u32)
+    }
+
     /// Makes `f` (a C-ABI function of this module: std's `rust_eh_personality`) the personality routine of every
     /// landing pad: the executable gets `__unwind_info` and an LSDA per function with landing pads, and a pointer to `f`
     /// in `__DATA` for the unwind table's personality array.
@@ -339,20 +568,25 @@ pub const SHORT_BR_OPS: u32 = 8192;
 /// promoted to far `adrp`/`add x16` + `blr`/`br x16` (`sub = 1`, +-4 GiB).
 pub const FAR_CALL_WORDS: u32 = 1 << 25;
 
-/// Returns `op` with `sub = 1` (far call) when `far_calls` is true and `op` is a near direct call (`OP_CALL` or
-/// `OP_TAILCALL` with `flags & 7 == 0`).
+/// Returns `op` with its far-call variant when `far_calls` is true and `op` is a near direct call.
 #[inline]
 pub fn with_far_call(mut op: Op, far_calls: bool) -> Op {
     if far_calls && is_near_call(&op) {
-        op.flags |= 1;
+        let sub = op.flags & 7;
+        if op.code == OP_TAILCALL && sub >= 4 {
+            op.ty = TY_PTR;
+        } else {
+            op.flags |= 1;
+        }
     }
     op
 }
 
-/// Whether `op` is a near direct call (`OP_CALL` or `OP_TAILCALL` with `flags & 7 == 0`).
+/// Whether `op` is a near direct call (`OP_CALL` sub 0, or `OP_TAILCALL` `TY_I64` sub `0 | 2 | 4..=7`).
 #[inline]
 pub fn is_near_call(op: &Op) -> bool {
-    matches!(op.code, OP_CALL | OP_TAILCALL) && (op.flags & 7) == 0
+    (op.code == OP_CALL && (op.flags & 7) == 0)
+        || (op.code == OP_TAILCALL && op.ty == TY_I64 && matches!(op.flags & 7, 0 | 2 | 4..=7))
 }
 
 /// Safe near-call word reach after selectively widening any subset of `near_calls` (`+2` words each, `+16` slack for
@@ -420,18 +654,45 @@ pub fn op_bound(op: &Op) -> u32 {
     let base = match op.code {
         OP_CONST => 5,
         OP_COPYN | OP_MEMCPY => copy_words(op.b),
+        OP_RAW_A64 => op.b,
         OP_CALL if (op.flags & 7) == 0 => 1,
-        OP_TAILCALL if (op.flags & 7) == 0 => 3,
+        OP_TAILCALL if op.ty == TY_I64 => match op.flags & 7 {
+            0 => 3,
+            2 => 1,
+            s @ 4..=7 => (s as u32) - 3 + 3,
+            _ => MAX_WORDS[OP_TAILCALL as usize] as u32,
+        },
         OP_TLSADDR if (op.flags & 7) <= 2 => 5,
         c => MAX_WORDS[c as usize] as u32,
     };
     base + u32::from(((op.flags >> FLAG_FD_SHIFT) & 7) != 0 && (op.flags & FLAG_REG_ONLY_D) == 0)
 }
 
-/// Whether `OP_COPYN` of 16 bytes can use 2-word direct `ldp x0, x1, [sp, #a]; stp x0, x1, [sp, #d]`.
+/// Direct `[sp, #imm]` fast-path kind for `OP_COPYN` (twin of `copyn_fast_kind` in `cg_prelude.metal`):
+/// `0` = general `x9`/`x10` copy, `1` = 4B `ldr/str w0` (2w), `2` = 8B `ldr/str x0` (2w),
+/// `3` = 16B `ldr/str q0` (2w), `4` = 16B `ldp/stp x0,x1` (2w), `5` = 24B `ldp+ldr; stp+str` (4w),
+/// `6` = 32B `ldp/stp q0,q1` (2w), `7` = 1B `ldrb/strb w0` (2w), `8` = 2B `ldrh/strh w0` (2w),
+/// `9` = 3B `ldrh+ldrb; strh+strb` (4w), `10` = 12B `ldr x0+ldr w1; str x0+str w1` (4w),
+/// `11` = 32B 8B-aligned `ldp/stp x0..x3` (4w).
 #[inline]
-pub fn is_copyn_16_fast(op: &Op) -> bool {
-    op.code == OP_COPYN && op.b == 16 && (op.a & 7) == 0 && (op.d & 7) == 0 && op.a <= 504 && op.d <= 504
+pub fn copyn_fast_kind(op: &Op) -> u32 {
+    if op.code != OP_COPYN || op.a >= 4096 || op.d >= 4096 {
+        return 0;
+    }
+    match op.b {
+        1 => 7,
+        2 if (op.a & 1) == 0 && (op.d & 1) == 0 => 8,
+        3 if (op.a & 1) == 0 && (op.d & 1) == 0 && op.a <= 4092 && op.d <= 4092 => 9,
+        4 if (op.a & 3) == 0 && (op.d & 3) == 0 => 1,
+        8 if (op.a & 7) == 0 && (op.d & 7) == 0 => 2,
+        12 if (op.a & 7) == 0 && (op.d & 7) == 0 && op.a <= 4088 && op.d <= 4088 => 10,
+        16 if (op.a & 15) == 0 && (op.d & 15) == 0 => 3,
+        16 if (op.a & 7) == 0 && (op.d & 7) == 0 && op.a <= 504 && op.d <= 504 => 4,
+        24 if (op.a & 7) == 0 && (op.d & 7) == 0 && op.a <= 504 && op.d <= 504 => 5,
+        32 if (op.a & 15) == 0 && (op.d & 15) == 0 && op.a <= 1008 && op.d <= 1008 => 6,
+        32 if (op.a & 7) == 0 && (op.d & 7) == 0 && op.a <= 488 && op.d <= 488 => 11,
+        _ => 0,
+    }
 }
 
 /// Exact instruction word count emitted for `OP_COPYN` / `OP_MEMCPY` of `n` bytes:
@@ -448,7 +709,11 @@ pub fn copy_words(n: u32) -> u32 {
 
 #[inline]
 pub fn copy_words_op(op: &Op) -> u32 {
-    if is_copyn_16_fast(op) { 2 } else { copy_words(op.b) }
+    match copyn_fast_kind(op) {
+        0 => copy_words(op.b),
+        5 | 9 | 10 | 11 => 4,
+        _ => 2,
+    }
 }
 
 pub fn copy_chunks(n: u32) -> u32 {

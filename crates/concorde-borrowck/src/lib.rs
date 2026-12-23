@@ -4,6 +4,8 @@
 //! ever-initialized) and the checks at every point (`check`), with rustc's error codes.
 
 pub mod build;
+mod build_call;
+mod build_closure;
 mod build_ctl;
 mod build_expr;
 mod build_pat;
@@ -15,6 +17,7 @@ pub mod ir;
 pub mod show;
 pub mod sig;
 mod sig_adt;
+mod sig_out;
 mod trivial;
 pub mod tyq;
 
@@ -102,8 +105,8 @@ impl Stats {
         self.vals += o.vals;
         self.paths += o.paths;
         self.max_blocks = self.max_blocks.max(o.max_blocks);
-        for i in 0..4 {
-            self.max_passes[i] = self.max_passes[i].max(o.max_passes[i]);
+        for (a, b) in self.max_passes.iter_mut().zip(o.max_passes) {
+            *a = (*a).max(b);
         }
         self.gave_up += o.gave_up;
         self.build_ns += o.build_ns;
@@ -278,6 +281,9 @@ pub fn check_all_qos(
     let mut shared_template: Option<Arc<build::SharedCache>> = None;
     if !bodies.is_empty() {
         build::SharedCache::ensure_slot(cx, &mut shared_template);
+        if let Some(shared) = shared_template.as_ref() {
+            shared.well_known(cx);
+        }
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let run_worker = || {
@@ -326,6 +332,89 @@ pub fn check_all_qos(
         })
     };
     let mut all = vec![];
+    let mut st = Stats::default();
+    for (o, s) in parts {
+        all.extend(o);
+        st.add(&s);
+    }
+    all.sort_by_key(|b| b.index);
+    (all, st)
+}
+
+/// Checks only the body indices listed in `body_ids` (for incremental `BodyOnly` rebuilds), skipping all other bodies
+/// without scanning `bodies`. Out-of-bounds indices are ignored, duplicates are checked once, and returned
+/// `BodyErrors` are sorted by `index`. Runs inline on the calling thread when `body_ids` is small (`<= 4`) or
+/// `threads <= 1` to avoid thread-spawn overhead (`< 0.3 ms` for single-body rebuilds).
+pub fn check_subset(
+    cx: &Cx<'_>,
+    bodies: &[Arc<TypedBody>],
+    body_ids: &[usize],
+    threads: usize,
+) -> (Vec<BodyErrors>, Stats) {
+    if bodies.is_empty() || body_ids.is_empty() {
+        return (Vec::new(), Stats::default());
+    }
+    let mut ids: Vec<usize> = body_ids.iter().copied().filter(|&i| i < bodies.len()).collect();
+    if ids.is_empty() {
+        return (Vec::new(), Stats::default());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+
+    let mut shared_template: Option<Arc<build::SharedCache>> = None;
+    build::SharedCache::ensure_slot(cx, &mut shared_template);
+    if let Some(shared) = shared_template.as_ref() {
+        shared.well_known(cx);
+    }
+
+    let threads = threads.max(1).min(ids.len());
+    if threads == 1 || ids.len() <= 4 {
+        let mut sc = Scratch { shared: shared_template, ..Scratch::default() };
+        let mut st = Stats::default();
+        let mut out = Vec::new();
+        for i in ids {
+            let tb = &bodies[i];
+            let errors = check_body(cx, tb, &mut sc, &mut st);
+            if !errors.is_empty() {
+                out.push(BodyErrors { index: i, def: tb.def, errors });
+            }
+        }
+        return (out, st);
+    }
+
+    const CHUNK: usize = 8;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let ids_ref = ids.as_slice();
+    let run_worker = || {
+        let mut sc = Scratch { shared: shared_template.clone(), ..Scratch::default() };
+        let mut st = Stats::default();
+        let mut out = Vec::new();
+        loop {
+            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let lo = c * CHUNK;
+            if lo >= ids_ref.len() {
+                break;
+            }
+            for &i in &ids_ref[lo..(lo + CHUNK).min(ids_ref.len())] {
+                let tb = &bodies[i];
+                let errors = check_body(cx, tb, &mut sc, &mut st);
+                if !errors.is_empty() {
+                    out.push(BodyErrors { index: i, def: tb.def, errors });
+                }
+            }
+        }
+        (out, st)
+    };
+    let parts: Vec<(Vec<BodyErrors>, Stats)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (1..threads).map(|_| s.spawn(&run_worker)).collect();
+        let mut out = Vec::with_capacity(threads);
+        out.push(run_worker());
+        for h in hs {
+            out.push(h.join().expect("borrowck subset worker"));
+        }
+        out
+    });
+    let mut all = Vec::new();
     let mut st = Stats::default();
     for (o, s) in parts {
         all.extend(o);

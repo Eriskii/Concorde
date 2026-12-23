@@ -88,4 +88,33 @@ pub fn define(g: &mut Gen) {
     a.ldf(3, 0, SP, S_A).fcvt(false, 0, 0);
     a.stf(2, 0, SP, S_D);
     g.def(OP_FPTRUNC, TY_F32, 0, a);
+
+    // Branchless FP select (`OP_SELECT`, sub 0): `d = (cond_byte(a) != 0) ? *(ty*)(b) : *(ty*)(b + sizeof(ty))`.
+    // Load `cond` into `w0` (`cons = 1`) so preceding `OP_ICMP_*`/`OP_FCMP_*` forwards `w0` without spilling.
+    for &ty in &FP_TYS {
+        let d = dbl(ty);
+        let plus = if d { S_PLUS8 } else { S_PLUS4 };
+        let mut a = Asm::new();
+        a.ld(0, Ext::Zero, 0, SP, S_A);
+        a.ldf(fsz(ty), 0, SP, S_B).ldf(fsz(ty), 1, SP, S_B | plus);
+        a.cmp_imm0(false, 0);
+        a.fcsel(d, 0, 0, 1, NE);
+        a.stf(fsz(ty), 0, SP, S_D);
+        g.def(OP_SELECT, ty, 0, a);
+    }
+
+    // Fused FP multiply-add / multiply-sub (`OP_MADD` / `OP_MSUB`, sub 0): `d = acc(b) +/- lhs(a) * rhs(a + sz)`.
+    for (code, is_sub) in [(OP_MADD, false), (OP_MSUB, true)] {
+        for &ty in &FP_TYS {
+            let d = dbl(ty);
+            let plus = if d { S_PLUS8 } else { S_PLUS4 };
+            let mut a = Asm::new();
+            a.ldf(fsz(ty), 0, SP, S_A)
+                .ldf(fsz(ty), 1, SP, S_A | plus)
+                .ldf(fsz(ty), 2, SP, S_B);
+            a.fmadd_sub(is_sub, d, 0, 0, 1, 2);
+            a.stf(fsz(ty), 0, SP, S_D);
+            g.def(code, ty, 0, a);
+        }
+    }
 }

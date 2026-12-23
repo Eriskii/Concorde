@@ -296,7 +296,7 @@ impl Resolved {
         // 31 ms); a pass that runs out goes to the CPU twin, which resolves the std graph's bodies in 7 ms.
         let share = match heads {
             Some(_) => (body_share(steps, bufs.nodes) * PATHS_MARGIN / pool::MARGIN)
-                .max((n_recs as u64).saturating_mul(2048)),
+                .max((n_recs as u64).saturating_mul(256)),
             None => body_share(steps, bufs.nodes) * PATHS_MARGIN / pool::MARGIN,
         };
         let parts = Gpu::parts_for(capv, share);

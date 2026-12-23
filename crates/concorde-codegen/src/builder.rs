@@ -24,6 +24,9 @@ pub struct FuncBuilder<'m> {
     pub placed: Option<Vec<(Block, usize)>>,
     /// The end of an area above every slot for objects past 4 GiB of frame (`reserve_huge`), if any.
     huge_end: u64,
+    /// Recorded per-object frame allocations `(off, size)` when `record_objs` is true (empty on `-O0`/`--fast`).
+    frame_objs: Vec<(u32, u32)>,
+    record_objs: bool,
 }
 
 /// The frame size from which the prologue probes the stack (the guard page's: 16 KiB).
@@ -38,6 +41,7 @@ impl<'m> FuncBuilder<'m> {
     pub fn new(m: &'m mut ModuleBuf, id: FuncId, out_args: u32) -> Self {
         let prologue = m.n_ops;
         let m_blocks = m.n_blocks;
+        let record_objs = m.record_frame_objs;
         m.func_first_op.as_mut_slice()[id.0 as usize] = prologue as u32;
         m.push(Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 });
         FuncBuilder {
@@ -52,6 +56,36 @@ impl<'m> FuncBuilder<'m> {
             first_block: m_blocks,
             placed: None,
             huge_end: 0,
+            frame_objs: Vec::new(),
+            record_objs,
+        }
+    }
+
+    /// Enables exact stack-frame object boundary recording for this function (used under `-O1+`).
+    #[inline]
+    pub fn enable_frame_objs(&mut self) {
+        self.record_objs = true;
+    }
+
+    /// Returns whether this builder is recording stack-frame object boundaries.
+    #[inline]
+    pub fn is_recording_frame_objs(&self) -> bool {
+        self.record_objs
+    }
+
+    /// Disables and clears recorded stack-frame object boundaries (used when frame layout is rewritten, e.g.
+    /// coroutine/colouring frames or `>= 16 MiB` huge frames).
+    #[inline]
+    pub fn discard_frame_objs(&mut self) {
+        self.record_objs = false;
+        self.frame_objs.clear();
+    }
+
+    /// Records an individual stack-frame object `[off, off + size)` when recording is enabled.
+    #[inline]
+    pub fn push_frame_obj(&mut self, off: u32, size: u32) {
+        if self.record_objs && size > 0 {
+            self.frame_objs.push((off, size));
         }
     }
 
@@ -68,7 +102,7 @@ impl<'m> FuncBuilder<'m> {
     /// `finish` then rewrites the ops that use them through a scratch area reserved now, low in the frame
     /// (`far::legalize`).
     pub fn allow_far(&mut self) {
-        let s = self.slot_bytes(crate::far::SCRATCH, 16);
+        let s = self.slot_bytes_untracked(crate::far::SCRATCH, 16);
         self.far = Some((s, false));
     }
 
@@ -87,7 +121,7 @@ impl<'m> FuncBuilder<'m> {
     /// Reserves `n` bytes now (low in the frame) from which later 1-, 2- and 4-byte slots and overflow pairs are
     /// taken, so they stay within direct reach in a function with more than 4 KiB (16 KiB for words) of other slots.
     pub fn reserve_small(&mut self, n: u32) {
-        let base = self.slot_bytes(n.max(32), 16);
+        let base = self.slot_bytes_untracked(n.max(32), 16);
         self.small = (base, base + n.max(32));
     }
 
@@ -106,8 +140,9 @@ impl<'m> FuncBuilder<'m> {
         self.slot_bytes(tysize(ty), tysize(ty))
     }
 
-    /// Allocate `size` bytes with `align` (a stack object, or a pair like `(value, overflow flag)`).
-    pub fn slot_bytes(&mut self, size: u32, align: u32) -> Slot {
+    /// Allocates `size` bytes with `align` WITHOUT recording a frame-object boundary (used for container regions
+    /// such as `allow_far`, `reserve_small`, and `Base::Far` whose individual sub-objects are recorded separately).
+    pub fn slot_bytes_untracked(&mut self, size: u32, align: u32) -> Slot {
         if size <= 4
             && let Some(o) = self.take_small(size, align)
         {
@@ -131,10 +166,24 @@ impl<'m> FuncBuilder<'m> {
         off
     }
 
+    /// Allocate `size` bytes with `align` (a stack object, or a pair like `(value, overflow flag)`).
+    pub fn slot_bytes(&mut self, size: u32, align: u32) -> Slot {
+        let off = self.slot_bytes_untracked(size, align);
+        if self.record_objs && size > 0 {
+            self.frame_objs.push((off, size));
+        }
+        off
+    }
+
     /// Slot for an overflow-checked result pair `(value: ty, flag: u8)`; the flag lives at `slot + size(ty)`.
     pub fn pair_slot(&mut self, ty: u8) -> Slot {
         match self.take_small(tysize(ty) + 1, tysize(ty)) {
-            Some(o) => o,
+            Some(o) => {
+                if self.record_objs {
+                    self.frame_objs.push((o, tysize(ty) + 1));
+                }
+                o
+            }
             None => {
                 let o = self.slot_bytes(tysize(ty) + 1, tysize(ty));
                 // The flag is read as a byte: it has the byte reach.
@@ -152,6 +201,12 @@ impl<'m> FuncBuilder<'m> {
 
     pub fn op(&mut self, code: u8, ty: u8, flags: u16, d: u32, a: u32, b: u32) {
         self.m.push(Op { code, ty, flags, d, a, b });
+    }
+
+    /// Emit a table-backed sequence of 1..=64 raw ARM64 instruction words via `OP_RAW_A64`.
+    pub fn raw_a64(&mut self, words: &[u32]) {
+        let (start, len) = self.m.add_raw_a64(words);
+        self.op(OP_RAW_A64, TY_I8, 0, 0, start, len);
     }
 
     pub fn new_block(&mut self) -> Block {
@@ -425,7 +480,8 @@ impl<'m> FuncBuilder<'m> {
 
     /// Finish the function: make far slot accesses direct (`allow_far`), patch the prologue with the final frame size.
     pub fn finish(self) {
-        if self.needs_far() {
+        let did_far = self.needs_far();
+        if did_far {
             match self.far {
                 Some((scratch, _)) => {
                     if let Err(e) = crate::far::legalize(self.m, self.prologue, self.first_block, scratch) {
@@ -451,6 +507,9 @@ impl<'m> FuncBuilder<'m> {
             (p.flags, p.a, p.b) = (1, size as u32, (size >> 32) as u32);
         } else {
             self.m.ops.as_mut_slice()[self.prologue].a = size as u32;
+        }
+        if self.record_objs && !did_far && !self.frame_objs.is_empty() && size < (1 << 24) {
+            self.m.set_func_frame_objs(self.id.0, &self.frame_objs, size as u32);
         }
     }
 }

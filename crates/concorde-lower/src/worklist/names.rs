@@ -26,6 +26,9 @@ pub(super) fn symbols(
     let span = concorde_cpu::trace::span("lower: what the executable keeps");
     let mut plan = concorde_codegen::strip::Funcs::reachable(m);
     drop(span);
+    if policy.compact_eh {
+        m.compact_eh = true;
+    }
     if !keep && cx.prior.is_none() {
         let do_peephole = policy.peephole;
         if policy.nounwind_lsda || do_peephole {
@@ -37,6 +40,7 @@ pub(super) fn symbols(
                 do_peephole,
                 policy.peephole_unlimited,
                 cx.target.arch == concorde_load::Arch::X86_64,
+                policy.mid_opt,
             );
         }
         if policy.icf {

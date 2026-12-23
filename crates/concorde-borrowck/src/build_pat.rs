@@ -88,17 +88,17 @@ impl<'a> B<'a, '_> {
         let pderef = self.tb.pderef.get(&p).copied().unwrap_or(0);
         let pderef_mut = pderef & (1 << 31) != 0;
         for i in skip_peels..peel.min(16) {
-            if (pderef >> i) & 1 != 0 {
+            o = if (pderef >> i) & 1 != 0 {
                 if self.ptr_of(o.ty) == Some(Ptr::Box) {
-                    o = self.deref_builtin(o, p);
+                    self.deref_builtin(o, p)
                 } else {
-                    o = self.deref_overloaded(None, o, pderef_mut, p);
+                    self.deref_overloaded(None, o, pderef_mut, p)
                 }
             } else {
                 let shared = self.cx.tys.kind(o.ty) != tk::REF_MUT;
                 self.dbm = if shared || self.dbm == 1 { 1 } else { 2 };
-                o = self.deref_builtin(o, p);
-            }
+                self.deref_builtin(o, p)
+            };
         }
         let pexp = self.pexp(p);
         if pexp != 0 && o.ty == 0 {
@@ -154,17 +154,20 @@ impl<'a> B<'a, '_> {
                     }
                     let pr = if kd == k::PAT_SLICE {
                         let n_after = rest.map_or(0, |r| pats.len() - r - 1) as u32;
-                        // An array's length places every element from both ends.
+                        // An array's length places every element from both ends; a slice pattern guarantees
+                        // at least `pats.len() - rest.is_some()` elements.
                         let len = self.cx.tys.array_len(o.ty).map(|n| n as u32);
+                        let min_len = idx16(Some(len.unwrap_or((pats.len() - usize::from(rest.is_some())) as u32)));
                         match rest {
                             Some(r) if i > r => {
                                 let j = (pats.len() - 1 - i) as u32;
-                                Proj::Elem { i: idx16(len.map(|n| n.wrapping_sub(j + 1))), j: idx16(Some(j)) }
+                                Proj::Elem { i: idx16(len.map(|n| n.wrapping_sub(j + 1))), j: idx16(Some(j)), min_len }
                             }
                             Some(r) if i == r => Proj::Sub { from: idx16(Some(r as u32)), to: idx16(Some(n_after)) },
                             _ => Proj::Elem {
                                 i: idx16(Some(i as u32)),
                                 j: idx16(len.map(|n| n.wrapping_sub(i as u32 + 1))),
+                                min_len,
                             },
                         }
                     } else {

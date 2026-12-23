@@ -62,7 +62,8 @@ impl Cx<'_> {
     /// The byte offset a location for token `tok` names: the first token of the outermost macro call whose expansion
     /// made it (tokens a macro copied from its arguments keep their own place).
     pub fn site_byte(&self, tok: u32) -> u32 {
-        let ex = self.prov.ex;
+        let Some(p) = self.prov.as_ref() else { return NONE };
+        let ex = p.ex;
         let mut tok = tok;
         let mut c = ex.toks.ctx.get(tok as usize).copied().unwrap_or(0);
         for _ in 0..256 {
@@ -80,8 +81,9 @@ impl Cx<'_> {
     /// `(file, line, column)` of a byte offset: the file's index in the corpus (`file_name` is what rustc prints for
     /// it), 1-based line, column in chars plus one.
     pub fn line_col(&mut self, byte: u32) -> Option<(u32, u32, u32)> {
-        let parsed = &self.prov.refs.corpus.parsed;
-        let base = &self.prov.ex.src.base;
+        let p = self.prov.as_ref()?;
+        let parsed = &p.refs.corpus.parsed;
+        let base = &p.ex.src.base;
         let nf = parsed.paths.len().min(parsed.file_start.len());
         let f = parsed.file_start[..nf].partition_point(|&s| s <= byte).checked_sub(1)?;
         let lo = parsed.file_start[f] as usize;
@@ -121,7 +123,8 @@ impl Cx<'_> {
     /// files of the crate: the crate whose root's directory is the longest prefix of the path names it, as the
     /// expander's `display_path` for `file!`).
     fn display_path(&self, f: usize) -> String {
-        let p = self.prov.refs.corpus.parsed.paths[f].to_string_lossy().to_string();
+        let Some(prov) = self.prov.as_ref() else { return self.user_file.clone() };
+        let p = prov.refs.corpus.parsed.paths[f].to_string_lossy().to_string();
         if let Some(rest) = p.strip_prefix(RUST_SRC) {
             return format!("/rustc/{RUSTC_COMMIT}/{rest}");
         }
@@ -153,6 +156,18 @@ impl Cx<'_> {
             Some((f, _, _)) => self.file_name(f),
             None => "<unknown>".to_string(),
         };
+        if let Some(dl) = self.dirty_locs.as_deref() {
+            if let Some(off) = dl
+                .exact
+                .get(&(file.clone(), line, col))
+                .copied()
+                .or_else(|| dl.by_file.get(&file).copied())
+                .or(dl.any)
+            {
+                self.locs.insert(key, off);
+                return Ok(off);
+            }
+        }
         let rt = self.loc_ref_ty()?;
         let lt = self.ent(rt)[1];
         let tl = self.tl(lt)?;

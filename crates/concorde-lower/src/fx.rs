@@ -138,6 +138,7 @@ pub struct FxScratch {
     pub flags: Vec<Slot>,
     pub panics: Vec<crate::panic::PanicSite>,
     pub far_ops: Vec<usize>,
+    pub far_objs: Vec<(u32, u32)>,
     pub huge_ops: Vec<usize>,
     pub tmemo: FxMap<u32, u32>,
     pub temp_moved: FxMap<Slot, Vec<(u32, u32)>>,
@@ -158,7 +159,7 @@ macro_rules! for_scratch_fields {
     ($m:ident) => {
         $m!(
             locals, lflag, temps, or_sel, or_force, guard_ptrs, guard_aliased, guard_refs, cap_ents,
-            loops, flags, panics, far_ops, huge_ops, tmemo, temp_moved, box_temps, fields_only,
+            loops, flags, panics, far_ops, far_objs, huge_ops, tmemo, temp_moved, box_temps, fields_only,
             open_temps, dropping, part_flags, pads, pending_pads, arg_ents, or_alias, level_stack,
             built_args
         )
@@ -226,6 +227,7 @@ pub struct Fx<'c, 'a, 'm> {
     pub far_size: u32,
     pub far_align: u32,
     pub far_ops: Vec<usize>,
+    pub far_objs: Vec<(u32, u32)>,
     pub huge_size: u64,
     pub huge_align: u32,
     pub huge_ops: Vec<usize>,
@@ -267,7 +269,7 @@ pub struct Fx<'c, 'a, 'm> {
     pub sret_dst: Option<(u32, Pl)>,
     pub sc_call_dst: Option<(u32, Slot)>,
     pub built_args: Vec<Pl>,
-    pub inline_frames: [InlineFrame; 4],
+    pub inline_frames: [InlineFrame; 5],
     pub inline_depth: u8,
     pub inline_root_user: bool,
     /// High-water mark of `Base::Fr` slot offsets (`place.rs` promotes 17..=32 B SROA while `< 2048`).
@@ -295,6 +297,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     ) -> Self {
         let out_args = out_args_for(cx.target.arch == concorde_load::Arch::X86_64);
         let mut b = FuncBuilder::new(m, fid, out_args);
+        if !cx.ceval.mode && cx.opt_policy().mid_opt.any() {
+            b.enable_frame_objs();
+        }
         let fr_top = out_args + cx.small_reserve;
         if cx.small_reserve > 0 {
             // The retry of a function with slots out of direct reach: what does not fit the pool is far
@@ -352,6 +357,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             far_size: 0,
             far_align: 16,
             far_ops: sc.far_ops,
+            far_objs: sc.far_objs,
             huge_size: 0,
             huge_align: 16,
             huge_ops: sc.huge_ops,
@@ -391,7 +397,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             sret_dst: None,
             sc_call_dst: None,
             built_args: sc.built_args,
-            inline_frames: [InlineFrame::EMPTY; 4],
+            inline_frames: [InlineFrame::EMPTY; 5],
             inline_depth: 0,
             inline_root_user,
             fr_top,
@@ -521,6 +527,22 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 
     fn lower_key_dispatch(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        if !cx.ceval.mode && cx.opt_policy().mid_opt.any() && key.kind == kind::ITEM {
+            let mut hints = 0u8;
+            if cx.item_attr(key.def, "inline_always") {
+                hints |= concorde_codegen::ir::FN_HINT_INLINE_ALWAYS | concorde_codegen::ir::FN_HINT_INLINE;
+            } else if cx.item_attr(key.def, "inline_never") {
+                hints |= concorde_codegen::ir::FN_HINT_INLINE_NEVER;
+            } else if cx.item_attr(key.def, "inline") {
+                hints |= concorde_codegen::ir::FN_HINT_INLINE;
+            }
+            if cx.item_attr(key.def, "cold") || crate::merge::is_cold_def_path(cx.path_str(key.def)) {
+                hints |= concorde_codegen::ir::FN_HINT_COLD;
+            }
+            if hints != 0 {
+                m.set_fn_hint(fid.0, hints);
+            }
+        }
         match key.kind {
             kind::ITEM => Fx::lower_item(cx, m, key, fid),
             kind::CLOSURE => Fx::lower_closure(cx, m, key, fid),
@@ -571,15 +593,21 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.b.block();
         self.cx.far_peak = self.cx.far_peak.max(self.far_size);
         let far_base = if self.far_size > 0 {
-            let base = self.b.slot_bytes(self.far_size.max(32), self.far_align);
+            let base = self.b.slot_bytes_untracked(self.far_size.max(32), self.far_align);
             for &i in &self.far_ops {
                 self.b.m.ops.as_mut_slice()[i].a += base;
+            }
+            if self.b.is_recording_frame_objs() {
+                for &(o, sz) in &self.far_objs {
+                    self.b.push_frame_obj(base + o, sz);
+                }
             }
             base
         } else {
             0
         };
         if self.huge_size > 0 {
+            self.b.discard_frame_objs();
             let base = self.b.reserve_huge(self.huge_size, self.huge_align);
             for &i in &self.huge_ops {
                 let op = &mut self.b.m.ops.as_mut_slice()[i];
@@ -587,8 +615,10 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             }
         }
         if self.colouring() {
+            self.b.discard_frame_objs();
             self.colour_finish()?;
         } else if self.coro.is_some() {
+            self.b.discard_frame_objs();
             self.coro_finish()?;
         } else if !self.cx.ceval.mode && !self.b.needs_far() {
             let policy = self.cx.opt_policy();
@@ -767,6 +797,7 @@ mod tests {
         sc.scopes.push(vec![de, de]);
         sc.flags.push(32);
         sc.far_ops.push(4);
+        sc.far_objs.push((16, 32));
         sc.huge_ops.push(5);
         sc.tmemo.insert(10, 11);
         sc.temp_moved.insert(8, vec![(0, 4)]);
@@ -791,7 +822,7 @@ mod tests {
         assert!(sc.guard_ptrs.is_empty() && sc.guard_aliased.is_empty() && sc.guard_refs.is_empty());
         assert!(sc.cap_ents.is_empty() && sc.loops.is_empty() && sc.panics.is_empty());
         assert!(sc.flags.is_empty() && sc.flags.capacity() >= flags_cap);
-        assert!(sc.far_ops.is_empty() && sc.huge_ops.is_empty() && sc.tmemo.is_empty());
+        assert!(sc.far_ops.is_empty() && sc.far_objs.is_empty() && sc.huge_ops.is_empty() && sc.tmemo.is_empty());
         assert!(sc.temp_moved.is_empty() && sc.box_temps.is_empty() && sc.fields_only.is_empty());
         assert!(sc.open_temps.is_empty() && sc.dropping.is_empty() && sc.part_flags.is_empty());
         assert!(sc.pads.is_empty() && sc.pending_pads.is_empty() && sc.arg_ents.is_empty());

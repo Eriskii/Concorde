@@ -324,6 +324,12 @@ impl Fx<'_, '_, '_> {
     /// Runs the drop glue of the value at `pl`.
     pub fn drop_value(&mut self, pl: Pl, ty: u32) -> R<()> {
         if self.cx.needs_drop(ty) {
+            let (pl, ty) = if pl.meta.is_none() && (self.cx.is_pm_host || self.cx.opt_policy().icf) {
+                let (inner, off) = self.cx.peel_single_drop_wrapper(ty, false);
+                (pl.at(off), inner)
+            } else {
+                (pl, ty)
+            };
             let f = self.cx.func_id(self.b.m, Key::new(kind::DROP, ty, vec![]));
             self.call_drop_fn(f, pl);
         }

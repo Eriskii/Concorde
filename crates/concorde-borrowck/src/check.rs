@@ -49,10 +49,15 @@ fn conflict(a: &Place, b: &Place, depth: Depth) -> bool {
 fn disjoint(x: Proj, y: Proj) -> bool {
     match (x, y) {
         (Proj::Field(a), Proj::Field(b)) => a != b,
-        (Proj::Elem { i: a, j: c }, Proj::Elem { i: b, j: d }) => {
-            (a != ELEM_NONE && b != ELEM_NONE && a != b) || (c != ELEM_NONE && d != ELEM_NONE && c != d)
+        (Proj::Elem { i: a, j: c, min_len: m1 }, Proj::Elem { i: b, j: d, min_len: m2 }) => {
+            let m = m1.max(m2);
+            (a != ELEM_NONE && b != ELEM_NONE && a != b)
+                || (c != ELEM_NONE && d != ELEM_NONE && c != d)
+                || (m != ELEM_NONE
+                    && ((a != ELEM_NONE && d != ELEM_NONE && (a as u32 + d as u32 + 1) < m as u32)
+                        || (b != ELEM_NONE && c != ELEM_NONE && (b as u32 + c as u32 + 1) < m as u32)))
         }
-        (Proj::Elem { i, j }, Proj::Sub { from, to }) | (Proj::Sub { from, to }, Proj::Elem { i, j }) => {
+        (Proj::Elem { i, j, .. }, Proj::Sub { from, to }) | (Proj::Sub { from, to }, Proj::Elem { i, j, .. }) => {
             (i != ELEM_NONE && i < from) || (j != ELEM_NONE && j < to)
         }
         _ => false,
@@ -68,6 +73,7 @@ fn is_prefix(pre: &Place, p: &Place) -> bool {
 #[derive(Default)]
 struct Loans {
     nl: usize,
+    nw: usize,
     /// Fact words: the loans, then the active bit of each two-phase loan.
     lfw: usize,
     /// Two-phase loan -> its active bit (NONE for the others); active bit -> its loan.
@@ -78,6 +84,8 @@ struct Loans {
     /// Value -> live fact (NONE if it carries no loan).
     live_fact: Vec<u32>,
     lw: usize,
+    /// Live fact -> loan bitmask when `nw == 1` (fast O(|live_facts|) dead-loan check at block entry).
+    fact_loan_mask: Vec<u64>,
     /// Live fact -> the loans it carries (CSR).
     fact_loans_off: Vec<u32>,
     fact_loans_data: Vec<u32>,
@@ -159,6 +167,7 @@ fn fill_loans(ir: &Ir, fs: &mut flow::Scratch, lo: &mut Loans) {
     lo.lfw = words(nl + lo.of_active.len());
     // Loans per slot: the flow graph's closure.
     let nw = words(nl);
+    lo.nw = nw;
     let nslots = 2 * ir.n_vals as usize;
     reset(&mut fs.slot_tmp, nslots * nw);
     let slot = &mut fs.slot_tmp;
@@ -231,6 +240,7 @@ fn fill_loans(ir: &Ir, fs: &mut flow::Scratch, lo: &mut Loans) {
     // The carrying values are the live facts (CSR).
     lo.live_fact.clear();
     lo.live_fact.resize(ir.n_vals as usize, NONE);
+    lo.fact_loan_mask.clear();
     lo.fact_loans_off.clear();
     lo.fact_loans_data.clear();
     lo.fact_loans_off.push(0);
@@ -238,7 +248,11 @@ fn fill_loans(ir: &Ir, fs: &mut flow::Scratch, lo: &mut Loans) {
     for v in 0..ir.n_vals as usize {
         let start = lo.fact_loans_data.len();
         for w in 0..nw {
-            let mut y = slot[2 * v * nw + w] | slot[(2 * v + 1) * nw + w];
+            let mask = slot[2 * v * nw + w] | slot[(2 * v + 1) * nw + w];
+            if nw == 1 && mask != 0 {
+                lo.fact_loan_mask.push(mask);
+            }
+            let mut y = mask;
             while y != 0 {
                 lo.fact_loans_data.push((w * 64 + y.trailing_zeros() as usize) as u32);
                 y &= y - 1;
@@ -260,21 +274,19 @@ fn fill_loans(ir: &Ir, fs: &mut flow::Scratch, lo: &mut Loans) {
             set(&mut lo.carriers[l * lw..(l + 1) * lw], f);
         }
     }
-    reset(&mut lo.ret_loans, nw);
-    if ir.ret_val != NONE && (ir.ret_val as usize) < ir.n_vals as usize {
-        let r = ir.ret_val as usize;
-        for w in 0..nw {
-            lo.ret_loans[w] = slot[2 * r * nw + w] | slot[(2 * r + 1) * nw + w];
-        }
-    }
-    reset(&mut lo.param_loans, nw);
-    for &pv in &ir.param_vals {
-        if pv != NONE && (pv as usize) < ir.n_vals as usize {
-            let r = pv as usize;
+    let or_val = |dst: &mut [u64], v: u32| {
+        if v != NONE && (v as usize) < ir.n_vals as usize {
+            let r = v as usize;
             for w in 0..nw {
-                lo.param_loans[w] |= slot[2 * r * nw + w] | slot[(2 * r + 1) * nw + w];
+                dst[w] |= slot[2 * r * nw + w] | slot[(2 * r + 1) * nw + w];
             }
         }
+    };
+    reset(&mut lo.ret_loans, nw);
+    or_val(&mut lo.ret_loans, ir.ret_val);
+    reset(&mut lo.param_loans, nw);
+    for &pv in &ir.param_vals {
+        or_val(&mut lo.param_loans, pv);
     }
     // Loans rooted at each local (CSR).
     build_csr(ir.locals.len(), &mut lo.of_local_off, &mut lo.of_local_data, &mut fs.stack, |push| {
@@ -338,6 +350,7 @@ pub struct State {
     init_in: Vec<u64>,
     np: usize,
     mpw: usize,
+    has_move_projs: bool,
 }
 
 /// Runs the checks of `ir` on the CPU.
@@ -356,7 +369,8 @@ pub fn run(ir: &Ir, fs: &mut flow::Scratch, st: &mut Stats, timing: bool) -> Vec
                 adj: &fs.succ,
                 gen_: &s.live_gen,
                 kill: &s.live_kill,
-                reach: &fs.reach,
+                rpo: &fs.rpo,
+                has_back_edge: fs.has_back_edge,
                 backward: true,
             };
             st.max_passes[0] = st.max_passes[0].max(flow::solve(&p, &mut s.live_out, &mut s.live_in).unwrap_or(u32::MAX));
@@ -396,7 +410,8 @@ fn solve_fwd(
         adj: &fs.pred,
         gen_,
         kill,
-        reach: &fs.reach,
+        rpo: &fs.rpo,
+        has_back_edge: fs.has_back_edge,
         backward: false,
     };
     *max_passes = (*max_passes).max(flow::solve(&p, inb, &mut fs.tmp).unwrap_or(u32::MAX));
@@ -425,19 +440,14 @@ fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
         let lw = s.lw;
         reset(&mut s.live_gen, nb * lw);
         reset(&mut s.live_kill, nb * lw);
-        for (b, pts) in ir.blocks.iter().enumerate() {
+        for &b in &fs.rpo {
+            let b = b as usize;
             let (g, k) = (&mut s.live_gen[b * lw..(b + 1) * lw], &mut s.live_kill[b * lw..(b + 1) * lw]);
-            for pt in pts.iter().rev() {
-                match live_effect(ir, &s.lo, pt) {
-                    Some((f, true)) => {
-                        set(g, f);
-                        clr(k, f);
-                    }
-                    Some((f, false)) => {
-                        clr(g, f);
-                        set(k, f);
-                    }
-                    None => {}
+            for pt in ir.blocks[b].iter().rev() {
+                if let Some((f, is_use)) = live_effect(ir, &s.lo, pt) {
+                    let (on, off) = if is_use { (&mut *g, &mut *k) } else { (&mut *k, &mut *g) };
+                    set(on, f);
+                    clr(off, f);
                 }
             }
         }
@@ -445,13 +455,15 @@ fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
     s.np = ir.paths.len();
     s.mpw = words(s.np);
     s.mfw = if s.needs.moves { words(2 * s.np) } else { 0 };
+    s.has_move_projs = false;
     if s.needs.moves {
         let (np, mpw, mfw) = (s.np, s.mpw, s.mfw);
-        reset(&mut fs.desc, np * mpw);
-        for i in 0..np {
-            set(&mut fs.desc[i * mpw..(i + 1) * mpw], i);
-        }
-        if ir.paths.iter().any(|p| !p.projs.is_empty()) {
+        s.has_move_projs = ir.paths.iter().any(|p| !p.projs.is_empty());
+        if s.has_move_projs {
+            reset(&mut fs.desc, np * mpw);
+            for i in 0..np {
+                set(&mut fs.desc[i * mpw..(i + 1) * mpw], i);
+            }
             let nloc = ir.locals.len();
             build_csr(nloc, &mut fs.csr_off, &mut fs.csr_data, &mut fs.stack, |push| {
                 for (i, p) in ir.paths.iter().enumerate() {
@@ -479,12 +491,14 @@ fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
                 }
             }
         }
+        let desc: &[u64] = if s.has_move_projs { &fs.desc } else { &[] };
         reset(&mut s.move_gen, nb * mfw);
         reset(&mut s.move_kill, nb * mfw);
-        for (b, pts) in ir.blocks.iter().enumerate() {
+        for &b in &fs.rpo {
+            let b = b as usize;
             let (g, k) = (&mut s.move_gen[b * mfw..(b + 1) * mfw], &mut s.move_kill[b * mfw..(b + 1) * mfw]);
-            for pt in pts {
-                move_effect(np, &fs.desc, mpw, pt, g, k);
+            for pt in &ir.blocks[b] {
+                move_effect(np, desc, mpw, pt, g, k);
             }
         }
     }
@@ -493,9 +507,10 @@ fn prepare(ir: &Ir, fs: &mut flow::Scratch, s: &mut State) -> bool {
         let iw = s.iw;
         reset(&mut s.init_gen, nb * iw);
         reset(&mut s.init_kill, nb * iw);
-        for (b, pts) in ir.blocks.iter().enumerate() {
+        for &b in &fs.rpo {
+            let b = b as usize;
             let (g, k) = (&mut s.init_gen[b * iw..(b + 1) * iw], &mut s.init_kill[b * iw..(b + 1) * iw]);
-            for pt in pts {
+            for pt in &ir.blocks[b] {
                 init_effect(ir, pt, g, k);
             }
         }
@@ -574,7 +589,13 @@ fn walk(ir: &Ir, fs: &flow::Scratch, st: &State) -> Vec<Error> {
                 op::DECL if need.moves => set(m, np + pt.a as usize),
                 op::INIT => {
                     if need.moves {
-                        for j in bits(&fs.desc[pt.a as usize * mpw..(pt.a as usize + 1) * mpw]) {
+                        if st.has_move_projs {
+                            for j in bits(&fs.desc[pt.a as usize * mpw..(pt.a as usize + 1) * mpw]) {
+                                clr(m, j);
+                                clr(m, np + j);
+                            }
+                        } else {
+                            let j = pt.a as usize;
                             clr(m, j);
                             clr(m, np + j);
                         }
@@ -598,33 +619,67 @@ fn walk(ir: &Ir, fs: &flow::Scratch, st: &State) -> Vec<Error> {
     errors
 }
 
-/// Reachability from the entry, CSR successors and predecessors.
+/// Reachability, reverse postorder, back-edge detection, CSR successors and predecessors.
 fn graph(ir: &Ir, fs: &mut flow::Scratch) {
     let nb = ir.blocks.len();
     fs.reach.clear();
-    fs.reach.resize(nb, false);
-    fs.stack.clear();
-    fs.stack.push(0);
-    fs.reach[0] = true;
-    while let Some(b) = fs.stack.pop() {
-        for &s in &ir.succ[b as usize] {
-            if !fs.reach[s as usize] {
-                fs.reach[s as usize] = true;
-                fs.stack.push(s);
-            }
-        }
-    }
+    fs.rpo.clear();
     fs.succ_off.clear();
     fs.succ.clear();
+    if nb == 2 && ir.succ[0].as_slice() == [1] && ir.succ[1].is_empty() {
+        fs.reach.extend_from_slice(&[true, true]);
+        fs.rpo.extend_from_slice(&[0, 1]);
+        fs.has_back_edge = false;
+        fs.succ_off.extend_from_slice(&[0, 1, 1]);
+        fs.succ.push(1);
+        fs.pred_off.clear();
+        fs.pred_off.extend_from_slice(&[0, 0, 1]);
+        fs.pred.clear();
+        fs.pred.push(0);
+        return;
+    }
+    fs.reach.resize(nb, false);
+    fs.dfs_state.clear();
+    fs.dfs_state.resize(nb, 0);
+    fs.dfs_stack.clear();
+    fs.reach[0] = true;
+    fs.dfs_state[0] = 1;
+    fs.dfs_stack.push((0, 0));
+    let mut has_back = false;
+    while let Some((b, ei)) = fs.dfs_stack.last_mut() {
+        let succs = &ir.succ[*b as usize];
+        if (*ei as usize) < succs.len() {
+            let s = succs[*ei as usize];
+            *ei += 1;
+            match fs.dfs_state[s as usize] {
+                0 => {
+                    fs.dfs_state[s as usize] = 1;
+                    fs.reach[s as usize] = true;
+                    fs.dfs_stack.push((s, 0));
+                }
+                1 => has_back = true,
+                _ => {}
+            }
+        } else {
+            let done = *b;
+            fs.dfs_stack.pop();
+            fs.dfs_state[done as usize] = 2;
+            fs.rpo.push(done);
+        }
+    }
+    fs.rpo.reverse();
+    fs.has_back_edge = has_back;
     fs.succ_off.push(0);
     for b in 0..nb {
-        fs.succ.extend_from_slice(&ir.succ[b]);
+        if fs.reach[b] {
+            fs.succ.extend_from_slice(&ir.succ[b]);
+        }
         fs.succ_off.push(fs.succ.len() as u32);
     }
     build_csr(nb, &mut fs.pred_off, &mut fs.pred, &mut fs.stack, |push| {
-        for (b, succs) in ir.succ.iter().enumerate() {
-            for &s in succs {
-                push(s as usize, b as u32);
+        for &b in &fs.rpo {
+            for &s in &ir.succ[b as usize] {
+                push(s as usize, b);
             }
         }
     });
@@ -739,16 +794,23 @@ fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
             }
         }
         // `cur` is the block's live-in: loans with no live carrier leave scope at its entry.
-        for l in 0..lo.nl {
-            if !lo.carried(l, &cur) {
-                for bit in [l, lo.active_bit[l] as usize] {
-                    if bit != NONE as usize && !get(k, bit) {
-                        set(k, bit);
-                    }
-                    if bit != NONE as usize {
-                        fs.events.push((NONE, bit as u32));
-                    }
+        if lo.nw == 1 {
+            let mut alive = 0u64;
+            for f in bits(&cur) {
+                alive |= lo.fact_loan_mask[f];
+            }
+            let valid = if lo.nl == 64 { u64::MAX } else { (1u64 << lo.nl) - 1 };
+            emit_dead_mask(valid & !alive, 0, lo, k, &mut fs.events);
+        } else {
+            reset(&mut fs.alive, lo.nw);
+            for f in bits(&cur) {
+                for &l in lo.fact_loans(f) {
+                    set(&mut fs.alive, l as usize);
                 }
+            }
+            for w in 0..lo.nw {
+                let valid = if (w + 1) * 64 <= lo.nl { u64::MAX } else { (1u64 << (lo.nl - w * 64)) - 1 };
+                emit_dead_mask(valid & !fs.alive[w], w * 64, lo, k, &mut fs.events);
             }
         }
         fs.events.extend(rev.iter().rev().copied());
@@ -759,7 +821,28 @@ fn loan_transfer(ir: &Ir, fs: &mut flow::Scratch, st: &mut State) {
     fs.rev = rev;
 }
 
+#[inline]
+fn emit_dead_mask(mut dead: u64, base: usize, lo: &Loans, k: &mut [u64], events: &mut Vec<(u32, u32)>) {
+    while dead != 0 {
+        let l = base + dead.trailing_zeros() as usize;
+        dead &= dead - 1;
+        set(k, l);
+        events.push((NONE, l as u32));
+        let ab = lo.active_bit[l];
+        if ab != NONE {
+            set(k, ab as usize);
+            events.push((NONE, ab));
+        }
+    }
+}
+
 fn move_effect(np: usize, desc: &[u64], mpw: usize, pt: &Pt, g: &mut [u64], k: &mut [u64]) {
+    let mut clear_path = |j: usize| {
+        set(k, j);
+        set(k, np + j);
+        clr(g, j);
+        clr(g, np + j);
+    };
     match pt.op {
         op::MOVE => {
             set(g, pt.a as usize);
@@ -769,14 +852,8 @@ fn move_effect(np: usize, desc: &[u64], mpw: usize, pt: &Pt, g: &mut [u64], k: &
             set(g, np + pt.a as usize);
             clr(k, np + pt.a as usize);
         }
-        op::INIT => {
-            for j in bits(&desc[pt.a as usize * mpw..(pt.a as usize + 1) * mpw]) {
-                set(k, j);
-                set(k, np + j);
-                clr(g, j);
-                clr(g, np + j);
-            }
-        }
+        op::INIT if desc.is_empty() => clear_path(pt.a as usize),
+        op::INIT => bits(&desc[pt.a as usize * mpw..(pt.a as usize + 1) * mpw]).for_each(clear_path),
         _ => {}
     }
 }
@@ -809,6 +886,15 @@ fn subject(ir: &Ir, p: &Place) -> u32 {
 
 fn err(code: u16, node: u32, subject: u32) -> Error {
     Error { code, node, msg: String::new(), subject }
+}
+
+fn conflict_err(code: u16, node: u32, subject: u32, loan_node: u32, imm_vs_mut: bool) -> Error {
+    let msg = if imm_vs_mut {
+        format!("cannot borrow as immutable because it is also borrowed as mutable (conflicting loan at node {loan_node})")
+    } else {
+        format!("conflicting loan at node {loan_node}")
+    };
+    Error { code, node, msg, subject }
 }
 
 /// The checks at one point against the state before it.
@@ -853,22 +939,11 @@ fn check_point(
                     _ => None,
                 };
                 if let Some(c) = code {
-                    let mut e = err(c, pt.node, subject(ir, lp));
-                    e.msg = if c == 502 && kind == acc::BORROW {
-                        format!(
-                            "cannot borrow as immutable because it is also borrowed as mutable (conflicting loan at node {})",
-                            loan.node
-                        )
-                    } else {
-                        format!("conflicting loan at node {}", loan.node)
-                    };
-                    out.push(e);
+                    out.push(conflict_err(c, pt.node, subject(ir, lp), loan.node, c == 502 && kind == acc::BORROW));
                     break;
                 }
             }
-            if !m.is_empty()
-                && let Root::Local(_) = p.root
-            {
+            if !m.is_empty() && matches!(p.root, Root::Local(_)) {
                 check_moved(ir, np, p, kind, pt.node, m, acc_path, out);
             }
         }
@@ -882,9 +957,7 @@ fn check_point(
                 }
                 let other = &ir.loans[o];
                 if conflict(lp, &ir.places[other.place as usize], Depth::Deep) {
-                    let mut e = err(if other.mutable { 499 } else { 502 }, pt.node, subject(ir, lp));
-                    e.msg = format!("conflicting loan at node {}", other.node);
-                    out.push(e);
+                    out.push(conflict_err(if other.mutable { 499 } else { 502 }, pt.node, subject(ir, lp), other.node, false));
                     break;
                 }
             }
@@ -898,23 +971,12 @@ fn check_point(
                 if lp.root == Root::Local(pt.a) && conflict(&Place::local(pt.a), lp, Depth::Shallow) {
                     let to_ret = l < lo.ret_loans.len() * 64 && get(&lo.ret_loans, l);
                     let to_param = l < lo.param_loans.len() * 64 && get(&lo.param_loans, l);
-                    let code = match loc.temp {
-                        TempKind::None => {
-                            if to_ret {
-                                515
-                            } else if (in_exit || to_param) && loan.closure_cap {
-                                373
-                            } else {
-                                597
-                            }
-                        }
-                        TempKind::Block => {
-                            if !to_ret {
-                                continue;
-                            }
-                            515
-                        }
-                        TempKind::Stmt => if to_ret { 515 } else { 716 },
+                    let code = match (loc.temp, to_ret) {
+                        (_, true) => 515,
+                        (TempKind::Block, false) => continue,
+                        (TempKind::Stmt, false) => 716,
+                        (TempKind::None, false) if (in_exit || to_param) && loan.closure_cap => 373,
+                        (TempKind::None, false) => 597,
                     };
                     out.push(err(code, loan.node, loc.node));
                     break;

@@ -696,3 +696,139 @@ fn pass_b_and_d2_fast_skip_preserves_frameless_leaf_and_dce() {
     assert!(!ops[1..n].iter().any(|o| o.code == OP_MUL), "dead OP_MUL must still be DCE'd: {:?}", &ops[..n]);
     assert!(ops[1..n].iter().any(|o| o.code == OP_SUB), "live OP_SUB must remain: {:?}", &ops[..n]);
 }
+
+#[test]
+fn pass_d2_stamps_reg_only_d_on_bb1_init_slots_and_pins_loop_hot_params() {
+    let mut sc = Scratch::default();
+    // 1. Slot 32 initialized AFTER a branch (BB1, `pm.bb0 == 0`) with 100% cached reads across BB1/BB2:
+    //    Pass D2 must pin it to `x19..x26` WITH `FLAG_REG_ONLY_D` (zero dead write-through `str [sp, #32]`).
+    let mut bb1_ops = vec![
+        pro(128),
+        prm(0, TY_I64, 16),                  // BB0
+        op(OP_JMP_EQ, TY_I64, 1, 16, 0),     // -> exit(bid 1)
+        // BB1 (bid 0): defines slot 32 (`pm.bb0 == 0`), crosses call, read twice across BBs.
+        op(OP_ADDI, TY_I64, 32, 16, 7),
+        call(1),
+        op(OP_ADD, TY_I64, 40, 32, 32),
+        call(2),
+        op(OP_ADD, TY_I64, 48, 40, 32),
+        reti(TY_I64, 48),
+        // BB2 (bid 1): exit
+        reti(TY_I64, 16),
+    ];
+    let mut b1 = vec![3u32, 9];
+    let n1 = opt_b(&mut sc, &mut bb1_ops, &mut b1, 0);
+    let def32 = bb1_ops[1..n1].iter().find(|o| o.code == OP_ADDI && o.d == 32).unwrap();
+    assert!(fd(def32.flags) >= 4, "BB1 slot 32 must be pinned to x19..x26: {def32:?}");
+    assert_ne!(def32.flags & FLAG_REG_ONLY_D, 0, "100%-cached BB1 pinned slot must earn FLAG_REG_ONLY_D: {def32:?}");
+
+    // 2. Loop-hot `OP_PARAM` (`writes == 1, cached == 1, max_depth == 1`): must pin into `x19..x26` + `FLAG_REG_ONLY_D`!
+    let mut loop_ops = vec![
+        pro(128),
+        prm(0, TY_I64, 16), // n: written once in BB0, read ONCE inside loop (depth 1)!
+        kn(TY_I64, 24, 0),  // i = 0
+        // loop header (idx 3, bid 0):
+        op(OP_ADDI, TY_I64, 24, 24, 1),
+        op(OP_JMP_ULT, TY_I64, 0, 24, 16),
+        reti(TY_I64, 24),
+    ];
+    let mut lb = vec![3u32];
+    let depths = [0u8, 0, 0, 1, 1, 0];
+    let n2 = super::optimize_ops_with_depth(&mut sc, &mut loop_ops, &mut lb, 0, false, true, false, None, Some(&depths));
+    let p_n = loop_ops[1..n2].iter().find(|o| o.code == OP_PARAM && o.d == 16).unwrap();
+    assert!(fd(p_n.flags) >= 4, "loop-hot OP_PARAM with 1 static loop read must pin into x19..x26: {p_n:?}");
+    assert_ne!(p_n.flags & FLAG_REG_ONLY_D, 0, "loop-hot OP_PARAM must earn FLAG_REG_ONLY_D: {p_n:?}");
+}
+
+#[test]
+fn frameless_leaf_refuses_cached_ca_forward_b_mov_mismatch_and_matches_tables_can_skip_store() {
+    // Regression for `#1797` (`Bucket::from_base_index`):
+    //   p0(16) = PARAM 0 -> x12
+    //   p1(24) = PARAM 1 -> x13
+    //   c(264) = CONST 24 (FLAG_DEAD_D)
+    //   m(272) = MUL p1(ca=x13), c(264)     <- `ca != 0` blocks `Tables::forward_b_mov`!
+    //   r(280) = SUB p0(ca=x12), m(272)     <- `ca != 0` blocks `Tables::forward_b_mov`!
+    //   RETI r(280)
+    // `promote_frameless_leaf` MUST NOT promote this to `OP_PROLOGUE sub=4` (`a == 0`) if any op still emits a stack
+    // store according to `concorde_codegen::cpu::tables::Tables::can_skip_store`!
+    let mut sc = Scratch::default();
+    let mut ops = vec![
+        pro(320),
+        prm(0, TY_I64, 16),
+        prm(1, TY_I64, 24),
+        kn(TY_I64, 264, 24),
+        op(OP_MUL, TY_I64, 272, 24, 264),
+        op(OP_SUB, TY_I64, 280, 16, 272),
+        reti(TY_I64, 280),
+    ];
+    let n = opt(&mut sc, &mut ops);
+    // 1. With free scratch regs (`x14`/`x15`), Pass F replaces the blocked `FLAG_DEAD_D` on `OP_CONST 24` and `OP_MUL`
+    //    with `FLAG_REG_ONLY_D` cache tags, making `Bucket::from_base_index` a TRUE 0-store frameless leaf!
+    assert_eq!((ops[0].flags, ops[0].a, n), (4, 0, 7), "Bucket::from_base_index must promote cleanly with REG_ONLY_D: {:?}", &ops[..n]);
+    assert_ne!(ops[3].flags & FLAG_REG_ONLY_D, 0, "CONST 24 must earn REG_ONLY_D: {:?}", ops[3]);
+    assert_ne!(ops[4].flags & FLAG_REG_ONLY_D, 0, "MUL must earn REG_ONLY_D: {:?}", ops[4]);
+    assert!(!has_dead_d(ops[3].flags) && !has_dead_d(ops[4].flags));
+
+    // 2. When all 4 scratch regs (`x12..x15`) are pinned by live params, `OP_CONST 24` cannot get a scratch reg and
+    //    `exact_forward_b_mov` MUST reject `ca != 0` on `OP_MUL`, keeping the full stack frame (`ops[0].flags == 0`)!
+    let mut busy = vec![
+        pro(320),
+        prm(0, TY_I64, 16),
+        prm(1, TY_I64, 24),
+        prm(2, TY_I64, 32),
+        prm(3, TY_I64, 40),
+        kn(TY_I64, 264, 24),
+        op(OP_MUL, TY_I64, 272, 24, 264),
+        op(OP_ADD, TY_I64, 280, 16, 272),
+        op(OP_ADD, TY_I64, 288, 280, 32),
+        op(OP_ADD, TY_I64, 296, 288, 40),
+        reti(TY_I64, 296),
+    ];
+    let nb = opt(&mut sc, &mut busy);
+    assert_eq!((busy[0].flags, busy[0].a), (0, 320), "must NOT promote to frameless when ca!=0 blocks forward_b_mov with 4 live regs: {:?}", &busy[..nb]);
+
+    // Also verify live native ARM64 execution of the exact `Bucket::from_base_index` IR does NOT smash caller stack/FP!
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        use concorde_codegen::jit::{JitConfig, JitImage};
+        use concorde_codegen::patch::sym_hash;
+        use concorde_codegen::strip::Funcs;
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 4, blocks: 4 }).unwrap();
+        let f = m.declare_func().0;
+        m.func_first_op.as_mut_slice()[f as usize] = 0;
+        for o in [
+            Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 2, a: 320, b: 0 },
+            prm(0, TY_I64, 16),
+            prm(1, TY_I64, 24),
+            kn(TY_I64, 264, 24),
+            op(OP_MUL, TY_I64, 272, 24, 264),
+            op(OP_SUB, TY_I64, 280, 16, 272),
+            reti(TY_I64, 280),
+        ] {
+            m.push(o);
+        }
+        m.entry_func = f;
+        m.names = vec!["_bucket_from_base_index".into()];
+        let mut plan = Funcs::all(&m);
+        crate::peephole::optimize_and_prune_reachable(
+            &mut m,
+            &mut plan,
+            true,
+            true,
+            true,
+            false,
+            crate::opt::OptCfg::from_mode(crate::worklist::opt_mode::OS, false),
+        );
+        let mut jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+        for &(base, idx) in &[(1000i64, 0i64), (1000, 1), (1000, 17), (0x1_0000_0000, 42)] {
+            assert_eq!(
+                jit.call_i64(sym_hash("_bucket_from_base_index"), base, idx).unwrap(),
+                base.wrapping_sub(idx.wrapping_mul(24))
+            );
+        }
+    }
+}

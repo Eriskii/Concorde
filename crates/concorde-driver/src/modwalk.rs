@@ -124,26 +124,43 @@ fn raw_str_start(b: &[u8], i: usize) -> Option<(usize, usize)> {
     (b.get(k + hashes) == Some(&b'"')).then_some((hashes, k + hashes + 1))
 }
 
-/// Whether the attribute tokens starting after `#[` are `cfg(test)` or `cfg(all(..., test, ...))`.
-fn is_cfg_test_attr(t: &[Tok<'_>], at: usize) -> bool {
-    if t.get(at) != Some(&Tok::Word("cfg")) || t.get(at + 1) != Some(&Tok::Punct(b'(')) {
-        return false;
-    }
-    if t.get(at + 2) == Some(&Tok::Word("test")) && t.get(at + 3) == Some(&Tok::Punct(b')')) {
-        return true;
-    }
-    if t.get(at + 2) == Some(&Tok::Word("all")) && t.get(at + 3) == Some(&Tok::Punct(b'(')) {
-        let mut depth = 1usize;
-        let mut k = at + 4;
-        while k < t.len() && depth > 0 {
-            match &t[k] {
-                Tok::Punct(b'(') => depth += 1,
-                Tok::Punct(b')') => depth -= 1,
-                Tok::Word("test") if depth == 1 => return true,
-                _ => {}
-            }
-            k += 1;
+/// Whether the attribute tokens starting after `#[` are `cfg(test)` / `cfg(all(..., test, ...))` (skipped when
+/// `!include_tests`), or unconditionally false `cfg(any())` / `cfg_attr(all(), cfg(any()))` / `cfg_attr(all(), cfg(test))`.
+fn is_skip_mod_attr(t: &[Tok<'_>], at: usize, include_tests: bool) -> bool {
+    if t.get(at) == Some(&Tok::Word("cfg")) && t.get(at + 1) == Some(&Tok::Punct(b'(')) {
+        if t.get(at + 2) == Some(&Tok::Word("any"))
+            && t.get(at + 3) == Some(&Tok::Punct(b'('))
+            && t.get(at + 4) == Some(&Tok::Punct(b')'))
+            && t.get(at + 5) == Some(&Tok::Punct(b')'))
+        {
+            return true;
         }
+        if !include_tests {
+            if t.get(at + 2) == Some(&Tok::Word("test")) && t.get(at + 3) == Some(&Tok::Punct(b')')) {
+                return true;
+            }
+            if t.get(at + 2) == Some(&Tok::Word("all")) && t.get(at + 3) == Some(&Tok::Punct(b'(')) {
+                let mut depth = 1usize;
+                let mut k = at + 4;
+                while k < t.len() && depth > 0 {
+                    match &t[k] {
+                        Tok::Punct(b'(') => depth += 1,
+                        Tok::Punct(b')') => depth -= 1,
+                        Tok::Word("test") if depth == 1 => return true,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+        }
+    } else if t.get(at) == Some(&Tok::Word("cfg_attr"))
+        && t.get(at + 1) == Some(&Tok::Punct(b'('))
+        && t.get(at + 2) == Some(&Tok::Word("all"))
+        && t.get(at + 3) == Some(&Tok::Punct(b'('))
+        && t.get(at + 4) == Some(&Tok::Punct(b')'))
+        && t.get(at + 5) == Some(&Tok::Punct(b','))
+    {
+        return is_skip_mod_attr(t, at + 6, include_tests);
     }
     false
 }
@@ -163,7 +180,7 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
     let mut inline: Vec<(PathBuf, usize)> = vec![];
     let mut depth = 0usize;
     let mut path_attr: Option<&str> = None;
-    let mut cfg_test = false;
+    let mut skip_mod = false;
     let mut i = 0;
     while i < t.len() {
         match &t[i] {
@@ -174,16 +191,16 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                     inline.pop();
                 }
                 path_attr = None;
-                cfg_test = false;
+                skip_mod = false;
             }
-            // `#[path = "x.rs"]` and `#[cfg(test)]` apply to the `mod` item they precede.
+            // `#[path = "x.rs"]`, `#[cfg(test)]`, and `#[cfg_attr(all(), cfg(any()))]` apply to the `mod` item they precede.
             Tok::Punct(b'#') if t.get(i + 1) == Some(&Tok::Punct(b'[')) => {
                 if let (Some(Tok::Word("path")), Some(Tok::Punct(b'=')), Some(Tok::Str(p))) =
                     (t.get(i + 2), t.get(i + 3), t.get(i + 4))
                 {
                     path_attr = Some(p);
-                } else if is_cfg_test_attr(&t, i + 2) {
-                    cfg_test = true;
+                } else if is_skip_mod_attr(&t, i + 2, include_tests) {
+                    skip_mod = true;
                 }
             }
             Tok::Word(w @ ("include" | "include_str" | "include_bytes"))
@@ -207,7 +224,7 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
             }
             Tok::Word("mod") => {
                 if let Some(Tok::Word(name)) = t.get(i + 1) {
-                    if cfg_test && !include_tests {
+                    if skip_mod {
                         if t.get(i + 2) == Some(&Tok::Punct(b'{')) {
                             let mut d = 1usize;
                             i += 3;
@@ -219,7 +236,7 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                             i += 1;
                         }
                         path_attr = None;
-                        cfg_test = false;
+                        skip_mod = false;
                         continue;
                     }
                     let name = name.strip_prefix("r#").unwrap_or(name);
@@ -256,11 +273,11 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                     }
                 }
                 path_attr = None;
-                cfg_test = false;
+                skip_mod = false;
             }
             Tok::Punct(b';') => {
                 path_attr = None;
-                cfg_test = false;
+                skip_mod = false;
             }
             _ => {}
         }
@@ -432,9 +449,12 @@ mod tests {
             d.join("lib.rs"),
             "mod real;\n#[cfg(test)]\nmod missing_tests;\n#[cfg(test)]\nmod tests;\n\
              #[cfg(all(test, feature = \"std\"))]\nmod inline_t { mod sub; }\n\
+             #[cfg_attr(all(), cfg(any()))]\nmod nonexistent;\n\
+             #[cfg_attr(all(), cfg(any()))]\nmod dead_existing;\n\
              #[path = \"does_not_exist.rs\"]\n#[cfg(windows)]\nmod win;\n",
         ).unwrap();
         std::fs::write(d.join("real.rs"), "").unwrap();
+        std::fs::write(d.join("dead_existing.rs"), "extern crate test;\n").unwrap();
         std::fs::write(d.join("tests/mod.rs"), "").unwrap();
         assert_eq!(rel_sorted(&d, crate_files_filtered(&d.join("lib.rs"), false).iter().map(|f| &f.0)), ["lib.rs", "real.rs"]);
         assert_eq!(rel_sorted(&d, crate_files_filtered(&d.join("lib.rs"), true).iter().map(|f| &f.0)), ["lib.rs", "real.rs", "tests/mod.rs"]);

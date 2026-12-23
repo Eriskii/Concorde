@@ -245,6 +245,27 @@ impl Solver<'_> {
                 _ => return Step::Done(rigid),
             },
             Status::No => return Step::Done(Answer::of(Status::No)),
+            // Unique impl selected with partial args (other impl params still `UNSET` while waiting on goal infer
+            // vars, e.g. `tower::util::MapFuture`'s `impl<R, S, F, T, E, Fut> Service<R>` binding `Fut = ?0` before
+            // `T`/`E` resolve): project any assoc type whose RHS only references bound parameters so outer unsize /
+            // projection equalities (`?0 = BoxFuture<...>`) can break the inference cycle.
+            Status::Ambig if sel.cand == CandKind::Impl && sel.args != 0 && sel.args != UNSET => {
+                match self.w.assoc_like(self.w.impls[sel.rec as usize].def, item) {
+                    Some(leaf) => {
+                        let t = self.w.ty_of[leaf as usize];
+                        if t == 0 {
+                            return Step::Done(Answer::of(Status::Ambig));
+                        }
+                        let mut a = self.tcx.list(sel.args).to_vec();
+                        a.extend_from_slice(&args[ntr..]);
+                        match self.tcx.subst_checked(t, &a) {
+                            Some(sub) => Some(sub),
+                            None => return Step::Done(Answer::of(Status::Ambig)),
+                        }
+                    }
+                    None => return Step::Done(Answer::of(Status::Ambig)),
+                }
+            }
             Status::Ambig => return Step::Done(Answer::of(Status::Ambig)),
             // An impl whose parameters only the goal's variables determine (the caller may wait for them).
             Status::Err if sel.why == Why::Unbound => return Step::Done(Answer::err(Why::Unbound)),

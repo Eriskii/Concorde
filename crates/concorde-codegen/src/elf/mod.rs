@@ -1,0 +1,996 @@
+//! Direct zero-`ld` ELF64 executable writer (`EM_AARCH64`, extensible to `EM_X86_64`), sibling to `macho.rs`.
+//!
+//! Emits spec-compliant ELF64 PIE (`ET_DYN` for Linux `-gnu` / `-musl`) and static (`ET_EXEC` for `aarch64-unknown-none`)
+//! executables straight from `ModuleBuf` with:
+//! - Segments: `PT_PHDR`, `PT_INTERP` (dynamic), `PT_LOAD` (`PF_R`, `PF_R|PF_X`, `PF_R|PF_W`), `PT_DYNAMIC` (dynamic),
+//!   `PT_TLS` (when TLS is present), `PT_GNU_EH_FRAME` (DWARF `.eh_frame_hdr` + `.eh_frame` + `.gcc_except_table`),
+//!   and `PT_GNU_STACK` (`PF_R|PF_W`).
+//! - Built-in AArch64 `_start` CRT entry stub calling `__libc_start_main` through `.got` (zero external `crt1.o` or
+//!   Linux sysroot needed on macOS).
+//! - Automatic lowering of `OP_TLSADDR` (`flags=0`, `a=tlv_idx`) to Linux ARM64 Local-Exec Variant-I TLS (`flags=1/2`,
+//!   `mrs x0, tpidr_el0` + `max(16, tls_align) + tlv_off`), restored cleanly on return.
+
+use std::path::Path;
+
+use concorde_cpu::{FxMap, FxSet};
+use concorde_gpu::MetalContext;
+
+use crate::cpu::{CompileError, CpuTimes};
+use crate::ir::{ModuleBuf, Op, Reloc, RelocTarget};
+use crate::opcodes::*;
+use crate::strip::{Funcs, tlv_ranges};
+
+// ELF64 constants.
+pub(super) const ELFCLASS64: u8 = 2;
+pub(super) const ELFDATA2LSB: u8 = 1;
+pub(super) const EV_CURRENT: u8 = 1;
+
+pub(super) const ET_EXEC: u16 = 2;
+pub(super) const ET_DYN: u16 = 3;
+
+pub(super) const EM_X86_64: u16 = 62;
+pub(super) const EM_AARCH64: u16 = 183;
+
+pub(super) const PT_LOAD: u32 = 1;
+pub(super) const PT_DYNAMIC: u32 = 2;
+pub(super) const PT_INTERP: u32 = 3;
+pub(super) const PT_PHDR: u32 = 6;
+pub(super) const PT_TLS: u32 = 7;
+pub(super) const PT_GNU_EH_FRAME: u32 = 0x6474_E550;
+pub(super) const PT_GNU_STACK: u32 = 0x6474_E551;
+
+pub(super) const PF_X: u32 = 1;
+pub(super) const PF_W: u32 = 2;
+pub(super) const PF_R: u32 = 4;
+
+pub(super) const SHT_NULL: u32 = 0;
+pub(super) const SHT_PROGBITS: u32 = 1;
+pub(super) const SHT_SYMTAB: u32 = 2;
+pub(super) const SHT_STRTAB: u32 = 3;
+pub(super) const SHT_RELA: u32 = 4;
+pub(super) const SHT_DYNAMIC: u32 = 6;
+pub(super) const SHT_NOBITS: u32 = 8;
+pub(super) const SHT_DYNSYM: u32 = 11;
+pub(super) const SHT_GNU_HASH: u32 = 0x6FFF_FFF6;
+
+pub(super) const SHF_WRITE: u64 = 1;
+pub(super) const SHF_ALLOC: u64 = 2;
+pub(super) const SHF_EXECINSTR: u64 = 4;
+pub(super) const SHF_TLS: u64 = 0x400;
+
+pub(super) const DT_NULL: u64 = 0;
+pub(super) const DT_NEEDED: u64 = 1;
+pub(super) const DT_STRTAB: u64 = 5;
+pub(super) const DT_SYMTAB: u64 = 6;
+pub(super) const DT_RELA: u64 = 7;
+pub(super) const DT_RELASZ: u64 = 8;
+pub(super) const DT_RELAENT: u64 = 9;
+pub(super) const DT_STRSZ: u64 = 10;
+pub(super) const DT_SYMENT: u64 = 11;
+pub(super) const DT_SONAME: u64 = 14;
+pub(super) const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
+pub(super) const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
+pub(super) const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
+pub(super) const DF_1_PIE: u64 = 0x0800_0000;
+
+pub(super) const R_AARCH64_GLOB_DAT: u64 = 1025;
+pub(super) const R_AARCH64_RELATIVE: u64 = 1027;
+pub(super) const R_AARCH64_TLSDESC: u64 = 1031;
+pub(super) const R_X86_64_GLOB_DAT: u64 = 6;
+pub(super) const R_X86_64_RELATIVE: u64 = 8;
+pub(super) const R_X86_64_TLSDESC: u64 = 36;
+
+pub(super) const STB_LOCAL: u8 = 0;
+pub(super) const STB_GLOBAL: u8 = 1;
+pub(super) const STT_NOTYPE: u8 = 0;
+pub(super) const STT_OBJECT: u8 = 1;
+pub(super) const STT_FUNC: u8 = 2;
+
+pub(super) const EHDR_SIZE: u64 = 64;
+pub(super) const PHDR_SIZE: u64 = 56;
+pub(super) const SHDR_SIZE: u64 = 64;
+pub(super) const SYM_SIZE: u64 = 24;
+pub(super) const RELA_SIZE: u64 = 24;
+pub(super) const DYN_SIZE: u64 = 16;
+
+/// Size of the built-in `_start` CRT stub at the beginning of `.text` for dynamic Linux executables.
+pub(super) const CRT_STUB_BYTES: u64 = 64;
+/// Size of the built-in self-relocating `_start` trampoline for zero-`PT_INTERP` static-PIE (`ET_DYN`).
+pub(super) const STATIC_PIE_STUB_BYTES: u64 = 80;
+/// Size of the built-in local `_Unwind_*` stub table appended to `.text` for `LinuxMusl` when needed.
+pub(super) const MUSL_UNWIND_STUB_BYTES: u64 = 32;
+/// Variant-I AArch64 TCB size (`max(16, tls_align)` with 16-byte aligned TLS).
+pub(super) const TLS_ALIGN: u32 = 16;
+pub(super) const TLS_TCB_SIZE: u32 = 16;
+
+/// Target ISA for the ELF64 image header and relocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElfArch {
+    Aarch64,
+    X86_64,
+}
+
+impl ElfArch {
+    pub(super) const fn machine(self) -> u16 {
+        match self {
+            ElfArch::Aarch64 => EM_AARCH64,
+            ElfArch::X86_64 => EM_X86_64,
+        }
+    }
+
+    pub(super) const fn rel_glob_dat(self) -> u64 {
+        match self {
+            ElfArch::Aarch64 => R_AARCH64_GLOB_DAT,
+            ElfArch::X86_64 => R_X86_64_GLOB_DAT,
+        }
+    }
+
+    pub(super) const fn rel_relative(self) -> u64 {
+        match self {
+            ElfArch::Aarch64 => R_AARCH64_RELATIVE,
+            ElfArch::X86_64 => R_X86_64_RELATIVE,
+        }
+    }
+
+    pub(super) const fn rel_tlsdesc(self) -> u64 {
+        match self {
+            ElfArch::Aarch64 => R_AARCH64_TLSDESC,
+            ElfArch::X86_64 => R_X86_64_TLSDESC,
+        }
+    }
+}
+
+/// Target ELF artifact flavor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElfKind {
+    /// Dynamic PIE (`ET_DYN`), `/lib/ld-linux-aarch64.so.1`, `DT_NEEDED: libc.so.6, libm.so.6, libgcc_s.so.1`.
+    LinuxGnu,
+    /// Dynamic PIE (`ET_DYN`), `/lib/ld-musl-aarch64.so.1`, `DT_NEEDED: libc.so`.
+    LinuxMusl,
+    /// Static bare-metal executable (`ET_EXEC`), no `PT_INTERP` / `PT_DYNAMIC`, `e_entry` directly at `entry_func`.
+    BareMetal,
+    /// Shared library (`ET_DYN` `.so`), `e_entry = 0`, no `PT_INTERP`, `DT_SONAME`, `.dynsym` + `.gnu.hash` exports.
+    SharedLib,
+}
+
+impl ElfKind {
+    pub(super) const fn is_dynamic(self) -> bool {
+        !matches!(self, ElfKind::BareMetal)
+    }
+
+    pub(super) const fn is_shared(self) -> bool {
+        matches!(self, ElfKind::SharedLib)
+    }
+
+    pub(super) const fn interp(self, arch: ElfArch) -> Option<&'static [u8]> {
+        match (self, arch) {
+            (ElfKind::LinuxGnu, ElfArch::Aarch64) => Some(b"/lib/ld-linux-aarch64.so.1\0"),
+            (ElfKind::LinuxMusl, ElfArch::Aarch64) => Some(b"/lib/ld-musl-aarch64.so.1\0"),
+            (ElfKind::LinuxGnu, ElfArch::X86_64) => Some(b"/lib64/ld-linux-x86-64.so.2\0"),
+            (ElfKind::LinuxMusl, ElfArch::X86_64) => Some(b"/lib/ld-musl-x86_64.so.1\0"),
+            (ElfKind::BareMetal | ElfKind::SharedLib, _) => None,
+        }
+    }
+
+    pub(super) const fn default_needed(self) -> &'static [&'static str] {
+        match self {
+            ElfKind::LinuxGnu => &["libc.so.6", "libm.so.6", "libgcc_s.so.1"],
+            ElfKind::LinuxMusl => &["libc.so"],
+            ElfKind::BareMetal | ElfKind::SharedLib => &[],
+        }
+    }
+}
+
+/// Configuration for direct ELF64 emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElfConfig {
+    pub arch: ElfArch,
+    pub kind: ElfKind,
+    /// Omit `.symtab`/`.strtab` when `true` (default `false`: keeps full local/global function symbols).
+    pub strip_syms: bool,
+    /// Dead-strip unreachable functions, data items, and TLVs (default `true`).
+    pub dead_strip: bool,
+    /// Base virtual address for `BareMetal` (`ET_EXEC`); ignored for dynamic PIE (`ET_DYN`), which uses `0`.
+    pub base_vaddr: u64,
+    /// Emit a zero-`PT_INTERP` static-PIE `ET_DYN` when `true` and zero dynamic imports remain (`+crt-static`).
+    pub static_pie: bool,
+}
+
+impl ElfConfig {
+    pub(super) const fn new(arch: ElfArch, kind: ElfKind, base_vaddr: u64) -> Self {
+        Self { arch, kind, strip_syms: false, dead_strip: true, base_vaddr, static_pie: false }
+    }
+
+    pub const AARCH64_LINUX_GNU: Self = Self::new(ElfArch::Aarch64, ElfKind::LinuxGnu, 0);
+    pub const AARCH64_LINUX_MUSL: Self = Self::new(ElfArch::Aarch64, ElfKind::LinuxMusl, 0);
+    pub const AARCH64_NONE: Self = Self::new(ElfArch::Aarch64, ElfKind::BareMetal, 0x4000_0000);
+    pub const X86_64_LINUX_GNU: Self = Self::new(ElfArch::X86_64, ElfKind::LinuxGnu, 0);
+    pub const X86_64_LINUX_MUSL: Self = Self::new(ElfArch::X86_64, ElfKind::LinuxMusl, 0);
+    pub const AARCH64_LINUX_CDYLIB: Self = Self::new(ElfArch::Aarch64, ElfKind::SharedLib, 0);
+    pub const X86_64_LINUX_CDYLIB: Self = Self::new(ElfArch::X86_64, ElfKind::SharedLib, 0);
+}
+
+fn align_up(v: u64, a: u64) -> u64 {
+    debug_assert!(a.is_power_of_two());
+    (v + a - 1) & !(a - 1)
+}
+
+fn align16(v: u32) -> u32 {
+    (v + 15) & !15
+}
+
+pub(super) fn gnu_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 5381;
+    for &b in name {
+        h = h.wrapping_mul(33).wrapping_add(b as u32);
+    }
+    h
+}
+
+/// RAII guard restoring `OP_TLSADDR` ops rewritten for ELF TLS (Local-Exec or `.so` TLSDESC) back to their original `ModuleBuf` form,
+/// and optionally restoring any `.so`-incompatible Local-Exec `NativeFn` slots temporarily masked to stencil fallback.
+pub(super) struct TlsRestoreGuard<'a> {
+    pub(super) m: &'a mut ModuleBuf,
+    saved: Vec<(usize, Op)>,
+    saved_native: Vec<(usize, crate::ir::NativeFn)>,
+    pub(super) tpoffs: Vec<u32>,
+    pub(super) tlsdesc_slot_of: Vec<Option<usize>>,
+}
+
+impl<'a> TlsRestoreGuard<'a> {
+    pub(super) fn lower_local_exec(m: &'a mut ModuleBuf, arch: ElfArch, tdata_size: u32, tbss_size: u32) -> Self {
+        let tls_total = align16(tdata_size + tbss_size);
+        let mut tpoffs = Vec::with_capacity(m.tlvs.len());
+        for t in &m.tlvs {
+            let off = if t.zero { tdata_size + t.off } else { t.off };
+            match arch {
+                // Variant I (AArch64): `tpidr_el0 + max(16, align) + off`
+                ElfArch::Aarch64 => tpoffs.push(TLS_TCB_SIZE.saturating_add(off)),
+                // Variant II (x86_64): `%fs:0 - (align16(tls_total) - off)`
+                ElfArch::X86_64 => tpoffs.push(tls_total.saturating_sub(off)),
+            }
+        }
+        let mut saved = Vec::new();
+        let n = m.n_ops;
+        let ops = &mut m.ops.as_mut_slice()[..n];
+        for (i, op) in ops.iter_mut().enumerate() {
+            if op.code == OP_TLSADDR && (op.flags & 7) == 0 {
+                if let Some(&tp) = tpoffs.get(op.a as usize) {
+                    saved.push((i, *op));
+                    let sub: u16 = if arch == ElfArch::X86_64 || tp < (1 << 24) { 1 } else { 2 };
+                    op.flags = (op.flags & !7) | sub;
+                    op.a = tp;
+                }
+            }
+        }
+        TlsRestoreGuard { m, saved, saved_native: Vec::new(), tpoffs, tlsdesc_slot_of: Vec::new() }
+    }
+
+    /// Lower Darwin `OP_TLSADDR` (`flags&7==0`, `a=tlv_idx`) to ELF `.so` TLSDESC (`flags&7==3`, `a=got_slot`),
+    /// allocating one 16-byte (2-slot) `.got` descriptor per live TLV starting at `first_got_slot`.
+    /// Returns `(guard, descriptors)` where each descriptor is `(got_slot, offset_in_module_tls_block)`.
+    pub(super) fn lower_tlsdesc(
+        m: &'a mut ModuleBuf,
+        owned_funcs: Option<&Funcs>,
+        dead_strip: bool,
+        tdata_size: u32,
+        first_got_slot: usize,
+    ) -> (Self, Vec<(usize, u32)>) {
+        let n = m.n_ops;
+        let n_tlvs = m.tlvs.len();
+        let mut live = vec![false; n_tlvs];
+        {
+            let fs = if dead_strip { owned_funcs.or(m.strip_plan.as_deref()) } else { None };
+            let ops = &m.ops.as_slice()[..n];
+            if let Some(f) = fs
+                && f.tlv_live.len() == n_tlvs
+            {
+                live.copy_from_slice(&f.tlv_live);
+                let pre = f.starts.first().map_or(n, |&s| (s as usize).min(n));
+                for op in &ops[..pre] {
+                    if op.code == OP_TLSADDR && (op.flags & 7) == 0 && (op.a as usize) < n_tlvs {
+                        live[op.a as usize] = true;
+                    }
+                }
+            } else {
+                for op in ops {
+                    if op.code == OP_TLSADDR && (op.flags & 7) == 0 && (op.a as usize) < n_tlvs {
+                        live[op.a as usize] = true;
+                    }
+                }
+                for nf in m.native_fns.iter().flatten() {
+                    for &r in &nf.relocs {
+                        let tlv = match r {
+                            crate::ir::NativeReloc::TlsAddr { tlv, .. }
+                            | crate::ir::NativeReloc::Arm64TlsLocalExec { tlv, .. }
+                            | crate::ir::NativeReloc::Arm64TlsDescGot { tlv, .. }
+                            | crate::ir::NativeReloc::X64TlsLocalExec { tlv, .. }
+                            | crate::ir::NativeReloc::X64TlsDescGot { tlv, .. } => Some(tlv as usize),
+                            _ => None,
+                        };
+                        if let Some(ti) = tlv
+                            && ti < n_tlvs
+                        {
+                            live[ti] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut slot_of: Vec<Option<usize>> = vec![None; n_tlvs];
+        let mut descs: Vec<(usize, u32)> = Vec::new();
+        let mut next_slot = first_got_slot;
+        for (i, t) in m.tlvs.iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
+            let off = if t.zero { tdata_size + t.off } else { t.off };
+            slot_of[i] = Some(next_slot);
+            descs.push((next_slot, off));
+            next_slot += 2;
+        }
+
+        // In SharedLib (`.so`), any `NativeFn` that emitted 4-word Local-Exec/Darwin TLS instead of TLSDESC
+        // cleanly falls back to its 6-word TLSDESC stencil (if IR ops exist) while all non-TLS `NativeFn`s stay native!
+        let mut saved_native = Vec::new();
+        if n > 0 && !m.native_fns.is_empty() {
+            for (fi, slot) in m.native_fns.iter_mut().enumerate() {
+                if let Some(nf) = slot.as_ref() {
+                    let has_non_tlsdesc = nf.relocs.iter().any(|r| {
+                        matches!(
+                            r,
+                            crate::ir::NativeReloc::TlsAddr { .. }
+                                | crate::ir::NativeReloc::Arm64TlsLocalExec { .. }
+                                | crate::ir::NativeReloc::X64TlsLocalExec { .. }
+                        )
+                    });
+                    if has_non_tlsdesc {
+                        if let Some(taken) = slot.take() {
+                            saved_native.push((fi, taken));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut saved = Vec::new();
+        if !descs.is_empty() {
+            let ops = &mut m.ops.as_mut_slice()[..n];
+            for (i, op) in ops.iter_mut().enumerate() {
+                if op.code == OP_TLSADDR && (op.flags & 7) == 0 {
+                    if let Some(&Some(slot)) = slot_of.get(op.a as usize) {
+                        saved.push((i, *op));
+                        op.flags = (op.flags & !7) | 3;
+                        op.a = slot as u32;
+                    }
+                }
+            }
+        }
+        (TlsRestoreGuard { m, saved, saved_native, tpoffs: Vec::new(), tlsdesc_slot_of: slot_of }, descs)
+    }
+}
+
+impl Drop for TlsRestoreGuard<'_> {
+    fn drop(&mut self) {
+        let n = self.m.n_ops;
+        let ops = &mut self.m.ops.as_mut_slice()[..n];
+        for &(i, orig) in &self.saved {
+            if i < ops.len() {
+                ops[i] = orig;
+            }
+        }
+        for (fi, nf) in self.saved_native.drain(..) {
+            if fi < self.m.native_fns.len() {
+                self.m.native_fns[fi] = Some(nf);
+            }
+        }
+    }
+}
+
+/// Compile `m` into an ELF64 executable file at `path` (mode 0755) on the CPU twin.
+pub fn compile(m: &mut ModuleBuf, cfg: ElfConfig, path: &str) -> Result<CpuTimes, String> {
+    compile_gpu(m, cfg, path, None)
+}
+
+/// Compile `m` into an ELF64 executable file at `path` (using Metal GPU when `gpu` is `Some` and `cfg.arch == X86_64`).
+pub fn compile_gpu(
+    m: &mut ModuleBuf,
+    cfg: ElfConfig,
+    path: &str,
+    gpu: Option<&mut MetalContext>,
+) -> Result<CpuTimes, String> {
+    match compile_collect_gpu(m, cfg, path, gpu) {
+        Ok(tm) if !tm.dead_rejects.is_empty() => {
+            let _ = std::fs::remove_file(path);
+            Err(CompileError::Ops(tm.dead_rejects).message(m))
+        }
+        r => r.map_err(|e| e.message(m)),
+    }
+}
+
+/// Same as [`compile`], returning [`CompileError::Ops`] with every rejected op so the driver can stub & retry.
+pub fn compile_collect(m: &mut ModuleBuf, cfg: ElfConfig, path: &str) -> Result<CpuTimes, CompileError> {
+    compile_collect_gpu(m, cfg, path, None)
+}
+
+/// Same as [`compile_collect`], accelerating `x86_64` emission on the Metal GPU when `gpu` is `Some`.
+pub fn compile_collect_gpu(
+    m: &mut ModuleBuf,
+    cfg: ElfConfig,
+    path: &str,
+    gpu: Option<&mut MetalContext>,
+) -> Result<CpuTimes, CompileError> {
+    let r = compile_inner(m, cfg, Some(Path::new(path)), gpu);
+    if r.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    r.map(|x| x.1)
+}
+
+/// Compile `m` into an in-memory ELF64 executable image (CPU twin).
+pub fn compile_bytes(m: &mut ModuleBuf, cfg: ElfConfig) -> Result<(Vec<u8>, CpuTimes), String> {
+    compile_bytes_gpu(m, cfg, None)
+}
+
+/// Compile `m` into an in-memory ELF64 executable image (Metal GPU when `gpu` is `Some` and `cfg.arch == X86_64`).
+pub fn compile_bytes_gpu(
+    m: &mut ModuleBuf,
+    cfg: ElfConfig,
+    gpu: Option<&mut MetalContext>,
+) -> Result<(Vec<u8>, CpuTimes), String> {
+    match compile_inner(m, cfg, None, gpu) {
+        Ok((_, tm)) if !tm.dead_rejects.is_empty() => Err(CompileError::Ops(tm.dead_rejects).message(m)),
+        Ok((bytes, tm)) => Ok((bytes.ok_or("no ELF image")?, tm)),
+        Err(e) => Err(e.message(m)),
+    }
+}
+
+pub(super) struct StrTab {
+    bytes: Vec<u8>,
+    index: FxMap<String, u32>,
+}
+
+impl StrTab {
+    pub(super) fn new() -> Self {
+        Self { bytes: vec![0], index: FxMap::default() }
+    }
+
+    pub(super) fn add(&mut self, s: &str) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        if let Some(&off) = self.index.get(s) {
+            return off;
+        }
+        let off = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(s.as_bytes());
+        self.bytes.push(0);
+        self.index.insert(s.to_owned(), off);
+        off
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LiveFn {
+    start_op: u32,
+    pub(super) end_op: u32,
+    has_pads: bool,
+    /// Prologue opcode (`OP_PROLOGUE`) used to select DWARF CFI rules.
+    pub(super) prologue: Op,
+    /// Offset of this function's LSDA inside `.gcc_except_table` (`u32::MAX` if none).
+    pub(super) lsda_off: u32,
+}
+
+
+mod dwarf;
+mod emit;
+mod stubs;
+
+pub(crate) use dwarf::{
+    aarch64_cfi_for_prologue, build_dwarf_cies, fde_byte_len, patch_lsda_offsets, write_eh_frame_section,
+    write_eh_frame_section_cfi,
+};
+use emit::compile_inner;
+
+#[derive(Clone, Copy)]
+pub(super) struct Phdr {
+    pub(super) p_type: u32,
+    pub(super) p_flags: u32,
+    pub(super) p_offset: u64,
+    pub(super) p_vaddr: u64,
+    p_paddr: u64,
+    pub(super) p_filesz: u64,
+    pub(super) p_memsz: u64,
+    pub(super) p_align: u64,
+}
+
+impl Phdr {
+    fn new(p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64) -> Self {
+        Self { p_type, p_flags, p_offset, p_vaddr, p_paddr: p_vaddr, p_filesz, p_memsz, p_align }
+    }
+
+    pub(super) fn write(&self, dst: &mut [u8]) {
+        dst[0..4].copy_from_slice(&self.p_type.to_le_bytes());
+        dst[4..8].copy_from_slice(&self.p_flags.to_le_bytes());
+        dst[8..16].copy_from_slice(&self.p_offset.to_le_bytes());
+        dst[16..24].copy_from_slice(&self.p_vaddr.to_le_bytes());
+        dst[24..32].copy_from_slice(&self.p_paddr.to_le_bytes());
+        dst[32..40].copy_from_slice(&self.p_filesz.to_le_bytes());
+        dst[40..48].copy_from_slice(&self.p_memsz.to_le_bytes());
+        dst[48..56].copy_from_slice(&self.p_align.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Shdr {
+    sh_name: u32,
+    pub(super) sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+}
+
+impl Shdr {
+    fn new(sh_type: u32, sh_flags: u64, sh_addr: u64, sh_offset: u64, sh_size: u64, sh_addralign: u64) -> Self {
+        Self { sh_name: 0, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link: 0, sh_info: 0, sh_addralign, sh_entsize: 0 }
+    }
+
+    fn link_info_ent(mut self, sh_link: u32, sh_info: u32, sh_entsize: u64) -> Self {
+        self.sh_link = sh_link;
+        self.sh_info = sh_info;
+        self.sh_entsize = sh_entsize;
+        self
+    }
+
+    fn null() -> Self {
+        Self::new(SHT_NULL, 0, 0, 0, 0, 0)
+    }
+
+    pub(super) fn write(&self, dst: &mut [u8]) {
+        dst[0..4].copy_from_slice(&self.sh_name.to_le_bytes());
+        dst[4..8].copy_from_slice(&self.sh_type.to_le_bytes());
+        dst[8..16].copy_from_slice(&self.sh_flags.to_le_bytes());
+        dst[16..24].copy_from_slice(&self.sh_addr.to_le_bytes());
+        dst[24..32].copy_from_slice(&self.sh_offset.to_le_bytes());
+        dst[32..40].copy_from_slice(&self.sh_size.to_le_bytes());
+        dst[40..44].copy_from_slice(&self.sh_link.to_le_bytes());
+        dst[44..48].copy_from_slice(&self.sh_info.to_le_bytes());
+        dst[48..56].copy_from_slice(&self.sh_addralign.to_le_bytes());
+        dst[56..64].copy_from_slice(&self.sh_entsize.to_le_bytes());
+    }
+}
+
+pub(super) fn write_sym(dst: &mut [u8], name: u32, bind: u8, typ: u8, shndx: u16, value: u64, size: u64) {
+    dst[0..4].copy_from_slice(&name.to_le_bytes());
+    dst[4] = (bind << 4) | (typ & 0xF);
+    dst[5] = 0; // STV_DEFAULT
+    dst[6..8].copy_from_slice(&shndx.to_le_bytes());
+    dst[8..16].copy_from_slice(&value.to_le_bytes());
+    dst[16..24].copy_from_slice(&size.to_le_bytes());
+}
+
+pub(super) fn write_rela(dst: &mut [u8], offset: u64, sym: u32, rtype: u64, addend: i64) {
+    dst[0..8].copy_from_slice(&offset.to_le_bytes());
+    dst[8..16].copy_from_slice(&(((sym as u64) << 32) | rtype).to_le_bytes());
+    dst[16..24].copy_from_slice(&addend.to_le_bytes());
+}
+
+pub(super) fn write_dyn(dst: &mut [u8], tag: u64, val: u64) {
+    dst[0..8].copy_from_slice(&tag.to_le_bytes());
+    dst[8..16].copy_from_slice(&val.to_le_bytes());
+}
+
+pub(crate) fn is_func_live(fr: Option<&Funcs>, fid: u32, first_op: u32) -> bool {
+    fr.is_none_or(|fs| {
+        if (fid as usize) < fs.of_id.len() {
+            let r = fs.of_id[fid as usize];
+            r == u32::MAX || fs.live[r as usize]
+        } else {
+            fs.holder(first_op).is_none_or(|r| fs.live[r])
+        }
+    })
+}
+
+pub(crate) fn collect_live_relocs(m: &ModuleBuf, funcs: Option<&Funcs>) -> (Vec<Reloc>, Vec<Reloc>) {
+    let items = &m.data_items;
+    let item_live = funcs.map_or(&[][..], |f| &f.item_live[..]);
+    let prune_items = !items.is_empty() && item_live.len() == items.len();
+    let item_dead = |o: u32| -> bool {
+        if !prune_items {
+            return false;
+        }
+        let Some(i) = items.partition_point(|x| x.0 <= o).checked_sub(1) else {
+            return false;
+        };
+        o < items[i].0 + items[i].1 && !item_live[i]
+    };
+    let vfe_dead = funcs.map_or(&[][..], |f| &f.vfe_dead[..]);
+    let vfe_pruned = |r: &Reloc| {
+        !vfe_dead.is_empty() && matches!(r.target, RelocTarget::Func(_)) && vfe_dead.binary_search(&r.at).is_ok()
+    };
+    let mut data_relocs: Vec<Reloc> =
+        m.relocs.iter().copied().filter(|r| !item_dead(r.at) && !vfe_pruned(r)).collect();
+    data_relocs.sort_unstable_by_key(|r| r.at);
+
+    let tlv_live = funcs.map_or(&[][..], |f| &f.tlv_live[..]);
+    let tlv_spans: Vec<(u32, u32, usize)> =
+        if !m.tdata_relocs.is_empty() && !m.tlvs.is_empty() && tlv_live.len() == m.tlvs.len() {
+            tlv_ranges(m)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (lo, hi))| (lo < hi).then_some((lo, hi, i)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let tlv_dead = |o: u32| -> bool {
+        if tlv_spans.is_empty() {
+            return false;
+        }
+        let Some(k) = tlv_spans.partition_point(|x| x.0 <= o).checked_sub(1) else {
+            return false;
+        };
+        o < tlv_spans[k].1 && !tlv_live[tlv_spans[k].2]
+    };
+    let mut tdata_relocs: Vec<Reloc> = m.tdata_relocs.iter().copied().filter(|r| !tlv_dead(r.at)).collect();
+    tdata_relocs.sort_unstable_by_key(|r| r.at);
+    (data_relocs, tdata_relocs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stubs::*;
+    use super::*;
+
+    fn decode_adrp(word: u32, pc: u64) -> u64 {
+        assert_eq!(word & 0x9F00_0000, 0x9000_0000, "not ADRP: {word:#010x}");
+        let immlo = ((word >> 29) & 3) as i64;
+        let immhi = ((word >> 5) & 0x7_FFFF) as i64;
+        let raw = (immhi << 2) | immlo;
+        let sext = (raw << 43) >> 43;
+        ((pc & !0xFFF) as i64).wrapping_add(sext << 12) as u64
+    }
+
+    fn decode_add_imm12(word: u32) -> u64 {
+        assert_eq!(word & 0xFFC0_0000, 0x9100_0000, "not ADD imm12: {word:#010x}");
+        ((word >> 10) & 0xFFF) as u64
+    }
+
+    #[test]
+    fn static_pie_trampoline_decodes_cleanly_at_aslr_load_bias() {
+        let load_bias: u64 = 0x0000_5555_5555_0000;
+        let stub_vaddr: u64 = 0x1_0000;
+        let rela_vaddr: u64 = 0x0_0328;
+        let n_rel: u64 = 0x0002_1234;
+        let real_entry: u64 = 0x1_04C0;
+
+        // AArch64: verify ADRP/ADD/MOVZ/MOVK/BR targets under ASLR `load_bias`.
+        let a64 = emit_aarch64_static_pie_stub(stub_vaddr, rela_vaddr, n_rel, real_entry).unwrap();
+        let x9_bias = decode_adrp(a64[0], load_bias + stub_vaddr);
+        assert_eq!(x9_bias, load_bias);
+        let x10_rela = decode_adrp(a64[1], load_bias + stub_vaddr + 4) + decode_add_imm12(a64[2]);
+        assert_eq!(x10_rela, load_bias + rela_vaddr);
+        let x11_cnt = (((a64[3] >> 5) & 0xFFFF) as u64) | ((((a64[4] >> 5) & 0xFFFF) as u64) << 16);
+        assert_eq!(x11_cnt, n_rel);
+        let x10_ent = decode_adrp(a64[14], load_bias + stub_vaddr + 56) + decode_add_imm12(a64[15]);
+        assert_eq!(x10_ent, load_bias + real_entry);
+        assert_eq!(a64[16], 0xD61F_0140); // br x10
+
+        // x86_64: verify RIP-relative LEA/MOV/JZ/JNZ/JMP targets under ASLR `load_bias`.
+        let x86 = emit_x86_64_static_pie_stub(stub_vaddr, rela_vaddr, n_rel, real_entry).unwrap();
+        let rel_bias = i32::from_le_bytes(x86[3..7].try_into().unwrap()) as i64;
+        assert_eq!((load_bias + stub_vaddr + 7).wrapping_add_signed(rel_bias), load_bias);
+        let rel_rela = i32::from_le_bytes(x86[10..14].try_into().unwrap()) as i64;
+        assert_eq!((load_bias + stub_vaddr + 14).wrapping_add_signed(rel_rela), load_bias + rela_vaddr);
+        let imm_cnt = u32::from_le_bytes(x86[15..19].try_into().unwrap()) as u64;
+        assert_eq!(imm_cnt, n_rel);
+        assert_eq!(x86[22], 0x74); // jz done
+        let done_off = 24usize + x86[23] as usize;
+        assert_eq!(done_off, 47);
+        assert_eq!(x86[45], 0x75); // jnz loop
+        let loop_target = (47isize + (x86[46] as i8) as isize) as usize;
+        assert_eq!(loop_target, 24);
+        assert_eq!(x86[47], 0xE9); // jmp rel32
+        let rel_ent = i32::from_le_bytes(x86[48..52].try_into().unwrap()) as i64;
+        assert_eq!((load_bias + stub_vaddr + 52).wrapping_add_signed(rel_ent), load_bias + real_entry);
+    }
+
+    #[test]
+    fn musl_unwind_stub_dispatch_table() {
+        assert!(is_musl_unwind_stub(ElfKind::LinuxMusl, "_Unwind_Backtrace"));
+        assert!(!is_musl_unwind_stub(ElfKind::LinuxGnu, "_Unwind_Backtrace"));
+        assert!(!is_musl_unwind_stub(ElfKind::SharedLib, "_Unwind_Backtrace"));
+        assert_eq!(musl_unwind_stub_off("_Unwind_Backtrace"), 0);
+        assert_eq!(musl_unwind_stub_off("_Unwind_RaiseException"), 0);
+        assert_eq!(musl_unwind_stub_off("_Unwind_DeleteException"), 8);
+        assert_eq!(musl_unwind_stub_off("_Unwind_GetDataRelBase"), 8);
+        assert_eq!(musl_unwind_stub_off("_Unwind_Resume"), 16);
+        assert_eq!(emit_aarch64_musl_unwind_stubs()[0], 0x5280_00A0);
+        assert_eq!(emit_x86_64_musl_unwind_stubs()[0..6], [0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3]);
+    }
+
+    #[test]
+    fn wave73_elf_arm64_and_x86_64_native_fns_icf_tls_relocs_and_eh_frame() {
+        use crate::ir::{Caps, NativeCallSite, NativeFn, NativeReloc, NativeUnwind, Tlv};
+
+        let ctx = MetalContext::host_only();
+        let frameless_zero = NativeUnwind {
+            frame_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+
+        // Helper: find section `(sh_addr, sh_offset, sh_size)` by name in an ELF64 image.
+        let find_sec = |img: &[u8], want: &str| -> Option<(u64, u64, u64)> {
+            let e_shoff = u64::from_le_bytes(img[40..48].try_into().unwrap()) as usize;
+            let e_shentsize = u16::from_le_bytes(img[58..60].try_into().unwrap()) as usize;
+            let e_shnum = u16::from_le_bytes(img[60..62].try_into().unwrap()) as usize;
+            let e_shstrndx = u16::from_le_bytes(img[62..64].try_into().unwrap()) as usize;
+            let str_sh = e_shoff + e_shstrndx * e_shentsize;
+            let str_off = u64::from_le_bytes(img[str_sh + 24..str_sh + 32].try_into().unwrap()) as usize;
+            let str_sz = u64::from_le_bytes(img[str_sh + 32..str_sh + 40].try_into().unwrap()) as usize;
+            let shstr = &img[str_off..str_off + str_sz];
+            for i in 0..e_shnum {
+                let sh = e_shoff + i * e_shentsize;
+                let name_off = u32::from_le_bytes(img[sh..sh + 4].try_into().unwrap()) as usize;
+                let end = shstr[name_off..].iter().position(|&b| b == 0).unwrap_or(0);
+                if &shstr[name_off..name_off + end] == want.as_bytes() {
+                    let addr = u64::from_le_bytes(img[sh + 16..sh + 24].try_into().unwrap());
+                    let off = u64::from_le_bytes(img[sh + 24..sh + 32].try_into().unwrap());
+                    let sz = u64::from_le_bytes(img[sh + 32..sh + 40].try_into().unwrap());
+                    return Some((addr, off, sz));
+                }
+            }
+            None
+        };
+
+        // 1. ARM64 Linux ELF (`AARCH64_LINUX_GNU`) pure-NativeFn with ICF, Local-Exec TLS, CallFunc, CallExt, Rodata, Data, EH!
+        {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 4, blocks: 0 }).unwrap();
+            m.n_funcs = 4;
+            m.entry_func = 0;
+            m.personality = Some((crate::ir::FuncId(3), 0));
+            m.names = vec!["main".into(), "helper_a".into(), "helper_b".into(), "rust_eh_personality".into()];
+            m.imports = vec!["puts".into()];
+            m.rodata = b"hello arm64 linux\0".to_vec();
+            m.data = vec![0x42; 16];
+            m.tdata = vec![1, 2, 3, 4, 5, 6, 7, 8];
+            m.tlvs = vec![Tlv { off: 0, zero: false }];
+
+            // f0 (main, >= 12 words -> 16B aligned!): calls helper_a, helper_b, puts, loads rodata/data, reads TLS!
+            let f0 = NativeFn {
+                words: vec![
+                    0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+                    0x9100_03FD, // mov x29, sp
+                    0x9400_0000, // [2] bl helper_a
+                    0x9400_0000, // [3] bl helper_b (ICF folded onto helper_a!)
+                    0x9000_0000, // [4] adrp x0, rodata
+                    0x9100_0000, // [5] add x0, x0, #lo
+                    0x9000_0010, // [6] adrp x16, puts@GOT
+                    0xF940_0210, // [7] ldr x16, [x16, #lo]
+                    0xD63F_0200, // [8] blr x16
+                    0xD53B_D040, // [9] mrs x0, tpidr_el0 (Local-Exec TLS placeholder)
+                    0xD503_201F, // [10] nop
+                    0xD503_201F, // [11] nop
+                    0xD503_201F, // [12] nop
+                    0xA8C1_7BFD, // [13] ldp x29, x30, [sp], #16
+                    0xD65F_03C0, // [14] ret
+                ],
+                bytes: Vec::new(),
+                relocs: vec![
+                    NativeReloc::CallFunc { word: 2, func: 1, is_tail: false },
+                    NativeReloc::CallFunc { word: 3, func: 2, is_tail: false },
+                    NativeReloc::RodataAddr { word: 4, off: 0 },
+                    NativeReloc::CallExt { word: 6, import: 0, is_tail: false },
+                    NativeReloc::Arm64TlsLocalExec { word: 9, tlv: 0 },
+                ],
+                unwind: NativeUnwind {
+                    frame_bytes: 16,
+                    saved_gpr_mask: 0,
+                    saved_fpr_mask: 0,
+                    has_fp_lr: true,
+                    frameless: false,
+                },
+                call_sites: vec![NativeCallSite { call_word: 2, lpad_word: 13, is_catch: false }],
+            };
+            // f1 & f2: identical unpinned leaf functions -> MUST fold via Post-Opt Native ICF!
+            let leaf = NativeFn {
+                words: vec![0xD280_0540, 0xD65F_03C0], // mov x0, #42; ret
+                bytes: Vec::new(),
+                relocs: Vec::new(),
+                unwind: frameless_zero,
+                call_sites: Vec::new(),
+            };
+            let pers = NativeFn {
+                words: vec![0xD280_0000, 0xD65F_03C0], // mov x0, #0; ret
+                bytes: Vec::new(),
+                relocs: Vec::new(),
+                unwind: frameless_zero,
+                call_sites: Vec::new(),
+            };
+            m.native_fns = vec![Some(f0), Some(leaf.clone()), Some(leaf), Some(pers)];
+
+            let (img, tm) = compile_bytes(&mut m, ElfConfig::AARCH64_LINUX_GNU).expect("ARM64 Linux NativeFn ELF");
+            assert_eq!(u16::from_le_bytes(img[18..20].try_into().unwrap()), EM_AARCH64);
+            // 4 input funcs, f1 & f2 folded by ICF -> 3 kept functions!
+            assert_eq!(tm.kept_funcs, 3, "identical ARM64 ELF NativeFns must fold via ICF");
+            let (text_va, text_off, _) = find_sec(&img, ".text").expect(".text");
+            let (ro_va, _, _) = find_sec(&img, ".rodata").expect(".rodata");
+            let (got_va, _, _) = find_sec(&img, ".got").expect(".got");
+            assert!(find_sec(&img, ".eh_frame").is_some());
+            assert!(find_sec(&img, ".eh_frame_hdr").is_some());
+            assert!(find_sec(&img, ".gcc_except_table").is_some());
+
+            // Verify f0 starts at `text_off + CRT_STUB_BYTES` (16B aligned) and verify patched instructions!
+            let code_off = (text_off + CRT_STUB_BYTES) as usize;
+            let code_va = text_va + CRT_STUB_BYTES;
+            let w = |i: usize| u32::from_le_bytes(img[code_off + 4 * i..code_off + 4 * i + 4].try_into().unwrap());
+            // [2] & [3] both call the SAME folded helper (reloc diff differs by exactly -1 word)!
+            let b2 = ((w(2) & 0x03FF_FFFF) as i32) << 6 >> 6;
+            let b3 = ((w(3) & 0x03FF_FFFF) as i32) << 6 >> 6;
+            assert_eq!(b2, b3 + 1, "ICF-folded helper_a & helper_b must target the exact same PC");
+            // [4..5] ADRP + ADD targets `.rodata`!
+            assert_eq!(decode_adrp(w(4), code_va + 16) + decode_add_imm12(w(5)), ro_va);
+            // [6..7] ADRP + LDR64 targets `.got[0]` (`puts`)!
+            let got_page = decode_adrp(w(6), code_va + 24);
+            let got_lo = (((w(7) >> 10) & 0xFFF) as u64) << 3;
+            assert_eq!(got_page + got_lo, got_va);
+            // [9..12] Local-Exec Variant-I TLS (`tp = TLS_TCB_SIZE + 0 = 16`): `mrs x0, tpidr_el0; nop; add x0, x0, #16; nop`!
+            assert_eq!(w(9), 0xD53B_D040);
+            assert_eq!(w(10), 0xD503_201F);
+            assert_eq!(w(11), 0x9100_0000 | (16 << 10));
+            assert_eq!(w(12), 0xD503_201F);
+        }
+
+        // 2. x86_64 Linux ELF (`X86_64_LINUX_GNU`) byte-coded NativeFn with ICF, Local-Exec TLS, rel32 calls, GOT, EH!
+        {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 4, blocks: 0 }).unwrap();
+            m.n_funcs = 4;
+            m.entry_func = 0;
+            m.personality = Some((crate::ir::FuncId(3), 0));
+            m.names = vec!["main".into(), "helper_a".into(), "helper_b".into(), "rust_eh_personality".into()];
+            m.imports = vec!["puts".into()];
+            m.rodata = b"hello x64 linux\0".to_vec();
+            m.data = vec![0x99; 16];
+            m.tdata = vec![1, 2, 3, 4, 5, 6, 7, 8];
+            m.tlvs = vec![Tlv { off: 0, zero: false }];
+
+            // f0 (main, >= 16 bytes): push rbp; mov rbp, rsp; call helper_a; call helper_b; lea rdi,[rip+ro]; call [rip+got];
+            //                         mov rax, fs:0; lea rax, [rax - tpoff]; pop rbp; ret
+            let f0_bytes: Vec<u8> = vec![
+                0x55, // [0] push rbp
+                0x48, 0x89, 0xE5, // [1..4] mov rbp, rsp
+                0xE8, 0, 0, 0, 0, // [4..9] call helper_a (disp32 at 5)
+                0xE8, 0, 0, 0, 0, // [9..14] call helper_b (disp32 at 10)
+                0x48, 0x8D, 0x3D, 0, 0, 0, 0, // [14..21] lea rdi, [rip+rodata] (disp32 at 17)
+                0xFF, 0x15, 0, 0, 0, 0, // [21..27] call [rip+puts@GOT] (disp32 at 23)
+                0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, // [27..36] mov rax, fs:0
+                0x48, 0x8D, 0x80, 0, 0, 0, 0, // [36..43] lea rax, [rax + disp32] (tpoff at 39)
+                0x5D, // [43] pop rbp
+                0xC3, // [44] ret
+            ];
+            let f0 = NativeFn {
+                words: Vec::new(),
+                bytes: f0_bytes,
+                relocs: vec![
+                    NativeReloc::X64Rel32Func { off: 5, func: 1, is_tail: false },
+                    NativeReloc::X64Rel32Func { off: 10, func: 2, is_tail: false },
+                    NativeReloc::X64Rel32Rodata { off: 17, ro_off: 0 },
+                    NativeReloc::X64GotRel32Ext { off: 23, import: 0, is_tail: false },
+                    NativeReloc::X64TlsLocalExec { off: 39, tlv: 0 },
+                ],
+                unwind: NativeUnwind {
+                    frame_bytes: 0,
+                    saved_gpr_mask: 0,
+                    saved_fpr_mask: 0,
+                    has_fp_lr: true,
+                    frameless: false,
+                },
+                call_sites: vec![NativeCallSite { call_word: 8, lpad_word: 43, is_catch: false }],
+            };
+            let leaf = NativeFn {
+                words: Vec::new(),
+                bytes: vec![0xB8, 42, 0, 0, 0, 0xC3], // mov eax, 42; ret
+                relocs: Vec::new(),
+                unwind: frameless_zero,
+                call_sites: Vec::new(),
+            };
+            let pers = NativeFn {
+                words: Vec::new(),
+                bytes: vec![0x31, 0xC0, 0xC3], // xor eax, eax; ret
+                relocs: Vec::new(),
+                unwind: frameless_zero,
+                call_sites: Vec::new(),
+            };
+            m.native_fns = vec![Some(f0), Some(leaf.clone()), Some(leaf), Some(pers)];
+
+            let (img, tm) = compile_bytes(&mut m, ElfConfig::X86_64_LINUX_GNU).expect("x86_64 Linux NativeFn ELF");
+            assert_eq!(u16::from_le_bytes(img[18..20].try_into().unwrap()), EM_X86_64);
+            assert_eq!(tm.kept_funcs, 3, "identical x86_64 ELF NativeFns must fold via ICF");
+            let (text_va, text_off, _) = find_sec(&img, ".text").expect(".text");
+            let (ro_va, _, _) = find_sec(&img, ".rodata").expect(".rodata");
+            let (got_va, _, _) = find_sec(&img, ".got").expect(".got");
+            assert!(find_sec(&img, ".eh_frame").is_some());
+            assert!(find_sec(&img, ".eh_frame_hdr").is_some());
+            assert!(find_sec(&img, ".gcc_except_table").is_some());
+
+            let code_off = (text_off + CRT_STUB_BYTES) as usize;
+            let code_va = text_va + CRT_STUB_BYTES;
+            let rd_i32 = |at: usize| i32::from_le_bytes(img[code_off + at..code_off + at + 4].try_into().unwrap());
+            // `call helper_a` (at 5, pc_next = +9) and `call helper_b` (at 10, pc_next = +14) target the EXACT SAME address!
+            assert_eq!(code_va + 9 + rd_i32(5) as u64, code_va + 14 + rd_i32(10) as u64);
+            // `lea rdi, [rip + rodata]` targets `.rodata`!
+            assert_eq!((code_va + 21).wrapping_add_signed(rd_i32(17) as i64), ro_va);
+            // `call [rip + puts@GOT]` targets `.got[0]`!
+            assert_eq!((code_va + 27).wrapping_add_signed(rd_i32(23) as i64), got_va);
+            // Variant-II x86_64 Local-Exec TLS (`tdata_size = align16(8) = 16`, `off = 0` -> `-16`)!
+            assert_eq!(rd_i32(39), -16);
+        }
+
+        // 3. Mixed x86_64 NativeFn + stencil-fallback + pre-opt ICF alias + dead_strip (`reloc_func_off` safety).
+        {
+            use crate::opcodes::{OP_CALL, OP_PROLOGUE, OP_RET, TY_I64};
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 5, blocks: 0 }).unwrap();
+            let raw_ops = [
+                // f0 (main, ops 0..2): overridden by NativeFn
+                Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
+                Op { code: OP_RET, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 },
+                // f1 (stencil_bridge, ops 2..6): stays stencil, calls f2 (ICF alias -> f3 NativeFn) & f3 (NativeFn)
+                Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
+                Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 2, b: 0 },
+                Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 3, b: 0 },
+                Op { code: OP_RET, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 },
+                // f3 (native_leaf, ops 6..8): canonical NativeFn; f2 shares ffo = 6 (pre-opt ICF alias!)
+                Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
+                Op { code: OP_RET, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 },
+                // f4 (dead_leaf, ops 8..10): dead-stripped
+                Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
+                Op { code: OP_RET, ty: 0, flags: 0, d: 0, a: 0, b: 0 },
+            ];
+            m.ops.as_mut_slice()[..raw_ops.len()].copy_from_slice(&raw_ops);
+            m.n_ops = raw_ops.len();
+            m.func_first_op.as_mut_slice()[..5].copy_from_slice(&[0, 2, 6, 6, 8]);
+            m.n_funcs = 5;
+            m.entry_func = 0;
+            m.names = vec![
+                "main".into(),
+                "stencil_bridge".into(),
+                "icf_alias".into(),
+                "native_leaf".into(),
+                "dead_leaf".into(),
+            ];
+            let native_main = NativeFn {
+                words: Vec::new(),
+                bytes: vec![0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3],
+                relocs: vec![
+                    NativeReloc::X64Rel32Func { off: 1, func: 1, is_tail: false },
+                    NativeReloc::X64Rel32Func { off: 6, func: 2, is_tail: false },
+                ],
+                unwind: frameless_zero,
+                call_sites: Vec::new(),
+            };
+            let native_leaf = NativeFn {
+                words: Vec::new(),
+                bytes: vec![0xB8, 7, 0, 0, 0, 0xC3],
+                relocs: Vec::new(),
+                unwind: frameless_zero,
+                call_sites: Vec::new(),
+            };
+            m.native_fns = vec![Some(native_main), None, None, Some(native_leaf), None];
+
+            let (img, tm) =
+                compile_bytes(&mut m, ElfConfig::X86_64_LINUX_GNU).expect("mixed x86_64 NativeFn + stencil + ICF ELF");
+            assert_eq!(u16::from_le_bytes(img[18..20].try_into().unwrap()), EM_X86_64);
+            // f0 (native), f1 (stencil), f3 (native; f2 aliased to f3, f4 dead-stripped) -> 3 kept!
+            assert_eq!(tm.kept_funcs, 3, "f2 must alias f3 NativeFn and dead f4 must be stripped");
+        }
+    }
+}

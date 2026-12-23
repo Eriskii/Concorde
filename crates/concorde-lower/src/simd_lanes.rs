@@ -153,7 +153,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// `simd_bitmask`: bit `i` of the result is the top bit of mask lane `i` (an integer result, or the bytes of one
-    /// as an array).
+    /// as an array). Uses pure 64-bit SWAR multiply-shift for 8-byte and 16-byte integer mask vectors.
     fn simd_bitmask(&mut self, m: Pl, et: u32, n: u64, ret: u32) -> R<V> {
         let etl = self.tl(et)?;
         let ety = etl.sc.ok_or("bitmask lane")?;
@@ -161,19 +161,101 @@ impl Fx<'_, '_, '_> {
         if n > 64 {
             return Err(format!("simd_bitmask of {n} lanes"));
         }
-        let acc = self.konst(TY_I64, 0);
-        let top = crate::expr_ops::bits(ety) - 1;
-        for i in 0..n {
-            let x = self.ld(m.at(i as u32 * etl.size), ety);
-            let b = self.tmp(ety);
-            self.b.imm(OP_LSHRI, ety, b, x, top);
-            let w = self.int_conv(b, ety, TY_I64, false);
-            let one = self.konst(TY_I64, 1);
-            let b1 = self.b.bin_new(OP_AND, TY_I64, w, one);
-            if i > 0 {
-                self.b.imm(OP_SHLI, TY_I64, b1, b1, i as u32);
+
+        // Pure 64-bit SWAR fast paths for 8-byte & 16-byte integer mask vectors (zero per-lane stack loops!):
+        // - `[u8/i8; 8]`:  `((x & 0x8080_8080_8080_8080) * 0x0002_0408_1020_4081) >> 56`
+        // - `[u16/i16; 4]`: `((x & 0x8000_8000_8000_8000) * 0x0000_2000_4000_8001) >> 60`
+        // - `[u32/i32; 2]`: `((x >> 31) & 1) | ((x >> 62) & 2)`
+        let bitmask_u8x8 = |fx: &mut Self, w: Slot| -> Slot {
+            let hi = fx.konst(TY_I64, 0x8080_8080_8080_8080);
+            let magic = fx.konst(TY_I64, 0x0002_0408_1020_4081);
+            let msbs = fx.b.bin_new(OP_AND, TY_I64, w, hi);
+            let prod = fx.b.bin_new(OP_MUL, TY_I64, msbs, magic);
+            let out = fx.tmp(TY_I64);
+            fx.b.imm(OP_LSHRI, TY_I64, out, prod, 56);
+            out
+        };
+        let bitmask_u16x4 = |fx: &mut Self, w: Slot| -> Slot {
+            let hi = fx.konst(TY_I64, 0x8000_8000_8000_8000);
+            let magic = fx.konst(TY_I64, 0x0000_2000_4000_8001);
+            let msbs = fx.b.bin_new(OP_AND, TY_I64, w, hi);
+            let prod = fx.b.bin_new(OP_MUL, TY_I64, msbs, magic);
+            let out = fx.tmp(TY_I64);
+            fx.b.imm(OP_LSHRI, TY_I64, out, prod, 60);
+            out
+        };
+        let bitmask_u32x2 = |fx: &mut Self, w: Slot| -> Slot {
+            let one = fx.konst(TY_I64, 1);
+            let two = fx.konst(TY_I64, 2);
+            let b0s = fx.tmp(TY_I64);
+            fx.b.imm(OP_LSHRI, TY_I64, b0s, w, 31);
+            let b0 = fx.b.bin_new(OP_AND, TY_I64, b0s, one);
+            let b1s = fx.tmp(TY_I64);
+            fx.b.imm(OP_LSHRI, TY_I64, b1s, w, 62);
+            let b1 = fx.b.bin_new(OP_AND, TY_I64, b1s, two);
+            fx.b.bin_new(OP_OR, TY_I64, b0, b1)
+        };
+
+        let acc = match (etl.size, n) {
+            (1, 8) => {
+                let w = self.ld(m, TY_I64);
+                bitmask_u8x8(self, w)
             }
-            self.b.bin(OP_OR, TY_I64, acc, acc, b1);
+            (1, 16) => {
+                let lo = self.ld(m, TY_I64);
+                let hi = self.ld(m.at(8), TY_I64);
+                let b_lo = bitmask_u8x8(self, lo);
+                let b_hi = bitmask_u8x8(self, hi);
+                let b_hi_sh = self.tmp(TY_I64);
+                self.b.imm(OP_SHLI, TY_I64, b_hi_sh, b_hi, 8);
+                self.b.bin_new(OP_OR, TY_I64, b_lo, b_hi_sh)
+            }
+            (2, 4) => {
+                let w = self.ld(m, TY_I64);
+                bitmask_u16x4(self, w)
+            }
+            (2, 8) => {
+                let lo = self.ld(m, TY_I64);
+                let hi = self.ld(m.at(8), TY_I64);
+                let b_lo = bitmask_u16x4(self, lo);
+                let b_hi = bitmask_u16x4(self, hi);
+                let b_hi_sh = self.tmp(TY_I64);
+                self.b.imm(OP_SHLI, TY_I64, b_hi_sh, b_hi, 4);
+                self.b.bin_new(OP_OR, TY_I64, b_lo, b_hi_sh)
+            }
+            (4, 2) => {
+                let w = self.ld(m, TY_I64);
+                bitmask_u32x2(self, w)
+            }
+            (4, 4) => {
+                let lo = self.ld(m, TY_I64);
+                let hi = self.ld(m.at(8), TY_I64);
+                let b_lo = bitmask_u32x2(self, lo);
+                let b_hi = bitmask_u32x2(self, hi);
+                let b_hi_sh = self.tmp(TY_I64);
+                self.b.imm(OP_SHLI, TY_I64, b_hi_sh, b_hi, 2);
+                self.b.bin_new(OP_OR, TY_I64, b_lo, b_hi_sh)
+            }
+            _ => {
+                let acc = self.konst(TY_I64, 0);
+                let top = crate::expr_ops::bits(ety) - 1;
+                for i in 0..n {
+                    let x = self.ld(m.at(i as u32 * etl.size), ety);
+                    let b = self.tmp(ety);
+                    self.b.imm(OP_LSHRI, ety, b, x, top);
+                    let w = self.int_conv(b, ety, TY_I64, false);
+                    let one = self.konst(TY_I64, 1);
+                    let b1 = self.b.bin_new(OP_AND, TY_I64, w, one);
+                    if i > 0 {
+                        self.b.imm(OP_SHLI, TY_I64, b1, b1, i as u32);
+                    }
+                    self.b.bin(OP_OR, TY_I64, acc, acc, b1);
+                }
+                acc
+            }
+        };
+        if let Some(rty) = rtl.sc {
+            return Ok(V::Sc(self.int_conv(acc, TY_I64, rty, false), rty));
         }
         let out = self.obj(rtl.size.max(8), rtl.align);
         self.st(out, TY_I64, acc);

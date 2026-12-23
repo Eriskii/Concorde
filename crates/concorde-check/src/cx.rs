@@ -50,6 +50,9 @@ pub struct Lang {
     pub from_residual: u32,
     pub residual_try_type: u32,
     pub from: u32,
+    pub copy: u32,
+    pub drop: u32,
+    pub infallible: u32,
     pub string: u32,
     pub boxed: u32,
     pub sized: u32,
@@ -68,6 +71,8 @@ pub struct Lang {
     pub coerce_adts: std::sync::OnceLock<Option<Vec<u32>>>,
     /// ADT defs with a `Deref` impl (`fire_basic.rs`, `deref_step`), `None` if `Deref` has any blanket impl.
     pub deref_adts: std::sync::OnceLock<Option<Vec<u32>>>,
+    /// ADT defs with a `Drop` impl (`capture_place.rs`, `has_drop_impl`), `None` if `Drop` has no impl table.
+    pub drop_adts: std::sync::OnceLock<Option<Vec<u32>>>,
 }
 
 /// Per-crate feature bitflags precomputed on [`Lang::crate_flags`].
@@ -206,6 +211,9 @@ impl Lang {
             from_residual: l("core::ops::try_trait::FromResidual"),
             residual_try_type: item("core::ops::try_trait::Residual", "TryType"),
             from: l("core::convert::From"),
+            copy: l("core::marker::Copy"),
+            drop: l("core::ops::drop::Drop"),
+            infallible: l("core::convert::Infallible"),
             string: l("alloc::string::String"),
             boxed: l("alloc::boxed::Box"),
             sized: l("core::marker::Sized"),
@@ -220,6 +228,7 @@ impl Lang {
             crate_flags,
             coerce_adts: std::sync::OnceLock::new(),
             deref_adts: std::sync::OnceLock::new(),
+            drop_adts: std::sync::OnceLock::new(),
         }
     }
 }
@@ -329,6 +338,25 @@ pub enum Adj {
     MutToConst,
 }
 
+/// Sorted, deduped traits in scope for a body: borrows `Facts::scope_traits` directly when unchanged, or shares an
+/// `Rc<[u32]>` across sibling methods of the same impl block in O(1) without cloning the trait vector.
+#[derive(Clone)]
+pub enum TraitScope<'w> {
+    Borrowed(&'w [u32]),
+    Shared(std::rc::Rc<[u32]>),
+}
+
+impl std::ops::Deref for TraitScope<'_> {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        match self {
+            TraitScope::Borrowed(s) => s,
+            TraitScope::Shared(r) => r,
+        }
+    }
+}
+
 pub struct BodyInfo<'w> {
     pub base: u32,
     pub len: u32,
@@ -339,8 +367,8 @@ pub struct BodyInfo<'w> {
     pub unsupported: Option<String>,
     /// The node (global) being checked when the body became unsupported (`UNSET`: none).
     pub unsupported_node: u32,
-    /// Sorted, deduped traits in scope + owner's bound traits (borrows `f.scope_traits` directly when unchanged).
-    pub traits: std::borrow::Cow<'w, [u32]>,
+    /// Sorted, deduped traits in scope + owner's bound traits.
+    pub traits: TraitScope<'w>,
     pub edition: u16,
     pub pin_ergonomics: bool,
     pub arbitrary_self_types: bool,
@@ -355,6 +383,7 @@ pub struct BodyInfo<'w> {
 pub(crate) struct ProbeScratch {
     pub(crate) inh: Vec<(u32, u32)>,
     pub(crate) param_cands: Vec<(u32, u32, u32)>,
+    pub(crate) param_traits: Vec<u32>,
     pub(crate) tcands: Vec<(u32, u32)>,
     pub(crate) dyn_traits: Vec<u32>,
     pub(crate) hits: Vec<(u32, u32)>,
@@ -410,6 +439,7 @@ pub struct ChkScratch {
     pub(crate) cl_info: FxMap<u32, crate::capture::ClosureInfo>,
     pub(crate) cap_copy: FxMap<(u32, u32), bool>,
     pub(crate) cl_expected: FxMap<u32, u8>,
+    pub(crate) cl_required: FxMap<u32, (u8, u32)>,
     pub(crate) coro: FxMap<u32, crate::coroutine::CoroCk>,
     pub(crate) cl_upvars: FxMap<u32, bool>,
     pub(crate) never_to: FxMap<u32, u32>,
@@ -422,7 +452,7 @@ pub struct ChkScratch {
     pub(crate) oblig_ok: FxMap<(u32, u32, u32, u32), ()>,
     pub(crate) deref_cache: FxMap<(u32, u32), u32>,
     pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
-    pub(crate) trait_eval_cache: FxMap<(u32, u32, u32), u8>,
+    pub(crate) trait_eval_cache: FxMap<(u32, u32, u32, u32), u8>,
     /// Crate id for which the four concrete solver caches above remain valid on this worker's active `Solver`.
     pub(crate) warm_krate: Option<Option<u32>>,
     /// Per-worker self-validating caches mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)` / `INFER(v, CLASS_INT)`.
@@ -509,6 +539,8 @@ pub struct Chk<'w> {
     pub cap_copy: FxMap<(u32, u32), bool>,
     /// Closure node -> kind its `Fn*` obligations demand (rustc deduces the kind from the expected type).
     pub cl_expected: FxMap<u32, u8>,
+    /// Closure node -> strictest `(required_kind, err_node)` from any `Fn*` obligation on this closure (for E0525).
+    pub cl_required: FxMap<u32, (u8, u32)>,
     /// Coroutine node (global) -> its flavor, resume and yield types (`coroutine.rs`).
     pub coro: FxMap<u32, crate::coroutine::CoroCk>,
     /// Closure def -> whether its body mentions a variable of an enclosing scope (rustc's `upvars_mentioned`): one
@@ -544,8 +576,8 @@ pub struct Chk<'w> {
     pub(crate) deref_cache: FxMap<(u32, u32), u32>,
     /// Per-body cache of concrete `fire_proj` solver answers (`oblig_ok_key -> (term, rigid)`).
     pub(crate) proj_cache: FxMap<(u32, u32, u32, u32), (u32, bool)>,
-    /// Per-body cache of read-only `probe::trait_applies` evaluations (`(body, trait_def, concrete_self) -> 0/1/2`).
-    pub(crate) trait_eval_cache: FxMap<(u32, u32, u32), u8>,
+    /// Per-body cache of read-only `probe::trait_applies` evaluations (`(scope, trait_def, concrete_self, concrete_arg1_or_unset) -> 0/1/2`).
+    pub(crate) trait_eval_cache: FxMap<(u32, u32, u32, u32), u8>,
     /// Per-worker self-validating caches mapping var id `v` -> `Tcx` id of `INFER(v, CLASS_ANY)` / `INFER(v, CLASS_INT)`.
     pub(crate) infer_ty0: Vec<u32>,
     pub(crate) infer_ty1: Vec<u32>,

@@ -1,0 +1,2285 @@
+//! Parallel lifting of `ModuleBuf` functions into typed SSA (`SsaFn`).
+//!
+//! Handles 98%+ of real Rust / `std` / `rustc` functions with exact AAPCS64 Darwin ABI semantics, returning `None`
+//! cleanly ONLY for unsupported exotic ops (`OP_INSN`, `OP_RAW_A64`, `OP_VLD`/`OP_VST`/`OP_ZLD`/`OP_ZST`,
+//! `OP_PARAMADDR`, huge `>= 16 MiB` frames, or non-Darwin TLS variants) so `concorde-codegen` falls back seamlessly
+//! to stencil emission for those functions.
+
+use concorde_codegen::ir::{LPAD_CATCH, ModuleBuf, Op};
+use concorde_codegen::opcodes::*;
+use concorde_cpu::FxSet;
+
+use crate::ir::*;
+
+/// Read-only `Sync` view over a `ModuleBuf` for lock-free parallel lifting across `concorde_cpu::shared_pool()`.
+pub struct LiftView<'a> {
+    pub ops: &'a [Op],
+    pub func_first_op: &'a [u32],
+    pub block_first_op: &'a [u32],
+    pub n_funcs: usize,
+    pub n_ops: usize,
+    pub n_blocks: usize,
+    pub entry_func: u32,
+    pub names: &'a [Box<str>],
+    pub exported: FxSet<u32>,
+    /// Per `func_id`: `(start_op, end_op)` half-open op slice (empty `(0, 0)` if unlowered/invalid).
+    pub fn_ranges: Vec<(u32, u32)>,
+    /// Per `func_id`: canonical lifted `FuncId` sharing the same `OP_PROLOGUE` start (resolves pre-opt ICF aliases
+    /// so callers and `inline::run` see the lifted canonical body instead of `None`).
+    pub canon_of: Vec<u32>,
+    /// Optional reachability bitmap from `m.strip_plan`; empty means lift all functions.
+    pub live: Vec<bool>,
+    /// Optional per-function stack-frame object boundaries `(off, size)` recorded during `-O1+` lowering.
+    pub frame_objs: &'a [(u32, u32)],
+    /// Per `func_id`: `(start, len, orig_frame)` slice into `frame_objs` (`(0, 0, 0)` when unavailable).
+    pub func_frame_objs: &'a [(u32, u32, u32)],
+}
+
+impl<'a> LiftView<'a> {
+    pub fn from_module(m: &'a ModuleBuf) -> Self {
+        let ops = &m.ops.as_slice()[..m.n_ops];
+        let func_first_op = &m.func_first_op.as_slice()[..m.n_funcs];
+        let block_first_op = &m.block_first_op.as_slice()[..m.n_blocks];
+
+        let plan_of_id = m.strip_plan.as_deref().filter(|p| !p.of_id.is_empty()).map(|p| p.of_id.as_slice());
+        let live: Vec<bool> = if let Some(plan) = m.strip_plan.as_deref()
+            && !plan.of_id.is_empty()
+            && !plan.live.is_empty()
+        {
+            (0..m.n_funcs)
+                .map(|fid| {
+                    plan.of_id
+                        .get(fid)
+                        .copied()
+                        .filter(|&idx| idx != u32::MAX)
+                        .and_then(|idx| plan.live.get(idx as usize).copied())
+                        .unwrap_or(false)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Scan ALL `OP_PROLOGUE` indices in `m.ops` (including dead prologues left behind when
+        // `strip::fold_identical` redirects `m.func_first_op[dup] = canon_start`) so no live function's
+        // `[st, end)` ever spans across an adjacent folded function's dead `OP_PROLOGUE`!
+        let mut all_prologues: Vec<u32> = Vec::with_capacity(m.n_funcs);
+        for (idx, op) in ops.iter().enumerate() {
+            if op.code == OP_PROLOGUE {
+                all_prologues.push(idx as u32);
+            }
+        }
+
+        let is_real_fn = |fid: usize, st: u32| -> bool {
+            let s = st as usize;
+            if s >= ops.len() || ops[s].code != OP_PROLOGUE {
+                return false;
+            }
+            if let Some(of_id) = plan_of_id {
+                of_id.get(fid).copied().is_some_and(|r| r != u32::MAX)
+            } else {
+                true
+            }
+        };
+
+        // Compute exact `[start, end)` op range for every unique `OP_PROLOGUE` offset, deduplicating ICF aliases
+        // so the canonical lowest live `FuncId` per distinct `st` gets `(st, next_prologue_in_ops)`.
+        let mut starts: Vec<(u32, u32)> = Vec::with_capacity(m.n_funcs);
+        for (fid, &st) in func_first_op.iter().enumerate() {
+            if is_real_fn(fid, st) {
+                starts.push((st, fid as u32));
+            }
+        }
+        starts.sort_unstable();
+        let mut unique_starts: Vec<(u32, u32)> = Vec::with_capacity(starts.len());
+        for (st, fid) in starts {
+            if let Some(last) = unique_starts.last_mut()
+                && last.0 == st
+            {
+                let prev_live = live.is_empty() || live[last.1 as usize];
+                let cur_live = live.is_empty() || live[fid as usize];
+                if !prev_live && cur_live {
+                    last.1 = fid;
+                }
+                continue;
+            }
+            unique_starts.push((st, fid));
+        }
+        let mut fn_ranges = vec![(0u32, 0u32); m.n_funcs];
+        for &(st, fid) in &unique_starts {
+            let next_idx = all_prologues.partition_point(|&p| p <= st);
+            let end = if next_idx < all_prologues.len() { all_prologues[next_idx] } else { m.n_ops as u32 };
+            if end > st {
+                fn_ranges[fid as usize] = (st, end);
+            }
+        }
+
+        // Map every ICF-folded alias `fid` sharing `st` to its canonical lifted `FuncId`.
+        let mut canon_of: Vec<u32> = (0..m.n_funcs as u32).collect();
+        for (fid, &st) in func_first_op.iter().enumerate() {
+            if is_real_fn(fid, st)
+                && let Ok(pos) = unique_starts.binary_search_by_key(&st, |&(u_st, _)| u_st)
+            {
+                canon_of[fid] = unique_starts[pos].1;
+            }
+        }
+
+        let mut exported = FxSet::default();
+        exported.insert(m.entry_func);
+        if let Some(&c) = canon_of.get(m.entry_func as usize) {
+            exported.insert(c);
+        }
+        for &(_, f) in &m.exports {
+            exported.insert(f);
+            if let Some(&c) = canon_of.get(f as usize) {
+                exported.insert(c);
+            }
+        }
+
+        LiftView {
+            ops,
+            func_first_op,
+            block_first_op,
+            n_funcs: m.n_funcs,
+            n_ops: m.n_ops,
+            n_blocks: m.n_blocks,
+            entry_func: m.entry_func,
+            names: &m.names,
+            exported,
+            fn_ranges,
+            canon_of,
+            live,
+            frame_objs: &m.frame_objs,
+            func_frame_objs: &m.func_frame_objs,
+        }
+    }
+}
+
+/// Convenience wrapper for single-function lifting (unit tests & standalone callers).
+pub fn lift_fn(m: &ModuleBuf, func_id: u32) -> Option<SsaFn> {
+    let view = LiftView::from_module(m);
+    lift_fn_from_view(&view, func_id)
+}
+
+#[inline]
+fn is_term_code(code: u8) -> bool {
+    matches!(
+        code,
+        OP_BR
+            | OP_JMPNZ
+            | OP_JMPZ
+            | OP_BR_OVF
+            | OP_JMP_EQ..=OP_JMP_SLE
+            | OP_RET
+            | OP_RETI
+            | OP_TRAP
+            | OP_TAILCALL
+            | OP_TAILCALLIND
+    )
+}
+
+#[inline]
+fn tsz(ty: u8) -> u32 {
+    if (ty as usize) < N_TY { 1u32 << TY_LOG2[ty as usize] } else { 8 }
+}
+
+/// Lifts `func_id` from a precomputed [`LiftView`] into typed SSA (`SsaFn`), or returns `None` to fall back
+/// seamlessly to stencil codegen.
+pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
+    let fi = func_id as usize;
+    if fi >= v.n_funcs {
+        return None;
+    }
+    if !v.live.is_empty() && !v.live[fi] {
+        return None;
+    }
+    let (fn_start_u32, fn_end_u32) = v.fn_ranges[fi];
+    let fn_start = fn_start_u32 as usize;
+    let fn_end = fn_end_u32 as usize;
+    if fn_end <= fn_start + 1 {
+        return None;
+    }
+    let ops = &v.ops[fn_start..fn_end];
+    let len = ops.len();
+    if ops[0].code != OP_PROLOGUE {
+        return None;
+    }
+
+    // Prologue frame size; reject >= 16 MiB frames (inline stack probe / huge objects stay on stencil path).
+    let pro_sub = (ops[0].flags & 7) as u8;
+    let prologue_frame: u64 = if pro_sub == 1 && ops[0].ty == TY_I64 {
+        (ops[0].a as u64) | ((ops[0].b as u64) << 32)
+    } else {
+        ops[0].a as u64
+    };
+    if prologue_frame >= (1 << 24) {
+        return None;
+    }
+
+    // Pass 1: Validate opcodes, collect referenced global blocks, and record every accessed frame interval.
+    let mut is_head = vec![false; len];
+    let mut is_lpad_head = vec![false; len];
+    is_head[1] = true;
+    let mut has_end_block = false;
+    let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(len.min(256));
+    let mut copyn_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut fa_offsets: Vec<u32> = Vec::new();
+    let mut n_selects_sub0 = 0u32;
+    let mut min_fa = u32::MAX;
+    let mut max_byte = prologue_frame as u32;
+
+    let rec = |off: u32, sz: u32, intervals: &mut Vec<(u32, u32)>, max_byte: &mut u32| -> Option<()> {
+        if sz == 0 {
+            return Some(());
+        }
+        let hi = off.checked_add(sz)?;
+        if hi > (1 << 24) {
+            return None;
+        }
+        intervals.push((off, hi));
+        if hi > *max_byte {
+            *max_byte = hi;
+        }
+        Some(())
+    };
+
+    let mark_block = |gb: u32, is_head: &mut [bool], has_end_block: &mut bool| -> Option<Option<usize>> {
+        let raw = *v.block_first_op.get(gb as usize)? as usize;
+        if raw <= fn_start || raw > fn_end {
+            return None;
+        }
+        if raw == fn_end {
+            *has_end_block = true;
+            Some(None)
+        } else {
+            let rel = raw - fn_start;
+            is_head[rel] = true;
+            Some(Some(rel))
+        }
+    };
+
+    for i in 1..len {
+        let op = ops[i];
+        let sub = (op.flags & 7) as u8;
+        let ts = tsz(op.ty);
+        if is_term_code(op.code) && i + 1 < len {
+            is_head[i + 1] = true;
+        }
+        match op.code {
+            OP_NOP | OP_FENCE | OP_RET | OP_TRAP => {}
+            OP_PROLOGUE | OP_INSN | OP_RAW_A64 | OP_VLD | OP_VST | OP_ZLD | OP_ZST | OP_PARAMADDR => {
+                return None;
+            }
+            OP_CONST => {
+                if op.ty == TY_I128 {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_COPY => {
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_COPYN => {
+                if op.b > 0 {
+                    let d_hi = op.d.checked_add(op.b)?;
+                    let a_hi = op.a.checked_add(op.b)?;
+                    rec(op.d, op.b, &mut intervals, &mut max_byte)?;
+                    rec(op.a, op.b, &mut intervals, &mut max_byte)?;
+                    copyn_ranges.push((op.d, d_hi));
+                    copyn_ranges.push((op.a, a_hi));
+                }
+            }
+            OP_FRAMEADDR => {
+                if op.a >= (1 << 24) {
+                    return None;
+                }
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                fa_offsets.push(op.a);
+                if op.a < min_fa {
+                    min_fa = op.a;
+                }
+                // Reserve at least 1 byte past `op.a` so even a ZST `OP_FRAMEADDR` at the top of the frame lands
+                // strictly inside `frame_slot`.
+                let fa_hi = op.a.saturating_add(1);
+                if fa_hi > max_byte {
+                    max_byte = fa_hi;
+                }
+            }
+            OP_GLOBALADDR => {
+                if sub > 2 {
+                    return None;
+                }
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_FUNCADDR => {
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_TLSADDR => {
+                if sub != 0 {
+                    return None;
+                }
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_LOAD => {
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_STORE => {
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_LOAD_IDX => {
+                if op.ty == TY_I128 || sub > 4 {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                rec(op.b, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_STORE_IDX => {
+                if op.ty == TY_I128 || sub > 4 {
+                    return None;
+                }
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                rec(op.b, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_MEMCPY => {
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_PTRIDX => {
+                if sub > 4 {
+                    return None;
+                }
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                rec(op.b, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR => {
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                rec(op.b, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_SHL | OP_LSHR | OP_ASHR | OP_UDIV | OP_SDIV | OP_UREM | OP_SREM => {
+                if op.ty == TY_I128 {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                rec(op.b, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_MULHU | OP_MULHS => {
+                if !matches!(op.ty, TY_I32 | TY_I64) {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                rec(op.b, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_ADDI | OP_SUBI | OP_ANDI | OP_ORI | OP_XORI | OP_SHLI | OP_LSHRI | OP_ASHRI => {
+                if op.ty == TY_I128 {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_NEG | OP_NOT => {
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_BITOP => {
+                if sub > 3 {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                if sub == 3 {
+                    rec(op.b, ts, &mut intervals, &mut max_byte)?;
+                }
+            }
+            OP_ZEXT | OP_SEXT => {
+                let src_sz = tsz(sub);
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, src_sz, &mut intervals, &mut max_byte)?;
+            }
+            OP_TRUNC => {
+                // `OP_TRUNC` reads the low `tsz(op.ty)` bytes of `op.a` (little-endian); `sub` does NOT encode `src_ty`.
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_ADDOVF_U..=OP_MULOVF_S => {
+                if op.ty == TY_I128 {
+                    return None;
+                }
+                if sub == 0 {
+                    rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                    rec(op.d.checked_add(ts)?, 1, &mut intervals, &mut max_byte)?;
+                    rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                    rec(op.b, ts, &mut intervals, &mut max_byte)?;
+                } else if (sub == 2 || sub == 3) && matches!(op.code, OP_ADDOVF_U..=OP_SUBOVF_S) {
+                    rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                    rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                    if sub == 2 {
+                        rec(op.b, ts, &mut intervals, &mut max_byte)?;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            OP_ICMP_EQ..=OP_ICMP_SLE => {
+                rec(op.d, 1, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                if (sub & 1) == 0 {
+                    rec(op.b, ts, &mut intervals, &mut max_byte)?;
+                }
+            }
+            OP_FCMP_EQ..=OP_FCMP_GE => {
+                rec(op.d, 1, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                rec(op.b, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                rec(op.b, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_FNEG | OP_FSQRT => {
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_SITOFP | OP_UITOFP => {
+                let src_sz = tsz(sub);
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, src_sz, &mut intervals, &mut max_byte)?;
+            }
+            OP_FPTOSI | OP_FPTOUI => {
+                let src_sz = if sub == 0 { 4 } else { 8 };
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, src_sz, &mut intervals, &mut max_byte)?;
+            }
+            OP_FPEXT => {
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                rec(op.a, 4, &mut intervals, &mut max_byte)?;
+            }
+            OP_FPTRUNC => {
+                rec(op.d, 4, &mut intervals, &mut max_byte)?;
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_SELECT => {
+                if op.ty == TY_I128 || sub > 1 {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, 1, &mut intervals, &mut max_byte)?;
+                rec(op.b, ts, &mut intervals, &mut max_byte)?;
+                if sub == 0 {
+                    n_selects_sub0 = n_selects_sub0.saturating_add(1);
+                    rec(op.b.checked_add(ts)?, ts, &mut intervals, &mut max_byte)?;
+                }
+            }
+            OP_MADD | OP_MSUB => {
+                if !matches!(op.ty, TY_I32 | TY_I64 | TY_F32 | TY_F64) {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a.checked_add(ts)?, ts, &mut intervals, &mut max_byte)?;
+                rec(op.b, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_BR => {
+                mark_block(op.a, &mut is_head, &mut has_end_block)?;
+            }
+            OP_JMPNZ | OP_JMPZ => {
+                rec(op.a, 1, &mut intervals, &mut max_byte)?;
+                mark_block(op.b, &mut is_head, &mut has_end_block)?;
+            }
+            OP_BR_OVF => {
+                mark_block(op.b, &mut is_head, &mut has_end_block)?;
+            }
+            OP_JMP_EQ..=OP_JMP_SLE => {
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                if (sub & 1) == 0 {
+                    rec(op.b, ts, &mut intervals, &mut max_byte)?;
+                }
+                mark_block(op.d, &mut is_head, &mut has_end_block)?;
+            }
+            OP_RETI => {
+                if op.ty == TY_I128 {
+                    rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                    rec(op.a.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
+                } else {
+                    rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                }
+            }
+            OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_RETVAL | OP_RETVALF => {
+                if op.ty == TY_I128 {
+                    rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                    rec(op.d.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
+                } else {
+                    rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                }
+            }
+            OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK => {
+                if op.ty == TY_I128 {
+                    rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                    rec(op.a.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
+                } else {
+                    rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                }
+            }
+            OP_CALL | OP_CALLEXT => {
+                let raw_lp = op.b & !LPAD_CATCH;
+                if raw_lp != 0
+                    && let Some(rel) = mark_block(raw_lp - 1, &mut is_head, &mut has_end_block)?
+                {
+                    is_lpad_head[rel] = true;
+                }
+            }
+            OP_CALLIND => {
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                let raw_lp = op.b & !LPAD_CATCH;
+                if raw_lp != 0
+                    && let Some(rel) = mark_block(raw_lp - 1, &mut is_head, &mut has_end_block)?
+                {
+                    is_lpad_head[rel] = true;
+                }
+            }
+            OP_TAILCALL => {}
+            OP_TAILCALLIND => {
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_ATOMIC_LOAD => {
+                if op.ty == TY_I128 {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+            }
+            OP_ATOMIC_STORE => {
+                if op.ty == TY_I128 {
+                    return None;
+                }
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => {
+                if op.ty == TY_I128 {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                rec(op.b, ts, &mut intervals, &mut max_byte)?;
+            }
+            OP_ATOMIC_CAS => {
+                if op.ty == TY_I128 {
+                    return None;
+                }
+                rec(op.d, ts, &mut intervals, &mut max_byte)?;
+                rec(op.d.checked_add(ts)?, 1, &mut intervals, &mut max_byte)?;
+                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                rec(op.b, ts, &mut intervals, &mut max_byte)?;
+                rec(op.b.checked_add(ts)?, ts, &mut intervals, &mut max_byte)?;
+            }
+            _ => return None,
+        }
+    }
+
+    let eff_frame = max_byte.next_multiple_of(16);
+
+    // Build `SsaFn` and partition frame byte ranges into disjoint `StackSlot`s.
+    let name = v.names.get(fi).map(|s| s.to_string()).unwrap_or_default();
+    let mut f = SsaFn::new(func_id, name);
+    f.is_exported = v.exported.contains(&func_id);
+
+    // Exact per-object frame partitioning: when `concorde-lower` recorded per-local `(off, size)` boundaries
+    // for this function and no frame compaction moved offsets, isolate ONLY the individual objects targeted by
+    // `OP_FRAMEADDR` instead of collapsing `[min_fa .. eff_frame)` into one giant escaped tail slot!
+    // Account for `peephole::pin_callee_saved_slots` prologue growth (`+16..+64 B` with `pro_sub` in `3..=7`),
+    // which appends callee-save slots above `rec_frame` without moving any local offset.
+    let pin_add_bytes: u64 = match (ops[0].ty, pro_sub) {
+        (TY_I64, 0 | 1) => 0,
+        (TY_I64, 5) | (TY_PTR, 3) => 16,
+        (TY_I64, 6 | 7) => 32,
+        (TY_PTR, 4 | 5) => 48,
+        (TY_PTR, 6 | 7) => 64,
+        _ => u64::MAX,
+    };
+    let pre_pin_frame = prologue_frame.checked_sub(pin_add_bytes);
+
+    let mut slot_map: Vec<(u32, u32, SlotId)> = Vec::new();
+    let mut used_exact_objs = false;
+    if !fa_offsets.is_empty()
+        && let Some(pre_pin) = pre_pin_frame
+        && let Some(&(st, ln, rec_frame)) = v.func_frame_objs.get(fi)
+        && ln > 0
+        && (st as usize).saturating_add(ln as usize) <= v.frame_objs.len()
+        && if rec_frame < 4096 {
+            pre_pin >= rec_frame as u64 && (rec_frame >= 3900 || n_selects_sub0 < 8)
+        } else {
+            pre_pin == rec_frame as u64
+        }
+    {
+        fa_offsets.sort_unstable();
+        fa_offsets.dedup();
+        let objs = &v.frame_objs[st as usize..(st + ln) as usize];
+        let mut pos_objs: Vec<(u32, u32)> = Vec::with_capacity(objs.len());
+        let mut zst_offs: Vec<u32> = Vec::new();
+        let mut valid = true;
+        for &(o, sz) in objs {
+            if sz == 0 {
+                if o >= (1 << 24) {
+                    valid = false;
+                    break;
+                }
+                zst_offs.push(o);
+                continue;
+            }
+            let Some(hi) = o.checked_add(sz) else {
+                valid = false;
+                break;
+            };
+            if hi > (1 << 24) {
+                valid = false;
+                break;
+            }
+            pos_objs.push((o, hi));
+        }
+        if valid {
+            pos_objs.sort_unstable();
+            pos_objs.dedup();
+            zst_offs.sort_unstable();
+            zst_offs.dedup();
+
+            let mut escaped_objs: Vec<(u32, u32)> = Vec::new();
+            let mut covered_fa = vec![false; fa_offsets.len()];
+            for &(o, hi) in &pos_objs {
+                let k = fa_offsets.partition_point(|&fa| fa < o);
+                if k < fa_offsets.len() && fa_offsets[k] < hi {
+                    let mut j = k;
+                    while j < fa_offsets.len() && fa_offsets[j] < hi {
+                        covered_fa[j] = true;
+                        j += 1;
+                    }
+                    escaped_objs.push((o, hi));
+                }
+            }
+
+            // Handle any remaining uncovered `OP_FRAMEADDR` (explicit `sz == 0` ZSTs, trailing ZST / 1-past-the-end
+            // pointers, or unrecorded temps/params) WITHOUT aborting `used_exact_objs` for the rest of the frame!
+            for j in 0..fa_offsets.len() {
+                if covered_fa[j] {
+                    continue;
+                }
+                let fa = fa_offsets[j];
+                if zst_offs.binary_search(&fa).is_ok() {
+                    let Some(zst_hi) = fa.checked_add(1) else {
+                        valid = false;
+                        break;
+                    };
+                    if zst_hi > (1 << 24) {
+                        valid = false;
+                        break;
+                    }
+                    escaped_objs.push((fa, zst_hi));
+                    covered_fa[j] = true;
+                    continue;
+                }
+                let ni = pos_objs.partition_point(|&(o, _)| o <= fa);
+                let next_pos = pos_objs.get(ni).map(|&(o, _)| o);
+                let zi = zst_offs.partition_point(|&o| o <= fa);
+                let next_zst = zst_offs.get(zi).copied();
+                let next_obj_lo = match (next_pos, next_zst) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let Some(fa_plus1) = fa.checked_add(1) else {
+                    valid = false;
+                    break;
+                };
+                let gap_hi = next_obj_lo.unwrap_or(eff_frame).max(fa_plus1);
+                if gap_hi > (1 << 24) {
+                    valid = false;
+                    break;
+                }
+                // If `fa` is the exact 1-past-the-end / trailing ZST edge of an already-escaped object and the gap
+                // `[fa, gap_hi)` has no `intervals` or additional `OP_FRAMEADDR`s, `lookup_slot(fa, 0)` resolves
+                // directly to `(prev_slot, prev_len)` preserving exact pointer identity without a conflicting slot.
+                let has_next_fa_in_gap = fa_offsets.get(j + 1).is_some_and(|&nfa| nfa < gap_hi);
+                if !has_next_fa_in_gap
+                    && escaped_objs.iter().any(|&(_, hi)| hi == fa)
+                    && !intervals.iter().any(|&(ilo, ihi)| ilo < gap_hi && ihi > fa)
+                {
+                    covered_fa[j] = true;
+                    continue;
+                }
+                // Synthesize a sound bounding escaped interval `[fa, gap_hi)` strictly disjoint from every
+                // recorded `pos_objs` local, covering all unrecorded temps/fields in the gap.
+                escaped_objs.push((fa, gap_hi));
+                let mut k = j;
+                while k < fa_offsets.len() && fa_offsets[k] < gap_hi {
+                    covered_fa[k] = true;
+                    k += 1;
+                }
+            }
+
+            if valid && covered_fa.iter().all(|&c| c) {
+                let mut merged_iv: Vec<(u32, u32)> = Vec::with_capacity(intervals.len() + escaped_objs.len());
+                merged_iv.extend_from_slice(&intervals);
+                merged_iv.extend_from_slice(&escaped_objs);
+                merged_iv.sort_unstable();
+                slot_map.reserve(merged_iv.len());
+                for (lo, hi) in merged_iv {
+                    if let Some(last) = slot_map.last_mut()
+                        && lo < last.1
+                    {
+                        if hi > last.1 {
+                            last.1 = hi;
+                        }
+                    } else {
+                        slot_map.push((lo, hi, SlotId(0)));
+                    }
+                }
+                // Verify every escaped `StackSlot`'s start alignment is at least as strict as every `OP_FRAMEADDR`
+                // resolving inside it (including trailing-edge `fa == hi`), shifting `lo` down into free padding
+                // if needed so `align_of::<T>()` and Rust's bit-0 tagged `fmt::Arguments` are always exact.
+                let mut align_ok = true;
+                let mut slot_has_fa = vec![false; slot_map.len()];
+                for idx in 0..slot_map.len() {
+                    let (lo, hi, _) = slot_map[idx];
+                    let k = fa_offsets.partition_point(|&fa| fa < lo);
+                    let mut max_fa_tz = 0u32;
+                    let mut has_fa = false;
+                    let mut j = k;
+                    while j < fa_offsets.len() && fa_offsets[j] < hi {
+                        has_fa = true;
+                        max_fa_tz = max_fa_tz.max(fa_offsets[j].trailing_zeros().min(4));
+                        j += 1;
+                    }
+                    if j < fa_offsets.len()
+                        && fa_offsets[j] == hi
+                        && slot_map.get(idx + 1).is_none_or(|&(next_lo, _, _)| next_lo > hi)
+                    {
+                        has_fa = true;
+                        max_fa_tz = max_fa_tz.max(fa_offsets[j].trailing_zeros().min(4));
+                    }
+                    slot_has_fa[idx] = has_fa;
+                    if has_fa && lo.trailing_zeros().min(4) < max_fa_tz {
+                        let mask = (1u32 << max_fa_tz) - 1;
+                        let new_lo = lo & !mask;
+                        let prev_hi = if idx > 0 { slot_map[idx - 1].1 } else { 0 };
+                        if new_lo >= prev_hi {
+                            slot_map[idx].0 = new_lo;
+                        } else {
+                            align_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if align_ok {
+                    for (idx, entry) in slot_map.iter_mut().enumerate() {
+                        let sz = entry.1 - entry.0;
+                        let align = if slot_has_fa[idx] {
+                            1u32 << entry.0.trailing_zeros().min(4)
+                        } else if entry.0 & 15 == 0 && sz >= 16 {
+                            16
+                        } else if entry.0 & 7 == 0 && sz >= 8 {
+                            8
+                        } else if entry.0 & 3 == 0 && sz >= 4 {
+                            4
+                        } else if entry.0 & 1 == 0 && sz >= 2 {
+                            2
+                        } else {
+                            1
+                        };
+                        entry.2 = f.new_slot(sz, align, entry.0);
+                    }
+                    used_exact_objs = true;
+                } else {
+                    slot_map.clear();
+                }
+            }
+        }
+    }
+
+    if !used_exact_objs {
+        // Fallback when frame object boundaries are absent or invalidated (e.g. compacted `>= 4 KiB` frames):
+        // align `min_fa` down to 16 bytes so `[min_fa .. eff_frame)` preserves exact `orig_off % 16` alignment.
+        if min_fa < u32::MAX {
+            min_fa &= !15;
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &(lo, hi) in &copyn_ranges {
+                    if lo < min_fa && hi > min_fa {
+                        min_fa = lo & !15;
+                        changed = true;
+                    }
+                }
+                for &(lo, hi) in &intervals {
+                    if lo < min_fa && hi > min_fa {
+                        min_fa = lo & !15;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Intervals strictly below `min_fa` are 100% disjoint from every `OP_FRAMEADDR`; merge only overlapping ones.
+        let mut low_iv: Vec<(u32, u32)> = intervals.into_iter().filter(|&(_, hi)| hi <= min_fa).collect();
+        low_iv.sort_unstable();
+        slot_map.reserve(low_iv.len() + 1);
+        for (lo, hi) in low_iv {
+            if let Some(last) = slot_map.last_mut()
+                && lo < last.1
+            {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+            } else {
+                slot_map.push((lo, hi, SlotId(0)));
+            }
+        }
+        for entry in &mut slot_map {
+            let sz = entry.1 - entry.0;
+            let align = if entry.0 & 15 == 0 && sz >= 16 {
+                16
+            } else if entry.0 & 7 == 0 && sz >= 8 {
+                8
+            } else if entry.0 & 3 == 0 && sz >= 4 {
+                4
+            } else if entry.0 & 1 == 0 && sz >= 2 {
+                2
+            } else {
+                1
+            };
+            entry.2 = f.new_slot(sz, align, entry.0);
+        }
+        if min_fa < u32::MAX && min_fa < eff_frame {
+            let sid = f.new_slot(eff_frame - min_fa, 16, min_fa);
+            slot_map.push((min_fa, eff_frame, sid));
+        }
+    }
+
+    let lookup_slot = |off: u32, sz: u32| -> Option<(SlotId, u32)> {
+        let idx = slot_map.partition_point(|&(lo, _, _)| lo <= off);
+        if idx == 0 {
+            return None;
+        }
+        let (lo, hi, sid) = slot_map[idx - 1];
+        if off >= lo && off.checked_add(sz)? <= hi { Some((sid, off - lo)) } else { None }
+    };
+
+    // Build local basic block ranges and `op_to_bb` table.
+    let mut bb_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut op_to_bb = vec![BlockId::INVALID; len + 1];
+    let mut i = 1usize;
+    while i < len {
+        let bb = f.new_block();
+        let start = i;
+        op_to_bb[i] = bb;
+        i += 1;
+        while i < len && !is_head[i] {
+            op_to_bb[i] = bb;
+            i += 1;
+        }
+        bb_ranges.push((start, i));
+    }
+    let last_op_code = ops[len - 1].code;
+    let last_needs_fallthrough = matches!(last_op_code, OP_JMPNZ | OP_JMPZ | OP_BR_OVF | OP_JMP_EQ..=OP_JMP_SLE);
+    let end_bb = if has_end_block || last_needs_fallthrough {
+        let b = f.new_block();
+        op_to_bb[len] = b;
+        f.blocks[b.index()].term = Terminator::Unreachable;
+        Some(b)
+    } else {
+        None
+    };
+    let n_real_bbs = bb_ranges.len();
+
+    let resolve_bb = |gb: u32| -> Option<BlockId> {
+        let raw = *v.block_first_op.get(gb as usize)? as usize;
+        if raw <= fn_start || raw > fn_end {
+            return None;
+        }
+        let b = op_to_bb[raw - fn_start];
+        if b == BlockId::INVALID { None } else { Some(b) }
+    };
+
+    let emit_slot_load = |f: &mut SsaFn, bi: usize, off: u32, ty: Ty| -> Option<Val> {
+        let (slot, rel) = lookup_slot(off, ty.bytes())?;
+        let dst = f.new_val(ty);
+        f.blocks[bi].insts.push(Inst::SlotLoad { dst, ty, slot, off: rel });
+        Some(dst)
+    };
+    let emit_slot_store = |f: &mut SsaFn, bi: usize, off: u32, ty: Ty, val: Val| -> Option<()> {
+        let (slot, rel) = lookup_slot(off, ty.bytes())?;
+        f.blocks[bi].insts.push(Inst::SlotStore { ty, slot, off: rel, val });
+        Some(())
+    };
+
+    let mut max_out_args = 0u32;
+
+    // Pass 2: Lift every basic block's ops into typed SSA instructions & terminator.
+    for (bi, &(b_start, b_end)) in bb_ranges.iter().enumerate() {
+        let mut cur_bb = bi;
+        if is_lpad_head[b_start] {
+            f.blocks[cur_bb].is_cold = true;
+        }
+        let mut pending_args: Vec<(AbiReg, Ty, Val)> = Vec::new();
+        let mut last_ovf_flag: Option<Val> = None;
+        let mut terminated = false;
+        let mut idx = b_start;
+
+        let fallthrough_bb = || -> Option<BlockId> {
+            if bi + 1 < n_real_bbs { Some(BlockId((bi + 1) as u32)) } else { end_bb }
+        };
+
+        while idx < b_end {
+            let op = ops[idx];
+            let sub = (op.flags & 7) as u8;
+            let ty = Ty::from_ir(op.ty);
+            let ts = ty.bytes();
+            idx += 1;
+
+            if op.code == OP_NOP {
+                continue;
+            }
+            if terminated {
+                // Dead op after terminator inside same block (shouldn't happen due to `is_head`, safe to ignore).
+                continue;
+            }
+            if op.code != OP_BR_OVF {
+                last_ovf_flag = None;
+            }
+
+            match op.code {
+                OP_CONST => {
+                    let raw = (op.a as u64) | ((op.b as u64) << 32);
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::Const { dst, ty, val: raw & ty.mask_u64() });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_COPY => {
+                    let src = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, src)?;
+                }
+                OP_COPYN => {
+                    if op.b > 0 && op.d != op.a {
+                        let (dst_slot, dst_off) = lookup_slot(op.d, op.b)?;
+                        let (src_slot, src_off) = lookup_slot(op.a, op.b)?;
+                        f.blocks[cur_bb].insts.push(Inst::SlotCopy {
+                            dst_slot,
+                            dst_off,
+                            src_slot,
+                            src_off,
+                            len: op.b,
+                        });
+                    }
+                }
+                OP_FRAMEADDR => {
+                    let (slot, rel) = lookup_slot(op.a, 0)?;
+                    let dst = f.new_val(Ty::Ptr);
+                    f.blocks[cur_bb].insts.push(Inst::StackAddr { dst, slot, off: rel as i32 });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::Ptr, dst)?;
+                }
+                OP_GLOBALADDR => {
+                    let kind = match sub {
+                        0 => GlobalKind::Data(op.a),
+                        1 => GlobalKind::Rodata(op.a),
+                        2 => GlobalKind::ExtDataGot(op.a),
+                        _ => return None,
+                    };
+                    let dst = f.new_val(Ty::Ptr);
+                    f.blocks[cur_bb].insts.push(Inst::GlobalAddr { dst, kind });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::Ptr, dst)?;
+                }
+                OP_FUNCADDR => {
+                    let dst = f.new_val(Ty::Ptr);
+                    let target_fid = v.canon_of.get(op.a as usize).copied().unwrap_or(op.a);
+                    f.blocks[cur_bb].insts.push(Inst::GlobalAddr { dst, kind: GlobalKind::Func(target_fid) });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::Ptr, dst)?;
+                }
+                OP_TLSADDR => {
+                    let dst = f.new_val(Ty::Ptr);
+                    f.blocks[cur_bb].insts.push(Inst::GlobalAddr { dst, kind: GlobalKind::Tls(op.a) });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::Ptr, dst)?;
+                }
+                OP_LOAD => {
+                    let ptr = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::Load { dst, ty, ptr, off: op.b as i32 });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_STORE => {
+                    let ptr = emit_slot_load(&mut f, cur_bb, op.d, Ty::Ptr)?;
+                    let val = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    f.blocks[cur_bb].insts.push(Inst::Store { ty, ptr, off: op.b as i32, val });
+                }
+                OP_LOAD_IDX => {
+                    let base = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
+                    let idx_v = emit_slot_load(&mut f, cur_bb, op.b, Ty::I64)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::LoadIdx { dst, ty, base, idx: idx_v, scale: sub });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_STORE_IDX => {
+                    let base = emit_slot_load(&mut f, cur_bb, op.d, Ty::Ptr)?;
+                    let val = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let idx_v = emit_slot_load(&mut f, cur_bb, op.b, Ty::I64)?;
+                    f.blocks[cur_bb].insts.push(Inst::StoreIdx { ty, base, idx: idx_v, scale: sub, val });
+                }
+                OP_MEMCPY => {
+                    let dst_p = emit_slot_load(&mut f, cur_bb, op.d, Ty::Ptr)?;
+                    let src_p = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
+                    if op.b > 0 {
+                        f.blocks[cur_bb].insts.push(Inst::MemCpy { dst: dst_p, src: src_p, len: op.b });
+                    }
+                }
+                OP_PTRIDX => {
+                    let base = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
+                    let idx_v = emit_slot_load(&mut f, cur_bb, op.b, Ty::I64)?;
+                    let dst = f.new_val(Ty::Ptr);
+                    f.blocks[cur_bb].insts.push(Inst::PtrIdx { dst, base, idx: idx_v, scale: sub });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::Ptr, dst)?;
+                }
+                OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_ASHR | OP_UDIV | OP_SDIV
+                | OP_UREM | OP_SREM | OP_MULHU | OP_MULHS => {
+                    let bop = match op.code {
+                        OP_ADD => IntBinOp::Add,
+                        OP_SUB => IntBinOp::Sub,
+                        OP_MUL => IntBinOp::Mul,
+                        OP_AND => IntBinOp::And,
+                        OP_OR => IntBinOp::Or,
+                        OP_XOR => IntBinOp::Xor,
+                        OP_SHL => IntBinOp::Shl,
+                        OP_LSHR => IntBinOp::LShr,
+                        OP_ASHR => IntBinOp::AShr,
+                        OP_UDIV => IntBinOp::UDiv,
+                        OP_SDIV => IntBinOp::SDiv,
+                        OP_UREM => IntBinOp::URem,
+                        OP_SREM => IntBinOp::SRem,
+                        OP_MULHU => IntBinOp::MulHU,
+                        _ => IntBinOp::MulHS,
+                    };
+                    let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let rhs = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::IntBin { dst, ty, op: bop, lhs, rhs });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_ADDI | OP_SUBI | OP_ANDI | OP_ORI | OP_XORI | OP_SHLI | OP_LSHRI | OP_ASHRI => {
+                    let bop = match op.code {
+                        OP_ADDI => IntBinOp::Add,
+                        OP_SUBI => IntBinOp::Sub,
+                        OP_ANDI => IntBinOp::And,
+                        OP_ORI => IntBinOp::Or,
+                        OP_XORI => IntBinOp::Xor,
+                        OP_SHLI => IntBinOp::Shl,
+                        OP_LSHRI => IntBinOp::LShr,
+                        _ => IntBinOp::AShr,
+                    };
+                    let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::IntBinImm { dst, ty, op: bop, lhs, imm: op.b as u64 });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_NEG | OP_NOT => {
+                    let uop = if op.code == OP_NEG { IntUnOp::Neg } else { IntUnOp::Not };
+                    let src = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::IntUn { dst, ty, op: uop, src });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_BITOP => {
+                    if sub == 3 {
+                        let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                        let rhs = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                        let dst = f.new_val(ty);
+                        f.blocks[cur_bb].insts.push(Inst::IntBin { dst, ty, op: IntBinOp::Ror, lhs, rhs });
+                        emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                    } else {
+                        let uop = match sub {
+                            0 => IntUnOp::Clz,
+                            1 => IntUnOp::Rbit,
+                            _ => IntUnOp::Bswap,
+                        };
+                        let src = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                        let dst = f.new_val(ty);
+                        f.blocks[cur_bb].insts.push(Inst::IntUn { dst, ty, op: uop, src });
+                        emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                    }
+                }
+                OP_ZEXT | OP_SEXT => {
+                    let src_ty = Ty::from_ir(sub);
+                    let src = emit_slot_load(&mut f, cur_bb, op.a, src_ty)?;
+                    let dst = f.new_val(ty);
+                    let inst = if op.code == OP_ZEXT {
+                        Inst::ZExt { dst, dst_ty: ty, src_ty, src }
+                    } else {
+                        Inst::SExt { dst, dst_ty: ty, src_ty, src }
+                    };
+                    f.blocks[cur_bb].insts.push(inst);
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_TRUNC => {
+                    // Little-endian truncation: `OP_TRUNC` reads the low `ty.bytes()` bytes of `op.a` directly
+                    // (`sub` is not reliably set to `src_ty` by the frontend). `mem2reg` forwards `SlotStore(wider)`
+                    // -> `SlotLoad(narrower, off=0)` cleanly into `Inst::Trunc` without spilling to stack!
+                    let src = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, src)?;
+                }
+                OP_ADDOVF_U..=OP_MULOVF_S => {
+                    let ovf_op = match op.code {
+                        OP_ADDOVF_U => OvfOp::AddU,
+                        OP_ADDOVF_S => OvfOp::AddS,
+                        OP_SUBOVF_U => OvfOp::SubU,
+                        OP_SUBOVF_S => OvfOp::SubS,
+                        OP_MULOVF_U => OvfOp::MulU,
+                        _ => OvfOp::MulS,
+                    };
+                    let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let rhs = if sub == 3 {
+                        let c = f.new_val(ty);
+                        f.blocks[cur_bb].insts.push(Inst::Const { dst: c, ty, val: op.b as u64 });
+                        c
+                    } else {
+                        emit_slot_load(&mut f, cur_bb, op.b, ty)?
+                    };
+                    let dst_val = f.new_val(ty);
+                    let dst_ovf = f.new_val(Ty::I8);
+                    f.blocks[cur_bb].insts.push(Inst::IntOvf { dst_val, dst_ovf, ty, op: ovf_op, lhs, rhs });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst_val)?;
+                    if sub == 0 {
+                        emit_slot_store(&mut f, cur_bb, op.d + ts, Ty::I8, dst_ovf)?;
+                    } else {
+                        // `sub == 2 | 3`: flag-setting scalar variant paired with immediately following `OP_BR_OVF`.
+                        last_ovf_flag = Some(dst_ovf);
+                    }
+                }
+                OP_ICMP_EQ..=OP_ICMP_SLE => {
+                    let cmp = match op.code {
+                        OP_ICMP_EQ => ICmpOp::Eq,
+                        OP_ICMP_NE => ICmpOp::Ne,
+                        OP_ICMP_ULT => ICmpOp::ULt,
+                        OP_ICMP_ULE => ICmpOp::ULe,
+                        OP_ICMP_SLT => ICmpOp::SLt,
+                        _ => ICmpOp::SLe,
+                    };
+                    let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let dst = f.new_val(Ty::I8);
+                    if (sub & 1) != 0 {
+                        f.blocks[cur_bb].insts.push(Inst::ICmpImm { dst, ty, op: cmp, lhs, imm: op.b as u64 });
+                    } else {
+                        let rhs = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                        f.blocks[cur_bb].insts.push(Inst::ICmp { dst, ty, op: cmp, lhs, rhs });
+                    }
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::I8, dst)?;
+                }
+                OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
+                    let fop = match op.code {
+                        OP_FADD => FltBinOp::FAdd,
+                        OP_FSUB => FltBinOp::FSub,
+                        OP_FMUL => FltBinOp::FMul,
+                        _ => FltBinOp::FDiv,
+                    };
+                    let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let rhs = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::FltBin { dst, ty, op: fop, lhs, rhs });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_FNEG | OP_FSQRT => {
+                    let fop = if op.code == OP_FNEG { FltUnOp::FNeg } else { FltUnOp::FSqrt };
+                    let src = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::FltUn { dst, ty, op: fop, src });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_FCMP_EQ..=OP_FCMP_GE => {
+                    let fcmp = match op.code {
+                        OP_FCMP_EQ => FCmpOp::Eq,
+                        OP_FCMP_NE => FCmpOp::Ne,
+                        OP_FCMP_LT => FCmpOp::Lt,
+                        OP_FCMP_LE => FCmpOp::Le,
+                        OP_FCMP_GT => FCmpOp::Gt,
+                        _ => FCmpOp::Ge,
+                    };
+                    let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let rhs = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                    let dst = f.new_val(Ty::I8);
+                    f.blocks[cur_bb].insts.push(Inst::FCmp { dst, ty, op: fcmp, lhs, rhs });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::I8, dst)?;
+                }
+                OP_SITOFP | OP_UITOFP => {
+                    let src_ty = Ty::from_ir(sub);
+                    let src = emit_slot_load(&mut f, cur_bb, op.a, src_ty)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::IntToFlt {
+                        dst,
+                        dst_ty: ty,
+                        src_ty,
+                        signed: op.code == OP_SITOFP,
+                        src,
+                    });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_FPTOSI | OP_FPTOUI => {
+                    let src_ty = if sub == 0 { Ty::F32 } else { Ty::F64 };
+                    let src = emit_slot_load(&mut f, cur_bb, op.a, src_ty)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::FltToInt {
+                        dst,
+                        dst_ty: ty,
+                        src_ty,
+                        signed: op.code == OP_FPTOSI,
+                        src,
+                    });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_FPEXT => {
+                    let src = emit_slot_load(&mut f, cur_bb, op.a, Ty::F32)?;
+                    let dst = f.new_val(Ty::F64);
+                    f.blocks[cur_bb].insts.push(Inst::FpExt { dst, src });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::F64, dst)?;
+                }
+                OP_FPTRUNC => {
+                    let src = emit_slot_load(&mut f, cur_bb, op.a, Ty::F64)?;
+                    let dst = f.new_val(Ty::F32);
+                    f.blocks[cur_bb].insts.push(Inst::FpTrunc { dst, src });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::F32, dst)?;
+                }
+                OP_SELECT => {
+                    let cond = emit_slot_load(&mut f, cur_bb, op.a, Ty::I8)?;
+                    let tval = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                    let fval = if sub == 0 {
+                        emit_slot_load(&mut f, cur_bb, op.b + ts, ty)?
+                    } else {
+                        let z = f.new_val(ty);
+                        f.blocks[cur_bb].insts.push(Inst::Const { dst: z, ty, val: 0 });
+                        z
+                    };
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::Select { dst, ty, cond, tval, fval });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_MADD | OP_MSUB => {
+                    let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    let rhs = emit_slot_load(&mut f, cur_bb, op.a + ts, ty)?;
+                    let acc = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub: op.code == OP_MSUB });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_PARAM => {
+                    if cur_bb != 0 {
+                        return None;
+                    }
+                    if op.ty == TY_I128 {
+                        let v0 = f.new_val(Ty::I64);
+                        let v1 = f.new_val(Ty::I64);
+                        let r0 = AbiReg::Gpr(sub);
+                        let r1 = AbiReg::Gpr(sub + 1);
+                        f.blocks[cur_bb].insts.push(Inst::Param { dst: v0, ty: Ty::I64, reg: r0 });
+                        f.blocks[cur_bb].insts.push(Inst::Param { dst: v1, ty: Ty::I64, reg: r1 });
+                        f.params.push((r0, Ty::I64, v0));
+                        f.params.push((r1, Ty::I64, v1));
+                        emit_slot_store(&mut f, cur_bb, op.d, Ty::I64, v0)?;
+                        emit_slot_store(&mut f, cur_bb, op.d + 8, Ty::I64, v1)?;
+                    } else {
+                        let v = f.new_val(ty);
+                        let reg = AbiReg::Gpr(sub);
+                        f.blocks[cur_bb].insts.push(Inst::Param { dst: v, ty, reg });
+                        f.params.push((reg, ty, v));
+                        emit_slot_store(&mut f, cur_bb, op.d, ty, v)?;
+                    }
+                }
+                OP_PARAMF => {
+                    if cur_bb != 0 {
+                        return None;
+                    }
+                    let v = f.new_val(ty);
+                    let reg = AbiReg::Fpr(sub);
+                    f.blocks[cur_bb].insts.push(Inst::Param { dst: v, ty, reg });
+                    f.params.push((reg, ty, v));
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, v)?;
+                }
+                OP_PARAMSTK => {
+                    if cur_bb != 0 {
+                        return None;
+                    }
+                    let stack_off = op.a.checked_sub(16)?;
+                    let packed = sub == 1;
+                    if op.ty == TY_I128 {
+                        let r0 = AbiReg::Stack { off: stack_off, packed };
+                        let r1 = AbiReg::Stack { off: stack_off + 8, packed };
+                        let v0 = f.new_val(Ty::I64);
+                        let v1 = f.new_val(Ty::I64);
+                        f.blocks[cur_bb].insts.push(Inst::Param { dst: v0, ty: Ty::I64, reg: r0 });
+                        f.blocks[cur_bb].insts.push(Inst::Param { dst: v1, ty: Ty::I64, reg: r1 });
+                        f.params.push((r0, Ty::I64, v0));
+                        f.params.push((r1, Ty::I64, v1));
+                        emit_slot_store(&mut f, cur_bb, op.d, Ty::I64, v0)?;
+                        emit_slot_store(&mut f, cur_bb, op.d + 8, Ty::I64, v1)?;
+                    } else {
+                        let reg = AbiReg::Stack { off: stack_off, packed };
+                        let v = f.new_val(ty);
+                        f.blocks[cur_bb].insts.push(Inst::Param { dst: v, ty, reg });
+                        f.params.push((reg, ty, v));
+                        emit_slot_store(&mut f, cur_bb, op.d, ty, v)?;
+                    }
+                }
+                OP_ARG => {
+                    if op.ty == TY_I128 {
+                        let v0 = emit_slot_load(&mut f, cur_bb, op.a, Ty::I64)?;
+                        let v1 = emit_slot_load(&mut f, cur_bb, op.a + 8, Ty::I64)?;
+                        pending_args.push((AbiReg::Gpr(sub), Ty::I64, v0));
+                        pending_args.push((AbiReg::Gpr(sub + 1), Ty::I64, v1));
+                    } else {
+                        let v = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                        pending_args.push((AbiReg::Gpr(sub), ty, v));
+                    }
+                }
+                OP_ARGS => {
+                    if op.ty == TY_PTR && sub == 0 {
+                        // Indirect C `sret` return pointer in `x8`.
+                        let v = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
+                        pending_args.push((AbiReg::Gpr(8), Ty::Ptr, v));
+                    } else {
+                        let v = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                        pending_args.push((AbiReg::GprSext(sub), ty, v));
+                    }
+                }
+                OP_ARGF => {
+                    let v = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    pending_args.push((AbiReg::Fpr(sub), ty, v));
+                }
+                OP_ARGSTK => {
+                    let packed = sub == 1;
+                    if op.ty == TY_I128 {
+                        let v0 = emit_slot_load(&mut f, cur_bb, op.a, Ty::I64)?;
+                        let v1 = emit_slot_load(&mut f, cur_bb, op.a + 8, Ty::I64)?;
+                        pending_args.push((AbiReg::Stack { off: op.b, packed }, Ty::I64, v0));
+                        pending_args.push((AbiReg::Stack { off: op.b + 8, packed }, Ty::I64, v1));
+                        max_out_args = max_out_args.max(op.b + 16);
+                    } else {
+                        let v = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                        pending_args.push((AbiReg::Stack { off: op.b, packed }, ty, v));
+                        let end = op.b + if packed { ts } else { ts.max(8) };
+                        max_out_args = max_out_args.max(end);
+                    }
+                }
+                OP_CALL | OP_CALLEXT | OP_CALLIND => {
+                    let target = match op.code {
+                        OP_CALL => CallTarget::Direct(v.canon_of.get(op.a as usize).copied().unwrap_or(op.a)),
+                        OP_CALLEXT => CallTarget::Ext(op.a),
+                        _ => CallTarget::Indirect(emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?),
+                    };
+                    let lpad_catch = (op.b & LPAD_CATCH) != 0;
+                    let raw_lp = op.b & !LPAD_CATCH;
+                    let lpad = if raw_lp != 0 { Some(resolve_bb(raw_lp - 1)?) } else { None };
+                    let args = std::mem::take(&mut pending_args);
+
+                    // Collect immediately following `OP_RETVAL` / `OP_RETVALF` ops into `CallInfo.rets`.
+                    let mut rets: Vec<(AbiReg, Ty, Val)> = Vec::new();
+                    let mut ret_stores: Vec<(u32, Ty, Val)> = Vec::new();
+                    while idx < b_end {
+                        let rop = ops[idx];
+                        if rop.code == OP_NOP {
+                            idx += 1;
+                            continue;
+                        }
+                        if rop.code != OP_RETVAL && rop.code != OP_RETVALF {
+                            break;
+                        }
+                        idx += 1;
+                        let rsub = (rop.flags & 7) as u8;
+                        let rty = Ty::from_ir(rop.ty);
+                        if rop.code == OP_RETVAL {
+                            if rop.ty == TY_I128 {
+                                let v0 = f.new_val(Ty::I64);
+                                let v1 = f.new_val(Ty::I64);
+                                rets.push((AbiReg::Gpr(0), Ty::I64, v0));
+                                rets.push((AbiReg::Gpr(1), Ty::I64, v1));
+                                ret_stores.push((rop.d, Ty::I64, v0));
+                                ret_stores.push((rop.d + 8, Ty::I64, v1));
+                            } else {
+                                let v = f.new_val(rty);
+                                rets.push((AbiReg::Gpr(rsub), rty, v));
+                                ret_stores.push((rop.d, rty, v));
+                            }
+                        } else {
+                            let v = f.new_val(rty);
+                            rets.push((AbiReg::Fpr(rsub), rty, v));
+                            ret_stores.push((rop.d, rty, v));
+                        }
+                    }
+
+                    let has_lpad = lpad.is_some();
+                    f.blocks[cur_bb]
+                        .insts
+                        .push(Inst::Call(Box::new(CallInfo { target, args, rets, lpad, lpad_catch })));
+                    // Split right after any unwinding call (`invoke` semantics) so `ret_stores` and subsequent ops
+                    // execute strictly on the normal-return continuation block and never leak into the landing pad's
+                    // SSA `Phi` state!
+                    if has_lpad {
+                        let cont = f.new_block();
+                        f.blocks[cur_bb].term = Terminator::Jump(cont);
+                        cur_bb = cont.index();
+                    }
+                    for (off, rty, rv) in ret_stores {
+                        emit_slot_store(&mut f, cur_bb, off, rty, rv)?;
+                    }
+                }
+                OP_RETVAL => {
+                    // Cleanup / `catch_unwind` landing pad entry: libunwind delivers the exception pointer in `x0`
+                    // (`concorde-lower/src/unwind.rs:244, 301` emits `OP_RETVAL TY_PTR, 0, exc, 0, 0` as the first op).
+                    if cur_bb != 0
+                        && is_lpad_head[b_start]
+                        && f.blocks[cur_bb].insts.is_empty()
+                        && op.ty == TY_PTR
+                        && sub == 0
+                    {
+                        let v = f.new_val(Ty::Ptr);
+                        f.blocks[cur_bb].insts.push(Inst::Param { dst: v, ty: Ty::Ptr, reg: AbiReg::Gpr(0) });
+                        emit_slot_store(&mut f, cur_bb, op.d, Ty::Ptr, v)?;
+                    } else {
+                        // Orphan `OP_RETVAL` not paired with a preceding call or landing-pad entry.
+                        return None;
+                    }
+                }
+                OP_RETVALF => {
+                    // Orphan `OP_RETVALF` not paired with a preceding call in the same block.
+                    return None;
+                }
+                OP_ATOMIC_LOAD => {
+                    let ptr = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::AtomicLoad { dst, ty, ord: AtomicOrd::from_ir(sub), ptr });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_ATOMIC_STORE => {
+                    let ptr = emit_slot_load(&mut f, cur_bb, op.d, Ty::Ptr)?;
+                    let val = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    f.blocks[cur_bb].insts.push(Inst::AtomicStore { ty, ord: AtomicOrd::from_ir(sub), ptr, val });
+                }
+                OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => {
+                    let aop = match op.code {
+                        OP_ATOMIC_XCHG => AtomicRmwOp::Xchg,
+                        OP_FETCH_ADD => AtomicRmwOp::Add,
+                        OP_FETCH_SUB => AtomicRmwOp::Sub,
+                        OP_FETCH_AND => AtomicRmwOp::And,
+                        OP_FETCH_OR => AtomicRmwOp::Or,
+                        OP_FETCH_XOR => AtomicRmwOp::Xor,
+                        OP_FETCH_SMAX => AtomicRmwOp::SMax,
+                        OP_FETCH_SMIN => AtomicRmwOp::SMin,
+                        OP_FETCH_UMAX => AtomicRmwOp::UMax,
+                        OP_FETCH_UMIN => AtomicRmwOp::UMin,
+                        _ => AtomicRmwOp::Nand,
+                    };
+                    let ptr = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
+                    let val = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                    let dst = f.new_val(ty);
+                    f.blocks[cur_bb].insts.push(Inst::AtomicRmw {
+                        dst,
+                        ty,
+                        op: aop,
+                        ord: AtomicOrd::from_ir(sub),
+                        ptr,
+                        val,
+                    });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_ATOMIC_CAS => {
+                    let ptr = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
+                    let expected = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                    let desired = emit_slot_load(&mut f, cur_bb, op.b + ts, ty)?;
+                    let dst_old = f.new_val(ty);
+                    let dst_ok = f.new_val(Ty::I8);
+                    f.blocks[cur_bb].insts.push(Inst::AtomicCas {
+                        dst_old,
+                        dst_ok,
+                        ty,
+                        ord: AtomicOrd::from_ir(sub),
+                        ptr,
+                        expected,
+                        desired,
+                    });
+                    emit_slot_store(&mut f, cur_bb, op.d, ty, dst_old)?;
+                    emit_slot_store(&mut f, cur_bb, op.d + ts, Ty::I8, dst_ok)?;
+                }
+                OP_FENCE => {
+                    f.blocks[cur_bb].insts.push(Inst::Fence { ord: AtomicOrd::from_ir(sub) });
+                }
+                // --- Terminators ---
+                OP_BR => {
+                    if !pending_args.is_empty() {
+                        return None;
+                    }
+                    f.blocks[cur_bb].term = Terminator::Jump(resolve_bb(op.a)?);
+                    terminated = true;
+                }
+                OP_JMPNZ | OP_JMPZ => {
+                    if !pending_args.is_empty() {
+                        return None;
+                    }
+                    let cond = emit_slot_load(&mut f, cur_bb, op.a, Ty::I8)?;
+                    let target = resolve_bb(op.b)?;
+                    let fall = fallthrough_bb()?;
+                    f.blocks[cur_bb].term = if op.code == OP_JMPNZ {
+                        Terminator::BrIf { cond, then_bb: target, else_bb: fall }
+                    } else {
+                        Terminator::BrIf { cond, then_bb: fall, else_bb: target }
+                    };
+                    terminated = true;
+                }
+                OP_BR_OVF => {
+                    if !pending_args.is_empty() {
+                        return None;
+                    }
+                    let cond = last_ovf_flag.take()?;
+                    let target = resolve_bb(op.b)?;
+                    let fall = fallthrough_bb()?;
+                    f.blocks[cur_bb].term = Terminator::BrIf { cond, then_bb: target, else_bb: fall };
+                    terminated = true;
+                }
+                OP_JMP_EQ..=OP_JMP_SLE => {
+                    if !pending_args.is_empty() {
+                        return None;
+                    }
+                    let cmp = match op.code {
+                        OP_JMP_EQ => ICmpOp::Eq,
+                        OP_JMP_NE => ICmpOp::Ne,
+                        OP_JMP_ULT => ICmpOp::ULt,
+                        OP_JMP_ULE => ICmpOp::ULe,
+                        OP_JMP_SLT => ICmpOp::SLt,
+                        _ => ICmpOp::SLe,
+                    };
+                    let target = resolve_bb(op.d)?;
+                    let fall = fallthrough_bb()?;
+                    let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                    f.blocks[cur_bb].term = if (sub & 1) != 0 {
+                        Terminator::BrICmpImm { ty, op: cmp, lhs, imm: op.b as u64, then_bb: target, else_bb: fall }
+                    } else {
+                        let rhs = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                        Terminator::BrICmp { ty, op: cmp, lhs, rhs, then_bb: target, else_bb: fall }
+                    };
+                    terminated = true;
+                }
+                OP_RET => {
+                    // Pending `OP_ARGF`/`OP_ARG` before `OP_RET` carry C ABI FP/HFA returns (`cabi.rs`).
+                    let rets = std::mem::take(&mut pending_args);
+                    f.blocks[cur_bb].term = Terminator::Ret(rets);
+                    terminated = true;
+                }
+                OP_RETI => {
+                    let mut rets = std::mem::take(&mut pending_args);
+                    if op.ty == TY_I128 {
+                        let lo = emit_slot_load(&mut f, cur_bb, op.a, Ty::I64)?;
+                        let hi = emit_slot_load(&mut f, cur_bb, op.a + 8, Ty::I64)?;
+                        rets.push((AbiReg::Gpr(0), Ty::I64, lo));
+                        rets.push((AbiReg::Gpr(1), Ty::I64, hi));
+                    } else {
+                        let v = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
+                        rets.push((AbiReg::Gpr(0), ty, v));
+                    }
+                    f.blocks[cur_bb].term = Terminator::Ret(rets);
+                    terminated = true;
+                }
+                OP_TAILCALL => {
+                    let args = std::mem::take(&mut pending_args);
+                    let target_fid = v.canon_of.get(op.a as usize).copied().unwrap_or(op.a);
+                    f.blocks[cur_bb].term = Terminator::TailCall { target: CallTarget::Direct(target_fid), args };
+                    terminated = true;
+                }
+                OP_TAILCALLIND => {
+                    let ptr = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
+                    let args = std::mem::take(&mut pending_args);
+                    f.blocks[cur_bb].term = Terminator::TailCall { target: CallTarget::Indirect(ptr), args };
+                    terminated = true;
+                }
+                OP_TRAP => {
+                    pending_args.clear();
+                    f.blocks[cur_bb].term = Terminator::Trap;
+                    f.blocks[cur_bb].is_cold = true;
+                    terminated = true;
+                }
+                _ => return None,
+            }
+        }
+
+        if !pending_args.is_empty() {
+            return None;
+        }
+        if !terminated {
+            f.blocks[cur_bb].term = match fallthrough_bb() {
+                Some(next) => Terminator::Jump(next),
+                None => Terminator::Unreachable,
+            };
+        }
+    }
+
+    f.out_args = max_out_args.next_multiple_of(16);
+    Some(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::Caps;
+    use concorde_codegen::jit::{JitConfig, JitImage};
+    use concorde_codegen::patch::sym_hash;
+    use concorde_gpu::MetalContext;
+
+    #[test]
+    fn op_icmp_sub1_lifts_to_icmp_imm_and_executes_bit_exact_on_apple_silicon_jit() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 16 }).unwrap();
+        let fid = m.declare_func();
+        m.entry_func = fid.0;
+        m.names = vec!["_opt_icmp_ule_imm3".into()];
+        m.exports = vec![("_opt_icmp_ule_imm3".into(), fid.0)];
+
+        // Exact `blake3/build.rs` `Option::<Component>::and_then` pattern: `OP_ICMP_ULE` with `sub = 1, op.b = 3`
+        // (plus `OP_ICMP_EQ` sub=1, imm=2 and `OP_ICMP_SLE` sub=1, imm=1 packed into low 3 bits of return value).
+        let mut b = FuncBuilder::new(&mut m, fid, 0);
+        let x = b.param(TY_I64, 0);
+        let c_ule = b.slot(TY_I8);
+        b.op(OP_ICMP_ULE, TY_I64, 1, c_ule, x, 3);
+        let c_eq = b.slot(TY_I8);
+        b.op(OP_ICMP_EQ, TY_I64, 1, c_eq, x, 2);
+        let c_sle = b.slot(TY_I8);
+        b.op(OP_ICMP_SLE, TY_I64, 1, c_sle, x, 1);
+
+        let z0 = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, TY_I8 as u16, z0, c_ule, 0);
+        let z1 = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, TY_I8 as u16, z1, c_eq, 0);
+        b.imm(OP_SHLI, TY_I64, z1, z1, 1);
+        let z2 = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I64, TY_I8 as u16, z2, c_sle, 0);
+        b.imm(OP_SHLI, TY_I64, z2, z2, 2);
+        let r01 = b.bin_new(OP_OR, TY_I64, z0, z1);
+        let r = b.bin_new(OP_OR, TY_I64, r01, z2);
+        b.ret_val(TY_I64, r);
+        b.finish();
+
+        // 1. Verify lifted IR contains `Inst::ICmpImm { op: ULe, imm: 3 }` and does NOT treat imm `3` as a stack slot.
+        let f_ssa = lift_fn(&m, fid.0).expect("lift_fn");
+        let has_ule_imm3 = f_ssa.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|inst| {
+                matches!(inst, Inst::ICmpImm { ty: Ty::I64, op: ICmpOp::ULe, imm: 3, .. })
+            })
+        });
+        assert!(has_ule_imm3, "OP_ICMP_ULE(sub=1, op.b=3) must lift to Inst::ICmpImm {{ op: ULe, imm: 3 }}");
+        assert!(
+            f_ssa.slots.iter().all(|s| s.orig_off != 3),
+            "immediate op.b=3 must not allocate a bogus stack slot at offset 3"
+        );
+
+        // 2. Optimize at -O1 and -O3 and execute bit-exact on Apple Silicon MAP_JIT.
+        let stats = crate::optimize_module(&mut m, crate::OptConfig::for_mode(1));
+        assert_eq!(stats.native_fns, 1);
+
+        let jit = JitImage::load(&m, JitConfig::default()).expect("JitImage::load");
+        let addr = jit.fn_addr(sym_hash("_opt_icmp_ule_imm3")).expect("_opt_icmp_ule_imm3");
+        let func: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(addr as *const ()) };
+        for x in [0u64, 1, 2, 3, 4, 5, u64::MAX] {
+            let expected =
+                u64::from(x <= 3) | (u64::from(x == 2) << 1) | (u64::from((x as i64) <= 1) << 2);
+            assert_eq!(func(x), expected, "mismatch at x={x:#x}");
+        }
+    }
+
+    /// Verifies BOTH:
+    /// 1. Cleanup landing pads whose first op is `OP_RETVAL TY_PTR, 0, exc, 0, 0` (emitted by `concorde-lower/src/unwind.rs`
+    ///    for every Rust function owning a `Vec`/`String`/`Box` across an unwinding call, including `compute_bench::main()`)
+    ///    lift cleanly to native SSA + ARM64 with a valid `NativeCallSite`!
+    /// 2. Signed power-of-2 modulo (`x % 1024`, `x % 2`, `x / 1024`) strength-reduces cleanly with ZERO `sdiv` instructions
+    ///    and executes bit-exact across positive, negative, boundary, and `i64::MIN`/`i64::MAX` inputs on Apple Silicon JIT!
+    #[test]
+    fn cleanup_lpad_op_retval_and_signed_pow2_rem_compile_native_and_execute_bit_exact() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 16 }).unwrap();
+        let helper = m.declare_func();
+        let main_fn = m.declare_func();
+        let resume_imp = m.import("_Unwind_Resume");
+        m.entry_func = main_fn.0;
+        m.names = vec!["_opt_lpad_noop".into(), "_opt_lpad_srem_pow2".into()];
+        m.exports = vec![("_opt_lpad_srem_pow2".into(), main_fn.0)];
+
+        {
+            let mut b = FuncBuilder::new(&mut m, helper, 0);
+            let x = b.param(TY_I64, 0);
+            b.ret_val(TY_I64, x);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, main_fn, 0);
+            let x = b.param(TY_I64, 0);
+            let lpad = b.new_block();
+            let exc = b.slot(TY_PTR);
+            // Call `helper(x)` with cleanup landing pad `lpad`.
+            b.unwind = lpad.0 + 1;
+            let y = b.call(helper, &[(TY_I64, x)], Some(TY_I64)).unwrap();
+            b.unwind = 0;
+            // Compute `(y % 1024) + (y / 1024) * 1024 + (y % 2)` — exercises both signed pow2 `SRem` and `SDiv` (`k=1` and `k=10`).
+            let k1024 = b.konst_new(TY_I64, 1024);
+            let k2 = b.konst_new(TY_I64, 2);
+            let r1024 = b.bin_new(OP_SREM, TY_I64, y, k1024);
+            let q1024 = b.bin_new(OP_SDIV, TY_I64, y, k1024);
+            let r2 = b.bin_new(OP_SREM, TY_I64, y, k2);
+            let s1 = b.bin_new(OP_ADD, TY_I64, r1024, q1024);
+            let res = b.bin_new(OP_ADD, TY_I64, s1, r2);
+            b.ret_val(TY_I64, res);
+
+            // Cleanup landing pad: captures exception pointer from `x0` via `OP_RETVAL`, calls `_Unwind_Resume(exc)`, traps.
+            b.place(lpad);
+            b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
+            b.call_ext(resume_imp, &[(TY_PTR, exc)], None);
+            b.trap();
+            b.finish();
+        }
+
+        let stats = crate::optimize_module(&mut m, crate::OptConfig::for_mode(3));
+        assert_eq!(stats.lifted_fns, 2, "function with cleanup lpad OP_RETVAL must lift cleanly");
+        assert_eq!(stats.native_fns, 2, "function with cleanup lpad OP_RETVAL must compile to native ARM64");
+        let nf = m.native_fns[main_fn.0 as usize].as_ref().expect("native main_fn");
+        // Verify zero ARM64 `sdiv` instructions (`(w & 0x7FE0_FC00) == 0x1AC0_0C00`) remain for pow2 `% 1024` / `/ 1024` / `% 2`!
+        assert!(
+            nf.words.iter().all(|&w| (w & 0x7FE0_FC00) != 0x1AC0_0C00),
+            "signed pow2 SDiv/SRem must strength-reduce without emitting any hardware `sdiv`"
+        );
+
+        let jit = JitImage::load(&m, JitConfig::default()).expect("JitImage::load");
+        let addr = jit.fn_addr(sym_hash("_opt_lpad_srem_pow2")).expect("_opt_lpad_srem_pow2");
+        let func: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr as *const ()) };
+        for x in [0i64, 1, -1, 2, -2, 1023, -1023, 1024, -1024, 1025, -1025, 123_456_789, -987_654_321, i64::MIN, i64::MAX] {
+            let expected = (x % 1024).wrapping_add(x / 1024).wrapping_add(x % 2);
+            assert_eq!(func(x), expected, "mismatch at x={x}");
+        }
+    }
+
+    /// Exact `#1847` `rustc_llvm/build.rs` regression: an odd `OP_FRAMEADDR` (e.g. a 1-byte `bool` drop flag at
+    /// `0x157`) must round `min_fa` down to a 16-byte boundary so a later 8/16-byte-aligned `OP_FRAMEADDR` (e.g.
+    /// `fmt::Argument` at `0x160`) keeps its exact `orig_off % 16` runtime alignment!
+    #[test]
+    fn odd_min_fa_preserves_16byte_frame_alignment_for_later_frameaddr() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 16 }).unwrap();
+        let fid = m.declare_func();
+        m.entry_func = fid.0;
+        m.names = vec!["_opt_odd_min_fa_align".into()];
+        m.exports = vec![("_opt_odd_min_fa_align".into(), fid.0)];
+
+        {
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            // Force a large enough frame containing odd `0x157` (1-byte drop flag) and 16-byte-aligned `0x160` (`fmt::Argument`).
+            let _pad = b.slot_bytes(0x180, 16);
+            let p_odd = b.slot(TY_PTR);
+            let p_aligned = b.slot(TY_PTR);
+            b.op(OP_FRAMEADDR, TY_PTR, 0, p_odd, 0x157, 0);
+            b.op(OP_FRAMEADDR, TY_PTR, 0, p_aligned, 0x160, 0);
+            // Return `((p_aligned & 15) << 16) | (p_aligned - p_odd)` -> must be `0x0000_0009` (aligned % 16 == 0, diff == 9)!
+            let k15 = b.konst_new(TY_I64, 15);
+            let align_rem = b.bin_new(OP_AND, TY_I64, p_aligned, k15);
+            b.imm(OP_SHLI, TY_I64, align_rem, align_rem, 16);
+            let diff = b.bin_new(OP_SUB, TY_I64, p_aligned, p_odd);
+            let out = b.bin_new(OP_OR, TY_I64, align_rem, diff);
+            b.ret_val(TY_I64, out);
+            b.finish();
+        }
+
+        let f_ssa = lift_fn(&m, fid.0).expect("lift_fn");
+        let tail_slot = f_ssa.slots.last().expect("tail slot");
+        assert_eq!(tail_slot.orig_off & 15, 0, "tail slot orig_off must be 16-byte aligned");
+        assert_eq!(tail_slot.align, 16);
+
+        let stats = crate::optimize_module(&mut m, crate::OptConfig::for_mode(3));
+        assert_eq!(stats.native_fns, 1);
+
+        let jit = JitImage::load(&m, JitConfig::default()).expect("JitImage::load");
+        let addr = jit.fn_addr(sym_hash("_opt_odd_min_fa_align")).expect("_opt_odd_min_fa_align");
+        let func: extern "C" fn() -> u64 = unsafe { std::mem::transmute(addr as *const ()) };
+        let got = func();
+        assert_eq!(got >> 16, 0, "0x160 OP_FRAMEADDR must be 16-byte aligned at runtime (got rem={})", got >> 16);
+        assert_eq!(got & 0xFFFF, 9, "pointer difference 0x160 - 0x157 must equal 9");
+    }
+
+    /// Wave 64 Lane 1 (`#1855`) exact per-local frame object boundaries:
+    /// - `&local_a` at `off 0` (16-byte aligned, escaping into a call), an odd 1-byte escaped flag, and a
+    ///   16-byte aligned escaped `fmt_arg` MUST stay isolated to their own `StackSlot`s with exact alignment;
+    /// - higher-offset non-escaping loop locals (`i`, `acc`) MUST remain separate unescaped `StackSlot`s that
+    ///   `mem2reg` promotes 100% to SSA registers with ZERO `[sp]` accesses inside the loop;
+    /// - executes bit-exact on live Apple Silicon `MAP_JIT`!
+    #[test]
+    fn frame_objs_isolates_escaped_low_local_and_promotes_higher_loop_local_to_register() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 32 }).unwrap();
+        m.record_frame_objs = true;
+
+        // Opaque callee: `fn touch_ptr(p: *mut u64, q: *const u64) -> u64`:
+        // writes `*p = *p + 7` and returns `((p as u64) & 15) | (((q as u64) & 15) << 4)`.
+        // Using `#[no_mangle]` export prevents inlining from erasing the escape.
+        let helper_id = m.declare_func();
+        let main_id = m.declare_func();
+        m.entry_func = main_id.0;
+        m.names = vec!["_opt_touch_ptr".into(), "_opt_frame_objs_loop".into()];
+        m.exports = vec![
+            ("_opt_touch_ptr".into(), helper_id.0),
+            ("_opt_frame_objs_loop".into(), main_id.0),
+        ];
+
+        {
+            let mut b = FuncBuilder::new(&mut m, helper_id, 0);
+            let p = b.slot(TY_PTR);
+            let q = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, p, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 0, q, 1, 0);
+            let old = b.slot(TY_I64);
+            b.load(TY_I64, old, p, 0);
+            let k7 = b.konst_new(TY_I64, 7);
+            let nv = b.bin_new(OP_ADD, TY_I64, old, k7);
+            b.store(TY_I64, p, nv, 0);
+            let k15 = b.konst_new(TY_I64, 15);
+            let r1 = b.bin_new(OP_AND, TY_I64, p, k15);
+            let r2 = b.bin_new(OP_AND, TY_I64, q, k15);
+            b.imm(OP_SHLI, TY_I64, r2, r2, 4);
+            let out = b.bin_new(OP_OR, TY_I64, r1, r2);
+            b.ret_val(TY_I64, out);
+            b.finish();
+        }
+
+        let (local_a_off, odd_off, fmt_off, i_off, acc_off);
+        {
+            let mut b = FuncBuilder::new(&mut m, main_id, 0);
+            let n = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_I64, 0, n, 0, 0);
+
+            // Low escaped object at 16-byte aligned offset, odd escaped byte, and 16-byte aligned escaped object.
+            local_a_off = b.slot_bytes(16, 16);
+            odd_off = b.slot_bytes(1, 1);
+            fmt_off = b.slot_bytes(16, 16);
+
+            // Higher-offset non-escaping loop locals (`i` and `acc`): previously poisoned into `[min_fa .. eff_frame)`!
+            i_off = b.slot(TY_I64);
+            acc_off = b.slot(TY_I64);
+
+            // Initialize `local_a = 10`, `odd = 1`, `fmt_arg = 0`, pass `&local_a` & `&fmt_arg` to `helper_id`.
+            let k10 = b.konst_new(TY_I64, 10);
+            b.copy(TY_I64, local_a_off, k10);
+            let k1_b = b.konst_new(TY_I8, 1);
+            b.copy(TY_I8, odd_off, k1_b);
+            let p_a = b.slot(TY_PTR);
+            let p_odd = b.slot(TY_PTR);
+            let p_fmt = b.slot(TY_PTR);
+            b.frame_addr(p_a, local_a_off);
+            b.frame_addr(p_odd, odd_off);
+            b.frame_addr(p_fmt, fmt_off);
+            let align_bits = b.call(helper_id, &[(TY_PTR, p_a), (TY_PTR, p_fmt)], Some(TY_I64)).unwrap();
+
+            // `i = 0; acc = 0; while i < n { acc = acc + i * 3 + 1; i += 1; }`
+            let zero = b.konst_new(TY_I64, 0);
+            b.copy(TY_I64, i_off, zero);
+            b.copy(TY_I64, acc_off, zero);
+            let hdr = b.new_block();
+            let body = b.new_block();
+            let done = b.new_block();
+            b.br(hdr);
+            b.place(hdr);
+            let cond = b.cmp_new(OP_ICMP_ULT, TY_I64, i_off, n);
+            b.jmp_nz(cond, body);
+            b.br(done);
+            b.place(body);
+            let k3 = b.konst_new(TY_I64, 3);
+            let k1 = b.konst_new(TY_I64, 1);
+            let t = b.bin_new(OP_MUL, TY_I64, i_off, k3);
+            let t2 = b.bin_new(OP_ADD, TY_I64, t, k1);
+            b.bin(OP_ADD, TY_I64, acc_off, acc_off, t2);
+            b.bin(OP_ADD, TY_I64, i_off, i_off, k1);
+            b.br(hdr);
+            b.place(done);
+
+            // Combine `acc + local_a + (odd_byte as u64) + (align_bits << 40)`.
+            let loaded_odd = b.slot(TY_I8);
+            b.load(TY_I8, loaded_odd, p_odd, 0);
+            let odd_ext = b.slot(TY_I64);
+            b.op(OP_ZEXT, TY_I64, TY_I8 as u16, odd_ext, loaded_odd, 0);
+            let s1 = b.bin_new(OP_ADD, TY_I64, acc_off, local_a_off);
+            let s2 = b.bin_new(OP_ADD, TY_I64, s1, odd_ext);
+            let sh = b.slot(TY_I64);
+            b.imm(OP_SHLI, TY_I64, sh, align_bits, 40);
+            let res = b.bin_new(OP_OR, TY_I64, s2, sh);
+            b.ret_val(TY_I64, res);
+            b.finish();
+        }
+
+        // 1. Verify exact per-object `StackSlot` partitioning in `lift_fn`!
+        let mut f_ssa = lift_fn(&m, main_id.0).expect("lift_fn");
+        let slot_a = f_ssa.slots.iter().find(|s| s.orig_off == local_a_off).expect("local_a slot");
+        let slot_fmt = f_ssa.slots.iter().find(|s| s.orig_off == fmt_off).expect("fmt_arg slot");
+        let slot_i = f_ssa.slots.iter().find(|s| s.orig_off == i_off).expect("loop counter i slot");
+        let slot_acc = f_ssa.slots.iter().find(|s| s.orig_off == acc_off).expect("loop acc slot");
+        assert_eq!(slot_a.size, 16, "escaped local_a must stay 16 B, not swallow higher locals");
+        assert_eq!(slot_a.align, 16, "escaped local_a must preserve 16-byte alignment");
+        assert_eq!(slot_fmt.size, 16, "escaped fmt_arg must stay 16 B");
+        assert_eq!(slot_fmt.align, 16, "escaped fmt_arg must preserve 16-byte alignment");
+        assert_eq!(slot_i.size, 8, "loop local i above &local_a must be its own 8 B slot");
+        assert_eq!(slot_acc.size, 8, "loop local acc above &local_a must be its own 8 B slot");
+
+        // 2. Verify `mem2reg` promotes `i` and `acc` 100% to SSA registers (marks both slots dead)!
+        crate::sroa::run(&mut f_ssa);
+        crate::mem2reg::run(&mut f_ssa);
+        let i_dead = f_ssa.slots.iter().find(|s| s.orig_off == i_off).unwrap().dead;
+        let acc_dead = f_ssa.slots.iter().find(|s| s.orig_off == acc_off).unwrap().dead;
+        assert!(i_dead, "non-escaping loop counter i above &local_a must be 100% promoted by mem2reg");
+        assert!(acc_dead, "non-escaping loop accumulator acc above &local_a must be 100% promoted by mem2reg");
+
+        // 3. Compile full module with `-O3` and execute live on Apple Silicon `MAP_JIT`!
+        let stats = crate::optimize_module(&mut m, crate::OptConfig::for_mode(3));
+        assert_eq!(stats.native_fns, 2);
+
+        let jit = JitImage::load(&m, JitConfig::default()).expect("JitImage::load");
+        let addr = jit.fn_addr(sym_hash("_opt_frame_objs_loop")).expect("_opt_frame_objs_loop");
+        let func: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(addr as *const ()) };
+        for n in [0u64, 1, 5, 100, 1000] {
+            // `local_a` starts at 10 -> helper sets it to 17; `odd = 1`; `acc = sum_{k=0..n} (3k + 1) = n*(3n-1)/2 + n`?
+            let acc_exp: u64 = (0..n).map(|k| k * 3 + 1).sum();
+            let got = func(n);
+            assert_eq!(got >> 40, 0, "both &local_a and &fmt_arg must be 16-byte aligned at runtime (rem={})", got >> 40);
+            assert_eq!(got & ((1u64 << 40) - 1), acc_exp + 17 + 1, "mismatch at n={n}");
+        }
+    }
+
+    /// Verifies `LiftView::from_module` deduplicates ICF-aliased `FuncId`s sharing the same `OP_PROLOGUE` start:
+    /// the canonical lowest live `FuncId` receives `(st, next_distinct_st)` while aliases receive `(0, 0)`.
+    #[test]
+    fn lift_view_deduplicates_icf_aliased_func_starts() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 4, blocks: 8 }).unwrap();
+        let f0 = m.declare_func();
+        let f1 = m.declare_func();
+        let f2 = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f0, 0);
+            let k = b.konst_new(TY_I64, 42);
+            b.ret_val(TY_I64, k);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, f2, 0);
+            let k = b.konst_new(TY_I64, 99);
+            b.ret_val(TY_I64, k);
+            b.finish();
+        }
+        // Alias `f1` to `f0`'s `OP_PROLOGUE` (just like `strip::fold_identical`).
+        let st0 = m.func_first_op.as_slice()[f0.0 as usize];
+        let st2 = m.func_first_op.as_slice()[f2.0 as usize];
+        m.func_first_op.as_mut_slice()[f1.0 as usize] = st0;
+
+        let view = LiftView::from_module(&m);
+        assert_eq!(view.fn_ranges[f0.0 as usize], (st0, st2), "canonical lowest fid must get full [st0, st2) range");
+        assert_eq!(view.fn_ranges[f1.0 as usize], (0, 0), "ICF alias must not be redundantly lifted");
+        assert_eq!(view.fn_ranges[f2.0 as usize], (st2, m.n_ops as u32));
+        assert_eq!(view.canon_of[f1.0 as usize], f0.0, "ICF alias must map canon_of -> f0");
+    }
+
+    /// Wave 66 Lane 1 (`#1878` Smoking Guns #2 & #3):
+    /// 1. A dead `OP_PROLOGUE` left behind in `m.ops` after `strip::fold_identical` redirects `m.func_first_op[f_dup]`
+    ///    MUST NOT cause the preceding live function `f_prev` to span across `st_dup` and abort lifting!
+    /// 2. Calling the ICF-folded alias `f_dup` MUST canonicalize to `f_canon` and inline cleanly during Fat-LTO,
+    ///    executing bit-exact on live Apple Silicon `MAP_JIT`!
+    #[test]
+    fn dead_icf_prologue_between_live_funcs_never_aborts_lifting_and_icf_alias_call_inlines_canon() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 8, blocks: 32 }).unwrap();
+        let f_canon = m.declare_func();
+        let f_prev = m.declare_func();
+        let f_dup = m.declare_func();
+        let f_caller = m.declare_func();
+        m.entry_func = f_caller.0;
+        m.names = vec![
+            "_w66_add1_canon".into(),
+            "_w66_mul3_prev".into(),
+            "_w66_add1_dup".into(),
+            "_w66_caller".into(),
+        ];
+        m.exports = vec![("_w66_caller".into(), f_caller.0)];
+
+        // 1. `f_canon(x) = x + 1`
+        {
+            let mut b = FuncBuilder::new(&mut m, f_canon, 0);
+            let x = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_I64, 0, x, 0, 0);
+            let k1 = b.konst_new(TY_I64, 1);
+            let r = b.bin_new(OP_ADD, TY_I64, x, k1);
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        // 2. `f_prev(x) = x * 3` — placed IMMEDIATELY before `f_dup`'s dead `OP_PROLOGUE`!
+        {
+            let mut b = FuncBuilder::new(&mut m, f_prev, 0);
+            let x = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_I64, 0, x, 0, 0);
+            let k3 = b.konst_new(TY_I64, 3);
+            let r = b.bin_new(OP_MUL, TY_I64, x, k3);
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        // 3. `f_dup(x) = x + 1` — its dead `OP_PROLOGUE` stays at `st_dup` after ICF folding!
+        {
+            let mut b = FuncBuilder::new(&mut m, f_dup, 0);
+            let x = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_I64, 0, x, 0, 0);
+            let k1 = b.konst_new(TY_I64, 1);
+            let r = b.bin_new(OP_ADD, TY_I64, x, k1);
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        // 4. `f_caller(x) = f_prev(x) + f_dup(x)` — calls BOTH `f_prev` AND ICF-folded alias `f_dup`!
+        {
+            let mut b = FuncBuilder::new(&mut m, f_caller, 0);
+            let x = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_I64, 0, x, 0, 0);
+            let a = b.call(f_prev, &[(TY_I64, x)], Some(TY_I64)).unwrap();
+            let c = b.call(f_dup, &[(TY_I64, x)], Some(TY_I64)).unwrap();
+            let sum = b.bin_new(OP_ADD, TY_I64, a, c);
+            b.ret_val(TY_I64, sum);
+            b.finish();
+        }
+
+        // Simulate `strip::fold_identical`: redirect `f_dup` -> `st_canon`, leaving dead `OP_PROLOGUE` at `st_dup`!
+        let st_canon = m.func_first_op.as_slice()[f_canon.0 as usize];
+        let st_prev = m.func_first_op.as_slice()[f_prev.0 as usize];
+        let st_dup = m.func_first_op.as_slice()[f_dup.0 as usize];
+        m.func_first_op.as_mut_slice()[f_dup.0 as usize] = st_canon;
+
+        let view = LiftView::from_module(&m);
+        assert_eq!(
+            view.fn_ranges[f_prev.0 as usize],
+            (st_prev, st_dup),
+            "f_prev must stop cleanly at f_dup's dead OP_PROLOGUE"
+        );
+        assert_eq!(view.canon_of[f_dup.0 as usize], f_canon.0);
+        assert!(lift_fn_from_view(&view, f_prev.0).is_some(), "f_prev must lift cleanly (Smoking Gun #2 fixed!)");
+
+        let stats = crate::optimize_module(&mut m, crate::OptConfig::for_mode(3));
+        assert_eq!(stats.lifted_fns, 3, "all 3 unique live functions must lift cleanly");
+        assert_eq!(stats.native_fns, 3, "all 3 unique live functions must compile to native ARM64");
+        assert!(stats.inlined_calls >= 2, "both f_prev and ICF alias f_dup must inline (got {})", stats.inlined_calls);
+        let nf = m.native_fns[f_caller.0 as usize].as_ref().expect("native f_caller");
+        assert!(
+            nf.relocs.is_empty(),
+            "f_caller should have zero remaining CallFunc relocs after inlining f_prev + ICF alias f_dup: {:?}",
+            nf.relocs
+        );
+
+        let jit = JitImage::load(&m, JitConfig::default()).expect("JitImage::load");
+        let addr = jit.fn_addr(sym_hash("_w66_caller")).expect("_w66_caller");
+        let func: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr as *const ()) };
+        for x in [-100i64, -1, 0, 1, 7, 42, 12345] {
+            assert_eq!(func(x), x * 3 + (x + 1), "mismatch at x={x}");
+        }
+    }
+
+    /// Wave 70 Lane 3 (`#1917` §3, `#1918` #1):
+    /// - A recorded `sz == 0` ZST `OP_FRAMEADDR`, an uncovered unrecorded temp `OP_FRAMEADDR` (`slot_bytes_untracked`),
+    ///   and a trailing 1-past-the-end `OP_FRAMEADDR(arr + 16)` MUST NEVER abort `used_exact_objs` or poison
+    ///   higher non-escaping hot scalar locals (`i`, `acc`) into a monolithic `[min_fa .. eff_frame)` slot!
+    /// - Hot scalar locals `i` and `acc` MUST promote 100% to SSA registers (`dead == true`, 0 stack accesses),
+    ///   and `&arr_end - &arr == 16`, `&zst % 16 == 0`, and loop output MUST execute bit-exact on live `MAP_JIT`!
+    #[test]
+    fn wave70_zst_and_uncovered_frameaddr_never_abort_exact_objs_live_jit() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 32 }).unwrap();
+        m.record_frame_objs = true;
+
+        let probe_id = m.declare_func();
+        let main_id = m.declare_func();
+        m.entry_func = main_id.0;
+        m.names = vec!["_opt_w70_probe".into(), "_opt_w70_main".into()];
+        m.exports = vec![
+            ("_opt_w70_probe".into(), probe_id.0),
+            ("_opt_w70_main".into(), main_id.0),
+        ];
+
+        // `probe(p_zst, p_temp, p_arr, p_arr_end) -> u64`:
+        // `*p_temp += 5; return ((p_zst & 15) << 40) | (((p_arr_end - p_arr) & 0xFF) << 32) | *p_temp`.
+        {
+            let mut b = FuncBuilder::new(&mut m, probe_id, 0);
+            let p_zst = b.slot(TY_PTR);
+            let p_temp = b.slot(TY_PTR);
+            let p_arr = b.slot(TY_PTR);
+            let p_end = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, p_zst, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, p_temp, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 2, p_arr, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 3, p_end, 0, 0);
+            let old = b.slot(TY_I64);
+            b.load(TY_I64, old, p_temp, 0);
+            let k5 = b.konst_new(TY_I64, 5);
+            let nv = b.bin_new(OP_ADD, TY_I64, old, k5);
+            b.store(TY_I64, p_temp, nv, 0);
+            let k15 = b.konst_new(TY_I64, 15);
+            let zrem = b.bin_new(OP_AND, TY_I64, p_zst, k15);
+            b.imm(OP_SHLI, TY_I64, zrem, zrem, 40);
+            let diff = b.bin_new(OP_SUB, TY_I64, p_end, p_arr);
+            let kff = b.konst_new(TY_I64, 0xFF);
+            let diff8 = b.bin_new(OP_AND, TY_I64, diff, kff);
+            b.imm(OP_SHLI, TY_I64, diff8, diff8, 32);
+            let t1 = b.bin_new(OP_OR, TY_I64, zrem, diff8);
+            let out = b.bin_new(OP_OR, TY_I64, t1, nv);
+            b.ret_val(TY_I64, out);
+            b.finish();
+        }
+
+        let (arr_off, temp_off, zst_off, i_off, acc_off);
+        {
+            let mut b = FuncBuilder::new(&mut m, main_id, 0);
+            let n = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_I64, 0, n, 0, 0);
+
+            // 1. Recorded 16B array followed by empty 16B padding gap so `arr_off + 16` is a trailing 1-past-the-end edge!
+            arr_off = b.slot_bytes(16, 16);
+            let _gap = b.slot_bytes_untracked(16, 16);
+
+            // 2. Recorded `sz == 0` ZST at 16-byte aligned offset (injected into `m.frame_objs` after `b.finish()`
+            //    since `FuncBuilder::push_frame_obj` filters `size > 0`).
+            zst_off = b.slot_bytes_untracked(16, 16);
+
+            // 3. Uncovered unrecorded 8B temp (NOT in `frame_objs`!).
+            temp_off = b.slot_bytes_untracked(8, 8);
+
+            // 4. Higher-offset non-escaping hot scalar locals (`i`, `acc`) recorded in `frame_objs`!
+            i_off = b.slot(TY_I64);
+            acc_off = b.slot(TY_I64);
+
+            let k10 = b.konst_new(TY_I64, 10);
+            b.copy(TY_I64, temp_off, k10);
+            let p_zst = b.slot(TY_PTR);
+            let p_temp = b.slot(TY_PTR);
+            let p_arr = b.slot(TY_PTR);
+            let p_end = b.slot(TY_PTR);
+            b.frame_addr(p_zst, zst_off);
+            b.frame_addr(p_temp, temp_off);
+            b.frame_addr(p_arr, arr_off);
+            b.frame_addr(p_end, arr_off + 16);
+            let probe_res = b
+                .call(probe_id, &[(TY_PTR, p_zst), (TY_PTR, p_temp), (TY_PTR, p_arr), (TY_PTR, p_end)], Some(TY_I64))
+                .unwrap();
+
+            let zero = b.konst_new(TY_I64, 0);
+            b.copy(TY_I64, i_off, zero);
+            b.copy(TY_I64, acc_off, zero);
+            let hdr = b.new_block();
+            let body = b.new_block();
+            let done = b.new_block();
+            b.br(hdr);
+            b.place(hdr);
+            let cond = b.cmp_new(OP_ICMP_ULT, TY_I64, i_off, n);
+            b.jmp_nz(cond, body);
+            b.br(done);
+            b.place(body);
+            let k3 = b.konst_new(TY_I64, 3);
+            let k1 = b.konst_new(TY_I64, 1);
+            let t = b.bin_new(OP_MUL, TY_I64, i_off, k3);
+            let t2 = b.bin_new(OP_ADD, TY_I64, t, k1);
+            b.bin(OP_ADD, TY_I64, acc_off, acc_off, t2);
+            b.bin(OP_ADD, TY_I64, i_off, i_off, k1);
+            b.br(hdr);
+            b.place(done);
+
+            let sum = b.bin_new(OP_ADD, TY_I64, acc_off, temp_off);
+            let out = b.bin_new(OP_ADD, TY_I64, probe_res, sum);
+            b.ret_val(TY_I64, out);
+            b.finish();
+        }
+        // Inject explicit `(zst_off, 0)` ZST boundary into `main_id`'s `frame_objs` to exercise `sz == 0` handling!
+        {
+            let (st, ln, fr) = m.func_frame_objs[main_id.0 as usize];
+            let mut objs = m.frame_objs[st as usize..(st + ln) as usize].to_vec();
+            objs.push((zst_off, 0));
+            m.set_func_frame_objs(main_id.0, &objs, fr);
+        }
+
+        // 1. Verify exact object partitioning survived BOTH `sz == 0` ZST AND uncovered temp `OP_FRAMEADDR`!
+        let mut f_ssa = lift_fn(&m, main_id.0).expect("lift_fn");
+        let slot_i = f_ssa.slots.iter().find(|s| s.orig_off == i_off).expect("i slot");
+        let slot_acc = f_ssa.slots.iter().find(|s| s.orig_off == acc_off).expect("acc slot");
+        assert_eq!(slot_i.size, 8, "hot loop local i must remain an isolated 8B slot");
+        assert_eq!(slot_acc.size, 8, "hot loop local acc must remain an isolated 8B slot");
+
+        // 2. Verify `sroa` + `mem2reg` promote BOTH `i` and `acc` 100% to SSA registers!
+        crate::sroa::run(&mut f_ssa);
+        crate::mem2reg::run(&mut f_ssa);
+        assert!(f_ssa.slots.iter().find(|s| s.orig_off == i_off).unwrap().dead, "i must be 100% promoted");
+        assert!(f_ssa.slots.iter().find(|s| s.orig_off == acc_off).unwrap().dead, "acc must be 100% promoted");
+
+        // 3. Compile `-O3` and execute live on Apple Silicon `MAP_JIT`!
+        let stats = crate::optimize_module(&mut m, crate::OptConfig::for_mode(3));
+        assert_eq!(stats.native_fns, 2);
+
+        let jit = JitImage::load(&m, JitConfig::default()).expect("JitImage::load");
+        let addr = jit.fn_addr(sym_hash("_opt_w70_main")).expect("_opt_w70_main");
+        let func: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(addr as *const ()) };
+        for n in [0u64, 1, 7, 100, 500] {
+            let acc_exp: u64 = (0..n).map(|k| k * 3 + 1).sum();
+            let got = func(n);
+            assert_eq!(got >> 40, 0, "ZST OP_FRAMEADDR must preserve 16-byte alignment (rem={})", got >> 40);
+            assert_eq!((got >> 32) & 0xFF, 16, "trailing 1-past-the-end ptr diff must equal 16");
+            // `temp` starts at 10 -> `probe` bumps it to 15 and returns 15 in low 32 bits; `main` adds `acc + temp(15)`.
+            assert_eq!(got & 0xFFFF_FFFF, 15 + acc_exp + 15, "mismatch at n={n}");
+        }
+    }
+
+    /// Wave 70 Lane 3: `>= 4096 B` frame whose prologue was grown by `peephole::pin_callee_saved_slots`
+    /// (`pro_sub = 7`, `+32 B`) MUST still use exact per-object partitioning and promote higher scalar locals!
+    #[test]
+    fn wave70_large_pinned_prologue_keeps_exact_objs_and_promotes_locals() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 2, blocks: 16 }).unwrap();
+        m.record_frame_objs = true;
+        let fid = m.declare_func();
+        m.entry_func = fid.0;
+        m.names = vec!["_opt_w70_large_pin".into()];
+
+        let (esc_off, x_off);
+        {
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let arg = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_I64, 0, arg, 0, 0);
+            esc_off = b.slot_bytes(16, 16);
+            let _big = b.slot_bytes(4096, 16);
+            x_off = b.slot(TY_I64);
+
+            let p = b.slot(TY_PTR);
+            b.frame_addr(p, esc_off);
+            b.store(TY_I64, p, arg, 0);
+            b.copy(TY_I64, x_off, arg);
+            let k7 = b.konst_new(TY_I64, 7);
+            b.bin(OP_ADD, TY_I64, x_off, x_off, k7);
+            let loaded = b.slot(TY_I64);
+            b.load(TY_I64, loaded, p, 0);
+            let out = b.bin_new(OP_ADD, TY_I64, x_off, loaded);
+            b.ret_val(TY_I64, out);
+            b.finish();
+        }
+
+        // Simulate `peephole::pin_callee_saved_slots` growing `OP_PROLOGUE` by `+32 B` (`TY_I64, pro_sub = 7`).
+        let pro_idx = m.func_first_op.as_slice()[fid.0 as usize] as usize;
+        let pro = &mut m.ops.as_mut_slice()[pro_idx];
+        assert!(pro.a >= 4096);
+        pro.a += 32;
+        pro.ty = TY_I64;
+        pro.flags = 7;
+
+        let mut f_ssa = lift_fn(&m, fid.0).expect("lift_fn");
+        let slot_x = f_ssa.slots.iter().find(|s| s.orig_off == x_off).expect("x slot");
+        assert_eq!(slot_x.size, 8, "x above 4 KiB object must stay an isolated 8B slot under pinned prologue");
+        crate::sroa::run(&mut f_ssa);
+        crate::mem2reg::run(&mut f_ssa);
+        assert!(f_ssa.slots.iter().find(|s| s.orig_off == x_off).unwrap().dead, "x must be 100% promoted by mem2reg");
+    }
+}

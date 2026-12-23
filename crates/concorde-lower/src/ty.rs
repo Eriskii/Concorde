@@ -308,7 +308,8 @@ impl Cx<'_> {
         };
         let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
         let vars = self.f.variants.get(&def).cloned().ok_or("enum without variants")?;
-        let dump = self.prov.dump;
+        let prov = self.need_prov("enum_discrs")?;
+        let dump = prov.dump;
         let mut out = Vec::with_capacity(vars.len());
         let mut next: u128 = 0;
         for v in vars {
@@ -322,7 +323,7 @@ impl Cx<'_> {
                     u128::from_le_bytes(b)
                 } else {
                     // A literal one (the checker made no const of it).
-                    let p = &self.prov.refs.corpus.parsed;
+                    let p = &self.need_prov("enum_discrs_lit")?.refs.corpus.parsed;
                     let (t0, t1) =
                         (p.ast.tok_lo.as_slice()[dn as usize] as usize, p.ast.tok_hi.as_slice()[dn as usize] as usize);
                     let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();

@@ -80,6 +80,8 @@ impl Undo {
         m.import_lib.clear();
         m.static_archives.clear();
         m.strip_plan = None;
+        m.native_fns.clear();
+        m.func_order.clear();
     }
 }
 
@@ -92,6 +94,9 @@ fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize, undo: &mut Option<&mut
     let trap = Op { code: OP_TRAP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
     for op in &mut m.ops.as_mut_slice()[first + 1..end] {
         *op = trap;
+    }
+    if let Some(slot) = m.native_fns.get_mut(f) {
+        *slot = None;
     }
     // What lowering's merge measured of it no longer holds (what lowering worked out the executable keeps does: a stub
     // refers to less).
@@ -368,9 +373,14 @@ pub fn compile(
         UNLINKS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
     }
     // On the GPU first (`use_gpu`, Mach-O host executable): dead-stripped single command buffer, worst case checked
-    // under the budget before commit. If a live op needs stubbing or the module exceeds the budget, falls through
-    // seamlessly to the CPU twin.
-    if use_gpu && matches!(mode, Mode::Arm64MachO) && output_kind == OutputKind::Bin {
+    // under the budget before commit. If a live op needs stubbing, native SSA functions are present, or the module
+    // exceeds the budget, falls through seamlessly to the CPU twin (which links mixed native + stencil functions).
+    if use_gpu
+        && !m.has_native_fns()
+        && m.func_order.is_empty()
+        && matches!(mode, Mode::Arm64MachO)
+        && output_kind == OutputKind::Bin
+    {
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run (GPU)");
         let r = concorde_codegen::compile::Backend::new(gpu, None)
@@ -385,7 +395,9 @@ pub fn compile(
     // The functions nothing in the executable refers to are left out of it, as `ld -dead_strip` (every function is
     // still generated and checked).
     let be = CpuBackend::new().dead_strip(true);
+    let has_native = m.has_native_fns() || !m.func_order.is_empty();
     let used_gpu = use_gpu
+        && !has_native
         && (matches!(mode, Mode::X86MachO)
             || (matches!(mode, Mode::X86Elf(_)) && output_kind != OutputKind::Staticlib));
     // Each run reports every op it could not emit; all their functions are stubbed before the next run. Stubs always
@@ -394,7 +406,7 @@ pub fn compile(
         let _ = std::fs::remove_file(out);
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("codegen: back end run");
-        let x86_gpu = use_gpu.then_some(&mut *gpu);
+        let x86_gpu = (use_gpu && !has_native).then_some(&mut *gpu);
         let r = match (mode, output_kind) {
             (Mode::Arm64MachO, OutputKind::Bin) => be.compile_collect(m, out),
             (Mode::Arm64MachO, OutputKind::Cdylib) => {
@@ -456,6 +468,86 @@ pub fn compile(
         }
     }
     Err(format!("code generation still fails after {MAX_RUNS} runs ({} functions stubbed)", rejected.len()))
+}
+
+/// Compiles `m` directly into an executable Apple Silicon `MAP_JIT` [`concorde_codegen::jit::JitImage`] in RAM
+/// (**0 bytes written to disk**).
+pub fn compile_in_memory(
+    m: &ModuleBuf,
+    runs: &mut Vec<f64>,
+) -> Result<concorde_codegen::jit::JitImage, String> {
+    let t = std::time::Instant::now();
+    let span = concorde_cpu::trace::span("codegen: in-memory MAP_JIT load");
+    let jit = concorde_codegen::jit::JitImage::load(m, concorde_codegen::jit::JitConfig::default())?;
+    drop(span);
+    runs.push(t.elapsed().as_secs_f64() * 1e3);
+    Ok(jit)
+}
+
+/// Compiles `m` to an incremental ARM64 Mach-O executable with a reserved executable code cave and returns its
+/// [`concorde_codegen::patch::PatchMap`] for subsequent sub-millisecond delta patching. Falls back seamlessly to
+/// [`compile`] if any op requires stubbing.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_incremental_patch_map(
+    m: &mut ModuleBuf,
+    out: &str,
+    target: concorde_load::TargetSpec,
+    output_kind: crate::pipeline::OutputKind,
+    static_pie: bool,
+    pm_host: bool,
+    ls: &Stats,
+    paths: &DefPaths,
+    keep_going: bool,
+    runs: &mut Vec<f64>,
+    gpu: &mut concorde_gpu::MetalContext,
+    undo: Option<&mut Undo>,
+    use_gpu: bool,
+) -> Result<(Vec<Rejected>, Option<concorde_codegen::patch::PatchMap>, bool), String> {
+    if !m.has_native_fns()
+        && m.func_order.is_empty()
+        && target.is_host()
+        && output_kind == crate::pipeline::OutputKind::Bin
+        && !pm_host
+    {
+        let old = format!("{out}.old-{}", std::process::id());
+        if std::fs::rename(out, &old).is_ok() {
+            let h = std::thread::spawn(move || std::fs::remove_file(old));
+            UNLINKS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+        }
+        let t = std::time::Instant::now();
+        let span = concorde_cpu::trace::span("codegen: incremental compile_with_patch_map");
+        let r = concorde_codegen::patch::compile_with_patch_map(
+            m,
+            std::path::Path::new(out),
+            concorde_codegen::patch::IncrementalConfig::default(),
+        );
+        drop(span);
+        if let Ok((pm, _tm)) = r {
+            runs.push(t.elapsed().as_secs_f64() * 1e3);
+            return Ok((vec![], Some(pm), false));
+        }
+    }
+    let (rej, used_gpu) =
+        compile(m, out, target, output_kind, static_pie, pm_host, ls, paths, keep_going, runs, gpu, undo, use_gpu)?;
+    // If `compile` succeeded after stubbing 1+ rejected ops in `m` (e.g. large multi-hundred-crate Bevy apps),
+    // retry `compile_with_patch_map` once on the now-clean stubbed module so disk APFS patching stays enabled!
+    if target.is_host() && output_kind == crate::pipeline::OutputKind::Bin && !pm_host && !rej.is_empty() {
+        let old = format!("{out}.old-pm-{}", std::process::id());
+        if std::fs::rename(out, &old).is_ok() {
+            let h = std::thread::spawn(move || std::fs::remove_file(old));
+            UNLINKS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+        }
+        let t = std::time::Instant::now();
+        if let Ok((pm, _tm)) = concorde_codegen::patch::compile_with_patch_map(
+            m,
+            std::path::Path::new(out),
+            concorde_codegen::patch::IncrementalConfig::default(),
+        ) {
+            runs.push(t.elapsed().as_secs_f64() * 1e3);
+            return Ok((rej, Some(pm), false));
+        }
+    }
+    Ok((rej, None, used_gpu))
 }
 
 #[cfg(test)]

@@ -174,6 +174,7 @@ impl Packer<'_> {
                 if self.b.fl(c) & k::F_PAT_REF != 0 || self.b.alias[c as usize] != NONE {
                     return None;
                 }
+                self.bm[c as usize] = 0;
             } else {
                 let sub = *self.b.kid_list(c).first()?;
                 if !is_pat_kind(self.b.kind[sub as usize]) {

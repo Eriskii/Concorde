@@ -335,10 +335,13 @@ impl Early {
         let errs = errors(st, &src, &parts);
         es.assemble_ms = assemble_early + t.elapsed().as_secs_f64() * 1e3;
         drop(parts);
-        // Drop CPU parses synchronously so their `PageBuf`s return to `concorde_cpu::recycle` before `expand_in_bodies`.
-        drop((early_cpu, late_cpu));
         if !concorde_cpu::is_beside() {
+            // Drop `early_cpu` and `late_cpu` FIRST on the background thread so their `PageBuf`s return to
+            // `concorde_cpu::recycle` concurrently with `link_bodies_fast` + body macro planning instead of blocking
+            // the main thread on ~60 MB of serial page zeroing.
             let bg_free = SendDrop((
+                early_cpu,
+                late_cpu,
                 early,
                 dparsed,
                 late_gpu,
@@ -361,6 +364,8 @@ impl Early {
                 concorde_cpu::Qos::Utility.set_current();
                 drop(bg_free);
             }));
+        } else {
+            drop((early_cpu, late_cpu));
         }
         Ok((base, first_roots, errs, es))
     }

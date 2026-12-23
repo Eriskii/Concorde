@@ -18,7 +18,20 @@
 //!   prefix are resolved once per build instead of once per shard.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+
+/// Compact 16-bit per-def inline body classification (`Shared::body_meta`, `inline/mod.rs`).
+pub mod bm {
+    /// Exact non-syntax AST node count (`1..=224` when inlineable, `0` when ineligible).
+    pub const NODES_MASK: u16 = 0x00FF;
+    pub const HAS_LOOP: u16 = 1 << 8;
+    pub const HAS_PANIC: u16 = 1 << 9;
+    pub const TINY_TAIL: u16 = 1 << 10;
+    pub const PURE_GETTER: u16 = 1 << 11;
+    pub const COMBINATOR: u16 = 1 << 12;
+    pub const POLY_PTR_LEAF: u16 = 1 << 13;
+    pub const KNOWN: u16 = 1 << 14;
+}
 
 /// Attribute bits (`Shared::attr_bits`).
 pub mod ab {
@@ -42,10 +55,9 @@ pub mod ab {
     pub const H_INLINE_NEVER: u32 = 1 << 9;
     /// Set alongside `LEAF_KNOWN` when a Tier-1 body calls/names panic or backtrace helpers (`inline.rs`).
     pub const LEAF_HAS_PANIC: u32 = 1 << 10;
-    /// Leaf-inlining size tier cached per def (`inline.rs`): 2-bit tier (`0` = ineligible, `1` = `<= 24` nodes,
-    /// `2` = `<= 64` nodes, `3` = `<= 96` nodes) + `LEAF_KNOWN`.
+    /// Leaf-inlining size tier cached per def (`inline.rs`): 2-bit tier (`0` = ineligible, `1` = `<= 24`,
+    /// `2` = `<= 64`, `3` = `> 64`) + `LEAF_KNOWN` (exact node counts + loop bit live in `Shared::body_meta`).
     pub const LEAF_TIER_SHIFT: u32 = 11;
-    pub const LEAF_TIER_MASK: u32 = 3 << LEAF_TIER_SHIFT;
     pub const LEAF_KNOWN: u32 = 1 << 13;
     /// Set alongside `LEAF_KNOWN` when the body is a single-tail, loop-free, return-free `<= 16`-node expression
     /// eligible for zero-compile-tax debug-mode `#[inline]` inlining (`inline.rs`).
@@ -111,6 +123,8 @@ pub mod ab {
 pub struct Shared {
     /// Per def (`ab`); 0 until a shard asks.
     attrs: Box<[AtomicU32]>,
+    /// Per def compact inline body classification (`bm`: exact node count `0..=224` + loop/panic/getter/tier flags).
+    body_meta: Box<[AtomicU16]>,
     /// Per def pre-lowering `ShapeKey` polymorphization param mask (`bit 31` = known, `bits 0..31` = erasable generic
     /// param indices `0..31`; `0` until first queried).
     poly_mask: Box<[AtomicU32]>,
@@ -444,6 +458,7 @@ impl Shared {
     pub fn new(n_defs: usize, n_files: usize) -> Shared {
         Shared {
             attrs: (0..n_defs).map(|_| AtomicU32::new(0)).collect(),
+            body_meta: (0..n_defs).map(|_| AtomicU16::new(0)).collect(),
             poly_mask: (0..n_defs).map(|_| AtomicU32::new(0)).collect(),
             virt_called: (0..n_defs).map(|_| AtomicU8::new(0)).collect(),
             lines: (0..n_files).map(|_| OnceLock::new()).collect(),
@@ -473,6 +488,7 @@ impl Shared {
             .get_or_init(|| {
                 std::sync::Arc::new(Shared {
                     attrs: Box::default(),
+                    body_meta: Box::default(),
                     poly_mask: Box::default(),
                     virt_called: Box::default(),
                     lines: Box::default(),
@@ -519,6 +535,34 @@ impl Shared {
     pub fn set_bits(&self, d: u32, bits: u32) {
         if let Some(a) = self.attrs.get(d as usize) {
             a.fetch_or(bits, Ordering::AcqRel);
+        }
+    }
+
+    /// Lock-free read of def `d`'s compact inline body metadata (`bm::*`), or `0` if not yet classified.
+    #[inline]
+    pub fn inline_body_meta(&self, d: u32) -> u16 {
+        self.body_meta.get(d as usize).map_or(0, |a| a.load(Ordering::Acquire))
+    }
+
+    /// Publishes def `d`'s compact inline body metadata (`bm::*`, always sets `bm::KNOWN`).
+    #[inline]
+    pub fn set_inline_body_meta(&self, d: u32, meta: u16) {
+        if let Some(a) = self.body_meta.get(d as usize) {
+            a.store(meta | bm::KNOWN, Ordering::Release);
+        }
+    }
+
+    /// Snapshots all per-def attribute bits (`Shared::attrs`) for `PriorPack` persistence.
+    pub fn snapshot_attr_bits(&self) -> Vec<u32> {
+        self.attrs.iter().map(|a| a.load(Ordering::Relaxed)).collect()
+    }
+
+    /// Pre-seeds `Shared::attrs` from a deserialized `Prior::attr_bits` snapshot (for zero-GPU pack-only lowering).
+    pub fn seed_attr_bits(&self, bits: &[u32]) {
+        for (a, &v) in self.attrs.iter().zip(bits.iter()) {
+            if v != 0 {
+                a.store(v, Ordering::Relaxed);
+            }
         }
     }
 

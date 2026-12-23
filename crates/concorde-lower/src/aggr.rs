@@ -10,7 +10,7 @@ use concorde_ty::consts::tk;
 
 /// The source text of the literal token of node `n` of `tb`.
 pub(crate) fn lit_text_of(cx: &crate::cx::Cx<'_>, tb: &concorde_check::typed::TypedBody, n: u32) -> Option<String> {
-    let ex = cx.prov.ex;
+    let ex = cx.prov.as_ref()?.ex;
     let tok = *tb.body.tok.get(n as usize)? as usize;
     Some(String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?)).into_owned())
 }

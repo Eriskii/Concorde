@@ -67,6 +67,9 @@ pub(super) struct Bufs<'a> {
     pub(super) block_head: &'a GpuBuffer<u32>,
     /// Per-op selective far-call bitset (`n_ops.div_ceil(32)` u32s) when `far_mode == 4`, else 1 dummy word.
     pub(super) far_bits: &'a GpuBuffer<u32>,
+    /// Raw ARM64 instruction words (`ModuleBuf::raw_a64`), or 1 dummy word when empty.
+    pub(super) raw_a64: &'a GpuBuffer<u32>,
+    pub(super) raw_a64_len: u32,
     pub(super) strip: bool,
     /// Far-call promotion flags: `0` = none, `2` = global all-far, `4` = selective per-op `far_bits`.
     pub(super) far_mode: u32,
@@ -219,8 +222,9 @@ impl Backend {
         b.set_bytes(8, &[x.n_ops as u32, m.n_funcs as u32, x.n_blocks as u32, flags]);
         b.set_buffer(9, x.op_live);
         b.set_buffer(10, x.block_head);
-        b.set_bytes(11, &(base_gid as u32));
+        b.set_bytes(11, &[base_gid as u32, x.raw_a64_len]);
         b.set_buffer(12, x.far_bits);
+        b.set_buffer(13, x.raw_a64);
         b.dispatch_threads(count, tg(p));
     }
 

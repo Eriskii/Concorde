@@ -16,6 +16,11 @@ pub use crate::sig_adt::{
     Sigs, assoc_ty_impl_inner_only, assoc_ty_param_index, future_adt_output_only_assoc, pin_shared_self_of,
     self_ref_of, struct_field_buckets,
 };
+pub(crate) use crate::sig_out::adt_leading_lt_split;
+use crate::sig_out::{
+    is_impl_future_ret, output_atoms, ref_only_self_lt_split, single_ref_in_wrapper, single_ref_wrapper_arg,
+    tuple_lt_split,
+};
 
 pub const TOP: u8 = 0;
 pub const INNER: u8 = 1;
@@ -140,6 +145,11 @@ impl Arena<'_> {
         t
     }
 
+    #[inline]
+    pub(crate) fn is_plain_ref(&self, t: u32) -> bool {
+        self.kind(t) == k::TY_REF && self.flags(t) & k::F_TY_PIN == 0
+    }
+
     /// `(lifetime_node, pointee_node)` of a `k::TY_REF` node.
     pub(crate) fn ref_parts(&self, t: u32) -> (Option<u32>, Option<u32>) {
         let (mut lt, mut inner) = (None, None);
@@ -258,7 +268,7 @@ impl Arena<'_> {
     }
 
     /// Visits every `k::TY_IMPL` node in subtree `t` without heap allocation.
-    fn for_impls_in(&self, t: u32, mut f: impl FnMut(u32)) {
+    pub(crate) fn for_impls_in(&self, t: u32, mut f: impl FnMut(u32)) {
         let end = t.saturating_add(self.size.get(t as usize).copied().unwrap_or(1)).min(self.head.len() as u32);
         for n in t..end {
             if self.kind(n) == k::TY_IMPL {
@@ -274,7 +284,26 @@ pub(crate) const A_ELIDED: u64 = 3 << 32;
 pub(crate) const A_PARAM: u64 = 4 << 32;
 pub(crate) const A_SELF: u64 = 5 << 32;
 /// An output `impl Trait` that captures every input.
-const A_ANY: u64 = 6 << 32;
+pub(crate) const A_ANY: u64 = 6 << 32;
+
+#[inline]
+pub(crate) fn is_elided(a: u64) -> bool {
+    a & !0xFFFF_FFFF == A_ELIDED
+}
+#[inline]
+pub(crate) fn is_param(a: u64) -> bool {
+    a & !0xFFFF_FFFF == A_PARAM
+}
+#[inline]
+pub(crate) fn is_named(a: u64) -> bool {
+    a & !0xFFFF_FFFF == A_NAMED
+}
+#[inline]
+fn strip_bound_lts(out: &mut Vec<u64>, base: usize, bound_lts: &[u32]) {
+    if !bound_lts.is_empty() {
+        retain_from(out, base, |a| !(is_named(a) && bound_lts.contains(&((a & 0xFFFF_FFFF) as u32))));
+    }
+}
 
 /// The generic scope of a signature: type params, outlives bounds, callback bounds, `Self` atoms.
 #[derive(Default)]
@@ -324,14 +353,11 @@ impl<'a, 'b> W<'a, 'b> {
         }
     }
 
-    fn use_bound_atoms(&mut self, ub: u32, out: &mut Vec<u64>) {
+    pub(crate) fn use_bound_atoms(&mut self, ub: u32, out: &mut Vec<u64>) {
         let ar = self.ar;
         for c in ar.kids(ub) {
             match ar.kind(c) {
-                k::LIFETIME => {
-                    let a = self.lifetime(Some(c));
-                    out.push(a);
-                }
+                k::LIFETIME => out.push(self.lifetime(Some(c))),
                 k::PATH_SEG => {
                     let s = ar.payload(c);
                     if s == ar.sym_self {
@@ -345,14 +371,11 @@ impl<'a, 'b> W<'a, 'b> {
         }
     }
 
-    fn assoc_binding_atoms(&mut self, ab: u32, out: &mut Vec<u64>) {
+    pub(crate) fn assoc_binding_atoms(&mut self, ab: u32, out: &mut Vec<u64>) {
         let ar = self.ar;
         for c in ar.kids(ab) {
             match ar.kind(c) {
-                k::LIFETIME => {
-                    let x = self.lifetime(Some(c));
-                    out.push(x);
-                }
+                k::LIFETIME => out.push(self.lifetime(Some(c))),
                 kd if is_ty(kd) => self.atoms(c, out),
                 _ => {}
             }
@@ -363,16 +386,10 @@ impl<'a, 'b> W<'a, 'b> {
         let ar = self.ar;
         let (bound_lts, n_bound) = ar.bound_lts(b);
         let base = out.len();
-        for s in ar.kids(b) {
-            if ar.kind(s) == k::PATH_SEG {
-                self.seg_args(s, out);
-            }
+        for s in ar.kids(b).filter(|&s| ar.kind(s) == k::PATH_SEG) {
+            self.seg_args(s, out);
         }
-        if n_bound > 0 {
-            retain_from(out, base, |a| {
-                !(a & !0xFFFF_FFFF == A_NAMED && bound_lts[..n_bound].contains(&((a & 0xFFFF_FFFF) as u32)))
-            });
-        }
+        strip_bound_lts(out, base, &bound_lts[..n_bound]);
     }
 
     /// The atoms type syntax `t` names (lifetimes, type parameters, `Self`'s), into `out`.
@@ -385,8 +402,7 @@ impl<'a, 'b> W<'a, 'b> {
         match ar.kind(t) {
             k::TY_REF => {
                 let (lt, inner) = ar.ref_parts(t);
-                let a = self.lifetime(lt);
-                out.push(a);
+                out.push(self.lifetime(lt));
                 if let Some(inner) = inner {
                     self.atoms(inner, out);
                 }
@@ -401,10 +417,7 @@ impl<'a, 'b> W<'a, 'b> {
                 }
                 for b in ar.kids(t) {
                     match ar.kind(b) {
-                        k::LIFETIME_BOUND => {
-                            let a = self.lifetime(Some(b));
-                            out.push(a);
-                        }
+                        k::LIFETIME_BOUND => out.push(self.lifetime(Some(b))),
                         k::TRAIT_BOUND => self.trait_bound_atoms(b, out),
                         _ => {}
                     }
@@ -412,22 +425,15 @@ impl<'a, 'b> W<'a, 'b> {
             }
             // A fn pointer binds its own regions; what it names of the scope's type parameters still counts.
             k::TY_FN => {
-                for c in ar.kids(t) {
-                    let kd = ar.kind(c);
-                    if kd != k::BINDER && kd != k::ABI {
-                        let base = out.len();
-                        self.atoms(c, out);
-                        retain_from(out, base, |a| a & !0xFFFF_FFFF == A_PARAM || a == A_SELF);
-                    }
+                for c in ar.kids(t).filter(|&c| !matches!(ar.kind(c), k::BINDER | k::ABI)) {
+                    let base = out.len();
+                    self.atoms(c, out);
+                    retain_from(out, base, |a| is_param(a) || a == A_SELF);
                 }
             }
-            // A raw pointer holds no region a loan is tracked through.
-            k::TY_PTR => {}
             k::TY_SLICE | k::TY_ARRAY | k::TY_TUPLE | k::TY_PAREN => {
-                for c in ar.kids(t) {
-                    if is_ty(ar.kind(c)) {
-                        self.atoms(c, out);
-                    }
+                for c in ar.kids(t).filter(|&c| is_ty(ar.kind(c))) {
+                    self.atoms(c, out);
                 }
             }
             _ => {}
@@ -484,7 +490,7 @@ impl<'a, 'b> W<'a, 'b> {
                     self.trait_bound_atoms(b, out);
                 }
             }
-            retain_from(out, base, |a| a & !0xFFFF_FFFF != A_ELIDED);
+            retain_from(out, base, |a| !is_elided(a));
             self.n_expanding -= 1;
         }
     }
@@ -500,7 +506,7 @@ impl<'a, 'b> W<'a, 'b> {
             {
                 let base = out.len();
                 self.atoms(r, out);
-                retain_from(out, base, |a| a & !0xFFFF_FFFF != A_ELIDED);
+                retain_from(out, base, |a| !is_elided(a));
             }
             return;
         }
@@ -547,6 +553,17 @@ impl Input {
 
 /// Reads the signature of fn def `def`.
 pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
+    read_with_future_syms(ar, w, def, edition_2024, [u32::MAX; 3])
+}
+
+/// Reads the signature of fn def `def`, recognizing RPIT/RPITIT `impl [Into]Future<Output = T>` via `future_syms`.
+pub(crate) fn read_with_future_syms(
+    ar: Arena<'_>,
+    w: &World,
+    def: u32,
+    edition_2024: bool,
+    future_syms: [u32; 3],
+) -> Sig {
     let node = w.defs.get(def as usize).map_or(u32::MAX, |d| d.node);
     if ar.kind(node) != k::FN {
         return Sig::default();
@@ -622,48 +639,43 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
             }
             let (bound_lts, n_bound) = ar.bound_lts(b);
             let keep = |a: u64| {
-                a != A_STATIC
-                    && a & !0xFFFF_FFFF != A_ELIDED
-                    && !(a & !0xFFFF_FFFF == A_NAMED
-                        && bound_lts[..n_bound].contains(&((a & 0xFFFF_FFFF) as u32)))
+                a != A_STATIC && !is_elided(a) && !(is_named(a) && bound_lts[..n_bound].contains(&((a & 0xFFFF_FFFF) as u32)))
             };
             for s in ar.kids(b) {
-                if ar.kind(s) == k::PATH_SEG && ar.flags(s) & (k::F_PAREN_ARGS | k::F_HAS_RET) == (k::F_PAREN_ARGS | k::F_HAS_RET) {
-                    let mut tys = SmallU32::default();
-                    for c in ar.kids(s) {
-                        if is_ty(ar.kind(c)) {
-                            tys.push(c);
-                        }
-                    }
-                    if tys.is_empty() {
-                        continue;
-                    }
-                    let ret_ty = tys[tys.len() - 1];
-                    let mut ret_atoms = vec![];
-                    wk_cb.atoms(ret_ty, &mut ret_atoms);
-                    retain_from(&mut ret_atoms, 0, keep);
-                    if ret_atoms.is_empty() {
-                        continue;
-                    }
-                    arg_atoms.clear();
-                    for &ty in &tys[..tys.len() - 1] {
-                        wk_cb.atoms(ty, &mut arg_atoms);
-                    }
-                    retain_from(&mut arg_atoms, 0, keep);
-                    for &ra in &ret_atoms {
-                        if ra & !0xFFFF_FFFF == A_PARAM {
-                            for &aa in &arg_atoms {
-                                if aa != ra && !cb_outlives.contains(&(aa, ra)) {
-                                    cb_outlives.push((aa, ra));
-                                }
+                if ar.kind(s) != k::PATH_SEG
+                    || ar.flags(s) & (k::F_PAREN_ARGS | k::F_HAS_RET) != (k::F_PAREN_ARGS | k::F_HAS_RET)
+                {
+                    continue;
+                }
+                let mut tys = SmallU32::default();
+                for c in ar.kids(s).filter(|&c| is_ty(ar.kind(c))) {
+                    tys.push(c);
+                }
+                let Some(&ret_ty) = tys.last() else { continue };
+                let mut ret_atoms = vec![];
+                wk_cb.atoms(ret_ty, &mut ret_atoms);
+                retain_from(&mut ret_atoms, 0, keep);
+                if ret_atoms.is_empty() {
+                    continue;
+                }
+                arg_atoms.clear();
+                for &ty in &tys[..tys.len() - 1] {
+                    wk_cb.atoms(ty, &mut arg_atoms);
+                }
+                retain_from(&mut arg_atoms, 0, keep);
+                for &ra in &ret_atoms {
+                    if is_param(ra) {
+                        for &aa in &arg_atoms {
+                            if aa != ra && !cb_outlives.contains(&(aa, ra)) {
+                                cb_outlives.push((aa, ra));
                             }
                         }
                     }
-                    if let Some(entry) = fn_param_rets.iter_mut().find(|(p, _)| *p == ps) {
-                        entry.1.extend_from_slice(&ret_atoms);
-                    } else {
-                        fn_param_rets.push((ps, ret_atoms));
-                    }
+                }
+                if let Some(entry) = fn_param_rets.iter_mut().find(|(p, _)| *p == ps) {
+                    entry.1.extend_from_slice(&ret_atoms);
+                } else {
+                    fn_param_rets.push((ps, ret_atoms));
                 }
             }
         }
@@ -671,28 +683,25 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     sc.cb_outlives = cb_outlives;
     let mut wk = W::new(ar, &sc, 0, 8192);
     let mut inputs: Vec<Input> = vec![];
-    for c in ar.kids(node) {
-        if ar.kind(c) == k::PARAMS {
-            for p in ar.kids(c) {
-                match ar.kind(p) {
-                    k::SELF_PARAM => inputs.push(self_input(&mut wk, p)),
-                    k::PARAM => {
-                        let ty = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last();
-                        let mut inp = ty.map_or_else(Input::default, |t| input_of(&mut wk, t));
-                        if inp.cb_out.is_empty()
-                            && inp.inner.len() == 1
-                            && inp.inner[0] & !0xFFFF_FFFF == A_PARAM
-                            && let Some((_, rets)) =
-                                fn_param_rets.iter().find(|(ps, _)| *ps == (inp.inner[0] & 0xFFFF_FFFF) as u32)
-                        {
-                            inp.cb_out.extend_from_slice(rets);
-                        }
-                        inputs.push(inp);
+    if let Some(params) = ar.kids(node).find(|&c| ar.kind(c) == k::PARAMS) {
+        for p in ar.kids(params) {
+            match ar.kind(p) {
+                k::SELF_PARAM => inputs.push(self_input(&mut wk, p)),
+                k::PARAM => {
+                    let ty = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last();
+                    let mut inp = ty.map_or_else(Input::default, |t| input_of(&mut wk, t));
+                    if inp.cb_out.is_empty()
+                        && inp.inner.len() == 1
+                        && is_param(inp.inner[0])
+                        && let Some((_, rets)) =
+                            fn_param_rets.iter().find(|(ps, _)| *ps == (inp.inner[0] & 0xFFFF_FFFF) as u32)
+                    {
+                        inp.cb_out.extend_from_slice(rets);
                     }
-                    _ => {}
+                    inputs.push(inp);
                 }
+                _ => {}
             }
-            break;
         }
     }
     if wk.budget == 0 || inputs.len() >= OUT as usize {
@@ -727,7 +736,7 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
             self_ref,
             cb_out_inputs,
             static_inputs,
-            returns_split_future: is_async_fn,
+            returns_split_future: is_async_fn || ret.is_some_and(|rt| is_impl_future_ret(ar, rt, future_syms)),
             ..Sig::default()
         };
     }
@@ -758,7 +767,7 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     // Each flow with what justifies it: `(flow, via_atom, cb_only)` where `via_atom` is a type parameter (or `Self`)
     // it goes through (or 0 = always) and `cb_only` is true when it required a `sc.cb_outlives` callback edge.
     let mut raw: Vec<(Flow, u64, bool)> = vec![];
-    let via = |x: u64| if x & !0xFFFF_FFFF == A_PARAM || x == A_SELF { x } else { 0 };
+    let via = |x: u64| if is_param(x) || x == A_SELF { x } else { 0 };
     let push_atom = |raw: &mut Vec<(Flow, u64, bool)>, i: usize, sb: u8, x: u64, a: u64, dst: u8, db: u8| {
         if reaches(&sc, x, a) {
             raw.push(([i as u8, sb, dst, db], via(x), false));
@@ -794,19 +803,15 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     } else {
         None
     };
-    let mut adt_top_used = adt_top.is_none();
-    let mut adt_inner_used = adt_inner.is_none();
+    let (mut adt_top_used, mut adt_inner_used) = (adt_top.is_none(), adt_inner.is_none());
     let mut arg_adt_used = [false; 32];
     for (i, inp) in inputs.iter().enumerate().take(32) {
         arg_adt_used[i] = inp.adt_top_in_ref.is_none();
     }
-    let mut self_ref_in_ref_only = false;
-    let mut returns_split_iter = false;
-    let mut tuple_inner_only_mask = 0u8;
-    let mut self_adt_split_out = false;
-    let mut returns_split_out = false;
-    let mut ret_self_assoc_sym = None;
-    let mut is_passthrough = false;
+    let (mut self_ref_in_ref_only, mut returns_split_iter, mut returns_split_impl_future, mut tuple_inner_only_mask) =
+        (false, false, false, 0u8);
+    let (mut self_adt_split_out, mut returns_split_out, mut ret_self_assoc_sym, mut is_passthrough) =
+        (false, false, None, false);
     if let Some(rt) = ret {
         let self_lt = if self_ref != 0 { inputs.first().and_then(|i| i.top) } else { None };
         let lead_lt = inputs.first().and_then(|i| i.top);
@@ -821,8 +826,9 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
             tuple_inner_only_mask = tmask;
             (ot, oi)
         } else {
-            let (ot, oi, split_iter) = output_atoms(&mut wk, rt, elided_to, &sc, edition_2024);
-            returns_split_iter = split_iter;
+            let (ot, oi, split_kind) = output_atoms(&mut wk, rt, elided_to, &sc, edition_2024, future_syms);
+            returns_split_iter = split_kind == 1;
+            returns_split_impl_future = split_kind == 2;
             (ot, oi)
         };
         if !otop.is_empty() && !oinner.is_empty() {
@@ -838,10 +844,7 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         {
             self_adt_split_out = true;
         }
-        // Detect `fn m(&[mut] self, ...) -> P::Assoc` on `impl<P> Adt<P>` where `P` is the sole atom of `self.inner`.
-        if self_ref != 0
-            && inputs.first().is_some_and(|i| i.inner.len() == 1 && i.inner[0] & !0xFFFF_FFFF == A_PARAM)
-        {
+        if self_ref != 0 && inputs.first().is_some_and(|i| i.inner.len() == 1 && is_param(i.inner[0])) {
             let p_sym = (inputs[0].inner[0] & 0xFFFF_FFFF) as u32;
             let srt = ar.strip_parens(rt);
             if ar.kind(srt) == k::TY_PATH && ar.flags(srt) & k::F_QSELF == 0 {
@@ -853,65 +856,55 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
                 }
             }
         }
-        if let Some(at) = adt_top && in_out(at) {
-            adt_top_used = true;
-        }
-        if let Some(ai) = adt_inner && ai.iter().any(|&x| in_out(x)) {
-            adt_inner_used = true;
-        }
+        adt_top_used |= adt_top.is_some_and(&in_out);
+        adt_inner_used |= adt_inner.is_some_and(|ai| ai.iter().any(|&x| in_out(x)));
         for (i, inp) in inputs.iter().enumerate().take(32) {
-            if let Some(at) = inp.adt_top_in_ref && in_out(at) {
-                arg_adt_used[i] = true;
-            }
+            arg_adt_used[i] |= inp.adt_top_in_ref.is_some_and(&in_out);
         }
-        if oinner.is_empty()
+        let push_same = |raw: &mut Vec<(Flow, u64, bool)>, i: u8, a: u64| {
+            raw.push(([i, TOP, OUT, TOP], via(a), false));
+            raw.push(([i, INNER, OUT, INNER], via(a), false));
+        };
+        if !returns_split_impl_future
+            && oinner.is_empty()
             && !otop.is_empty()
-            && otop.iter().all(|&a| a & !0xFFFF_FFFF == A_PARAM || a == A_SELF)
+            && otop.iter().all(|&a| is_param(a) || a == A_SELF)
             && inputs.iter().any(|inp| inp.top.is_none() && inp.inner.len() == 1 && otop.contains(&inp.inner[0]))
         {
-            // Pure polymorphic pass-through (`fn id<T>(x: T) -> T`, `Pin::new_unchecked(p: Ptr) -> Pin<Ptr>`,
-            // `poll_fn(f: F) -> PollFn<F>`, `iter::zip(a: A, b: B) -> Zip<A, B>`): preserve `TOP -> TOP` and
-            // `INNER -> INNER` separately for each passed-through type parameter.
             is_passthrough = !has_mut_in
                 && inputs.iter().all(|inp| {
-                    (inp.top.is_none() && inp.inner.is_empty() && inp.cb_out.is_empty())
-                        || (inp.top.is_none() && inp.inner.len() == 1 && inp.cb_out.is_empty() && otop.contains(&inp.inner[0]))
+                    inp.top.is_none()
+                        && inp.cb_out.is_empty()
+                        && (inp.inner.is_empty() || (inp.inner.len() == 1 && otop.contains(&inp.inner[0])))
                 });
             for (i, inp) in inputs.iter().enumerate() {
                 if inp.top.is_none() && inp.inner.len() == 1 && otop.contains(&inp.inner[0]) {
-                    let a = inp.inner[0];
-                    raw.push(([i as u8, TOP, OUT, TOP], via(a), false));
-                    raw.push(([i as u8, INNER, OUT, INNER], via(a), false));
+                    push_same(&mut raw, i as u8, inp.inner[0]);
                 } else {
                     for &a in &otop {
                         push_one_input(&mut raw, i, inp, a, OUT, TOP);
                     }
                 }
             }
-        } else if self_ref == 0
+        } else if !returns_split_impl_future
+            && self_ref == 0
             && inputs.first().is_some_and(|i| i.bare_self && i.top.is_none() && i.inner == [A_SELF])
             && otop.len() == 1
-            && matches!(otop[0] & !0xFFFF_FFFF, A_NAMED | A_ELIDED)
+            && (is_named(otop[0]) || is_elided(otop[0]))
             && oinner == [A_SELF]
         {
-            // By-value wrapper constructor `fn f(self, ...) -> Results<'tcx, Self>`: preserve `self.TOP -> OUT.TOP`
-            // and `self.INNER -> OUT.INNER` while placing `'tcx` in `OUT.INNER`.
-            raw.push(([0, TOP, OUT, TOP], via(A_SELF), false));
-            raw.push(([0, INNER, OUT, INNER], via(A_SELF), false));
+            push_same(&mut raw, 0, A_SELF);
             push_flows(&mut raw, otop[0], OUT, INNER, None);
-        } else if self_ref == 0
-            && inputs.first().is_some_and(|i| i.bare_self && i.top.is_some() && i.inner.len() == 1 && i.inner[0] & !0xFFFF_FFFF == A_PARAM)
+        } else if !returns_split_impl_future
+            && self_ref == 0
+            && inputs.first().is_some_and(|i| i.bare_self && i.top.is_some() && i.inner.len() == 1 && is_param(i.inner[0]))
             && otop.len() == 1
-            && matches!(otop[0] & !0xFFFF_FFFF, A_NAMED | A_ELIDED)
+            && (is_named(otop[0]) || is_elided(otop[0]))
             && oinner.len() == 2
             && oinner.contains(&inputs[0].inner[0])
             && inputs[0].top.is_some_and(|t0| oinner.contains(&t0))
         {
-            // By-value wrapper adapter `Results<'tcx, A>::into_results_cursor<'mir>(self, body: &'mir Body<'tcx>) -> ResultsCursor<'mir, 'tcx, A>`:
-            // preserve `self`'s `TOP`/`INNER` split into `OUT.TOP`/`OUT.INNER` alongside `'mir` (`TOP`) and `'tcx` (`INNER`).
-            let p = inputs[0].inner[0];
-            raw.push(([0, TOP, OUT, TOP], via(p), false));
-            raw.push(([0, INNER, OUT, INNER], via(p), false));
+            push_same(&mut raw, 0, inputs[0].inner[0]);
             for (bucket, atoms) in [(TOP, otop), (INNER, oinner)] {
                 for a in atoms {
                     push_flows(&mut raw, a, OUT, bucket, Some(0));
@@ -969,12 +962,8 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
     }
     let self_adt_inner_only = !adt_top_used;
     let self_adt_top_only = !adt_inner_used && !self_adt_inner_only;
-    let mut arg_adt_inner_only = 0u32;
-    for (i, &used) in arg_adt_used.iter().enumerate() {
-        if !used {
-            arg_adt_inner_only |= 1u32 << i;
-        }
-    }
+    let arg_adt_inner_only =
+        arg_adt_used.iter().enumerate().fold(0u32, |m, (i, &used)| if used { m } else { m | (1u32 << i) });
     raw.sort_unstable();
     let mut flows: Vec<Flow> = vec![];
     let mut conds: Vec<Vec<u32>> = vec![];
@@ -1026,7 +1015,7 @@ pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
         returns_split_out,
         ret_self_assoc_sym,
         is_passthrough,
-        returns_split_future: is_async_fn && !returns_split_out,
+        returns_split_future: (is_async_fn && !returns_split_out) || returns_split_impl_future,
     }
 }
 
@@ -1083,7 +1072,7 @@ fn self_input(wk: &mut W<'_, '_>, p: u32) -> Input {
         return ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last().map_or_else(Input::default, |t| {
             let st = ar.strip_parens(t);
             let mut i = input_of(wk, t);
-            i.self_ref = ar.kind(st) == k::TY_REF && ar.flags(st) & k::F_TY_PIN == 0;
+            i.self_ref = ar.is_plain_ref(st);
             i
         });
     }
@@ -1107,7 +1096,7 @@ fn self_input(wk: &mut W<'_, '_>, p: u32) -> Input {
 fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
     let ar = wk.ar;
     let t = ar.strip_parens(t);
-    if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN == 0 {
+    if ar.is_plain_ref(t) {
         let (lt, x) = ar.ref_parts(t);
         let top = wk.lifetime(lt);
         let mut inner = vec![];
@@ -1117,7 +1106,6 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
             if let Some((at, _)) = adt_leading_lt_split(wk, sx) {
                 adt_top_in_ref = Some(at);
             } else if ar.kind(sx) == k::TY_IMPL {
-                // `&mut impl Trait<'a, 'tcx>`: extract the leading trait lifetime `'a`.
                 'find_lt: for b in ar.kids(sx).filter(|&b| ar.kind(b) == k::TRAIT_BOUND) {
                     for s in ar.kids(b).filter(|&s| ar.kind(s) == k::PATH_SEG && ar.flags(s) & k::F_PAREN_ARGS == 0) {
                         ar.for_seg_args(s, |a| {
@@ -1133,11 +1121,7 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
             } else if matches!(ar.kind(sx), k::TY_SLICE | k::TY_ARRAY)
                 && let Some(elem) = ar.kids(sx).find(|&c| is_ty(ar.kind(c))).map(|c| ar.strip_parens(c))
             {
-                let ref_node = if ar.kind(elem) == k::TY_REF && ar.flags(elem) & k::F_TY_PIN == 0 {
-                    Some(elem)
-                } else {
-                    single_ref_in_wrapper(wk, elem, 0)
-                };
+                let ref_node = if ar.is_plain_ref(elem) { Some(elem) } else { single_ref_in_wrapper(wk, elem, 0) };
                 if let Some(rn) = ref_node {
                     adt_top_in_ref = Some(wk.lifetime(ar.ref_parts(rn).0));
                 }
@@ -1152,21 +1136,15 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
             ..Input::default()
         };
     }
-    // Single-reference wrapper input (`Pin<&mut Self>`, `Option<&T>`, `(Abi, Option<&FnAbi<'tcx>>)`).
     if let Some(ft) = single_ref_in_wrapper(wk, t, 0) {
         let (top, inner, mutable) = wk.ref_atoms(ft);
         return Input { top: Some(top), inner, mutable, ..Input::default() };
     }
-    // Multi-region ADT input (`CmResolver<'r, 'ra, 'tcx>`, `OccupiedEntry<'a, T>`).
     if let Some((top, inner)) = adt_leading_lt_split(wk, t) {
         return Input { top: Some(top), inner, ..Input::default() };
     }
-    // Argument-position `impl Trait`: a fresh type parameter of its own; `Fn*(...) -> R` and `ASSOC_BINDING`
-    // go to `cb_out` while lifetime bounds and non-assoc type args go to `inner`.
     if ar.kind(t) == k::TY_IMPL {
-        let mut inner = vec![];
-        let mut cb_out = vec![];
-        let mut is_static = false;
+        let (mut inner, mut cb_out, mut is_static) = (vec![], vec![], false);
         for b in ar.kids(t) {
             match ar.kind(b) {
                 k::LIFETIME_BOUND => {
@@ -1187,14 +1165,8 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
                             });
                         }
                     }
-                    if n_bound > 0 {
-                        let strip = |a: u64| {
-                            !(a & !0xFFFF_FFFF == A_NAMED
-                                && bound_lts[..n_bound].contains(&((a & 0xFFFF_FFFF) as u32)))
-                        };
-                        retain_from(&mut inner, base_inner, strip);
-                        retain_from(&mut cb_out, base_cb, strip);
-                    }
+                    strip_bound_lts(&mut inner, base_inner, &bound_lts[..n_bound]);
+                    strip_bound_lts(&mut cb_out, base_cb, &bound_lts[..n_bound]);
                 }
                 _ => {}
             }
@@ -1206,442 +1178,6 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
     let mut inner = vec![];
     wk.atoms(t, &mut inner);
     Input { inner, ..Input::default() }
-}
-
-/// Recursively unwraps single-arg wrapper ADTs (`Pin`, `Option`) and tuples whose other elements carry zero
-/// region atoms (e.g. `(ExternAbi, Option<&FnAbi<'tcx>>)`, `Option<(Option<&Place<'tcx>>, Span)>`) to find a
-/// unique inner non-pin `TY_REF`.
-fn single_ref_in_wrapper(wk: &mut W<'_, '_>, t: u32, depth: u32) -> Option<u32> {
-    if depth > 4 {
-        return None;
-    }
-    let ar = wk.ar;
-    let t = ar.strip_parens(t);
-    if ar.kind(t) == k::TY_PATH && ar.flags(t) & k::F_QSELF == 0 {
-        if let Some(ft) = single_ref_wrapper_arg(ar, t) {
-            return Some(ft);
-        }
-        if let Some(inner) = single_arg_wrapper_ty(ar, t) {
-            return single_ref_in_wrapper(wk, inner, depth + 1);
-        }
-        return None;
-    }
-    if ar.kind(t) == k::TY_TUPLE {
-        let mut only_carrying = None;
-        let mut probe = vec![];
-        for c in ar.kids(t) {
-            if !is_ty(ar.kind(c)) {
-                continue;
-            }
-            probe.clear();
-            wk.atoms(c, &mut probe);
-            if !probe.is_empty() {
-                if only_carrying.is_some() {
-                    return None;
-                }
-                only_carrying = Some(c);
-            }
-        }
-        let elem = ar.strip_parens(only_carrying?);
-        if ar.kind(elem) == k::TY_REF && ar.flags(elem) & k::F_TY_PIN == 0 {
-            return Some(elem);
-        }
-        return single_ref_in_wrapper(wk, elem, depth + 1);
-    }
-    None
-}
-
-/// If `TY_PATH` `t` has no lifetime args and exactly one type arg, returns that type arg.
-fn single_arg_wrapper_ty(ar: Arena<'_>, t: u32) -> Option<u32> {
-    let seg = ar.last_plain_seg(t)?;
-    let (lts, tys) = ar.seg_lts_tys(seg);
-    (lts.is_empty() && tys.len() == 1).then(|| tys[0])
-}
-
-/// If `TY_PATH` `t` has no lifetime args and exactly one type arg which is a non-pin `TY_REF` (e.g. `Pin<&mut Self>`,
-/// `Option<&mut T>`), returns that `TY_REF` node.
-fn single_ref_wrapper_arg(ar: Arena<'_>, t: u32) -> Option<u32> {
-    let ft = ar.strip_parens(single_arg_wrapper_ty(ar, t)?);
-    (ar.kind(ft) == k::TY_REF && ar.flags(ft) & k::F_TY_PIN == 0).then_some(ft)
-}
-
-/// If `t` is a multi-region ADT path `Adt<'a, Rest...>` (no `F_QSELF`, no `F_PAREN_ARGS`, at least one leading
-/// lifetime `'a` and at least one additional lifetime/type arg with region atoms), returns `Some((top_lt, inner_atoms))`.
-pub(crate) fn adt_leading_lt_split(wk: &mut W<'_, '_>, t: u32) -> Option<(u64, Vec<u64>)> {
-    let seg = wk.ar.last_plain_seg(t)?;
-    let (lts, tys) = wk.ar.seg_lts_tys(seg);
-    if lts.is_empty() || (lts.len() < 2 && tys.is_empty()) {
-        return None;
-    }
-    let top = wk.lifetime(Some(lts[0]));
-    let mut inner = vec![];
-    for &lt in &lts[1..] {
-        inner.push(wk.lifetime(Some(lt)));
-    }
-    for &ty in tys.as_slice() {
-        wk.atoms(ty, &mut inner);
-    }
-    (!inner.is_empty()).then_some((top, inner))
-}
-
-/// If compound return type `rt` (neither a bare `&T` nor a single-ref wrapper `Option<&T>`) uses `&self`'s
-/// outer lifetime `slt` *only* on `TY_REF` nodes (never as an ADT/opaque lifetime argument) alongside other
-/// regions (`'tcx`), returns `Some(([slt], other_atoms))` so non-ref bindings extracted from `rt` do not
-/// inherit `&self`/`&mut self`.
-fn ref_only_self_lt_split(
-    wk: &mut W<'_, '_>,
-    rt: u32,
-    slt: u64,
-    elided_to: u64,
-) -> Option<(Vec<u64>, Vec<u64>)> {
-    if elided_to != slt {
-        return None;
-    }
-    let ar = wk.ar;
-    let t = ar.strip_parens(rt);
-    if matches!(ar.kind(t), k::TY_REF | k::TY_IMPL | k::TY_DYN) {
-        return None;
-    }
-    if ar.kind(t) == k::TY_PATH
-        && ar.flags(t) & k::F_QSELF == 0
-        && single_ref_wrapper_arg(ar, t).is_some()
-    {
-        return None;
-    }
-    let mut saw_ref_slt = false;
-    let mut other = vec![];
-    fn walk(
-        wk: &mut W<'_, '_>,
-        t: u32,
-        slt: u64,
-        saw_ref_slt: &mut bool,
-        other: &mut Vec<u64>,
-        depth: u32,
-    ) -> bool {
-        if depth > 16 || wk.budget == 0 {
-            return false;
-        }
-        wk.budget -= 1;
-        let ar = wk.ar;
-        let t = ar.strip_parens(t);
-        match ar.kind(t) {
-            k::TY_REF => {
-                let (lt, inner) = ar.ref_parts(t);
-                let a = wk.lifetime(lt);
-                if a == slt || a & !0xFFFF_FFFF == A_ELIDED {
-                    *saw_ref_slt = true;
-                } else if a != A_STATIC {
-                    other.push(a);
-                }
-                if let Some(x) = inner {
-                    return walk(wk, x, slt, saw_ref_slt, other, depth + 1);
-                }
-                true
-            }
-            k::TY_PATH => {
-                let fl = ar.flags(t);
-                if fl & k::F_QSELF != 0 {
-                    return false;
-                }
-                let mut first = true;
-                for c in ar.kids(t) {
-                    if ar.kind(c) != k::PATH_SEG {
-                        continue;
-                    }
-                    if ar.flags(c) & k::F_PAREN_ARGS != 0 {
-                        return false;
-                    }
-                    if first {
-                        first = false;
-                        let s = ar.payload(c);
-                        if s == ar.sym_self && fl & k::F_GLOBAL == 0 {
-                            return false;
-                        }
-                        if wk.sc.params.contains(&s) && fl & k::F_GLOBAL == 0 {
-                            other.push(A_PARAM | s as u64);
-                        }
-                    }
-                    let mut ok = true;
-                    ar.for_seg_args(c, |a| {
-                        if !ok {
-                            return;
-                        }
-                        match ar.kind(a) {
-                            k::LIFETIME => {
-                                let x = wk.lifetime(Some(a));
-                                if x == slt || x & !0xFFFF_FFFF == A_ELIDED {
-                                    ok = false;
-                                } else if x != A_STATIC {
-                                    other.push(x);
-                                }
-                            }
-                            kd if is_ty(kd) => ok = walk(wk, a, slt, saw_ref_slt, other, depth + 1),
-                            _ => ok = false,
-                        }
-                    });
-                    if !ok {
-                        return false;
-                    }
-                }
-                true
-            }
-            k::TY_TUPLE | k::TY_SLICE | k::TY_ARRAY | k::TY_PAREN => {
-                for c in ar.kids(t) {
-                    if is_ty(ar.kind(c)) && !walk(wk, c, slt, saw_ref_slt, other, depth + 1) {
-                        return false;
-                    }
-                }
-                true
-            }
-            k::TY_PTR | k::TY_NEVER => true,
-            _ => false,
-        }
-    }
-    if walk(wk, t, slt, &mut saw_ref_slt, &mut other, 0) && saw_ref_slt && !other.is_empty() {
-        Some((vec![slt], other))
-    } else {
-        None
-    }
-}
-
-/// If tuple return type `rt` (`(E_0, ..., E_{m-1})`, `2..=8` elements) uses the receiver's leading borrow
-/// lifetime `llt` in some elements (e.g. `VacantEntry<'a, T, A>`) but not others (e.g. `T`), returns
-/// `Some(([llt], other_atoms, inner_only_mask))` where bit `k` is set for elements that never mention `llt`.
-fn tuple_lt_split(
-    wk: &mut W<'_, '_>,
-    rt: u32,
-    llt: u64,
-    elided_to: u64,
-) -> Option<(Vec<u64>, Vec<u64>, u8)> {
-    let ar = wk.ar;
-    let t = ar.strip_parens(rt);
-    if ar.kind(t) != k::TY_TUPLE {
-        return None;
-    }
-    let mut elems = [0u32; 8];
-    let mut n = 0usize;
-    for c in ar.kids(t) {
-        if is_ty(ar.kind(c)) {
-            if n >= 8 {
-                return None;
-            }
-            elems[n] = c;
-            n += 1;
-        }
-    }
-    if n < 2 {
-        return None;
-    }
-    let mut mask = 0u8;
-    let mut saw_with = false;
-    let mut other = vec![];
-    let mut raw = vec![];
-    for (k, &el) in elems[..n].iter().enumerate() {
-        raw.clear();
-        wk.atoms(el, &mut raw);
-        let mut has_llt = false;
-        for &a in &raw {
-            let a = if a & !0xFFFF_FFFF == A_ELIDED { elided_to } else { a };
-            if a == llt || a == A_ANY || reaches(wk.sc, llt, a) {
-                has_llt = true;
-            } else if a != A_STATIC {
-                other.push(a);
-            }
-        }
-        if has_llt {
-            saw_with = true;
-        } else {
-            mask |= 1u8 << k;
-        }
-    }
-    if saw_with && mask != 0 && !other.is_empty() {
-        Some((vec![llt], other, mask))
-    } else {
-        None
-    }
-}
-
-/// The output's atoms by bucket `(top, inner, returns_split_iter)`, elided lifetimes replaced by `elided_to`.
-fn output_atoms(
-    wk: &mut W<'_, '_>,
-    rt: u32,
-    elided_to: u64,
-    sc: &Scope,
-    edition_2024: bool,
-) -> (Vec<u64>, Vec<u64>, bool) {
-    let ar = wk.ar;
-    let fix = |mut v: Vec<u64>| -> Vec<u64> {
-        for a in &mut v {
-            if *a & !0xFFFF_FFFF == A_ELIDED {
-                *a = elided_to;
-            }
-        }
-        v
-    };
-    let t = ar.strip_parens(rt);
-    // An `impl Trait` output captures every input in edition 2024 (all lifetimes in scope); before, the type
-    // parameters in scope and the lifetimes its bounds name.
-    let opaque = |wk: &mut W<'_, '_>, x: u32| -> Vec<u64> {
-        if ar.kind(x) == k::TY_IMPL {
-            // Precise capturing `impl Tr + use<'a, T>`: only the listed lifetimes and type parameters are captured.
-            if let Some(ub) = ar.kids(x).find(|&b| ar.kind(b) == k::USE_BOUND) {
-                let mut v = vec![];
-                wk.use_bound_atoms(ub, &mut v);
-                return v;
-            }
-            // With a lifetime bound (`impl Tr + 'a`), only that lifetime is what the value needs live (rustc's liveness
-            // of opaque types by their item bounds).
-            let mut lts = vec![];
-            for b in ar.kids(x) {
-                if ar.kind(b) == k::LIFETIME_BOUND {
-                    lts.push(wk.lifetime(Some(b)));
-                }
-            }
-            if !lts.is_empty() {
-                return lts;
-            }
-        }
-        if edition_2024 {
-            return vec![A_ANY];
-        }
-        let mut v = vec![];
-        wk.atoms(x, &mut v);
-        v.extend(sc.params.iter().map(|&p| A_PARAM | p as u64));
-        v.extend_from_slice(&sc.self_atoms);
-        v
-    };
-    if ar.kind(t) == k::TY_IMPL {
-        // `impl Iterator<Item = T> + 'a`: keep `Item`'s atoms in `TOP` and the opaque capture bounds in `INNER`
-        // so `for x in iter` / `iter.next()` / `alloc_from_iter(iter)` extract `Item` without `'a`.
-        let mut assoc_atoms = vec![];
-        let mut has_assoc = false;
-        for b in ar.kids(t).filter(|&b| ar.kind(b) == k::TRAIT_BOUND) {
-            for s in ar.kids(b).filter(|&s| ar.kind(s) == k::PATH_SEG) {
-                ar.for_seg_args(s, |a| {
-                    if ar.kind(a) == k::ASSOC_BINDING {
-                        has_assoc = true;
-                        wk.assoc_binding_atoms(a, &mut assoc_atoms);
-                    }
-                });
-            }
-        }
-        let v = opaque(wk, t);
-        return if has_assoc { (fix(assoc_atoms), fix(v), true) } else { (fix(v), vec![], false) };
-    }
-    let push_with_impls = |wk: &mut W<'_, '_>, x: u32, out: &mut Vec<u64>, scan_impls: bool| {
-        if ar.kind(x) == k::TY_IMPL {
-            out.extend(opaque(wk, x));
-        } else {
-            wk.atoms(x, out);
-            if scan_impls {
-                ar.for_impls_in(x, |imp| out.extend(opaque(wk, imp)));
-            }
-        }
-    };
-    if ar.kind(t) == k::TY_REF {
-        let (lt, x) = ar.ref_parts(t);
-        let mut inner = vec![];
-        if let Some(x) = x {
-            push_with_impls(wk, x, &mut inner, false);
-        }
-        return (fix(vec![wk.lifetime(lt)]), fix(inner), false);
-    }
-    // Wrapper like `Option<&'a [mut] T>` or `Result<&'a [mut] T, E>`.
-    if let Some(seg) = ar.last_plain_seg(t) {
-        let (lts, tys) = ar.seg_lts_tys(seg);
-        if lts.is_empty()
-            && !tys.is_empty()
-            && let ft = ar.strip_parens(tys[0])
-            && ar.kind(ft) == k::TY_REF
-            && ar.flags(ft) & k::F_TY_PIN == 0
-        {
-            let (lt, x) = ar.ref_parts(ft);
-            let (mut top, mut inner) = (vec![wk.lifetime(lt)], vec![]);
-            if let Some(x) = x {
-                push_with_impls(wk, x, &mut inner, true);
-            }
-            for &rt in &tys[1..] {
-                push_with_impls(wk, rt, &mut top, true);
-            }
-            return (fix(top), fix(inner), false);
-        }
-    }
-    // Borrowed-view / iterator outputs like `Iter<'_, T>`, `Ref<'_, T>`, `Entry<'_, K, V>`, `At<'a, 'tcx>`:
-    // keep the leading borrow lifetime in `TOP` and the inner element/context args in `INNER`.
-    let mut cur = t;
-    for _ in 0..4 {
-        let Some(seg) = ar.last_plain_seg(cur) else { break };
-        let (lts, tys) = ar.seg_lts_tys(seg);
-        if lts.is_empty() && tys.len() == 1 {
-            cur = tys[0];
-            continue;
-        }
-        if lts.len() == 1 && tys.len() == 1 {
-            let outer_lt = wk.lifetime(Some(lts[0]));
-            if let Some((inner_top, mut inner_rest)) = adt_leading_lt_split(wk, tys[0])
-                && inner_top != outer_lt
-                && inner_rest.contains(&outer_lt)
-            {
-                inner_rest.push(outer_lt);
-                return (fix(vec![inner_top]), fix(inner_rest), false);
-            }
-        }
-        if !lts.is_empty() && (lts.len() >= 2 || !tys.is_empty()) {
-            let top = vec![wk.lifetime(Some(lts[0]))];
-            let mut inner = vec![];
-            for &lt in &lts[1..] {
-                inner.push(wk.lifetime(Some(lt)));
-            }
-            for &ty in tys.as_slice() {
-                wk.atoms(ty, &mut inner);
-                ar.for_impls_in(ty, |imp| inner.extend(opaque(wk, imp)));
-            }
-            if !inner.is_empty() {
-                return (fix(top), fix(inner), false);
-            }
-        }
-        break;
-    }
-    // Tuple of split refs / multi-region ADTs (e.g. `slice::split_at_mut -> (&'a mut [T], &'a mut [T])`,
-    // `RefMut::map_split -> (RefMut<'b, U>, RefMut<'b, V>)`): keep outer lifetimes in `TOP` and pointee/inner
-    // atoms in `INNER` so dereferencing a destructured element reads `INNER` cleanly.
-    if ar.kind(t) == k::TY_TUPLE {
-        let mut top = vec![];
-        let mut inner = vec![];
-        let mut all_split = true;
-        let mut n_elems = 0usize;
-        for c in ar.kids(t) {
-            if !is_ty(ar.kind(c)) {
-                continue;
-            }
-            n_elems += 1;
-            let sc_el = ar.strip_parens(c);
-            if ar.kind(sc_el) == k::TY_REF && ar.flags(sc_el) & k::F_TY_PIN == 0 {
-                let (lt, x) = ar.ref_parts(sc_el);
-                top.push(wk.lifetime(lt));
-                if let Some(x) = x {
-                    wk.atoms(x, &mut inner);
-                }
-            } else if let Some((et, ei)) = adt_leading_lt_split(wk, sc_el) {
-                top.push(et);
-                inner.extend(ei);
-            } else {
-                let mut probe = vec![];
-                wk.atoms(sc_el, &mut probe);
-                if !probe.is_empty() {
-                    all_split = false;
-                    break;
-                }
-            }
-        }
-        if all_split && n_elems >= 2 && !top.is_empty() && !inner.is_empty() {
-            return (fix(top), fix(inner), false);
-        }
-    }
-    let mut v = vec![];
-    wk.atoms(t, &mut v);
-    ar.for_impls_in(t, |x| v.extend(opaque(wk, x)));
-    (fix(v), vec![], false)
 }
 
 /// Type parameters, lifetime parameters' bounds and where-clauses of item node `item`.
@@ -1661,36 +1197,27 @@ pub(crate) fn gather_generics(ar: Arena<'_>, item: u32, sc: &mut Scope) {
         }
     };
     for c in ar.kids(item) {
-        match ar.kind(c) {
-            k::GENERICS | k::WHERE => {
-                for g in ar.kids(c) {
-                    match ar.kind(g) {
-                        k::LIFETIME_PARAM | k::WHERE_LIFETIME => {
-                            push_lt_bounds(A_NAMED | ar.payload(g) as u64, &mut ar.kids(g), k::LIFETIME);
-                        }
-                        k::TYPE_PARAM => {
-                            let s = ar.payload(g);
-                            sc.params.push(s);
-                            for b in ar.kids(g) {
-                                if ar.kind(b) == k::TRAIT_BOUND {
-                                    sc.param_trait_bounds.push((s, b));
-                                }
-                            }
-                            push_lt_bounds(A_PARAM | s as u64, &mut ar.kids(g), k::LIFETIME_BOUND);
-                        }
-                        k::WHERE_TYPE => {
-                            let mut kids = ar.kids(g).filter(|&x| ar.kind(x) != k::BINDER);
-                            let Some(s) = kids.next().and_then(|bt| ar.single_seg_sym(bt, true)) else { continue };
-                            for b in ar.kids(g).filter(|&x| ar.kind(x) == k::TRAIT_BOUND) {
-                                sc.param_trait_bounds.push((s, b));
-                            }
-                            push_lt_bounds(A_PARAM | s as u64, &mut kids, k::LIFETIME_BOUND);
-                        }
-                        _ => {}
+        if ar.kind(c) == k::GENERICS || ar.kind(c) == k::WHERE {
+            for g in ar.kids(c) {
+                match ar.kind(g) {
+                    k::LIFETIME_PARAM | k::WHERE_LIFETIME => {
+                        push_lt_bounds(A_NAMED | ar.payload(g) as u64, &mut ar.kids(g), k::LIFETIME);
                     }
+                    k::TYPE_PARAM => {
+                        let s = ar.payload(g);
+                        sc.params.push(s);
+                        sc.param_trait_bounds.extend(ar.kids(g).filter(|&b| ar.kind(b) == k::TRAIT_BOUND).map(|b| (s, b)));
+                        push_lt_bounds(A_PARAM | s as u64, &mut ar.kids(g), k::LIFETIME_BOUND);
+                    }
+                    k::WHERE_TYPE => {
+                        let mut kids = ar.kids(g).filter(|&x| ar.kind(x) != k::BINDER);
+                        let Some(s) = kids.next().and_then(|bt| ar.single_seg_sym(bt, true)) else { continue };
+                        sc.param_trait_bounds.extend(ar.kids(g).filter(|&b| ar.kind(b) == k::TRAIT_BOUND).map(|b| (s, b)));
+                        push_lt_bounds(A_PARAM | s as u64, &mut kids, k::LIFETIME_BOUND);
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
         }
     }
 }

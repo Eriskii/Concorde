@@ -17,6 +17,7 @@ impl Chk<'_> {
 
     /// Binds the binding pattern node `g` (a `PAT_IDENT` or shorthand `PAT_FIELD`) matched against `x` in mode `m`.
     fn bind_node(&mut self, g: u32, x: u32, m: u8) {
+        self.bm[g as usize] = m;
         let t = self.ty[g as usize];
         let bt = match m {
             0 => x,

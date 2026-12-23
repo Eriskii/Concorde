@@ -18,8 +18,9 @@ use super::{
 
 /// Pass D2: Whole-function callee-saved `x19..x26` (`k in PIN_TAGS`) scalar slot pinning for multi-BB / call-crossing
 /// functions. Allocates the minimal callee-saved pair tier (`1..=2` -> 1 pair `+16B`, `3..=4` -> 2 pairs `+32B`,
-/// `5..=6` -> 3 pairs `+48B`, `7..=8` -> 4 pairs `+64B`). Sets `FLAG_REG_ONLY_D` strictly when 100% of reads are cached
-/// AND the slot is provably initialized before any read in entry block 0.
+/// `5..=6` -> 3 pairs `+48B`, `7..=8` -> 4 pairs `+64B`). Sets `FLAG_REG_ONLY_D` whenever 100% of reads are cached
+/// (and never read-before-write in BB0), eliminating dead write-through `[sp, #...]` stores across all BBs.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pin_callee_saved_slots(
     sc: &mut Scratch,
     ops: &mut [Op],
@@ -28,6 +29,7 @@ pub(super) fn pin_callee_saved_slots(
     unlimited: bool,
     after_b_finish: bool,
     is_x86: bool,
+    loop_depth: Option<&[u8]>,
 ) {
     if !after_b_finish || (!unlimited && new_len > 1024) || new_len < 4 {
         return;
@@ -54,6 +56,7 @@ pub(super) fn pin_callee_saved_slots(
             p.cached = 0;
             p.seg = 0;
             p.bb0 = 0;
+            p.max_depth = 0;
         }
     }
     // Single fused pass over `ops[1..new_len]`: checks eligibility (`worth_frame` / no tailcalls / valid ret),
@@ -72,7 +75,7 @@ pub(super) fn pin_callee_saved_slots(
             }
         }
         match op.code {
-            OP_TAILCALL | OP_TAILCALLIND | OP_INSN => return,
+            OP_TAILCALL | OP_TAILCALLIND | OP_INSN | OP_RAW_A64 => return,
             OP_RET if (op.flags & 7) != 0 || op.ty != TY_I8 => return,
             OP_RETI
                 if (op.flags & 7) != 0
@@ -99,6 +102,12 @@ pub(super) fn pin_callee_saved_slots(
                     continue;
                 }
                 let p = &mut sc.pin[si];
+                if let Some(ld) = loop_depth {
+                    let d = ld.get(idx).copied().unwrap_or(0);
+                    if d > p.max_depth {
+                        p.max_depth = d;
+                    }
+                }
                 if p.seg == 0 {
                     p.seg = seg_id;
                 } else if p.seg != seg_id {
@@ -166,12 +175,29 @@ pub(super) fn pin_callee_saved_slots(
             continue;
         }
         let (writes, reads, cached) = (sm.writes as u32, sm.reads as u32, pm.cached as u32);
-        if writes == 0 || cached < 2 || writes.saturating_add(cached) < min_ops || !aligned_and_in_reach(s as u32, kind)
+        let in_loop = pm.max_depth > 0;
+        if writes == 0
+            || !aligned_and_in_reach(s as u32, kind)
+            || if in_loop {
+                cached < 1
+            } else {
+                cached < 2 || writes.saturating_add(cached) < min_ops
+            }
         {
             continue;
         }
-        let reg_only = cached == reads && pm.bb0 == 1;
-        let score = cached.saturating_mul(2).saturating_add(if reg_only { writes } else { 0 });
+        // When 100% of reads across the entire function are served from the pinned callee-saved register (`cached ==
+        // reads`) and every write updates it (`pm.bad != ep`) on an unaliased clean slot (never read-before-write in
+        // BB0), zero instructions ever read `[sp, #s]`, so write-through stores are provably dead even for BB1+ defs.
+        let reg_only = cached == reads && pm.bb0 != 2;
+        let base_score = cached.saturating_mul(2).saturating_add(if reg_only { writes } else { 0 });
+        let mult = match pm.max_depth {
+            0 => 1u32,
+            1 => 10,
+            2 => 100,
+            _ => 1000,
+        };
+        let score = base_score.saturating_mul(mult);
         sc.pin_cands.push((score, s as u32, kind, reg_only));
     }
     if sc.pin_cands.is_empty() {
@@ -351,7 +377,34 @@ pub(crate) fn optimize_ops(
     is_x86: bool,
     compact_cfg: Option<(u32, u32)>,
 ) -> usize {
-    optimize_ops_inner(sc, ops, block_first_ops, fn_start, unlimited, after_b_finish, is_x86, compact_cfg, None)
+    optimize_ops_inner(sc, ops, block_first_ops, fn_start, unlimited, after_b_finish, is_x86, compact_cfg, None, None)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn optimize_ops_with_depth(
+    sc: &mut Scratch,
+    ops: &mut [Op],
+    block_first_ops: &mut [u32],
+    fn_start: usize,
+    unlimited: bool,
+    after_b_finish: bool,
+    is_x86: bool,
+    compact_cfg: Option<(u32, u32)>,
+    loop_depth: Option<&[u8]>,
+) -> usize {
+    optimize_ops_inner(
+        sc,
+        ops,
+        block_first_ops,
+        fn_start,
+        unlimited,
+        after_b_finish,
+        is_x86,
+        compact_cfg,
+        None,
+        loop_depth,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -365,6 +418,7 @@ pub(super) fn optimize_ops_inner(
     is_x86: bool,
     compact_cfg: Option<(u32, u32)>,
     known_ovf_cand: Option<bool>,
+    loop_depth: Option<&[u8]>,
 ) -> usize {
     let len = ops.len();
     if len <= 2 || (!unlimited && len > NORMAL_MAX_OPS) {
@@ -461,15 +515,22 @@ pub(super) fn optimize_ops_inner(
     }
 
     // --- Pass D: In-place `OP_NOP` compaction + `block_first_op` remapping ---
+    let mut remapped_ld: Vec<u8> = Vec::new();
     let new_len = if ops[1..len].iter().any(|o| o.code == OP_NOP) {
         sc.remap.clear();
         sc.remap.resize(len + 1, 0);
+        if loop_depth.is_some() {
+            remapped_ld.reserve(len);
+        }
         let mut w = 0usize;
         for r in 0..len {
             sc.remap[r] = w as u32;
             if ops[r].code != OP_NOP {
                 if w != r {
                     ops[w] = ops[r];
+                }
+                if let Some(ld) = loop_depth {
+                    remapped_ld.push(ld.get(r).copied().unwrap_or(0));
                 }
                 w += 1;
             }
@@ -493,6 +554,7 @@ pub(super) fn optimize_ops_inner(
     } else {
         len
     };
+    let eff_loop_depth = if !remapped_ld.is_empty() { Some(remapped_ld.as_slice()) } else { loop_depth };
     if new_len <= 2 {
         return new_len;
     }
@@ -526,7 +588,7 @@ pub(super) fn optimize_ops_inner(
     // --- Pass D2: Whole-function callee-saved (`x19..x26` on ARM64, `rbx, r12..r15` on x86_64) pinning ---
     // Single-BB frameless-eligible leaves have `worth_frame == false` and skip Pass D2 directly.
     if !(pa.can_be_frameless && !pa.has_multi_bb) {
-        pin_callee_saved_slots(sc, ops, new_len, max_off, unlimited, after_b_finish, is_x86);
+        pin_callee_saved_slots(sc, ops, new_len, max_off, unlimited, after_b_finish, is_x86, eff_loop_depth);
     }
 
     // --- Pass E: Adjacent single-use `FLAG_DEAD_D` (`0x8000` with `fd_lo == 0`) stamping ---
@@ -535,6 +597,14 @@ pub(super) fn optimize_ops_inner(
             continue;
         }
         if ops[i].code == OP_FRAMEADDR && ops[i].a >= (1 << 24) {
+            continue;
+        }
+        // `OP_CONST` zero emits `str xzr, [sp, #d]` (`const_zero_store`), so it never forwards via `r0`;
+        // leave `FLAG_DEAD_D` clear so Pass F can cache it into `x12..x15` with `FLAG_REG_ONLY_D`.
+        if ops[i].code == OP_CONST && ops[i].a == 0 && ops[i].b == 0 {
+            continue;
+        }
+        if matches!(ops[i].code, OP_SELECT | OP_MULHU | OP_MULHS | OP_MADD | OP_MSUB | OP_BITOP) {
             continue;
         }
         // Non-`x0` / narrow `OP_PARAM`, `OP_RETVAL`, and `TY_I8`/`TY_I16` bitwise/shift ops cannot forward via `r0`;
@@ -600,6 +670,7 @@ fn cache_bb_scratch_regs(
     let is_barrier = |op: &Op| {
         op.code == OP_TLSADDR
             || op.code == OP_INSN
+            || op.code == OP_RAW_A64
             || (is_x86
                 && ((matches!(op.code, OP_ARG | OP_ARGS) && (op.flags & 7) >= 4)
                     || (matches!(op.code, OP_ARGSTK | OP_PARAMSTK) && op.ty == TY_I128)))
@@ -802,9 +873,28 @@ fn cache_bb_scratch_regs(
                 ([u32::MAX; 4], [0u8; 4], [0usize; 4], [0usize; 4], [0usize; 4]);
             continue;
         }
-        // 3. Allocate a scratch cache register (`x12..x15`) for `ops[i].d` when not pinned to `x19..x26` or `FLAG_DEAD_D`.
-        if has_dead_d(ops[i].flags) || unpack_fd(ops[i].flags) != 0 {
+        // 3. Allocate a scratch cache register (`x12..x15`) for `ops[i].d` when not pinned to `x19..x26`.
+        //    If `ops[i]` carries `FLAG_DEAD_D` for an adjacent `ops[i+1].b` consumer whose `ops[i+1].a` is ALREADY
+        //    cached in a register, `Tables::forward_b_mov` will NOT fire (`patch_ra_reg != 0`), so allow Pass F to
+        //    replace the dead `FLAG_DEAD_D` with a `FLAG_REG_ONLY_D` scratch register whenever one is available!
+        if unpack_fd(ops[i].flags) != 0 {
             continue;
+        }
+        let had_dead_d = has_dead_d(ops[i].flags);
+        if had_dead_d {
+            let blocked_b_fwd = i + 1 < cur_bb_end
+                && !sc.is_head[i + 1]
+                && ops[i + 1].a != ops[i].d
+                && ops[i + 1].b == ops[i].d
+                && {
+                    let ak = gpr_cons_a_kind(&ops[i + 1]);
+                    ak != 0
+                        && (unpack_ca(ops[i + 1].flags) != 0
+                            || (0..4).any(|k| reg_slot[k] == ops[i + 1].a && reg_kind[k] == ak))
+                };
+            if !blocked_b_fwd {
+                continue;
+            }
         }
         let mut prod = gpr_fill_d_kind(&ops[i]);
         let require_reg_only = prod == 0 && narrow_bitwise_direct_ok(&ops[i]);
@@ -823,9 +913,12 @@ fn cache_bb_scratch_regs(
         let (bb_uses, bb_cacheable, first_use, last_use, redefined_in_bb) =
             (info.uses, info.cacheable, info.first_use as usize, info.last_use as usize, info.redefined);
         // `FLAG_REG_ONLY_D` omits `str` only when every read of this def is served from the pinned register.
+        let single_bb_fn = cur_bb_start == 1
+            && cur_bb_end == new_len
+            && matches!(ops[new_len - 1].code, OP_RET | OP_RETI | OP_TRAP | OP_TAILCALL | OP_TAILCALLIND);
         let reg_only = bb_uses == bb_cacheable
-            && (redefined_in_bb || (slot_meta.writes == 1 && bb_uses == slot_meta.reads as u32));
-        if require_reg_only && !reg_only {
+            && (redefined_in_bb || single_bb_fn || (slot_meta.writes == 1 && bb_uses == slot_meta.reads as u32));
+        if (require_reg_only || had_dead_d) && !reg_only {
             continue;
         }
         // Pick a free register, else an unpinned dead register, else the unpinned register with the furthest next use.
@@ -872,6 +965,9 @@ fn cache_bb_scratch_regs(
             }
         }
         if let Some(k) = chosen {
+            if had_dead_d {
+                ops[i].flags &= !FLAG_DEAD_D;
+            }
             (reg_slot[k], reg_kind[k], reg_pinned_until[k], reg_first_use[k], reg_last_use[k]) =
                 (d, prod, if reg_only { last_use } else { 0 }, first_use, last_use);
             ops[i].flags |= pack_fd(SCRATCH_TAGS[k]) | if reg_only { FLAG_REG_ONLY_D } else { 0 };

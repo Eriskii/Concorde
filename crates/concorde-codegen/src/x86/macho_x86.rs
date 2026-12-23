@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use concorde_cpu::shared_pool;
+use concorde_cpu::{FxMap, shared_pool};
 use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuTimes, write_file};
@@ -19,7 +19,7 @@ use crate::macho::check_ids;
 use crate::macho_fixups::{import_table, par_copy_bytes};
 use crate::opcodes::*;
 use crate::strip::Funcs;
-use crate::unwind::push_lsda_bounded;
+use crate::unwind::{lsda_shape_eq, lsda_shape_hash, push_lsda_bounded};
 
 use super::gpu::{X86GpuBackend, emit_x86_cpu, plan_x86_cpu};
 
@@ -134,17 +134,30 @@ pub fn compile_macho_inner(
     let mut lsda_recs = Vec::new();
     if has_pers {
         let mut sites = Vec::new();
+        let dedup = m.compact_eh;
+        let mut lsda_dedup: FxMap<(u64, u32), Vec<(u32, u32, u32)>> = FxMap::default();
         let n_live = live_fns.len();
         for idx in 0..n_live {
             if !live_fns[idx].2 {
                 continue;
             }
             let (s, e) = (live_fns[idx].0, live_fns[idx].1);
+            if dedup {
+                let key = (lsda_shape_hash(ops, blocks, s, e), e - s);
+                if let Some(cands) = lsda_dedup.get(&key)
+                    && let Some(&(_, _, off)) =
+                        cands.iter().find(|&&(s1, e1, _)| lsda_shape_eq(ops, blocks, s1, e1, s, e))
+                {
+                    live_fns[idx].4 = off;
+                    continue;
+                }
+            }
             let end_ref = live_fns.get(idx + 1).map_or(n_ops as u32, |next| next.0);
             let s_byte = plan.op_byte_off.get(s as usize).copied().unwrap_or(plan.total_bytes);
             let e_byte = plan.op_byte_off.get(end_ref as usize).copied().unwrap_or(plan.total_bytes);
             let fn_byte_bound = e_byte.saturating_sub(s_byte) as u64;
-            live_fns[idx].4 = lsda.len() as u32;
+            let off = lsda.len() as u32;
+            live_fns[idx].4 = off;
             if let Some(bad) = push_lsda_bounded(
                 ops,
                 blocks,
@@ -160,6 +173,10 @@ pub fn compile_macho_inner(
                 return Err(CompileError::Other(format!(
                     "codegen error at op {bad}: landing pad names a block that does not exist"
                 )));
+            }
+            if dedup {
+                let key = (lsda_shape_hash(ops, blocks, s, e), e - s);
+                lsda_dedup.entry(key).or_default().push((s, e, off));
             }
         }
     }

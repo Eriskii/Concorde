@@ -91,6 +91,9 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
         }
         false
     };
+    let bad_non_copy_proj = |idx: usize, t: u32, copy_memo: &mut FxMap<u32, Copyness>| {
+        t != 0 && !copy_ok(t, copy_memo) && !is_place_base(idx as u32)
+    };
     let mut has_shared_ref = false;
     let mut has_assign = false;
     let mut has_loop = false;
@@ -99,14 +102,9 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
     let mut n_non_copy_locals = 0usize;
     let mut has_carry_escape = tb.ret != 0 && shared.carries_fast(cx, tb.ret, carry_memo);
     for i in 0..n {
-        let kd = b.kind[i];
-        let fl = b.flags[i];
-        let t = ty_of(i);
-        if t != 0 && bad_ty(t) {
-            return false;
-        }
+        let (kd, fl, t) = (b.kind[i], b.flags[i], ty_of(i));
         let pt = tb.pexp.get(i).copied().unwrap_or(0);
-        if pt != 0 && pt != t && bad_ty(pt) {
+        if (t != 0 && bad_ty(t)) || (pt != 0 && pt != t && bad_ty(pt)) {
             return false;
         }
         match kd {
@@ -115,15 +113,10 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 let r = b.res[i];
                 if res::class(r) == res::LOCAL {
                     let d = alias_root_in(&b.alias, res::payload(r));
-                    let mut lt = ty_of(d as usize);
-                    if lt == 0 {
-                        lt = tb.pexp.get(d as usize).copied().unwrap_or(0);
-                    }
+                    let lt = match ty_of(d as usize) { 0 => tb.pexp.get(d as usize).copied().unwrap_or(0), x => x };
                     if (lt != 0 && !copy_ok(lt, copy_memo)) || (t != 0 && t != lt && !copy_ok(t, copy_memo)) {
                         has_non_copy_local = true;
-                        if non_copy_locals[..n_non_copy_locals].contains(&d)
-                            || n_non_copy_locals >= non_copy_locals.len()
-                        {
+                        if non_copy_locals[..n_non_copy_locals].contains(&d) || n_non_copy_locals >= non_copy_locals.len() {
                             return false;
                         }
                         non_copy_locals[n_non_copy_locals] = d;
@@ -131,40 +124,27 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                     }
                 }
             }
-            k::E_FIELD | k::E_TUPLE_FIELD => {
-                if t != 0 && !copy_ok(t, copy_memo) && !is_place_base(i as u32) {
-                    return false;
-                }
-            }
-            k::E_STRUCT => {
-                if fl & k::F_HAS_BASE != 0 && t != 0 && !copy_ok(t, copy_memo) {
-                    return false;
-                }
-            }
-            k::E_BINARY => {
-                if (k::B_EQ..=k::B_GE).contains(&(fl & k::F_OP_MASK)) {
-                    let (Some(lhs), Some(rhs)) = two_kids(i as u32) else { return false };
-                    if tb.callee.contains_key(&(i as u32))
-                        || !is_scalar_ty(cx, ty_of(lhs as usize))
-                        || !is_scalar_ty(cx, ty_of(rhs as usize))
-                    {
-                        has_autoref_shared = true;
-                    }
+            k::E_FIELD | k::E_TUPLE_FIELD if bad_non_copy_proj(i, t, copy_memo) => return false,
+            k::E_STRUCT if fl & k::F_HAS_BASE != 0 && t != 0 && !copy_ok(t, copy_memo) => return false,
+            k::E_BINARY if (k::B_EQ..=k::B_GE).contains(&(fl & k::F_OP_MASK)) => {
+                let (Some(lhs), Some(rhs)) = two_kids(i as u32) else { return false };
+                if tb.callee.contains_key(&(i as u32))
+                    || !is_scalar_ty(cx, ty_of(lhs as usize))
+                    || !is_scalar_ty(cx, ty_of(rhs as usize))
+                {
+                    has_autoref_shared = true;
                 }
             }
             k::E_ASSIGN => {
-                let Some(lhs) = first_kid(i as u32) else { return false };
-                if !is_mut_local_lhs(lhs) {
+                if !first_kid(i as u32).is_some_and(is_mut_local_lhs) {
                     return false;
                 }
                 has_assign = true;
             }
             k::E_ASSIGN_OP => {
-                if tb.callee.contains_key(&(i as u32)) {
-                    return false;
-                }
                 let (Some(lhs), Some(rhs)) = two_kids(i as u32) else { return false };
-                if !is_scalar_ty(cx, ty_of(lhs as usize))
+                if tb.callee.contains_key(&(i as u32))
+                    || !is_scalar_ty(cx, ty_of(lhs as usize))
                     || !is_scalar_ty(cx, ty_of(rhs as usize))
                     || !is_mut_local_lhs(lhs)
                 {
@@ -176,46 +156,45 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 if fl & k::F_REF_MUT != 0 {
                     return false;
                 }
-                if fl & k::F_REF_RAW == 0 {
-                    has_shared_ref = true;
-                }
+                has_shared_ref |= fl & k::F_REF_RAW == 0;
             }
             k::E_INDEX => {
-                if tb.callee.contains_key(&(i as u32)) {
-                    return false;
-                }
                 let Some(c) = first_kid(i as u32) else { return false };
                 let mut ct = ty_of(c as usize);
                 if cx.tys.kind(ct) == tk::REF {
                     ct = cx.tys.pointee(ct).unwrap_or(0);
                 }
-                if !matches!(cx.tys.kind(ct), tk::ARRAY | tk::SLICE)
-                    || (t != 0 && !copy_ok(t, copy_memo) && !is_place_base(i as u32))
+                if tb.callee.contains_key(&(i as u32))
+                    || !matches!(cx.tys.kind(ct), tk::ARRAY | tk::SLICE)
+                    || bad_non_copy_proj(i, t, copy_memo)
                 {
                     return false;
                 }
+            }
+            k::E_CALL if tb.callee.get(&(i as u32)).is_some_and(|&(d, _)| shared.well_known(cx).is_cell_write(d)) => {
+                return false;
             }
             k::E_METHOD => {
                 if t == 0 || shared.carries_fast(cx, t, carry_memo) {
                     return false;
                 }
                 let Some(&(d, ref args)) = tb.callee.get(&(i as u32)) else { return false };
+                if shared.well_known(cx).is_cell_write(d) {
+                    return false;
+                }
                 let sr = shared.self_ref_cached(cx, d);
                 if sr == 2 || (sr == 0 && args.first().is_some_and(|&a| cx.tys.kind(a) == tk::REF_MUT)) {
                     return false;
                 }
-                if sr == 1
+                has_autoref_shared |= sr == 1
                     || args.first().is_some_and(|&a| cx.tys.kind(a) == tk::REF)
                     || first_kid(i as u32)
-                        .is_some_and(|c| matches!(cx.tys.kind(ty_of(c as usize)), tk::STR | tk::SLICE | tk::DYN))
-                {
-                    has_autoref_shared = true;
-                }
+                        .is_some_and(|c| matches!(cx.tys.kind(ty_of(c as usize)), tk::STR | tk::SLICE | tk::DYN));
             }
             k::E_UNARY if fl & 3 == k::U_DEREF => {
                 let Some(c) = first_kid(i as u32) else { return false };
                 if !matches!(cx.tys.kind(ty_of(c as usize)), tk::REF | tk::PTR_CONST | tk::PTR_MUT)
-                    || (t != 0 && !copy_ok(t, copy_memo) && !is_place_base(i as u32))
+                    || bad_non_copy_proj(i, t, copy_memo)
                 {
                     return false;
                 }
@@ -224,12 +203,8 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 if kd == k::E_BLOCK && fl & (k::F_ASYNC | k::F_GEN) != 0 {
                     return false;
                 }
-                if matches!(kd, k::E_LOOP | k::E_WHILE | k::E_FOR) {
-                    has_loop = true;
-                }
-                if t != 0 && shared.carries_fast(cx, t, carry_memo) {
-                    has_carry_escape = true;
-                }
+                has_loop |= matches!(kd, k::E_LOOP | k::E_WHILE | k::E_FOR);
+                has_carry_escape |= t != 0 && shared.carries_fast(cx, t, carry_memo);
             }
             k::STMT_LET if fl & k::F_LET_INIT == 0 => return false,
             k::PAT_IDENT | k::PAT_FIELD => {
@@ -243,27 +218,17 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                 }
                 let p = b.parent[i];
                 if p != AST_NONE && b.kind[p as usize] != k::PARAM {
-                    if (t != 0 && shared.carries_fast(cx, t, carry_memo))
-                        || (pt != 0 && shared.carries_fast(cx, pt, carry_memo))
-                    {
-                        has_carry_escape = true;
-                    }
+                    has_carry_escape |= (t != 0 && shared.carries_fast(cx, t, carry_memo))
+                        || (pt != 0 && shared.carries_fast(cx, pt, carry_memo));
                 }
                 if (t != 0 && !copy_ok(t, copy_memo)) || (pt != 0 && pt != t && !copy_ok(pt, copy_memo)) {
                     has_non_copy_local = true;
-                    if fl & k::F_HAS_SUB != 0
-                        || p == AST_NONE
-                        || !matches!(b.kind[p as usize], k::PARAM | k::STMT_LET)
-                    {
+                    if fl & k::F_HAS_SUB != 0 || p == AST_NONE || !matches!(b.kind[p as usize], k::PARAM | k::STMT_LET) {
                         return false;
                     }
                 }
             }
-            k::SELF_PARAM => {
-                if t != 0 && !copy_ok(t, copy_memo) {
-                    has_non_copy_local = true;
-                }
-            }
+            k::SELF_PARAM if t != 0 && !copy_ok(t, copy_memo) => has_non_copy_local = true,
             _ => {}
         }
         if (has_shared_ref && has_carry_escape)

@@ -118,7 +118,7 @@ pub fn build(
     user_src: &str,
     graph: &Graph,
     pms: &[usize],
-) -> Result<Option<Vec<PathBuf>>, String> {
+) -> Result<Option<(Vec<PathBuf>, Vec<PathBuf>)>, String> {
     if cfg.test.is_some() || !cfg.target.is_host() {
         return Ok(None);
     }
@@ -336,7 +336,7 @@ pub fn build(
             return Err("proc-macro host: its back end panicked after its executable was made".into());
         }
         drop(scratch);
-        Ok(Some(out.user_files))
+        Ok(Some((out.user_files, out.tracked_inputs)))
     })
 }
 

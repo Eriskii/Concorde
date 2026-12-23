@@ -38,9 +38,20 @@ impl Chk<'_> {
         t
     }
 
-    /// Trait upcasting (`dyn Sub` to `dyn Super`): both object types, with different principal traits. An unsizing
-    /// (the pointer gets the supertrait's vtable), not a unification.
+    /// Trait upcasting (`dyn Sub` to `dyn Super`): verifies `Super` is an elaborated supertrait of `Sub`, auto traits
+    /// hold, generic args fit, and associated type bindings agree. Read-only predicate; use [`Self::upcast_unify`] at
+    /// coercion/cast sites to unify inferred supertrait args and associated bindings.
     pub fn is_upcast(&mut self, from: u32, to: u32) -> bool {
+        let bi = self.inf.cur_body;
+        self.check_upcast(bi, from, to, false)
+    }
+
+    /// Like [`Self::is_upcast`], unifying supertrait generic arguments and associated-type bindings on success.
+    pub fn upcast_unify(&mut self, bi: usize, from: u32, to: u32) -> bool {
+        self.check_upcast(bi as u32, from, to, true)
+    }
+
+    fn check_upcast(&mut self, bi: u32, from: u32, to: u32, unify: bool) -> bool {
         let (a, b) = (self.shallow(from), self.shallow(to));
         if self.kind(a) != tk::DYN || self.kind(b) != tk::DYN {
             return false;
@@ -51,20 +62,104 @@ impl Chk<'_> {
             return false;
         }
         let (pa, pb) = (dyn_parts(&la), dyn_parts(&lb));
-        let (aa, ab) = (&la[pa.autos], &lb[pb.autos]);
-        if ab.iter().all(|t| aa.contains(t)) {
-            return true;
+        let (aa, ab) = (&la[pa.autos.clone()], &lb[pb.autos.clone()]);
+        if !ab.iter().all(|t| aa.contains(t)) {
+            if bi == UNSET {
+                return false;
+            }
+            let prev = self.use_eval;
+            self.use_eval = true;
+            let ok = ab.iter().all(|&t| aa.contains(&t) || self.solve_trait(bi as usize, t, &[a], false) == Status::Ok);
+            self.use_eval = prev;
+            if !ok {
+                return false;
+            }
         }
-        let bi = self.inf.cur_body;
-        if bi == UNSET {
+        // Elaborate `from`'s principal trait to confirm `pb.principal` is a supertrait and obtain its substituted args.
+        let mut pargs = Vec::with_capacity(1 + pa.args.len());
+        pargs.push(a);
+        pargs.extend_from_slice(&la[pa.args.clone()]);
+        let supers = self.s.elaborate(pa.principal, &pargs);
+        let target_args = &lb[pb.args.clone()];
+        let mut matched: Option<Vec<u32>> = None;
+        for (tr, mut sargs) in supers.iter().cloned() {
+            if tr != pb.principal || sargs.len() != 1 + target_args.len() {
+                continue;
+            }
+            if bi != UNSET {
+                for x in sargs.iter_mut().skip(1) {
+                    if *x & CONST_TAG == 0 && self.s.tcx.arg_flags(*x) & concorde_ty::consts::tf::HAS_PROJ != 0 {
+                        *x = self.norm_now(bi as usize, *x);
+                    }
+                }
+            }
+            if sargs[1..].iter().zip(target_args).all(|(&x, &y)| self.fits(x, y, 0)) {
+                matched = Some(sargs);
+                break;
+            }
+        }
+        let Some(sargs) = matched else {
             return false;
+        };
+        let src_binds = &la[pa.binds.clone()];
+        let tgt_binds = &lb[pb.binds.clone()];
+        let mut proj_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut pending_projs: Vec<(u32, Vec<u32>, u32)> = Vec::new();
+        for pair in tgt_binds.chunks_exact(2) {
+            let (item, t_term) = (pair[0], pair[1]);
+            if let Some(src_pair) = src_binds.chunks_exact(2).find(|c| c[0] == item) {
+                let s_term = src_pair[1];
+                if !self.fits(s_term, t_term, 0) {
+                    return false;
+                }
+                if unify {
+                    proj_pairs.push((s_term, t_term));
+                }
+            } else if bi != UNSET {
+                let owner = self.w.parent(item);
+                let alias_args = if owner == pb.principal {
+                    Some(sargs.clone())
+                } else if self.w.gen_total[owner as usize] == 1 {
+                    Some(vec![a])
+                } else {
+                    supers.iter().find(|(t, _)| *t == owner).map(|(_, a)| a.clone())
+                };
+                if let Some(aargs) = alias_args {
+                    match self.solve_proj(bi as usize, item, &aargs) {
+                        Ok(s_term) => {
+                            let is_rigid = self.kind(s_term) == tk::ALIAS_PROJ && self.ent(s_term)[1] == item;
+                            if !is_rigid {
+                                if !self.fits(s_term, t_term, 0) {
+                                    return false;
+                                }
+                                if unify {
+                                    proj_pairs.push((s_term, t_term));
+                                }
+                            } else if unify {
+                                pending_projs.push((item, aargs, t_term));
+                            }
+                        }
+                        Err(_) if unify => pending_projs.push((item, aargs, t_term)),
+                        Err(_) => {}
+                    }
+                }
+            }
         }
-        let ab = ab.to_vec();
-        let prev = self.use_eval;
-        self.use_eval = true;
-        let ok = ab.iter().all(|&t| aa.contains(&t) || self.solve_trait(bi as usize, t, &[a], false) == Status::Ok);
-        self.use_eval = prev;
-        ok
+        if unify {
+            for (&x, &y) in sargs[1..].iter().zip(target_args) {
+                self.unify(x, y);
+            }
+            for (s_term, t_term) in proj_pairs {
+                self.unify(s_term, t_term);
+            }
+            if bi != UNSET {
+                for (item, aargs, t_term) in pending_projs {
+                    let alias = self.s.tcx.alias(item, &aargs);
+                    self.push_proj(bi as usize, alias, t_term);
+                }
+            }
+        }
+        true
     }
 
     /// `dyn Tr + Send` to `dyn Tr` (rustc's unsizing that drops auto traits; the vtable is the same): both object types

@@ -22,29 +22,29 @@ pub(super) fn is_ovf_cand_op(op: &Op) -> bool {
 /// Compact 4-byte slot operand descriptor (`([Access; 3], usize)` returns in 2 registers instead of spilling 44 B).
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub(super) struct Access {
+pub(crate) struct Access {
     /// 0 = `op.d`, 1 = `op.a`, 2 = `op.b`.
-    pub(super) field: u8,
-    pub(super) input: bool,
-    pub(super) size: u8,
+    pub(crate) field: u8,
+    pub(crate) input: bool,
+    pub(crate) size: u8,
     /// Direct reach in KiB (`4, 8, 16, 32` -> `4096..=32768`).
-    pub(super) lim_k: u8,
+    pub(crate) lim_k: u8,
 }
 
 impl Access {
     #[inline]
-    pub(super) fn lim(self) -> u32 {
+    pub(crate) fn lim(self) -> u32 {
         (self.lim_k as u32) << 10
     }
 }
 
 #[inline]
-pub(super) fn tsz(ty: u8) -> u32 {
+pub(crate) fn tsz(ty: u8) -> u32 {
     1u32 << TY_LOG2[(ty as usize).min(N_TY - 1)]
 }
 
 #[inline]
-pub(super) fn reach(size: u32) -> u32 {
+pub(crate) fn reach(size: u32) -> u32 {
     match size {
         1 => 4096,
         2 => 8192,
@@ -65,7 +65,7 @@ fn reach_k(size: u8) -> u8 {
 
 /// Zero-allocation slot operand descriptor matching `concorde_codegen::far::operands` exactly.
 #[inline]
-pub(super) fn op_accesses(op: &Op) -> ([Access; 3], usize) {
+pub(crate) fn op_accesses(op: &Op) -> ([Access; 3], usize) {
     let z = Access { field: 0, input: true, size: 0, lim_k: 0 };
     let t = tsz(op.ty) as u8;
     let sub = (op.flags & 7) as u8;
@@ -107,12 +107,18 @@ pub(super) fn op_accesses(op: &Op) -> ([Access; 3], usize) {
         OP_VST | OP_ZST => a1(i(0, 8)),
         OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => a3(o(0, t), i(1, 8), i(2, t)),
         OP_ATOMIC_CAS => a3(pair(0, t + 1), i(1, 8), Access { field: 2, input: true, size: 2 * t, lim_k: 4 }),
+        OP_SELECT if sub == 0 => a3(o(0, t), i(1, 1), Access { field: 2, input: true, size: 2 * t, lim_k: 4 }),
+        OP_SELECT => a3(o(0, t), i(1, 1), i(2, t)),
+        OP_MULHU | OP_MULHS => a3(o(0, t), i(1, t), i(2, t)),
+        OP_MADD | OP_MSUB => a3(o(0, t), Access { field: 1, input: true, size: 2 * t, lim_k: 4 }, i(2, t)),
+        OP_BITOP if sub == 3 => a3(o(0, t), i(1, t), i(2, t)),
+        OP_BITOP => a2(o(0, t), i(1, t)),
         _ => ([z; 3], 0),
     }
 }
 
 #[inline]
-pub(super) fn slot_of(op: &Op, field: u8) -> u32 {
+pub(crate) fn slot_of(op: &Op, field: u8) -> u32 {
     match field {
         0 => op.d,
         1 => op.a,
@@ -121,7 +127,7 @@ pub(super) fn slot_of(op: &Op, field: u8) -> u32 {
 }
 
 #[inline]
-pub(super) fn slot_mut(op: &mut Op, field: u8) -> &mut u32 {
+pub(crate) fn slot_mut(op: &mut Op, field: u8) -> &mut u32 {
     match field {
         0 => &mut op.d,
         1 => &mut op.a,
@@ -167,7 +173,7 @@ pub(super) fn count_slot_reads(op: &Op, slot: u32) -> u32 {
 /// Pure side-effect-free ops writing `op.d` with zero global/func/import/memory/trap effects (safe to DCE into `OP_NOP`
 /// when `op.d` is a clean non-aliased scalar slot with 0 remaining reads).
 #[inline]
-pub(super) fn is_pure_scalar_def(op: &Op) -> bool {
+pub(crate) fn is_pure_scalar_def(op: &Op) -> bool {
     op.ty != TY_I128
         && matches!(
             op.code,
@@ -196,11 +202,17 @@ pub(super) fn is_pure_scalar_def(op: &Op) -> bool {
                 | OP_FCMP_EQ..=OP_FCMP_GE
                 | OP_SITOFP..=OP_FPTRUNC
                 | OP_PTRIDX
+                | OP_SELECT
+                | OP_MULHU
+                | OP_MULHS
+                | OP_MADD
+                | OP_MSUB
+                | OP_BITOP
         )
 }
 
 #[inline]
-pub(super) fn ends_bb(code: u8) -> bool {
+pub(crate) fn ends_bb(code: u8) -> bool {
     matches!(
         code,
         OP_BR
@@ -305,6 +317,13 @@ pub(super) fn gpr_cons_a_kind(op: &Op) -> u8 {
             _ => 0,
         },
         OP_LOAD | OP_LOAD_IDX | OP_ATOMIC_LOAD | OP_PTRIDX => 4,
+        OP_CALLIND if op.ty == TY_I64 && (op.flags & 7) == 0 => 4,
+        OP_ARGS => match op.ty {
+            TY_PTR if (op.flags & 7) == 0 => 4,
+            TY_I8 => 1,
+            TY_I16 => 2,
+            _ => 0,
+        },
         OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_UDIV | OP_UREM | OP_ADDI
         | OP_SUBI | OP_ANDI | OP_ORI | OP_XORI | OP_SHLI | OP_LSHRI | OP_NEG | OP_NOT | OP_ADDOVF_U | OP_SUBOVF_U
         | OP_MULOVF_U | OP_ICMP_EQ | OP_ICMP_NE | OP_ICMP_ULT | OP_ICMP_ULE | OP_JMP_EQ | OP_JMP_NE | OP_JMP_ULT
@@ -373,7 +392,7 @@ pub(super) fn gpr_cons_b_kind(op: &Op) -> (u8, u8) {
 /// Whether unsigned immediate `v` is valid for `OP_ICMP_*` / `OP_JMP_*` `sub = 1` (`K_ADD12` `#imm12`, `0..4096`)
 /// without altering sign-extension or width semantics.
 #[inline]
-pub(super) fn cmp_imm_ok(code: u8, ty: u8, v: u64) -> bool {
+pub(crate) fn cmp_imm_ok(code: u8, ty: u8, v: u64) -> bool {
     let signed = matches!(code, OP_ICMP_SLT | OP_ICMP_SLE | OP_JMP_SLT | OP_JMP_SLE);
     match (ty, signed) {
         (TY_I8, false) => v < 256,
@@ -387,7 +406,7 @@ pub(super) fn cmp_imm_ok(code: u8, ty: u8, v: u64) -> bool {
 /// Evaluates an integer comparison (`kind`: `0=EQ, 1=NE, 2=ULT, 3=ULE, 4=SLT, 5=SLE`) on two known constants at width
 /// `ty`, matching ARM64 `emit_cmp` (`is_imm == false`) and `emit_cmp_imm` (`is_imm == true`, non-negative `#imm12`).
 #[inline]
-pub(super) fn eval_const_cmp(kind: u8, ty: u8, va: u64, vb: u64, is_imm: bool) -> bool {
+pub(crate) fn eval_const_cmp(kind: u8, ty: u8, va: u64, vb: u64, is_imm: bool) -> bool {
     let bits = (tsz(ty) as u32) * 8;
     let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
     let ua = va & mask;
@@ -429,41 +448,65 @@ pub(super) fn aligned_and_in_reach(slot: u32, kind_1_4: u8) -> bool {
     (slot & ((1u32 << s) - 1)) == 0 && (slot >> s) < 4096
 }
 
+/// Conservative exact subset of `Tables::op_prod_kind` (`tables.rs:113`): returns `0` whenever `prev` writes
+/// directly to a cache register (`FD != 0` / `FLAG_REG_ONLY_D`), emits `str xzr` (`const_zero_store`), or emits
+/// `OP_COPY` direct-store (`CA != 0`), guaranteeing `prev` really stores its scalar output from `r0`.
+#[inline]
+fn exact_prod_kind(prev: &Op) -> u8 {
+    if (prev.flags & FLAG_REG_ONLY_D) != 0
+        || unpack_fd(prev.flags) != 0
+        || (prev.code == OP_CONST && prev.a == 0 && prev.b == 0)
+        || (prev.code == OP_COPY && unpack_ca(prev.flags) != 0)
+    {
+        return 0;
+    }
+    gpr_fwd_prod_kind(prev)
+}
+
 /// Conservative exact subset of `concorde_codegen::cpu::tables::Tables::can_forward` on integer/pointer ops.
 #[inline]
 pub(super) fn exact_can_forward(prev: &Op, curr: &Op) -> bool {
-    if (prev.flags & FLAG_REG_ONLY_D) != 0
+    if unpack_ca(curr.flags) != 0
         || matches!(
             curr.code,
-            OP_LOAD | OP_LOAD_IDX | OP_ATOMIC_LOAD | OP_STORE | OP_STORE_IDX | OP_ATOMIC_STORE | OP_ARG
+            OP_LOAD
+                | OP_LOAD_IDX
+                | OP_ATOMIC_LOAD
+                | OP_STORE
+                | OP_STORE_IDX
+                | OP_ATOMIC_STORE
+                | OP_ARG
+                | OP_ARGS
+                | OP_CALLIND
         )
     {
         return false;
     }
     let cons = gpr_cons_a_kind(curr);
-    cons != 0 && gpr_fwd_prod_kind(prev) == cons && prev.d == curr.a && aligned_and_in_reach(curr.a, cons)
+    cons != 0 && exact_prod_kind(prev) == cons && prev.d == curr.a && aligned_and_in_reach(curr.a, cons)
 }
 
 /// Conservative exact subset of `Tables::forward_b_mov` on integer/pointer ops.
+/// Mirrors `tables.rs:158-164`: codegen refuses `forward_b_mov` whenever `ca` or `cb` is cached on `curr`.
 #[inline]
 pub(super) fn exact_forward_b_mov(prev: &Op, curr: &Op) -> bool {
-    if (prev.flags & FLAG_REG_ONLY_D) != 0 {
+    if unpack_ca(curr.flags) != 0 || unpack_cb(curr.flags) != 0 {
         return false;
     }
     let (cons_b, field) = gpr_cons_b_kind(curr);
     field == 2
         && cons_b != 0
-        && gpr_fwd_prod_kind(prev) == cons_b
+        && exact_prod_kind(prev) == cons_b
         && prev.d == curr.b
         && curr.a != curr.b
         && aligned_and_in_reach(curr.b, cons_b)
 }
 
 /// Conservative exact subset of `Tables::can_forward_x9` (`1` = `OP_LOAD` ptr `a`, `2` = `OP_STORE`/`OP_STORE_IDX`
-/// ptr `d`, `3` = `OP_LOAD_IDX` ptr `a`).
+/// ptr `d`, `3` = `OP_LOAD_IDX` ptr `a`). Mirrors `tables.rs:193` (`skip_x9_base_reg == 0` and `direct_reg_words == NO_DIRECT`).
 #[inline]
 pub(super) fn exact_can_forward_x9(prev: &Op, curr: &Op) -> u8 {
-    if (prev.flags & FLAG_REG_ONLY_D) != 0 || gpr_fwd_prod_kind(prev) != 4 {
+    if exact_prod_kind(prev) != 4 || unpack_ca(curr.flags) != 0 || unpack_cb(curr.flags) != 0 {
         return 0;
     }
     if curr.code == OP_LOAD && prev.d == curr.a && aligned_and_in_reach(curr.a, 4) {
@@ -499,8 +542,9 @@ pub(super) fn exact_can_skip_store(curr: &Op, next: &Op) -> bool {
     if exact_forward_b_mov(curr, next) {
         let (cb, _) = gpr_cons_b_kind(next);
         let sz = 1u64 << (cb - 1);
+        let na_sz = if next.code == OP_LOAD_IDX { 8 } else { sz };
         let (na, cd) = (next.a as u64, curr.d as u64);
-        return na + sz <= cd || na >= cd + sz;
+        return na + na_sz <= cd || na >= cd + sz;
     }
     match exact_can_forward_x9(curr, next) {
         1 => true,
@@ -539,7 +583,7 @@ pub(super) fn mark_block_targets(sc: &mut Scratch, block_first_ops: &[u32], fn_s
 /// Disjoint mutable op-buffer pointer for parallel `optimize_reachable` (each live function owns `ops[s..e]`).
 
 #[inline(always)]
-pub(super) fn target_block_of(op: &Op) -> Option<u32> {
+pub(crate) fn target_block_of(op: &Op) -> Option<u32> {
     match op.code {
         OP_BR => Some(op.a),
         OP_JMPNZ | OP_JMPZ | OP_BR_OVF => Some(op.b),
@@ -683,6 +727,13 @@ pub(super) fn classify_slots_fused(sc: &mut Scratch, ops: &[Op]) -> PassAInfo {
                             | OP_ATOMIC_XCHG
                             | OP_ATOMIC_CAS
                             | OP_FETCH_ADD..=OP_FETCH_NAND
+                            | OP_SELECT
+                            | OP_MULHU
+                            | OP_MULHS
+                            | OP_MADD
+                            | OP_MSUB
+                            | OP_RAW_A64
+                            | OP_BITOP
                     ))
             {
                 can_be_frameless = false;

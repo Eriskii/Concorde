@@ -56,6 +56,7 @@ pub(crate) fn eager_own_only(cfg: &Cfg, keep: bool, shared: bool) -> bool {
 /// context, loader output, expander, and typed bodies handed to the program's build.
 pub(crate) struct BackOut {
     pub user_files: Vec<std::path::PathBuf>,
+    pub tracked_inputs: Vec<std::path::PathBuf>,
     pub keep: Option<concorde_front::run::HostBack>,
     pub typed: Option<HostTyped>,
 }
@@ -123,6 +124,11 @@ pub(crate) fn back(
     let user = user_crate(&dump)?;
     let lib_ids = lib_crates(&world.ld, &cr.libs);
     let user_files = user_files(&world.ld);
+    let tracked_inputs = if cfg.incremental.is_some() && !cfg.check_only && !cfg.pm_host {
+        crate::pipeline::tracked_inputs(&world.ld, cfg)
+    } else {
+        Vec::new()
+    };
     let pass2_skip = host.filter(|h| h.lowering).map(|h| {
         let names: Vec<&str> = world.corpus.specs.iter().map(|s| s.name.as_str()).collect();
         pass2_skip_crates(&names, user, &lib_ids, &h.host_only_libs, h.program_uses_proc_macro)
@@ -461,6 +467,10 @@ pub(crate) fn back(
             sc.notes.push(format!("{} type errors in the user crate (stubbed: --keep-going)", failing.len()));
         }
     }
+    let capture_inc = cfg.inc_capture_out.is_some() && !keep && !cfg.pm_host && !cfg.check_only;
+    let inc_verdicts = capture_inc.then(|| tr.verdicts.clone());
+    let inc_own_krates = capture_inc.then(|| own.clone());
+    let inc_own_files = capture_inc.then(|| crate::pipeline::own_rs_files(&world.ld, cr));
     maybe_defer!(batch);
     let (bck, mut keep_alive) = if host.is_none() && !cfg.pm_host && !cfg.no_borrowck {
         crate::borrowck::start(cfg, sched, ordered, &tr.verdicts, &p.facts, &p.sworld, &p.tcx, &dump, own)
@@ -485,7 +495,7 @@ pub(crate) fn back(
         drop(world.ex.pm.take());
         let (gpu, rest) = world.into_parts();
         std::mem::forget((gpu, rest, p, keep_alive, src, adts_opt, adts_bg, ahead, by_def, closures, deferred_drops));
-        return Ok(BackOut { user_files, keep: None, typed: None });
+        return Ok(BackOut { user_files, tracked_inputs, keep: None, typed: None });
     }
 
     let t = Instant::now();
@@ -636,19 +646,25 @@ pub(crate) fn back(
             sc.notes.push(format!("lowering of the rest, beside the program's front: {:.1} ms", ms(t)));
             let _ = pending_tx.send(r.map(|(prior, m)| HostLowered(prior, m)));
         }
-        return Ok(BackOut { user_files, keep: None, typed: None });
+        return Ok(BackOut { user_files, tracked_inputs, keep: None, typed: None });
     }
     let adts_final = match adts_opt.take() {
         Some(a) => a,
         None => adts_bg.expect("ADT table").join().expect("ADT table clone thread").0,
     };
+    if capture_inc {
+        p.tcx.freeze();
+    }
+    let inc_adts = capture_inc.then(|| adts_final.clone());
+    let inc_tcx = capture_inc.then(|| p.tcx.clone());
+    let inc_lib_krates = capture_inc.then(|| lw.libs.clone());
     let env = lw.env(p.tcx, &world.ctx, adts_final, prior, ahead.lower.take());
     let root_const: Vec<bool> = if cfg.timings || (cfg.keep_going && !cfg.pm_host) {
         roots.iter().map(|&d| is_const(&p.sworld, d)).collect()
     } else {
         vec![]
     };
-    let lo = lw.opts(roots, shards, keep);
+    let lo = lw.opts(roots, shards, keep || capture_inc);
     crate::devaids::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
@@ -699,7 +715,7 @@ pub(crate) fn back(
     }
 
     let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks };
-    let overlapped = bck.as_ref().is_some_and(|b| !b.is_finished());
+    let overlapped = !capture_inc && bck.as_ref().is_some_and(|b| !b.is_finished());
     let cg_res = overlapped.then(|| {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
         crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake.take())
@@ -717,7 +733,67 @@ pub(crate) fn back(
     if !bck_bodies.is_empty() {
         keep_alive = bck_bodies;
     }
-    if !keep && !cfg.pm_host {
+    if capture_inc {
+        drop(dump);
+        let mut undo = crate::codegen::Undo::default();
+        crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, Some(&mut undo), awake.take())?;
+        let prior = lowered.ls.prior.take();
+        undo.apply(&mut lowered.m);
+        if let (Some(prior), Some(inc_tcx), Some(inc_verdicts), Some(inc_libs), Some(slot)) =
+            (prior, inc_tcx, inc_verdicts, inc_lib_krates, cfg.inc_capture_out.as_ref())
+        {
+            let crate_stamps: Vec<concorde_check::inc_pack::CrateStamp> = world
+                .corpus
+                .specs
+                .iter()
+                .enumerate()
+                .map(|(k, s)| concorde_check::inc_pack::CrateStamp {
+                    krate: k as u32,
+                    name: s.name.clone(),
+                    edition: cfg.edition,
+                    fingerprint: 0,
+                })
+                .collect();
+            let typed_vec: Vec<concorde_check::typed::TypedBody> =
+                keep_alive.into_iter().map(|a| std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone())).collect();
+            let verdicts = if inc_verdicts.len() == typed_vec.len() {
+                inc_verdicts
+            } else {
+                vec![concorde_check::exec::Verdict::Clean; typed_vec.len()]
+            };
+            let checked_pack = concorde_check::inc_pack::CheckedPack::new(
+                cfg.target.triple,
+                crate_stamps,
+                p.facts,
+                p.sworld,
+                inc_tcx,
+                typed_vec,
+                verdicts,
+            );
+            let jit = cfg.jit_out.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take()).map(|s| s.0);
+            let patch_map =
+                cfg.patch_map_out.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
+            let cap = crate::inc_patch::IncCapture {
+                world,
+                checked_pack,
+                on_prior: concorde_lower::prior::OnPrior::same_world(*prior),
+                base_mod: lowered.m,
+                src,
+                user_krate: user,
+                own_krates: inc_own_krates.unwrap_or_else(|| vec![user]),
+                own_files: inc_own_files.unwrap_or_default(),
+                lib_krates: inc_libs,
+                user_file: cr.shown.clone(),
+                adts: inc_adts,
+                bck_cache: None,
+                jit,
+                patch_map,
+            };
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::inc_patch::SendIncCapture(cap));
+        }
+        return Ok(BackOut { user_files, tracked_inputs, keep: None, typed: None });
+    }
+    if !keep && !cfg.pm_host && !cfg.in_memory {
         // One-shot CLI exit: skip synchronous `WorldDump` drop right before `generate()`/`_exit(0)`.
         std::mem::forget(dump);
     } else {
@@ -730,11 +806,19 @@ pub(crate) fn back(
         extra: deferred_drops,
     };
     if overlapped {
-        crate::generate::finish_teardown(cfg.threads, keep || cfg.pm_host, world, p.facts, p.sworld, lowered, teardown);
-        return Ok(BackOut { user_files, keep: None, typed: None });
+        crate::generate::finish_teardown(
+            cfg.threads,
+            keep || cfg.pm_host || cfg.in_memory,
+            world,
+            p.facts,
+            p.sworld,
+            lowered,
+            teardown,
+        );
+        return Ok(BackOut { user_files, tracked_inputs, keep: None, typed: None });
     }
     let (keep, typed) = generate(cfg, sc, cr, world, lowered, (p.facts, p.sworld), typed_out, awake, teardown)?;
-    Ok(BackOut { user_files, keep, typed })
+    Ok(BackOut { user_files, tracked_inputs, keep, typed })
 }
 
 /// Per-crate skip mask for a shared-world macro host's second lowering pass: excludes the host's generated root

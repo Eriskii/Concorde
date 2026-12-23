@@ -482,6 +482,28 @@ impl<'m> Interp<'m> {
                     let (x, y) = (self.rd(ty, a)?, self.rd(ty, b)?);
                     self.wr(TY_I8, d, icmp(op.code - OP_ICMP_EQ, ty, x, y) as u128)?;
                 }
+                OP_BITOP => {
+                    let x = self.rd(ty, a)?;
+                    let r: u128 = match (sub, ty) {
+                        (0, TY_I32) => (x as u32).leading_zeros() as u128,
+                        (0, TY_I64) => (x as u64).leading_zeros() as u128,
+                        (1, TY_I32) => (x as u32).reverse_bits() as u128,
+                        (1, TY_I64) => (x as u64).reverse_bits() as u128,
+                        (2, TY_I16) => (x as u16).swap_bytes() as u128,
+                        (2, TY_I32) => (x as u32).swap_bytes() as u128,
+                        (2, TY_I64) => (x as u64).swap_bytes() as u128,
+                        (3, TY_I32) => {
+                            let k = self.rd(TY_I32, b)? as u32;
+                            (x as u32).rotate_right(k) as u128
+                        }
+                        (3, TY_I64) => {
+                            let k = self.rd(TY_I64, b)? as u32;
+                            (x as u64).rotate_right(k) as u128
+                        }
+                        _ => return Err(format!("const eval: unsupported OP_BITOP sub={sub} ty={ty}")),
+                    };
+                    self.wr(ty, d, r)?;
+                }
                 OP_FADD..=OP_FSQRT | OP_FCMP_EQ..=OP_FPTRUNC => self.float(op)?,
                 OP_BR => self.s.pc = self.block_pc(a),
                 OP_JMPNZ | OP_JMPZ => {

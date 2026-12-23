@@ -1,23 +1,33 @@
 //! Control flow: blocks and statements, `if` and `let` chains, `match`, loops, `break` / `continue` / `return`.
 
-use crate::build::{B, Exit, Gave, Op, OpK, SmallU32, VF_SPLIT_FUTURE, VF_SPLIT_FUTURE_ITER, VF_SPLIT_ITER};
+use crate::build::{
+    B, Exit, Gave, Op, OpK, SmallU32, VF_REF_ONLY_TOP, VF_SPLIT_FUTURE, VF_SPLIT_FUTURE_ITER, VF_SPLIT_ITER,
+};
 use crate::ir::*;
 use concorde_check::ast::k;
+
+/// Split-bucket value flags preserved across `if` / `match` merges when every reachable value-producing branch has them.
+const BRANCH_SPLIT_FLAGS: u8 = VF_SPLIT_FUTURE | VF_SPLIT_ITER | VF_SPLIT_FUTURE_ITER | VF_REF_ONLY_TOP;
 
 /// The scope depth of the body's outermost scope (its parameters): a `return` kills every scope above it.
 const FN_SCOPES: usize = 1;
 
 impl B<'_, '_> {
     fn label_of(&self, n: u32) -> u32 {
-        match self.kids_all(n).into_iter().find(|&c| self.kind(c) == k::LIFETIME) {
+        match self.kids(n).into_iter().find(|&c| self.kind(c) == k::LIFETIME) {
             Some(l) => self.tb.body.payload[l as usize],
             None => NONE,
         }
     }
 
-    /// Children including `LIFETIME` labels (not attributes).
-    fn kids_all(&self, n: u32) -> concorde_check::ast::Kids {
-        self.tb.body.kid_list(n)
+    fn match_arms(&self, n: u32) -> SmallU32 {
+        let mut arms = SmallU32::default();
+        for &c in &self.kids(n)[1..] {
+            if self.kind(c) == k::ARM {
+                arms.push(c);
+            }
+        }
+        arms
     }
 
     /// Assigns value `v` to the merge value `r` of a construct (a branch's result): `v` is used, `r` written.
@@ -86,14 +96,11 @@ impl B<'_, '_> {
         }
         self.push_scope();
         let mut stmts = SmallU32::default();
-        for c in self.kids_all(n) {
-            if !matches!(self.kind(c), k::LIFETIME | k::ATTR) {
-                stmts.push(c);
-            }
+        for c in self.kids(n).into_iter().filter(|&c| !matches!(self.kind(c), k::LIFETIME | k::ATTR)) {
+            stmts.push(c);
         }
         let mut tail = None;
         for (i, &s) in stmts.iter().enumerate() {
-            let last = i + 1 == stmts.len();
             match self.kind(s) {
                 k::STMT_LET => self.let_stmt(s)?,
                 k::STMT_SEMI => {
@@ -102,24 +109,18 @@ impl B<'_, '_> {
                     }
                 }
                 kd @ (k::STMT_EXPR | k::E_LIT..=k::E_USE) if kd != k::ARM => {
-                    let e = if kd == k::STMT_EXPR { self.kids(s).last().copied() } else { Some(s) };
-                    if let Some(e) = e {
-                        if last {
+                    if let Some(e) = if kd == k::STMT_EXPR { self.kids(s).last().copied() } else { Some(s) } {
+                        if i + 1 == stmts.len() {
                             tail = Some(self.adj(e)?);
                         } else {
                             self.stmt_effect(e, s)?;
                         }
                     }
                 }
-                // Items, unexpanded macro statements.
                 _ => {}
             }
         }
-        // The tail's value is taken out before the block's locals die.
-        let v = match tail {
-            Some(o) => self.consume(o, n),
-            None => NONE,
-        };
+        let v = match tail { Some(o) => self.consume(o, n), None => NONE };
         self.pop_scope(n);
         if labeled {
             self.k.exits.pop();
@@ -211,11 +212,7 @@ impl B<'_, '_> {
     ) -> Result<(), Gave> {
         // `let (p0, p1, ...) = (e0, e1, ...);` or `let (p0, p1, ...) = match ... { ... => (e0, e1, ...) };`:
         // keep each element's loans separate instead of merging all elements through one tuple aggregate value.
-        if els.is_none()
-            && self.kind(pat) == k::PAT_TUPLE
-            && !self.tb.padj.contains_key(&pat)
-            && !self.k.has_adj.get(init as usize).copied().unwrap_or(false)
-        {
+        if els.is_none() && self.kind(pat) == k::PAT_TUPLE && !self.tb.padj.contains_key(&pat) && !self.has_adj(init) {
             let pk = self.kids(pat);
             if pk.iter().all(|&p| self.kind(p) != k::PAT_REST) {
                 let mut tuple_ops = None;
@@ -250,9 +247,8 @@ impl B<'_, '_> {
         // cancel the outer `E_REF` against the first builtin `padj` peel so `r.TOP` and `r.INNER` stay split
         // instead of merging through a temporary `&[mut] (&[mut] T)` reference (e.g. `tokio::join!`).
         if els.is_none()
-            && self.kind(init) == k::E_REF
-            && self.fl(init) & k::F_REF_RAW == 0
-            && !self.k.has_adj.get(init as usize).copied().unwrap_or(false)
+            && self.is_non_raw_ref(init)
+            && !self.has_adj(init)
             && self.tb.padj.get(&pat).copied().unwrap_or(0) >= 2
             && self.tb.pderef.get(&pat).copied().unwrap_or(0) & 1 == 0
             && let Some(&inner) = self.kids(init).first()
@@ -347,11 +343,17 @@ impl B<'_, '_> {
         let pairs = if has_else { kids.len().saturating_sub(1) / 2 } else { kids.len() / 2 };
         let r = self.val_for(ty);
         let join = self.new_block();
+        let mut split_flags = BRANCH_SPLIT_FLAGS;
+        let mut saw_branch_val = false;
         for i in 0..pairs {
             let (c, blk) = (kids[2 * i], kids[2 * i + 1]);
             self.push_scope();
             let else_b = self.cond(c)?;
             let v = self.val_node(blk)?;
+            if self.reachable && v != NONE {
+                saw_branch_val = true;
+                split_flags &= self.val_flags(v);
+            }
             self.merge_into(v, r, blk);
             self.pop_scope(blk);
             self.goto(join);
@@ -361,7 +363,14 @@ impl B<'_, '_> {
         if has_else {
             let e = *kids.last().unwrap();
             let v = self.val_node(e)?;
+            if self.reachable && v != NONE {
+                saw_branch_val = true;
+                split_flags &= self.val_flags(v);
+            }
             self.merge_into(v, r, e);
+        }
+        if saw_branch_val && split_flags != 0 && r != NONE {
+            self.set_val_flag(r, split_flags);
         }
         self.goto(join);
         self.enter(join);
@@ -483,17 +492,9 @@ impl B<'_, '_> {
     }
 
     pub fn match_expr(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
-        let kids = self.kids(n);
-        let mut arms = SmallU32::default();
-        for &c in &kids[1..] {
-            if self.kind(c) == k::ARM {
-                arms.push(c);
-            }
-        }
-        let scrut = kids[0];
-        let tuple_ops: Option<Vec<Op>> = if self.kind(scrut) == k::E_TUPLE
-            && !self.k.has_adj.get(scrut as usize).copied().unwrap_or(false)
-        {
+        let scrut = self.kids(n)[0];
+        let arms = self.match_arms(n);
+        let tuple_ops: Option<Vec<Op>> = if self.kind(scrut) == k::E_TUPLE && !self.has_adj(scrut) {
             let ek = self.kids(scrut);
             if !ek.is_empty()
                 && arms.iter().all(|&arm| self.kids(arm).first().is_some_and(|&pat| self.can_bind_tuple_pat(pat, ek.len())))
@@ -533,11 +534,20 @@ impl B<'_, '_> {
             self.unreachable();
             return Ok(Op::val(r, ty));
         }
+        let mut split_flags = BRANCH_SPLIT_FLAGS;
+        let mut saw_arm_val = false;
         self.eval_match_arms(arms.as_slice(), tuple_ops.as_deref(), o.as_ref(), |this, body| {
             let v = this.val_node(body)?;
+            if this.reachable && v != NONE {
+                saw_arm_val = true;
+                split_flags &= this.val_flags(v);
+            }
             this.merge_into(v, r, body);
             Ok(())
         })?;
+        if saw_arm_val && split_flags != 0 && r != NONE {
+            self.set_val_flag(r, split_flags);
+        }
         Ok(Op::val(r, ty))
     }
 
@@ -546,7 +556,7 @@ impl B<'_, '_> {
         for _ in 0..4 {
             if self.kind(n) == k::E_BLOCK
                 && self.fl(n) & (k::F_ASYNC | k::F_GEN | k::F_CONST | k::F_TRY) == 0
-                && !self.k.has_adj.get(n as usize).copied().unwrap_or(false)
+                && !self.has_adj(n)
             {
                 let ks = self.kids(n);
                 if ks.len() == 1 {
@@ -577,10 +587,7 @@ impl B<'_, '_> {
             saw_arm = true;
             let Some(&body) = self.kids(c).last() else { return false };
             let inner = self.unwrap_simple_block(body);
-            if self.kind(inner) != k::E_TUPLE
-                || self.k.has_adj.get(inner as usize).copied().unwrap_or(false)
-                || self.kids(inner).len() != arity
-            {
+            if self.kind(inner) != k::E_TUPLE || self.has_adj(inner) || self.kids(inner).len() != arity {
                 return false;
             }
         }
@@ -588,14 +595,8 @@ impl B<'_, '_> {
     }
 
     fn match_tuple_expr(&mut self, n: u32, elem_tys: &[u32]) -> Result<Vec<Op>, Gave> {
-        let kids = self.kids(n);
-        let mut arms = SmallU32::default();
-        for &c in &kids[1..] {
-            if self.kind(c) == k::ARM {
-                arms.push(c);
-            }
-        }
-        let o = self.adj(kids[0])?;
+        let arms = self.match_arms(n);
+        let o = self.adj(self.kids(n)[0])?;
         self.inspect(&o, n);
         let rs: Vec<u32> = elem_tys.iter().map(|&et| self.val_for(et)).collect();
         self.eval_match_arms(arms.as_slice(), None, Some(&o), |this, arm_body| {
@@ -685,10 +686,7 @@ impl B<'_, '_> {
             return None;
         }
         let pk = self.kids(pat);
-        if pk.len() != 2 || pk.iter().any(|&p| self.kind(p) == k::PAT_REST) {
-            return None;
-        }
-        if self.k.has_adj.get(iter as usize).copied().unwrap_or(false) {
+        if pk.len() != 2 || pk.iter().any(|&p| self.kind(p) == k::PAT_REST) || self.has_adj(iter) {
             return None;
         }
         let ik = self.kids(iter);
@@ -696,18 +694,17 @@ impl B<'_, '_> {
         match self.kind(iter) {
             k::E_CALL if ik.len() == 3 => {
                 let (def, ctor) = self.call_callee(iter, ik[0], true);
-                if !ctor && def.is_some_and(|d| crate::cache::WellKnown::has(&wk.zip_fns, d)) {
-                    return Some((pk[0], pk[1], ik[1], ik[2]));
-                }
+                (!ctor && def.is_some_and(|d| crate::cache::WellKnown::has(&wk.zip_fns, d)))
+                    .then_some((pk[0], pk[1], ik[1], ik[2]))
             }
-            k::E_METHOD if ik.len() == 3 => {
-                if self.tb.callee.get(&iter).is_some_and(|&(d, _)| crate::cache::WellKnown::has(&wk.zip_fns, d)) {
-                    return Some((pk[0], pk[1], ik[0], ik[2]));
-                }
-            }
-            _ => {}
+            k::E_METHOD if ik.len() == 3 => self
+                .tb
+                .callee
+                .get(&iter)
+                .is_some_and(|&(d, _)| crate::cache::WellKnown::has(&wk.zip_fns, d))
+                .then_some((pk[0], pk[1], ik[0], ik[2])),
+            _ => None,
         }
-        None
     }
 
     fn eval_for_iter(&mut self, iter: u32, pat: u32) -> Result<(u32, u8, u32), Gave> {
@@ -731,16 +728,11 @@ impl B<'_, '_> {
     }
 
     fn yield_for_item(&mut self, iv: u32, mode: u8, pty: u32, n: u32) -> Op {
-        let (sb, db) = match mode {
-            1 => (crate::sig::TOP, crate::sig::TOP),
-            2 => (crate::sig::INNER, crate::sig::ALL),
-            _ => return self.fold_vals(&[iv], pty, n, false),
-        };
-        let v = self.val_for(pty);
-        self.def_val(v, n);
-        self.use_val(iv, n);
-        self.flow(iv, sb, v, db);
-        Op::val(v, pty)
+        match mode {
+            1 => self.flow_to(iv, crate::sig::TOP, iv, pty, n, crate::sig::TOP),
+            2 => self.flow_to(iv, crate::sig::INNER, iv, pty, n, crate::sig::ALL),
+            _ => self.fold_vals(&[iv], pty, n, false),
+        }
     }
 
     pub fn jump_expr(&mut self, n: u32) -> Result<(), Gave> {

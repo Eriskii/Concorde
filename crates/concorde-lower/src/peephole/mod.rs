@@ -29,13 +29,15 @@ use concorde_codegen::ir::{LPAD_CATCH, ModuleBuf, Op, op_bound};
 use concorde_codegen::opcodes::*;
 use concorde_codegen::strip::Funcs;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 
-mod classify;
+pub(crate) mod classify;
 mod compact;
 mod fuse;
 mod regalloc;
+#[cfg(test)]
+pub(crate) use regalloc::optimize_ops_with_depth;
 #[cfg(test)]
 mod tests;
 
@@ -109,7 +111,7 @@ pub(super) struct PinSlot {
     pub(super) cached: u16,
     pub(super) seg: u16,
     pub(super) bb0: u8,
-    pub(super) _pad: u8,
+    pub(super) max_depth: u8,
 }
 
 /// Epoch-stamped per-slot forward-use state for Pass F's O(BB_LEN) backward summary pass.
@@ -535,6 +537,51 @@ pub(super) fn compute_may_unwind(ops: &[Op], plan: &Funcs) -> Vec<bool> {
     may_unwind
 }
 
+/// Optimizes one standalone function slice `fops[..]` (after `FuncBuilder::finish`) with mid-end + peephole Passes A–G,
+/// returning the compacted op count `new_len`. Used by incremental single-fn lowering (`prior_io::lower_dirty_fns`).
+pub(crate) fn optimize_single_fn(
+    fops: &mut [Op],
+    fn_blocks: &[u32],
+    fn_block_ops: &mut [u32],
+    fn_start: usize,
+    unlimited: bool,
+    is_x86: bool,
+    mid_opt: crate::opt::OptCfg,
+) -> usize {
+    if fops.len() <= 2 {
+        return fops.len();
+    }
+    let compact_cfg = match fops[0].d {
+        2 => Some((0u32, 16u32)),
+        tag if tag & COMPACT_FAR_BIT != 0 => Some((tag & 0xFFFF, 1u32 << ((tag >> 24) & 7))),
+        _ => None,
+    };
+    fops[0].d = 0;
+    let scalar_lim = match compact_cfg {
+        Some((0, _)) => u32::MAX,
+        Some((fb, _)) => fb,
+        None => 0,
+    };
+    let (opt_len, loop_depths) = if mid_opt.any() {
+        crate::opt::optimize_fn_ir_with_far(fops, fn_blocks, fn_block_ops, fn_start, mid_opt, scalar_lim)
+    } else {
+        (fops.len(), Vec::new())
+    };
+    let mut sc = Scratch::default();
+    optimize_ops_inner(
+        &mut sc,
+        &mut fops[..opt_len],
+        fn_block_ops,
+        fn_start,
+        unlimited,
+        true,
+        is_x86,
+        compact_cfg,
+        None,
+        if loop_depths.is_empty() { None } else { Some(loop_depths.as_slice()) },
+    )
+}
+
 /// Fused parallel post-reachability pass (`worklist/names.rs`):
 /// 1. When `do_prune_lsda`, computes `may_unwind` bottom-up in parallel (`compute_may_unwind`).
 /// 2. In ONE parallel L1-hot pass over reachable live functions needing LSDA stripping and/or deferred peephole:
@@ -549,6 +596,7 @@ pub fn optimize_and_prune_reachable(
     do_peephole: bool,
     unlimited: bool,
     is_x86: bool,
+    mid_opt: crate::opt::OptCfg,
 ) {
     let n_ops = m.n_ops;
     let n_blocks = m.n_blocks;
@@ -565,39 +613,59 @@ pub fn optimize_and_prune_reachable(
         };
     let has_may_unwind = !may_unwind.is_empty();
 
-    let mut todo: Vec<(usize, bool, bool)> = {
+    // Discover `(r, strip_pads, run_peep)` in parallel across `0..nf`, pre-splitting heavy (`>= 256` ops) vs light
+    // functions so we avoid 400k+ serial cold `ops[s]` cache misses and a serial partition pass.
+    let (mut heavy, light_chunks) = {
         let ops = &m.ops.as_slice()[..n_ops];
-        (0..nf)
-            .filter_map(|r| {
-                if !plan.live[r] {
-                    return None;
+        let starts = &plan.starts;
+        let live = &plan.live;
+        let pads = &plan.pads;
+        par_chunks(
+            nf,
+            2048,
+            4096,
+            (Vec::<(usize, bool, bool)>::new(), Vec::<Vec<(usize, bool, bool)>>::new()),
+            || (Vec::new(), Vec::new()),
+            |l, lo, hi| {
+                for r in lo..hi {
+                    if !live[r] {
+                        continue;
+                    }
+                    let s = starts[r] as usize;
+                    let e = starts.get(r + 1).copied().unwrap_or(n_ops as u32) as usize;
+                    let strip_pads = has_may_unwind && pads[r];
+                    let run_peep = do_peephole && s < e && ops[s].code == OP_PROLOGUE && ops[s].d != 0;
+                    if strip_pads || run_peep {
+                        if e - s >= 256 {
+                            l.0.push((r, strip_pads, run_peep));
+                        } else {
+                            l.1.push((r, strip_pads, run_peep));
+                        }
+                    }
                 }
-                let s = plan.starts[r] as usize;
-                let e = plan.end(r, n_ops) as usize;
-                let strip_pads = has_may_unwind && plan.pads[r];
-                let run_peep = do_peephole && s < e && ops[s].code == OP_PROLOGUE && ops[s].d != 0;
-                (strip_pads || run_peep).then_some((r, strip_pads, run_peep))
-            })
-            .collect()
+            },
+            |g, (hv, lt)| {
+                g.0.extend(hv);
+                if !lt.is_empty() {
+                    g.1.push(lt);
+                }
+            },
+        )
     };
-    if todo.is_empty() {
+    let n_light: usize = light_chunks.iter().map(Vec::len).sum();
+    if heavy.is_empty() && n_light == 0 {
         return;
     }
-    // Partition heavy functions (`>= 256` ops) to the front in O(N) and sort only the heavy prefix for LPT tail
-    // balance, avoiding an O(N log N) sort over hundreds of thousands of tiny functions.
-    let mut heavy_end = 0usize;
-    for i in 0..todo.len() {
-        let r = todo[i].0;
-        if plan.end(r, n_ops) - plan.starts[r] >= 256 {
-            todo.swap(heavy_end, i);
-            heavy_end += 1;
-        }
-    }
-    todo[..heavy_end].sort_unstable_by(|a, b| {
+    heavy.sort_unstable_by(|a, b| {
         let la = plan.end(a.0, n_ops) - plan.starts[a.0];
         let lb = plan.end(b.0, n_ops) - plan.starts[b.0];
-        lb.cmp(&la)
+        lb.cmp(&la).then_with(|| a.0.cmp(&b.0))
     });
+    let mut todo = Vec::with_capacity(heavy.len() + n_light);
+    todo.extend(heavy);
+    for ch in light_chunks {
+        todo.extend(ch);
+    }
 
     let ops_ptr = OpsPtr(m.ops.as_mut_slice().as_mut_ptr());
     let (ms_ptr, ms_len) = match m.measured.as_mut() {
@@ -610,7 +678,12 @@ pub fn optimize_and_prune_reachable(
         ms: ms_ptr,
         ms_len,
     };
-    let bfo: &[u32] = &m.block_first_op.as_slice()[..n_blocks];
+    // SAFETY: `AtomicU32` has identical size and alignment to `u32`, `m.block_first_op` is exclusively borrowed here,
+    // and every function's block IDs are disjoint; relaxed atomic loads/stores update `block_first_op` directly in
+    // parallel with zero intermediate `Vec<(u32, u32)>` allocations and zero serial scatter.
+    let bfo: &[AtomicU32] = unsafe {
+        std::slice::from_raw_parts(m.block_first_op.as_mut_slice().as_mut_ptr() as *const AtomicU32, n_blocks)
+    };
     let starts: &[u32] = &plan.starts;
     let of_id: &[u32] = &plan.of_id;
     let may_unwind_ref: &[bool] = &may_unwind;
@@ -620,7 +693,6 @@ pub fn optimize_and_prune_reachable(
                      lo: usize,
                      hi: usize,
                      delta: &mut i64,
-                     b_updates: &mut Vec<(u32, u32)>,
                      ms_fallback: &mut Vec<(usize, u32, bool)>| {
         for &(r, strip_pads, run_peep) in &todo[lo..hi] {
             let s = starts[r] as usize;
@@ -654,27 +726,64 @@ pub fn optimize_and_prune_reachable(
                 prepare_fn_ops(fops, strip_pads, of_id, nf, may_unwind_ref, &mut sc.fn_blocks);
             sc.fn_block_ops.clear();
             for &bid in &sc.fn_blocks {
-                sc.fn_block_ops.push(bfo.get(bid as usize).copied().unwrap_or(u32::MAX));
+                sc.fn_block_ops.push(bfo.get(bid as usize).map_or(u32::MAX, |a| a.load(Ordering::Relaxed)));
             }
             let mut fn_block_ops = std::mem::take(&mut sc.fn_block_ops);
+            let scalar_lim = match compact_cfg {
+                Some((0, _)) => u32::MAX,
+                Some((fb, _)) => fb,
+                None => 0,
+            };
+            // Mid-end optimization passes (`-O1/-O2/-O3/-Os/-Oz/-O4+` ONLY; zero cost on `DEFAULT -O0` & `FAST`!).
+            let (opt_len, loop_depths) = if mid_opt.any() {
+                crate::opt::optimize_fn_ir_with_far(fops, &sc.fn_blocks, &mut fn_block_ops, s, mid_opt, scalar_lim)
+            } else {
+                (fops.len(), Vec::new())
+            };
+            // After mid-end CFG simplification (`OP_SELECT`, const-branch fold, fallthrough `OP_BR` deletion),
+            // drop dead block IDs no longer targeted by any op so `peephole` Pass B/E/F/G merge straight-line BBs!
+            if mid_opt.any() && !sc.fn_blocks.is_empty() {
+                let mut live_mask = vec![false; sc.fn_blocks.len()];
+                for op in &fops[1..opt_len] {
+                    if let Some(bid) = target_block_of(op)
+                        && let Ok(idx) = sc.fn_blocks.binary_search(&bid)
+                    {
+                        live_mask[idx] = true;
+                    }
+                }
+                let mut w = 0usize;
+                for r in 0..sc.fn_blocks.len() {
+                    if live_mask[r] {
+                        sc.fn_blocks[w] = sc.fn_blocks[r];
+                        fn_block_ops[w] = fn_block_ops[r];
+                        w += 1;
+                    }
+                }
+                sc.fn_blocks.truncate(w);
+                fn_block_ops.truncate(w);
+            }
             let new_len = optimize_ops_inner(
                 sc,
-                fops,
+                &mut fops[..opt_len],
                 &mut fn_block_ops,
                 s,
                 unlimited,
                 true,
                 is_x86,
                 compact_cfg,
-                Some(has_ovf_cand),
+                if mid_opt.any() { None } else { Some(has_ovf_cand) },
+                if loop_depths.is_empty() { None } else { Some(loop_depths.as_slice()) },
             );
+            let blocks_dirty = opt_len < fops.len() || new_len < opt_len || mid_opt.any();
             if new_len < fops.len() {
                 fops[new_len..].fill(NOP);
+            }
+            if blocks_dirty {
                 for (&bid, &new_op) in sc.fn_blocks.iter().zip(&fn_block_ops) {
-                    if let Some(&old_op) = bfo.get(bid as usize)
-                        && new_op != old_op
+                    if let Some(slot) = bfo.get(bid as usize)
+                        && slot.load(Ordering::Relaxed) != new_op
                     {
-                        b_updates.push((bid, new_op));
+                        slot.store(new_op, Ordering::Relaxed);
                     }
                 }
             }
@@ -690,15 +799,15 @@ pub fn optimize_and_prune_reachable(
     thread_local! {
         static PEEP_SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
     }
-    let (total_delta, all_updates, all_ms_fallback) = {
+    let (total_delta, all_ms_fallback) = {
         let pool = concorde_cpu::shared_pool();
         if todo.len() <= 16 || pool.threads() <= 1 {
-            let (mut d, mut u, mut mu) = (0i64, Vec::new(), Vec::new());
+            let (mut d, mut mu) = (0i64, Vec::new());
             PEEP_SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
-                run_range(&mut sc, 0, todo.len(), &mut d, &mut u, &mut mu);
+                run_range(&mut sc, 0, todo.len(), &mut d, &mut mu);
             });
-            (d, if u.is_empty() { vec![] } else { vec![u] }, if mu.is_empty() { vec![] } else { vec![mu] })
+            (d, if mu.is_empty() { vec![] } else { vec![mu] })
         } else {
             // Tapered LPT: claim the top 128 heaviest functions 1-by-1 so all P-cores share the largest functions
             // simultaneously instead of one worker getting `todo[0..64]`, then batch the smaller tail in chunks of 64.
@@ -707,9 +816,9 @@ pub fn optimize_and_prune_reachable(
             let head_end = HEAD_SINGLE.min(todo.len());
             let next_head = AtomicUsize::new(0);
             let next_tail = AtomicUsize::new(head_end);
-            let acc = Mutex::new((0i64, Vec::<Vec<(u32, u32)>>::new(), Vec::<Vec<(usize, u32, bool)>>::new()));
+            let acc = Mutex::new((0i64, Vec::<Vec<(usize, u32, bool)>>::new()));
             pool.run(&|_| {
-                let (mut d, mut u, mut mu) = (0i64, Vec::new(), Vec::new());
+                let (mut d, mut mu) = (0i64, Vec::new());
                 PEEP_SCRATCH.with(|cell| {
                     let mut sc = cell.borrow_mut();
                     loop {
@@ -717,35 +826,26 @@ pub fn optimize_and_prune_reachable(
                         if i >= head_end {
                             break;
                         }
-                        run_range(&mut sc, i, i + 1, &mut d, &mut u, &mut mu);
+                        run_range(&mut sc, i, i + 1, &mut d, &mut mu);
                     }
                     loop {
                         let lo = next_tail.fetch_add(TAIL_CHUNK, Ordering::Relaxed);
                         if lo >= todo.len() {
                             break;
                         }
-                        run_range(&mut sc, lo, (lo + TAIL_CHUNK).min(todo.len()), &mut d, &mut u, &mut mu);
+                        run_range(&mut sc, lo, (lo + TAIL_CHUNK).min(todo.len()), &mut d, &mut mu);
                     }
                 });
                 let mut g = acc.lock().unwrap_or_else(|e| e.into_inner());
                 g.0 += d;
-                if !u.is_empty() {
-                    g.1.push(u);
-                }
                 if !mu.is_empty() {
-                    g.2.push(mu);
+                    g.1.push(mu);
                 }
             });
             acc.into_inner().unwrap_or_else(|e| e.into_inner())
         }
     };
 
-    let bfo_mut = m.block_first_op.as_mut_slice();
-    for chunk in all_updates {
-        for (bid, new_op) in chunk {
-            bfo_mut[bid as usize] = new_op;
-        }
-    }
     if !all_ms_fallback.is_empty()
         && let Some(ms) = m.measured.as_mut()
     {

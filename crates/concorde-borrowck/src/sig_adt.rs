@@ -2,8 +2,8 @@
 
 use crate::cache::{SharedCache, SmallU32};
 use crate::sig::{
-    A_ELIDED, A_NAMED, A_PARAM, A_SELF, A_STATIC, Arena, Scope, Sig, W, adt_leading_lt_split, gather_generics, is_ty,
-    reaches,
+    A_NAMED, A_PARAM, A_SELF, A_STATIC, Arena, Scope, Sig, W, adt_leading_lt_split, gather_generics, is_elided,
+    is_named, is_param, is_ty, reaches,
 };
 use concorde_syntax::ast as k;
 use concorde_ty::solve_cpu::World;
@@ -26,13 +26,9 @@ pub fn struct_field_buckets(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) 
         return None;
     }
     let mut lts = SmallU32::default();
-    for c in ar.kids(node) {
-        if ar.kind(c) == k::GENERICS {
-            for g in ar.kids(c) {
-                if ar.kind(g) == k::LIFETIME_PARAM {
-                    lts.push(ar.payload(g));
-                }
-            }
+    for c in ar.kids(node).filter(|&c| ar.kind(c) == k::GENERICS) {
+        for g in ar.kids(c).filter(|&g| ar.kind(g) == k::LIFETIME_PARAM) {
+            lts.push(ar.payload(g));
         }
     }
     let mut sc = Scope::default();
@@ -72,14 +68,14 @@ pub fn struct_field_buckets(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) 
         }
     }
     let is_top = |a: u64| top_atoms.iter().any(|&t| a == t || reaches(&sc, t, a));
-    let is_inner = |a: u64| !is_top(a) && a != A_STATIC && matches!(a & !0xFFFF_FFFF, A_NAMED | A_PARAM | A_SELF);
+    let is_inner = |a: u64| !is_top(a) && a != A_STATIC && (is_named(a) || is_param(a) || a == A_SELF);
     let mut out = Vec::with_capacity(fields.len());
     let mut scratch = vec![];
     for (fty, atoms) in field_tys.into_iter().zip(field_atoms) {
         let has_top = atoms.iter().any(|&a| is_top(a));
         let has_inner = atoms.iter().any(|&a| is_inner(a));
         let (mut outer_ref_top, mut dyn_fn_top, mut outer_ref_inner) = (false, false, false);
-        if has_top && has_inner && ar.kind(fty) == k::TY_REF && ar.flags(fty) & k::F_TY_PIN == 0 {
+        if has_top && has_inner && ar.is_plain_ref(fty) {
             let (lt, x) = ar.ref_parts(fty);
             if lt.is_some_and(|l| ar.payload(l) == lts[0]) {
                 if let Some(x) = x {
@@ -111,11 +107,7 @@ pub fn struct_field_buckets(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) 
             outer_ref_top = true;
         }
         out.push(
-            (has_top as u8)
-                | ((has_inner as u8) << 1)
-                | ((outer_ref_top as u8) << 2)
-                | ((dyn_fn_top as u8) << 3)
-                | ((outer_ref_inner as u8) << 4),
+            (has_top as u8) | ((has_inner as u8) << 1) | ((outer_ref_top as u8) << 2) | ((dyn_fn_top as u8) << 3) | ((outer_ref_inner as u8) << 4),
         );
     }
     Some(out)
@@ -149,13 +141,13 @@ pub fn assoc_ty_impl_inner_only(ar: Arena<'_>, impl_node: u32, assoc_node: u32) 
     gather_generics(ar, impl_node, &mut sc);
     let mut wk = W::new(ar, &sc, 0, 2048);
     let Some((top_lt, _)) = adt_leading_lt_split(&mut wk, st) else { return false };
-    if !matches!(top_lt & !0xFFFF_FFFF, A_NAMED | A_ELIDED) {
+    if !(is_named(top_lt) || is_elided(top_lt)) {
         return false;
     }
     let mut atoms = vec![];
     wk.atoms(target_ty, &mut atoms);
-    if top_lt & !0xFFFF_FFFF == A_ELIDED {
-        !atoms.iter().any(|&a| a & !0xFFFF_FFFF == A_ELIDED)
+    if is_elided(top_lt) {
+        !atoms.iter().any(|&a| is_elided(a))
     } else {
         !atoms.iter().any(|&a| a == top_lt || reaches(&sc, top_lt, a))
     }
@@ -281,7 +273,7 @@ pub fn self_ref_of(ar: Arena<'_>, w: &World, def: u32) -> u8 {
         let Some(t) = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last().map(|t| ar.strip_parens(t)) else {
             return 0;
         };
-        if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN == 0 {
+        if ar.is_plain_ref(t) {
             return 1 + (ar.flags(t) & k::F_PTR_MUT != 0) as u8;
         }
         return 0;
@@ -299,16 +291,13 @@ pub fn pin_shared_self_of(ar: Arena<'_>, w: &World, def: u32) -> bool {
     if ar.kind(t) == k::TY_REF && ar.flags(t) & k::F_TY_PIN != 0 {
         return ar.flags(t) & k::F_PTR_MUT == 0;
     }
-    if ar.kind(t) == k::TY_PATH
-        && ar.flags(t) & k::F_QSELF == 0
+    if ar.kind(t) == k::TY_PATH && ar.flags(t) & k::F_QSELF == 0
         && let Some(last_seg) = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG).last()
     {
         let mut hit = false;
         ar.for_seg_args(last_seg, |a| {
             let a = ar.strip_parens(a);
-            if ar.kind(a) == k::TY_REF && ar.flags(a) & (k::F_TY_PIN | k::F_PTR_MUT) == 0 {
-                hit = true;
-            }
+            hit |= ar.is_plain_ref(a) && ar.flags(a) & k::F_PTR_MUT == 0;
         });
         return hit;
     }

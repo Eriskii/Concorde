@@ -2096,3 +2096,201 @@ fn reexported_macro_dollar_crate_resolves_to_defining_crate() {
     let m = ex.hyg.dollar_crate_macro(ex.toks.ctx[dc_tok]).expect("dollar_crate_macro");
     assert_eq!(ex.macros[m as usize].crate_id, 0, "$crate in re-exported macro must resolve to defining crate_a (0)");
 }
+
+#[test]
+fn cfg_attr_emitting_cfg_strips_all_syntactic_positions() {
+    let code = r#"
+        // 01-minimal shape: duplicate fn gated by `#[cfg_attr(all(), cfg(any()))]`
+        pub fn dup_fn() -> u32 { 1 }
+        #[cfg_attr(all(), cfg(any()))]
+        pub fn dup_fn() -> u32 { 2 }
+
+        // 03-module-macro-shape / portable-atomic shape
+        #[macro_use]
+        mod atomic_64_macros {
+            #[macro_export]
+            macro_rules! atomic_64 { () => { pub const ATOMIC_OK: u32 = 1; }; }
+        }
+        #[cfg_attr(all(), cfg(any()))]
+        #[macro_use]
+        mod atomic_64_macros {
+            #[macro_export]
+            macro_rules! atomic_64 { () => { pub const ATOMIC_DEAD: u32 = 2; }; }
+        }
+        atomic_64!();
+
+        // Multi-attr, nested cfg_attr, outer-false cfg_attr, inner `#![cfg_attr(..., cfg(...))]`, out-of-line mod
+        #[cfg_attr(all(), allow(dead_code), cfg(any()), inline)]
+        pub fn multi_killed() {}
+        #[cfg_attr(all(), allow(dead_code), cfg(all()), inline)]
+        pub fn multi_kept() {}
+        #[cfg_attr(all(), cfg_attr(all(), cfg(any())))]
+        pub fn nested_killed() {}
+        #[cfg_attr(any(), cfg_attr(all(), cfg(any())))]
+        pub fn nested_outer_false_kept() {}
+        mod inner_killed {
+            #![cfg_attr(all(), cfg(any()))]
+            pub fn inside_inner_killed() {}
+        }
+        #[cfg_attr(all(), cfg(any()))]
+        mod nonexistent_out_of_line;
+
+        // Struct fields & enum variants
+        pub struct S {
+            pub live_f: u32,
+            #[cfg_attr(all(), cfg(any()))]
+            pub dead_f: u32,
+        }
+        pub enum E {
+            LiveV,
+            #[cfg_attr(all(), cfg(any()))]
+            DeadV,
+        }
+
+        // Macro-expanded item gated by `#[cfg_attr(all(), cfg(any()))]`
+        macro_rules! emit_gated {
+            () => {
+                #[cfg_attr(all(), cfg(any()))]
+                pub fn macro_killed() {}
+                pub fn macro_kept() {}
+            };
+        }
+        emit_gated!();
+
+        // Params, statements, exprs, match arms inside a body
+        pub fn body_cfg(
+            live_p: u32,
+            #[cfg_attr(all(), cfg(any()))] dead_p: u32,
+        ) -> u32 {
+            #[cfg_attr(all(), cfg(any()))]
+            let dead_stmt = 99u32;
+            let live_stmt = [1u32, #[cfg_attr(all(), cfg(any()))] 2u32];
+            match live_p {
+                0 => live_stmt[0],
+                #[cfg_attr(all(), cfg(any()))]
+                1 => 111u32,
+                _ => 222u32,
+            }
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(code, 2024, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+
+    let live_names = |kind: u16| -> Vec<String> {
+        (0..ex.arena.len())
+            .filter(|&i| ex.arena.kind(i) == kind && !ex.is_dead(i))
+            .map(|i| String::from_utf8_lossy(ex.syms.text(&ex.src, ex.arena.payload[i])).into_owned())
+            .collect()
+    };
+    let fns = live_names(k::FN);
+    assert_eq!(fns.iter().filter(|n| n.as_str() == "dup_fn").count(), 1, "expected 1 live dup_fn, got {fns:?}");
+    assert!(fns.contains(&"multi_kept".to_string()));
+    assert!(fns.contains(&"nested_outer_false_kept".to_string()));
+    assert!(fns.contains(&"macro_kept".to_string()));
+    assert!(fns.contains(&"body_cfg".to_string()));
+    for dead in ["multi_killed", "nested_killed", "inside_inner_killed", "macro_killed"] {
+        assert!(!fns.contains(&dead.to_string()), "expected `{dead}` to be stripped, got {fns:?}");
+    }
+    let mods = live_names(k::MOD);
+    assert_eq!(mods, vec!["atomic_64_macros"], "expected only 1 live atomic_64_macros mod, got {mods:?}");
+    let consts = live_names(k::CONST);
+    assert_eq!(consts, vec!["ATOMIC_OK"], "expected ATOMIC_OK from live macro, got {consts:?}");
+    let fields = live_names(concorde_syntax::ast::FIELD);
+    assert_eq!(fields, vec!["live_f"], "expected dead_f stripped, got {fields:?}");
+    let variants = live_names(concorde_syntax::ast::VARIANT);
+    assert_eq!(variants, vec!["LiveV"], "expected DeadV stripped, got {variants:?}");
+    let pat_idents = live_names(concorde_syntax::ast::PAT_IDENT);
+    assert!(pat_idents.contains(&"live_p".to_string()) && pat_idents.contains(&"live_stmt".to_string()));
+    assert!(!pat_idents.contains(&"dead_p".to_string()), "expected dead_p stripped, got {pat_idents:?}");
+    assert!(!pat_idents.contains(&"dead_stmt".to_string()), "expected dead_stmt stripped, got {pat_idents:?}");
+    let live_arms = (0..ex.arena.len()).filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::ARM && !ex.is_dead(i)).count();
+    assert_eq!(live_arms, 2, "expected 2 live match arms (arm `1 => 111` stripped)");
+}
+
+#[test]
+fn test_harness_fn_location_handles_macro_and_synth_ext_spans() {
+    let code = r#"
+        macro_rules! mk_test {
+            ($name:ident) => {
+                #[test]
+                fn $name() {}
+            };
+        }
+        mk_test!(macro_gen_test);
+    "#;
+    let mut bytes = code.as_bytes().to_vec();
+    let test_start = bytes.len() as u32;
+    bytes.extend_from_slice(b"pub fn stub() {}");
+    let fs = [0u32, test_start, bytes.len() as u32];
+    let out = CpuLexer::new(1).lex_blocking(&bytes, &fs).unwrap();
+    let toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+    let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+    let mut syn = Syn::new(1).unwrap();
+    let starts = vec![out.file_token_start[0], out.file_token_start[1]];
+    let parsed = syn.parse(&toks, 0, toks.len(), &starts).unwrap();
+    assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+    let arena = parsed.arena.into_arena();
+    let roots: Vec<u32> = (0..arena.len())
+        .filter(|&i| arena.kind(i) == k::FILE && arena.parent[i] == concorde_expand::arena::NONE)
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(roots.len(), 2);
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: Source::new(bytes),
+        syms,
+        arena,
+        crates: vec![
+            CrateInfo {
+                name: "my_crate".into(),
+                edition: 2024,
+                root: roots[0],
+                cfg: concorde_expand::cfg::CfgSet::from_lines(["test"]),
+                env: vec![],
+                deps: vec![("test".into(), 1)],
+            },
+            CrateInfo {
+                name: "test".into(),
+                edition: 2024,
+                root: roots[1],
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            },
+        ],
+    });
+    ex.files = vec![
+        concorde_expand::driver::FileMeta { path: std::path::PathBuf::from("src/lib.rs"), start: 0 },
+        concorde_expand::driver::FileMeta { path: std::path::PathBuf::from("test/lib.rs"), start: test_start },
+    ];
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    // Simulate a proc-macro-synthesized `EXT_BASE` span on the generated fn's name token (`#1692` crash repro).
+    let fn_node = (0..ex.arena.len())
+        .find(|&i| ex.arena.kind(i) == k::FN && !ex.is_dead(i) && ex.syms.text(&ex.src, ex.arena.payload[i]) == b"macro_gen_test")
+        .expect("macro-generated test fn");
+    let (ext_lo, ext_hi) = ex.src.add(b"macro_gen_test");
+    assert!(ext_lo >= concorde_expand::tok::EXT_BASE);
+    let mut name_tok = None;
+    for t in ex.arena.tok_lo[fn_node] as usize..ex.arena.tok_hi[fn_node] as usize {
+        if ex.toks.kind[t] == concorde_expand::tok::kind::IDENT
+            && ex.syms.text(&ex.src, ex.toks.aux[t]) == b"macro_gen_test"
+        {
+            ex.toks.lo[t] = ext_lo;
+            ex.toks.hi[t] = ext_hi;
+            name_tok = Some(t);
+            break;
+        }
+    }
+    assert!(name_tok.is_some(), "expected macro_gen_test ident token");
+    // Must not panic even when the name token has an `EXT_BASE` offset!
+    ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate: 0, abort: false }).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+}

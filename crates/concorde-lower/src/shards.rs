@@ -417,7 +417,7 @@ impl<'a> Shard<'a> {
 
     /// Queues the roots `idx` (indices into `roots`): each declared here unless it already is; a root of the base is
     /// left to the base's worklist (shard 0).
-    fn queue_roots(&mut self, roots: &[u32], idx: std::ops::Range<u32>) {
+    fn queue_roots(&mut self, roots: &[u32], idx: std::ops::Range<u32>) -> R<()> {
         for i in idx {
             let key = Key::item(roots[i as usize], vec![]);
             let id = match self.cx.fids.get(&key) {
@@ -427,6 +427,13 @@ impl<'a> Shard<'a> {
                 }
                 Some(&id) => id,
                 None => {
+                    if self.m.n_funcs >= self.m.func_first_op.len() {
+                        return Err(format!(
+                            "lowering shard {}: function capacity ({}) exceeded while queueing roots",
+                            self.index,
+                            self.m.func_first_op.len()
+                        ));
+                    }
                     let id = self.m.declare_func();
                     self.cx.fids.insert(key.clone(), id);
                     id
@@ -435,6 +442,7 @@ impl<'a> Shard<'a> {
             let _ = id;
             self.cx.queue.push(key);
         }
+        Ok(())
     }
 }
 
@@ -568,7 +576,7 @@ pub(crate) fn run<'a>(
     let (base_copy, owners) = (&bm, &owners);
     for i in 0..n {
         let sess = cx.sess.share();
-        let (f, w, prov, phase, index, prior) = (cx.f, cx.w, cx.prov, &phase, i as u32, cx.prior);
+        let (f, w, prov, phase, index, prior) = (cx.f, cx.w, *cx.prov_ref(), &phase, i as u32, cx.prior);
         let module = ahead.pop();
         jobs.push(Some(Job {
             f,
@@ -599,19 +607,30 @@ pub(crate) fn run<'a>(
     // which starts its share of the others before its own shard.
     let body = |i: usize| {
         let (jobs, outs, outs_ready, pool, fault) = (&jobs, &outs, &outs_ready, &pool, &fault);
+        let stage = std::sync::atomic::AtomicU8::new(0);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<Out> {
-            let j = jobs.lock().unwrap()[i].take().ok_or("lowering shard: no job")?;
+            let j = jobs.lock().unwrap_or_else(|e| e.into_inner())[i].take().ok_or("lowering shard: no job")?;
             let mut sh = Shard::new(j)?;
+            stage.store(1, Ordering::Relaxed);
             let span = trace::span_with(|| format!("lower: shard {i} work"));
             sh.claim_work(pool, i, opts, fault)?;
             drop(span);
+            stage.store(2, Ordering::Relaxed);
             sh.finish()
         }))
-        .unwrap_or_else(|_| Err("lowering shard panicked".into()));
+        .unwrap_or_else(|p| {
+            let stg = match stage.load(Ordering::Relaxed) {
+                0 => "setup",
+                1 => "claim_work",
+                2 => "finish",
+                _ => "unknown",
+            };
+            Err(format_shard_panic(i, stg, &*p))
+        });
         if r.is_err() {
             pool.abort();
         }
-        outs.lock().unwrap()[i] = Some(r);
+        outs.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
         outs_ready.notify_all();
     };
     let body = &body;
@@ -690,9 +709,44 @@ impl Fault {
     }
 }
 
+pub(super) fn panic_payload_str(p: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        ""
+    }
+}
+
+fn format_shard_panic(shard: usize, stage: &str, p: &(dyn std::any::Any + Send)) -> String {
+    let msg = panic_payload_str(p);
+    if msg.is_empty() {
+        format!("lowering shard {shard} panicked in {stage}")
+    } else {
+        format!("lowering shard {shard} panicked in {stage}: {msg}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_panic_payload_formats_stage_and_message() {
+        let p_str: Box<dyn std::any::Any + Send> = Box::new("index out of bounds: the len is 4 but the index is 4");
+        assert_eq!(
+            format_shard_panic(3, "finish", &*p_str),
+            "lowering shard 3 panicked in finish: index out of bounds: the len is 4 but the index is 4"
+        );
+        let p_owned: Box<dyn std::any::Any + Send> = Box::new(String::from("function capacity exceeded"));
+        assert_eq!(
+            format_shard_panic(0, "claim_work", &*p_owned),
+            "lowering shard 0 panicked in claim_work: function capacity exceeded"
+        );
+        let p_other: Box<dyn std::any::Any + Send> = Box::new(42u32);
+        assert_eq!(format_shard_panic(1, "setup", &*p_other), "lowering shard 1 panicked in setup");
+    }
 
     #[test]
     fn shard_caps_scales_for_large_graphs_without_changing_std() {

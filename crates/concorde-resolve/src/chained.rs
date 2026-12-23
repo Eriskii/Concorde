@@ -54,10 +54,10 @@ impl Resolved {
         g.arm_from(&bufs.cstat, 1);
         // `Params::n_defs`: the resolver's def count, known on the GPU only; one copy of the parameters per part.
         // `pool::HEAD_PATHS` is calibrated against `std` (sparse body-local items); proc-macro crates (`serde_derive`,
-        // `bevy`, `mlua`) can have 10-30x denser header paths per arena node, so also floor the share by `cap` (the
-        // exact `TY_PATH` + `TRAIT_BOUND` upper bound in `head_leaves`).
+        // `bevy`, `mlua`) can have denser header paths per arena node, so floor the share by `cap * 256` (~6.8x std's
+        // 37.7 steps/record) without over-splitting large crates like `rustc-main` into dozens of serial GPU parts.
         let share = (body_share(pool::HEAD_PATHS, bufs.nodes) * PATHS_MARGIN / pool::MARGIN)
-            .max((cap as u64).saturating_mul(2048));
+            .max((cap as u64).saturating_mul(256));
         let parts = Gpu::parts_for(cap::HEAD_PATHS, share);
         let mut pbufs = Vec::with_capacity(parts as usize);
         for _ in 0..parts {

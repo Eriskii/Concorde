@@ -79,6 +79,12 @@ fn op_operands(op: &Op) -> ([Opnd; 3], usize) {
         OP_VST | OP_ZST => a1(i(0, 8)),
         OP_ATOMIC_XCHG | OP_FETCH_ADD..=OP_FETCH_NAND => a3(o(0, t), i(1, 8), i(2, t)),
         OP_ATOMIC_CAS => a3(pair(0, t + 1), i(1, 8), Opnd { field: 2, size: 2 * t, input: true, lim: 4096 }),
+        OP_SELECT if sub == 0 => a3(o(0, t), i(1, 1), Opnd { field: 2, size: 2 * t, input: true, lim: 4096 }),
+        OP_SELECT => a3(o(0, t), i(1, 1), i(2, t)),
+        OP_MULHU | OP_MULHS => a3(o(0, t), i(1, t), i(2, t)),
+        OP_MADD | OP_MSUB => a3(o(0, t), Opnd { field: 1, size: 2 * t, input: true, lim: 4096 }, i(2, t)),
+        OP_BITOP if sub == 3 => a3(o(0, t), i(1, t), i(2, t)),
+        OP_BITOP => a2(o(0, t), i(1, t)),
         _ => ([z, z, z], 0),
     }
 }
@@ -115,8 +121,8 @@ pub fn has_far_op(ops: &[Op]) -> bool {
 /// machine instructions), 2 reads registers an earlier op set (parameters, call results, vector stores), 0 neither.
 fn reg_role(code: u8) -> u8 {
     match code {
-        OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK | OP_VLD | OP_ZLD | OP_INSN | OP_CALL | OP_CALLIND | OP_CALLEXT
-        | OP_TAILCALL | OP_TAILCALLIND => 1,
+        OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK | OP_VLD | OP_ZLD | OP_INSN | OP_RAW_A64 | OP_CALL | OP_CALLIND
+        | OP_CALLEXT | OP_TAILCALL | OP_TAILCALLIND => 1,
         OP_RETVAL | OP_RETVALF | OP_PARAM | OP_PARAMF | OP_PARAMSTK | OP_VST | OP_ZST => 2,
         _ => 0,
     }

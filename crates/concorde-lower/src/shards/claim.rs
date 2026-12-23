@@ -181,7 +181,7 @@ impl Pool {
     /// Ends the work (no work is left, or a shard failed): the others stop when they next look for work.
     pub(super) fn abort(&self) {
         self.done.store(true, Ordering::Release);
-        let _g = self.gate.lock().unwrap();
+        let _g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
     }
 
@@ -360,7 +360,7 @@ impl<'a> Shard<'a> {
             match it {
                 Item::Roots(lo, hi) => {
                     self.counts[2] += 1;
-                    self.queue_roots(&opts.roots, lo..hi);
+                    self.queue_roots(&opts.roots, lo..hi)?;
                 }
                 Item::Inst(g, form) => match own.remove(&g) {
                     Some(key) => self.cx.queue.push(key),
@@ -371,6 +371,13 @@ impl<'a> Shard<'a> {
                         let id = match self.cx.fids.get(&key) {
                             Some(&id) => id,
                             None => {
+                                if self.m.n_funcs >= self.m.func_first_op.len() {
+                                    return Err(format!(
+                                        "lowering shard {}: function capacity ({}) exceeded while stealing instance",
+                                        self.index,
+                                        self.m.func_first_op.len()
+                                    ));
+                                }
                                 let id = self.m.declare_func();
                                 self.cx.fids.insert(key.clone(), id);
                                 id

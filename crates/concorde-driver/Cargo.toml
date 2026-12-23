@@ -28,4 +28,6 @@ concorde-syntax = { path = "../concorde-syntax" }
 concorde-layout = { path = "../concorde-layout" }
 concorde-codegen = { path = "../concorde-codegen" }
 concorde-lower = { path = "../concorde-lower" }
+concorde-opt = { path = "../concorde-opt" }
+concorde-superopt = { path = "../concorde-superopt" }
 libc = "0.2"

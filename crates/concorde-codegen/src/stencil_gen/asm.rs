@@ -243,6 +243,7 @@ impl Asm {
             "lslv" => (0x1AC0_2000, "lsl"),
             "lsrv" => (0x1AC0_2400, "lsr"),
             "asrv" => (0x1AC0_2800, "asr"),
+            "rorv" => (0x1AC0_2C00, "ror"),
             "udiv" => (0x1AC0_0800, "udiv"),
             "sdiv" => (0x1AC0_0C00, "sdiv"),
             "mul" => (0x1B00_7C00, "mul"),
@@ -278,6 +279,32 @@ impl Asm {
             _ => panic!(),
         };
         self.raw(b | (rm << 16) | (rnn << 5) | rd, t)
+    }
+
+    pub fn clz(&mut self, sf: bool, rd: u32, rnn: u32) -> &mut Self {
+        let w = 0x5AC0_1000 | ((sf as u32) << 31) | (rnn << 5) | rd;
+        self.raw(w, format!("clz {}, {}", rn(sf, rd), rn(sf, rnn)))
+    }
+
+    pub fn rbit(&mut self, sf: bool, rd: u32, rnn: u32) -> &mut Self {
+        let w = 0x5AC0_0000 | ((sf as u32) << 31) | (rnn << 5) | rd;
+        self.raw(w, format!("rbit {}, {}", rn(sf, rd), rn(sf, rnn)))
+    }
+
+    pub fn rev16(&mut self, rd: u32, rnn: u32) -> &mut Self {
+        let w = 0x5AC0_0400 | (rnn << 5) | rd;
+        self.raw(w, format!("rev16 w{rd}, w{rnn}"))
+    }
+
+    pub fn rev(&mut self, sf: bool, rd: u32, rnn: u32) -> &mut Self {
+        let w = (if sf { 0xDAC0_0C00 } else { 0x5AC0_0800 }) | (rnn << 5) | rd;
+        self.raw(w, format!("rev {}, {}", rn(sf, rd), rn(sf, rnn)))
+    }
+
+    /// `lsr xd, xn, #sh` (`sh in 1..64`).
+    pub fn lsr_imm64(&mut self, rd: u32, rnn: u32, sh: u32) -> &mut Self {
+        let w = 0xD340_FC00 | ((sh & 63) << 16) | (rnn << 5) | rd;
+        self.raw(w, format!("lsr x{rd}, x{rnn}, #{sh}"))
     }
 
     /// Sign/zero extend the low `bits` (8/16/32) of `rs` into `rd`. `to64` for sxtw / sxtb x.

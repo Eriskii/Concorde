@@ -224,7 +224,8 @@ impl Cx<'_> {
             return true;
         }
         let Some(rec) = self.w.impls.get(ans.rec as usize) else { return true };
-        let p = &self.prov.refs.corpus.parsed;
+        let Some(prov) = self.prov.as_ref() else { return true };
+        let p = &prov.refs.corpus.parsed;
         let n = rec.node as usize;
         if n >= p.ast.n_nodes {
             return true;

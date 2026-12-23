@@ -451,11 +451,21 @@ impl<'w> Solver<'w> {
     fn shared_get(&mut self, sk: &SharedKey) -> Option<(Answer, u32)> {
         let e = self.tcx.shared_goals.get(sk)?;
         let mut ans = e.ans;
+        if !self.tcx.is_base_ty(ans.term) {
+            debug_assert!(false, "SharedGoalCache returned non-base term {}", ans.term);
+            return None;
+        }
         if e.args_inline_len != u8::MAX {
             ans.args = self.tcx.intern_list(&e.args_inline[..e.args_inline_len as usize]);
+        } else if !self.tcx.is_base_list(ans.args) {
+            debug_assert!(false, "SharedGoalCache returned non-base args list {}", ans.args);
+            return None;
         }
         if e.binds_inline_len != u8::MAX {
             ans.binds = self.tcx.intern_list(&e.binds_inline[..e.binds_inline_len as usize]);
+        } else if !self.tcx.is_base_list(ans.binds) {
+            debug_assert!(false, "SharedGoalCache returned non-base binds list {}", ans.binds);
+            return None;
         }
         Some((ans, e.taint))
     }
@@ -475,10 +485,14 @@ impl<'w> Solver<'w> {
     }
 
     fn shared_put(&self, sk: SharedKey, mut ans: Answer, taint: u32, cyc: bool) {
+        let op = sk.w0 >> 24;
         if cyc
             || ans.flags & af::CYCLE != 0
             || ans.status == Status::None
             || (ans.status == Status::Err && matches!(ans.why, Why::Overflow | Why::Depth))
+            || (matches!(op, op::PROJ | op::NORM)
+                && matches!(ans.status, Status::Ok | Status::Rigid)
+                && (ans.term == 0 || ans.term == UNSET))
             || !self.tcx.is_base_ty(ans.term)
         {
             return;
@@ -789,5 +803,142 @@ mod tests {
         let envs_b = vec![vec![Clause::Trait { trait_def: 1, args: args_u8 }]];
         let mut sb = Solver::with_envs(&w2, tcx.clone(), EnvTable { envs: &envs_b, env_of: &empty_of });
         assert_eq!(sb.eval(2, &[u8_ty], 1).ans.status, Status::No);
+    }
+
+    #[test]
+    fn freeze_after_clone_isolates_shared_goal_cache_across_grown_base_and_concurrent_threads() {
+        use super::super::world::NS_TYPE;
+        use std::sync::Arc;
+
+        // Reproduces `back.rs:524` (`OnDemand` clone at base N1) vs Phase A + `shards.rs:540` (`freeze` at base N2):
+        // trait 2 (`Tr`) has assoc type 3 (`Out`, name 1); `impl<T> Tr for Wrap<T> { type Out = Wrap<Wrap<T>>; }`.
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let wrap_p0 = tcx.adt(5, &[p0]);
+        let wrap_wrap_p0 = tcx.adt(5, &[wrap_p0]);
+        let wrap_u8 = tcx.adt(5, &[u8_ty]);
+        let tref_wrap_p0 = tcx.intern_list(&[wrap_p0]);
+        let proj_wrap_u8 = tcx.alias(3, &[wrap_u8]);
+        tcx.freeze();
+
+        // Pre-Phase-A clone (`OnDemand::base_tcx` at N1, P1).
+        let on_demand_base = tcx.clone();
+        let n1 = on_demand_base.n_ents() as u32;
+
+        // Phase A interns `Wrap<Wrap<u8>>` into `tcx` (ID in `N1..N2`) and freezes again (`shards.rs:540`).
+        let phase_a_out = tcx.adt(5, &[wrap_u8]);
+        assert!(phase_a_out >= n1);
+        tcx.freeze();
+        assert!(
+            !Arc::ptr_eq(&on_demand_base.shared_goals, &tcx.shared_goals),
+            "Tcx::freeze() after growing base tables must isolate SharedGoalCache from older clones"
+        );
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),   // 0
+                (dk::TRAIT, 0, 0),    // 1: Sized
+                (dk::TRAIT, 0, 0),    // 2: Tr
+                (dk::ASSOC_TY, 2, 1), // 3: Tr::Out (name 1)
+                (dk::IMPL, 0, 0),     // 4: impl<T> Tr for Wrap<T>
+                (dk::STRUCT, 0, 2),   // 5: Wrap<T>
+                (dk::ASSOC_TY, 4, 1), // 6: impl Tr::Out = Wrap<Wrap<T>> (name 1)
+            ],
+            &[0, 1, 1, 1, 1, 1, 1],
+        );
+        wb.lang(1, lk::SIZED);
+        wb.imp(imp(&tcx, 4, 2, wrap_p0, tref_wrap_p0, 0));
+        wb.w.assoc.insert((4, NS_TYPE | 1), 6);
+        wb.w.ty_of[6] = wrap_wrap_p0;
+        let w = wb.build();
+
+        // Populate `tcx.shared_goals` (N2) first so any accidental sharing would immediately poison `on_demand_base`.
+        let mut s_shard = Solver::new(&w, tcx.clone());
+        let sol = s_shard.normalize(proj_wrap_u8, 0);
+        assert_eq!((sol.ans.status, sol.ans.term), (Status::Ok, phase_a_out));
+        assert!(tcx.shared_goals.len() >= 1);
+
+        // Concurrent stress: 4 shard threads (N2) + 4 OnDemand threads (N1) whose `own_ents` allocate unrelated dummy
+        // types right at `phase_a_out`'s numeric ID (`N1`) so any cross-base leak causes silent type confusion.
+        std::thread::scope(|sc| {
+            for t in 0..8usize {
+                let is_shard = t % 2 == 0;
+                let base_t = if is_shard { tcx.clone() } else { on_demand_base.clone() };
+                let w_ref = &w;
+                sc.spawn(move || {
+                    for iter in 0..64u32 {
+                        let mut s = Solver::new(w_ref, base_t.clone());
+                        if !is_shard {
+                            // Occupy ID `n1` (`== phase_a_out`) with a completely unrelated type (`*const bool`)!
+                            let decoy = s.tcx.mk(tk::PTR_CONST, ty::BOOL, iter & 1);
+                            if iter & 1 == 0 {
+                                assert_eq!(decoy, phase_a_out);
+                            }
+                        }
+                        let norm = s.normalize(proj_wrap_u8, 0);
+                        assert_eq!(norm.ans.status, Status::Ok);
+                        let got = s.term(&norm);
+                        let e = s.tcx.ent(got);
+                        assert_eq!((e[0], e[1]), (tk::ADT, 5), "got corrupted type {e:?} instead of Wrap<Wrap<u8>>");
+                        assert_eq!(s.tcx.list(e[2]), &[wrap_u8]);
+
+                        let proj = s.project(3, &[wrap_u8], 0);
+                        assert_eq!(proj.ans.status, Status::Ok);
+                        let pgot = s.term(&proj);
+                        assert_eq!(pgot, got);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn ambig_impl_proj_with_missing_assoc_ty_stays_ambig_not_zero_term() {
+        use super::super::world::NS_TYPE;
+        use crate::consts::pk;
+
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+        let p2 = tcx.mk(tk::PARAM, 2, 0);
+        let wrap_p0 = tcx.adt(5, &[p0]);
+        let wrap_u8 = tcx.adt(5, &[u8_ty]);
+        let tref_wrap_p0_p1 = tcx.intern_list(&[wrap_p0, p1]);
+        let pred_p1_p2 = tcx.intern_list(&[p1, p2]);
+        tcx.freeze();
+
+        // `impl<A, B, C> Tr<B> for Wrap<A> where B: Helper<C>` selected with `B = ?0` yields `Status::Ambig` with
+        // partial `sel.args = [u8, ?0, UNSET]`, and its `type Out` has `ty_of == 0` (missing). Projecting
+        // `<Wrap<u8> as Tr<?0>>::Out` must stay `Status::Ambig`, never `Status::Ok` with `term == 0`.
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),    // 1: Sized
+                (dk::TRAIT, 0, 0),    // 2: Tr<B>
+                (dk::ASSOC_TY, 2, 1), // 3: Tr::Out (name 1)
+                (dk::IMPL, 0, 0),     // 4: impl<A, B, C> Tr<B> for Wrap<A> where B: Helper<C>
+                (dk::STRUCT, 0, 2),   // 5: Wrap<T>
+                (dk::ASSOC_TY, 4, 1), // 6: impl Tr::Out (ty_of == 0)
+                (dk::TRAIT, 0, 0),    // 7: Helper<C>
+            ],
+            &[0, 1, 2, 2, 3, 1, 3, 2],
+        );
+        wb.lang(1, lk::SIZED);
+        wb.imp(imp(&tcx, 4, 2, wrap_p0, tref_wrap_p0_p1, 0));
+        wb.pred(4, pk::TRAIT, pk::TAG_PRED, pred_p1_p2, 7);
+        wb.w.assoc.insert((4, NS_TYPE | 1), 6);
+        wb.w.ty_of[6] = 0;
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let v0 = s.tcx.infer(0, 0);
+        let sel = s.select(2, &[wrap_u8, v0], 0);
+        assert_eq!(sel.ans.status, Status::Ambig);
+        assert!(sel.ans.args != 0 && sel.ans.args != UNSET);
+        let sol = s.project(3, &[wrap_u8, v0], 0);
+        assert_eq!(sol.ans.status, Status::Ambig);
+        assert_eq!(sol.ans.term, 0);
     }
 }

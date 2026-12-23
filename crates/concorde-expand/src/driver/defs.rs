@@ -165,7 +165,12 @@ impl Expander {
     }
 
     pub(crate) fn push_attr(&self, cx: &CfgCx, cr: usize, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
-        if lo < hi && self.toks.kind[lo] == kind::IDENT && self.toks.aux[lo] == self.names.cfg_attr && lo + 1 < hi {
+        if lo + 2 < hi
+            && self.toks.kind[lo] == kind::IDENT
+            && self.toks.flags[lo] & F_RAW == 0
+            && self.toks.aux[lo] == self.names.cfg_attr
+            && kind::is_open(self.toks.kind[lo + 1])
+        {
             // cfg_attr ( pred , attr , attr )
             let (a, b) = (lo + 2, hi - 1);
             let mut parts = vec![];
@@ -177,7 +182,9 @@ impl Expander {
                     continue;
                 }
                 if self.toks.kind[i] == kind::PUNCT && self.toks.aux[i] == b',' as u32 {
-                    parts.push((start, i));
+                    if i > start {
+                        parts.push((start, i));
+                    }
                     start = i + 1;
                 }
                 i += 1;
@@ -196,6 +203,63 @@ impl Expander {
             return;
         }
         out.push((lo, hi));
+    }
+
+    /// Evaluates every `cfg(...)` attribute emitted by `cfg_attr(pred, a1, a2, ...)` (recursively through nested
+    /// `cfg_attr`): returns `Ok(false)` if any active emitted `cfg(...)` predicate evaluates to `false`, `Ok(true)` if
+    /// all hold (or if the outer predicate is false), or `Err` on a malformed predicate.
+    pub(super) fn eval_cfg_attr_cfgs(
+        &self,
+        cx: &CfgCx,
+        cr: usize,
+        lo: usize,
+        hi: usize,
+    ) -> Result<bool, crate::cfg::CfgError> {
+        let t = &self.toks;
+        if lo + 2 >= hi || t.kind[lo] != kind::IDENT || t.flags[lo] & F_RAW != 0 || !kind::is_open(t.kind[lo + 1]) {
+            return Ok(true);
+        }
+        let close = group_end(&t.view(), lo + 1, hi);
+        if close >= hi {
+            return Ok(true);
+        }
+        let (a, b) = (lo + 2, close);
+        if t.aux[lo] == self.names.cfg {
+            return cx.eval(&self.crates[cr].cfg, a, b);
+        }
+        if t.aux[lo] != self.names.cfg_attr {
+            return Ok(true);
+        }
+        let mut parts = vec![];
+        let (mut start, mut i) = (a, a);
+        while i < b {
+            if kind::is_open(t.kind[i]) {
+                i = group_end(&t.view(), i, b) + 1;
+                continue;
+            }
+            if t.kind[i] == kind::PUNCT && t.aux[i] == b',' as u32 {
+                if i > start {
+                    parts.push((start, i));
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if start < b {
+            parts.push((start, b));
+        }
+        let Some(&(p0, p1)) = parts.first() else {
+            return Ok(true);
+        };
+        if !cx.eval(&self.crates[cr].cfg, p0, p1)? {
+            return Ok(true);
+        }
+        for &(x, y) in &parts[1..] {
+            if !self.eval_cfg_attr_cfgs(cx, cr, x, y)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Registers the definition at `node` (a `MACRO_RULES` or `MACRO2`).

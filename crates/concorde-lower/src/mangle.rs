@@ -9,7 +9,6 @@ use concorde_resolve::consts::dk;
 use concorde_ty::consts::{ABI_NAMES, CONST_TAG, NONE, ck, fnh, tk, ty};
 use concorde_ty::solve_cpu::World;
 use concorde_ty::solve_cpu::tcx::{FxMap, Tcx, dyn_parts};
-use std::fmt::Write;
 use std::sync::Arc;
 
 /// What naming looks up more than once, per interner (a lowering context, or a finished shard's interner).
@@ -73,10 +72,28 @@ pub struct SymCx<'c, 'a> {
     pub panic_handler: Option<u32>,
     pub user_krate: u32,
     pub sym_prefix: &'static str,
-    /// The user crate and the libraries compiled with it (`Env::libs`): their disambiguators.
-    pub libs: &'c [crate::inst::LibKrate],
+    /// Precomputed crate disambiguator table indexed by `krate` (`0` for std/undisambiguated crates), replacing an
+    /// O(n_crates) linear scan over `libs` on every crate root in every mangled symbol.
+    pub crate_dis: &'c [u64],
     /// Build-wide shared caches (used lock-free for `ab::HEADER` fast-exit in `fixed_symbol_uncached`).
     pub sh: &'c crate::shared::Shared,
+}
+
+/// Builds a flat `krate -> disambiguator` lookup slice sized to `n_krates` (O(1) indexing in `Mangler::path_uncached`).
+pub(crate) fn build_crate_dis(libs: &[crate::inst::LibKrate], n_krates: usize) -> Box<[u64]> {
+    let mut len = n_krates;
+    for l in libs {
+        if l.krate != u32::MAX {
+            len = len.max(l.krate as usize + 1);
+        }
+    }
+    let mut v = vec![0u64; len];
+    for l in libs {
+        if let Some(slot) = v.get_mut(l.krate as usize) {
+            *slot = l.disambiguator;
+        }
+    }
+    v.into_boxed_slice()
 }
 
 impl Cx<'_> {
@@ -98,7 +115,8 @@ impl Cx<'_> {
             self.sess.lazy.clone(),
             self.sess.on_demand.clone(),
         );
-        let libs = self.libs.clone();
+        let prov = *self.prov_ref();
+        let crate_dis = build_crate_dis(&self.libs, prov.refs.corpus.specs.len());
         let sh = self.sh.clone();
         let sym_prefix = self.sym_prefix();
         let mut s = SymCx {
@@ -106,7 +124,7 @@ impl Cx<'_> {
             mangle: &mut self.mangle,
             f: self.f,
             w: self.w,
-            prov: self.prov,
+            prov,
             closures: &closures,
             typed: &typed,
             lazy: lazy.as_deref(),
@@ -115,7 +133,7 @@ impl Cx<'_> {
             panic_handler: self.panic_handler,
             user_krate: self.user_krate,
             sym_prefix,
-            libs: &libs,
+            crate_dis: &crate_dis,
             sh: &sh,
         };
         f(&mut s)
@@ -207,6 +225,18 @@ impl<'a> SymCx<'_, 'a> {
     /// (rustc names them `__rustc::name`), the program's `#[panic_handler]` (`__rustc::rust_begin_unwind`) and the
     /// personality.
     fn fixed_symbol(&mut self, def: u32) -> Option<Box<str>> {
+        // Lock-free O(1) fast-exit before touching the per-shard `fixed` FxMap for the 99.9% of mangled defs whose
+        // header attributes are already cached in `Shared::attrs`.
+        if self.panic_handler != Some(def) && (def as usize) < self.w.defs.len() {
+            use crate::shared::ab;
+            const FIXED_MASK: u32 = ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_UNSAFE | ab::H_STD_INTERNAL;
+            if let Some(bits) = self.sh.attr_bits_if_known(def, ab::HEADER)
+                && bits & FIXED_MASK == 0
+                && self.def_name(def) != "rust_eh_personality"
+            {
+                return None;
+            }
+        }
         if let Some(s) = self.mangle.fixed.get(&def) {
             return s.clone();
         }
@@ -562,6 +592,40 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         self.push_int62((at - START) as u64);
     }
 
+    #[inline]
+    fn push_usize(&mut self, mut v: usize) {
+        let mut buf = [0u8; 20];
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        // SAFETY: `buf[i..]` contains strictly ASCII digits `'0'..='9'`.
+        self.sc.out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+    }
+
+    #[inline]
+    fn push_hex_u128(&mut self, mut v: u128) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [0u8; 33];
+        let mut i = buf.len() - 1;
+        buf[i] = b'_';
+        loop {
+            i -= 1;
+            buf[i] = HEX[(v & 0xf) as usize];
+            v >>= 4;
+            if v == 0 {
+                break;
+            }
+        }
+        // SAFETY: `buf[i..]` contains strictly lowercase ASCII hex digits and `'_'`.
+        self.sc.out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+    }
+
     /// `[s<dis - 1>]<identifier>`.
     fn ident(&mut self, dis: u64, name: &str) {
         if dis > 0 {
@@ -569,7 +633,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             self.push_int62(dis - 1);
         }
         let name = name.strip_prefix("r#").unwrap_or(name);
-        let _ = write!(self.sc.out, "{}", name.len());
+        self.push_usize(name.len());
         if name.starts_with(|c: char| c == '_' || c.is_ascii_digit()) {
             self.sc.out.push('_');
         }
@@ -616,7 +680,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             let name = self.cx.crate_name_of(def);
             // The crate's disambiguator (its `-C metadata`; none for the std graph's crates).
             let k = self.cx.f.krate.get(def as usize).copied().unwrap_or(u32::MAX);
-            let dis = self.cx.libs.iter().find(|l| l.krate == k).map_or(0, |l| l.disambiguator);
+            let dis = self.cx.crate_dis.get(k as usize).copied().unwrap_or(0);
             self.ident(dis, name);
             return;
         }
@@ -713,9 +777,16 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         self.path(parent, &[]);
         self.ty(st);
         if is_trait {
-            let tl = self.cx.tcx.list(rec.tref).to_vec();
-            let ta = self.cx.tcx.subst_all(&tl, iargs);
+            let tl = self.take_list(rec.tref);
+            let mut ta = self.sc.bufs.pop().unwrap_or_default();
+            ta.clear();
+            ta.reserve(tl.len());
+            for &x in &tl {
+                ta.push(self.cx.tcx.subst(x, iargs));
+            }
+            self.give(tl);
             self.path(rec.trait_def, &ta);
+            self.give(ta);
         }
     }
 
@@ -877,7 +948,9 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         }
         if p.principal != NONE && p.principal != 0 {
             let nargs = p.args.len() as u32;
-            let mut pargs = vec![ty::ERROR];
+            let mut pargs = self.sc.bufs.pop().unwrap_or_default();
+            pargs.clear();
+            pargs.push(ty::ERROR);
             pargs.extend_from_slice(&l[p.args.clone()]);
             if let Some((here, _)) = bound {
                 let r = concorde_ty::binder::R;
@@ -900,6 +973,7 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             } else {
                 self.path(p.principal, &pargs);
             }
+            self.give(pargs);
             for (j, b) in l[p.binds.clone()].chunks(2).enumerate() {
                 self.sc.out.push('p');
                 let name = self.cx.def_name(b[0]);
@@ -911,16 +985,21 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                 }
             }
         }
-        let mut autos: Vec<(usize, u32)> = l[p.autos.clone()]
-            .iter()
-            .map(|&d| {
-                let path = self.cx.f.paths.get(d as usize).map_or("", |s| s.as_str());
-                (AUTO_ORDER.iter().position(|&a| a == path).unwrap_or(AUTO_ORDER.len()), d)
-            })
-            .collect();
-        autos.sort_unstable();
-        for (_, d) in autos {
-            self.path(d, &[]);
+        let auto_slice = &l[p.autos.clone()];
+        if auto_slice.len() == 1 {
+            self.path(auto_slice[0], &[]);
+        } else if auto_slice.len() > 1 {
+            let mut autos: Vec<(usize, u32)> = auto_slice
+                .iter()
+                .map(|&d| {
+                    let path = self.cx.f.paths.get(d as usize).map_or("", |s| s.as_str());
+                    (AUTO_ORDER.iter().position(|&a| a == path).unwrap_or(AUTO_ORDER.len()), d)
+                })
+                .collect();
+            autos.sort_unstable();
+            for (_, d) in autos {
+                self.path(d, &[]);
+            }
         }
         self.give(l);
         self.sc.out.push('E');
@@ -991,9 +1070,9 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         if let Some(x) = v128 {
             if k == tk::INT && (x as i128) < 0 {
                 self.sc.out.push('n');
-                let _ = write!(self.sc.out, "{:x}_", (x as i128).unsigned_abs());
+                self.push_hex_u128((x as i128).unsigned_abs());
             } else {
-                let _ = write!(self.sc.out, "{x:x}_");
+                self.push_hex_u128(x);
             }
             return;
         }
@@ -1006,6 +1085,39 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             }
             v = s.unsigned_abs();
         }
-        let _ = write!(self.sc.out, "{v:x}_");
+        self.push_hex_u128(v as u128);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_crate_dis;
+    use crate::inst::LibKrate;
+
+    #[test]
+    fn crate_dis_table_indexes_by_krate_id_in_o1() {
+        let libs = [
+            LibKrate {
+                krate: 3,
+                file: String::new(),
+                root: std::path::PathBuf::new(),
+                overflow_checks: true,
+                disambiguator: 0xdead_beef,
+                optimize: false,
+            },
+            LibKrate {
+                krate: 12,
+                file: String::new(),
+                root: std::path::PathBuf::new(),
+                overflow_checks: false,
+                disambiguator: 0x1234_5678,
+                optimize: false,
+            },
+        ];
+        let tab = build_crate_dis(&libs, 5);
+        assert_eq!(tab.len(), 13);
+        assert_eq!(tab[0], 0);
+        assert_eq!(tab[3], 0xdead_beef);
+        assert_eq!(tab[12], 0x1234_5678);
     }
 }

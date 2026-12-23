@@ -133,29 +133,74 @@ impl Chk<'_> {
         e[0] == tk::ADT && self.w.kind(e[1]) == dk::UNION
     }
 
-    fn eval_unary_trait(&mut self, bi: usize, path: &str, t: u32) -> bool {
+    fn eval_unary_trait_def(&mut self, bi: usize, tr: u32, t: u32) -> bool {
+        if tr == 0 || tr == u32::MAX {
+            return false;
+        }
         self.set_body_krate(bi);
-        let tr = self.f.lookup(path);
         let env = self.bi[bi].env;
-        tr != u32::MAX && self.s.eval(tr, &[t], env).ans.status == Status::Ok
+        self.s.eval(tr, &[t], env).ans.status == Status::Ok
     }
 
     pub fn is_copy(&mut self, bi: usize, t: u32) -> bool {
+        let tr = self.lang.copy;
+        if tr == 0 || tr == u32::MAX {
+            return false;
+        }
+        if self.is_trivial_copy_clone(tr, &[t]) {
+            return true;
+        }
         if let Some(&c) = self.cap_copy.get(&(bi as u32, t)) {
             return c;
         }
-        let c = self.eval_unary_trait(bi, "core::marker::Copy", t);
+        let c = self.eval_unary_trait_def(bi, tr, t);
         self.cap_copy.insert((bi as u32, t), c);
         c
     }
 
     /// `t: UseCloned` (ergonomic_clones: `x.use` and `use ||` captures clone such a value).
     pub fn is_use_cloned(&mut self, bi: usize, t: u32) -> bool {
-        self.eval_unary_trait(bi, "core::clone::UseCloned", t)
+        let tr = self.f.lookup("core::clone::UseCloned");
+        self.eval_unary_trait_def(bi, tr, t)
+    }
+
+    /// Sorted ADT defs implementing `Drop`, or `None` if `Drop` is absent or has a non-ADT impl.
+    pub(crate) fn drop_adts(
+        w: &concorde_ty::solve_cpu::World,
+        tcx: &concorde_ty::solve_cpu::Tcx,
+        drop_tr: u32,
+    ) -> Option<Vec<u32>> {
+        if drop_tr == 0 || drop_tr == u32::MAX {
+            return None;
+        }
+        let &[a, b, e] = w.tseg.get(drop_tr as usize)?;
+        if a == u32::MAX || a >= e || b != u32::MAX {
+            return None;
+        }
+        let mut defs = Vec::with_capacity((e - a) as usize);
+        for i in a..e {
+            let st = w.impls[w.tent[i as usize][2] as usize].self_ty;
+            if tcx.kind(st) != tk::ADT {
+                return None;
+            }
+            defs.push(tcx.ent(st)[1]);
+        }
+        defs.sort_unstable();
+        defs.dedup();
+        Some(defs)
     }
 
     pub fn has_drop_impl(&mut self, bi: usize, t: u32) -> bool {
-        self.kind(t) == tk::ADT && self.eval_unary_trait(bi, "core::ops::drop::Drop", t)
+        let e = self.ent(t);
+        if e[0] != tk::ADT {
+            return false;
+        }
+        if let Some(defs) = self.lang.drop_adts.get().and_then(|o| o.as_deref())
+            && defs.binary_search(&e[1]).is_err()
+        {
+            return false;
+        }
+        self.eval_unary_trait_def(bi, self.lang.drop, t)
     }
 
     pub fn place_text(&mut self, p: &Place) -> String {

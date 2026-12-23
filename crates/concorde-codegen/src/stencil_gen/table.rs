@@ -26,9 +26,12 @@ fn writes_w0_byte_clean(w: u32) -> bool {
     (w & 0xFFC0_001F) == 0x3940_0000 || (w & 0xFFE0_0C1F) == 0x3860_0800 || (w & 0xFFFF_0FFF) == 0x1A9F_07E0
 }
 
-/// Whether ARM64 instruction `w` writes `w0` with bits `16..63` provably `0` (`ldrb`/`ldrh w0` or `cset w0`).
+/// Whether ARM64 instruction `w` writes `w0` with bits `16..63` provably `0` (`ldrb`/`ldrh`/`rev16 w0` or `cset w0`).
 fn writes_w0_half_clean(w: u32) -> bool {
-    (w & 0xFFC0_001F) == 0x7940_0000 || (w & 0xFFE0_0C1F) == 0x7860_0800 || writes_w0_byte_clean(w)
+    (w & 0xFFC0_001F) == 0x7940_0000
+        || (w & 0xFFE0_0C1F) == 0x7860_0800
+        || (w & 0xFFFF_FC1F) == 0x5AC0_0400
+        || writes_w0_byte_clean(w)
 }
 
 /// Whether ARM64 instruction `w` writes 32-bit `w0` (zero-extending bits 32..63 of `x0`).
@@ -63,12 +66,25 @@ fn reads_rn0_only(w: u32) -> bool {
     {
         return true;
     }
-    // Register DP: logical shifted reg, add/sub shifted reg, 2-src DP (div/shifts), `mul` (`madd ..., xzr`).
+    // 1-source DP (`clz`/`rbit`/`rev16`/`rev`): reads `Rn == 0` only, no `Rm`.
+    if (w & 0x7FFF_E000) == 0x5AC0_0000 {
+        return true;
+    }
+    // Register DP: logical shifted reg, add/sub shifted reg, 2-src DP (div/shifts/rorv), `mul`, `umulh`/`smulh`.
     let is_reg_dp = (w & 0x1F00_0000) == 0x0A00_0000
         || (w & 0x1F20_0000) == 0x0B00_0000
         || (w & 0x5FE0_0000) == 0x1AC0_0000
-        || (w & 0x7FE0_FC00) == 0x1B00_7C00;
+        || (w & 0x7FE0_FC00) == 0x1B00_7C00
+        || (w & 0xFF60_FC00) == 0x9B40_7C00;
     is_reg_dp && ((w >> 16) & 31) != 0
+}
+
+/// Whether ARM64 instruction `w` is a unary `neg`/`mvn` (`sub`/`orn r0, zr, r0`) reading `r0` solely via `Rm == 0`
+/// with `Rn == 31 (zr)`, so `(w | (ra << 16))` directly substitutes `ra`.
+fn reads_rm0_only(w: u32) -> bool {
+    ((w >> 5) & 31) == 31
+        && ((w >> 16) & 31) == 0
+        && ((w & 0x1F20_0000) == 0x0B00_0000 || (w & 0x1F00_0000) == 0x0A00_0000)
 }
 
 /// Whether ARM64 instruction `w` is a pure GPR register data-processing instruction reading `Rm == 1`
@@ -81,6 +97,7 @@ fn reads_rm1_only(w: u32) -> bool {
         || (w & 0x1F20_0000) == 0x0B00_0000
         || (w & 0x5FE0_0000) == 0x1AC0_0000
         || (w & 0x7FE0_FC00) == 0x1B00_7C00
+        || (w & 0xFF60_FC00) == 0x9B40_7C00
 }
 
 /// Whether words after `sw[op_wi]` never read `r1` and (unless `sw[op_wi]` overwrites `r0`) never read `r0`.
@@ -322,7 +339,10 @@ fn peephole_flags(s: &super::Stencil) -> u32 {
                 && matches!(h.kind, K_WORD | K_B26 | K_B19 | K_ADRP | K_MOVW0..=K_MOVW3 | K_MOVW0_CHK)
         });
     let can_patch_ra = u32::from(
-        (1..=4).contains(&cons) && cons_x9 == 0 && op_word_clean && reads_rn0_only(s.words[op_wi]),
+        (1..=4).contains(&cons)
+            && cons_x9 == 0
+            && op_word_clean
+            && (reads_rn0_only(s.words[op_wi]) || reads_rm0_only(s.words[op_wi])),
     );
     let can_patch_rb = u32::from(
         (1..=4).contains(&cons_b)
@@ -453,13 +473,18 @@ pub fn metal_defines() -> String {
         ("OP_BR_OVF", OP_BR_OVF),
         ("OP_NOP", OP_NOP),
         ("OP_CALL", OP_CALL),
+        ("OP_CALLIND", OP_CALLIND),
         ("OP_TAILCALL", OP_TAILCALL),
         ("OP_PARAM", OP_PARAM),
         ("OP_ARG", OP_ARG),
+        ("OP_ARGS", OP_ARGS),
+        ("OP_PARAMADDR", OP_PARAMADDR),
         ("OP_RETVAL", OP_RETVAL),
         ("OP_ATOMIC_STORE", OP_ATOMIC_STORE),
         ("OP_LOAD_IDX", OP_LOAD_IDX),
         ("OP_STORE_IDX", OP_STORE_IDX),
+        ("OP_SELECT", OP_SELECT),
+        ("OP_RAW_A64", OP_RAW_A64),
         ("K_LDST0", K_LDST0),
         ("K_LDST4", K_LDST4),
         ("K_ADD12", K_ADD12),

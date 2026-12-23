@@ -66,7 +66,7 @@ impl Fx<'_, '_, '_> {
                 return Ok(v);
             }
         }
-        if !self.cx.prov.ex.inline_asms.is_empty() && self.fl(n) & k::F_BLOCK_LABEL == 0 {
+        if self.cx.prov.as_ref().is_some_and(|p| !p.ex.inline_asms.is_empty()) && self.fl(n) & k::F_BLOCK_LABEL == 0 {
             let kids = self.kids(n);
             if let Some(idx) = self.inline_asm_id(&kids) {
                 let _ = std::mem::take(&mut self.term_block);

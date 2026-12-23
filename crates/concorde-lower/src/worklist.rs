@@ -57,25 +57,35 @@ pub struct OptPolicy {
     pub vfe: bool,
     /// Strip non-exported local function symbols (standalone proc-macro host binaries).
     pub strip_local_syms: bool,
-    /// Max explicit `#[inline]` body tier (`0` = off, `1` = `<= 24`, `2` = `<= 64`, `3` = `<= 96` nodes).
+    /// Max explicit `#[inline]` body tier (`0` = off, `1` = `<= 24`, `2` = `<= 64`, `3` = `<= 128`, `4` = `<= 224` nodes).
     pub inline_attr_tier: u8,
     /// Require explicit `#[inline]` bodies to be `LEAF_TINY_TAIL` (`<= 16`-node single-tail, loop/return-free, never
     /// `fold*`) outside user-crate combinators so Default & Size modes stay `<= 0 ms` compile-time and 100% `m9`-exact.
     pub inline_attr_tiny_only: bool,
-    /// Allow panic-free, loop-free `<= 40`-node explicit `#[inline]` combinators (`LEAF_COMBINATOR`, e.g. `Iter::next`,
+    /// Allow panic-free, loop-free `<= 64`-node explicit `#[inline]` combinators (`LEAF_COMBINATOR`, e.g. `Iter::next`,
     /// `Option::map`/`and_then`/`unwrap_or`, `Range::next`) strictly inside user/Cargo crate callers (`0 ms` on `std`).
     pub inline_user_combinator: bool,
     /// Non-`#[inline]` auto-inlining level: `0` = off, `1` = `LEAF_PURE_GETTER` (`<= 10`-node call/branch/panic-free
-    /// getter/wrapper), `2` = Tier-1 (`<= 24`-node) panic-free Free Fat-LTO.
+    /// getter/wrapper), `2` = `<= 32`-node loop/panic-free Free Fat-LTO (`-O2`), `3` = `<= 56`-node loop/panic-free (`-O3`).
     pub inline_auto_mode: u8,
     /// Allow `#[inline]` inlining inside small (`<= 320`-node) non-generic `core`/`alloc` callers.
     pub inline_core_small: bool,
-    /// Max nested inline depth (`0..=4`).
+    /// Max nested inline depth (`0..=5`).
     pub inline_max_depth: u8,
     /// Max caller AST node count for user/library crates (`0` when inlining disabled).
     pub inline_user_max_caller: u16,
     /// Max caller AST node count for demand-instantiated generics (`0` when inlining disabled).
     pub inline_generic_max_caller: u16,
+    /// Max AST node count for loop-containing `#[inline]`/`#[inline(always)]` callees (`0` = disallow loop callees).
+    pub inline_loop_max_nodes: u16,
+    /// When `true` (e.g. `-O2`), only `#[inline(always)]` callees may contain loops; `-O3`/`-O4` also allow `#[inline]`.
+    pub inline_loop_always_only: bool,
+    /// Size-first inlining (`-Os`/`-Oz`): restrict inlining strictly to shrinking tiny leaves/pure getters.
+    pub inline_size_only: bool,
+    /// Enable compact EH / LSDA deduplication (`-Oz`).
+    pub compact_eh: bool,
+    /// Parallel optimizing mid-end pipeline (`OptCfg::NONE` on `DEFAULT -O0` and `FAST` => zero overhead!).
+    pub mid_opt: crate::opt::OptCfg,
 }
 
 impl OptPolicy {
@@ -84,6 +94,8 @@ impl OptPolicy {
         strip_local_syms: false, inline_attr_tier: 3, inline_attr_tiny_only: false, inline_user_combinator: false,
         inline_auto_mode: 2, inline_core_small: true, inline_max_depth: 4,
         inline_user_max_caller: 3072, inline_generic_max_caller: 3072,
+        inline_loop_max_nodes: 96, inline_loop_always_only: false,
+        inline_size_only: false, compact_eh: false, mid_opt: crate::opt::OptCfg::NONE,
     };
 
     /// Derives the pass policy for `(mode, is_pm_host)`.
@@ -91,28 +103,54 @@ impl OptPolicy {
         if is_pm_host {
             return Self { peephole_unlimited: true, strip_local_syms: true, ..Self::OPT_BASE };
         }
+        let mid_opt = crate::opt::OptCfg::from_mode(mode, false);
         match mode {
             opt_mode::FAST => Self {
                 peephole: false, peephole_unlimited: false, nounwind_lsda: false, icf: false, vfe: false,
                 strip_local_syms: false, inline_attr_tier: 0, inline_attr_tiny_only: true,
                 inline_user_combinator: false, inline_auto_mode: 0, inline_core_small: false,
                 inline_max_depth: 0, inline_user_max_caller: 0, inline_generic_max_caller: 0,
+                inline_loop_max_nodes: 0, inline_loop_always_only: true,
+                inline_size_only: false, compact_eh: false, mid_opt,
             },
             opt_mode::DEFAULT => Self {
                 inline_attr_tier: 1, inline_attr_tiny_only: true, inline_user_combinator: true,
                 inline_auto_mode: 1, inline_core_small: false, inline_max_depth: 3,
-                inline_user_max_caller: 1024, inline_generic_max_caller: 256, ..Self::OPT_BASE
+                inline_user_max_caller: 1024, inline_generic_max_caller: 512,
+                inline_loop_max_nodes: 0, inline_loop_always_only: true, mid_opt, ..Self::OPT_BASE
             },
-            opt_mode::OS | opt_mode::OZ => Self {
+            opt_mode::OS => Self {
                 inline_attr_tier: 1, inline_attr_tiny_only: true, inline_auto_mode: 1,
-                inline_max_depth: 2, inline_user_max_caller: 1024, inline_generic_max_caller: 512, ..Self::OPT_BASE
+                inline_max_depth: 3, inline_user_max_caller: 1024, inline_generic_max_caller: 512,
+                inline_loop_max_nodes: 0, inline_loop_always_only: true,
+                inline_size_only: true, compact_eh: true, mid_opt, ..Self::OPT_BASE
+            },
+            opt_mode::OZ => Self {
+                inline_attr_tier: 1, inline_attr_tiny_only: true, inline_auto_mode: 1,
+                inline_max_depth: 1, inline_user_max_caller: 512, inline_generic_max_caller: 256,
+                inline_loop_max_nodes: 0, inline_loop_always_only: true,
+                inline_size_only: true, compact_eh: true, mid_opt, ..Self::OPT_BASE
             },
             opt_mode::O1 => Self {
-                inline_attr_tier: 2, inline_max_depth: 3,
-                inline_user_max_caller: 2048, inline_generic_max_caller: 2048, ..Self::OPT_BASE
+                inline_attr_tier: 2, inline_auto_mode: 1, inline_max_depth: 3,
+                inline_user_max_caller: 2048, inline_generic_max_caller: 2048,
+                inline_loop_max_nodes: 0, inline_loop_always_only: true, mid_opt, ..Self::OPT_BASE
             },
-            // `O2`, `O3`, and post-release `INTENSE_MIN..=250` (`-O4+` maps cleanly to `O3` today).
-            _ => Self::OPT_BASE,
+            opt_mode::O2 => Self {
+                peephole_unlimited: true,
+                inline_attr_tier: 3, inline_auto_mode: 2, inline_max_depth: 4,
+                inline_user_max_caller: 4096, inline_generic_max_caller: 4096,
+                inline_loop_max_nodes: 80, inline_loop_always_only: true, mid_opt, ..Self::OPT_BASE
+            },
+            // `O3` and post-release `INTENSE_MIN..=250` (`-O4`/`-Omax`): Tier-4 `#[inline]` (`<= 224` nodes),
+            // `auto_mode = 3` (`<= 56` nodes), depth 5, small loop-containing `#[inline]` helpers (`<= 120` nodes),
+            // full mid-end SROA/GVN/LICM/4× unroll, and unlimited peephole regalloc.
+            _ => Self {
+                peephole_unlimited: true,
+                inline_attr_tier: 4, inline_auto_mode: 3, inline_max_depth: 5,
+                inline_user_max_caller: 6144, inline_generic_max_caller: 6144,
+                inline_loop_max_nodes: 120, inline_loop_always_only: false, mid_opt, ..Self::OPT_BASE
+            },
         }
     }
 }
@@ -367,7 +405,7 @@ pub fn lower_all<'a>(
                             && kd == dk::FN
                             && in_user_krate
                             && cx.w.gen_total[d as usize] == 0
-                            && cx.prov.refs.resolved.dvis.as_slice().get(d as usize)
+                            && cx.prov_ref().refs.resolved.dvis.as_slice().get(d as usize)
                                 == Some(&concorde_resolve::consts::PUBLIC)
                         {
                             pc.push(d);
@@ -642,7 +680,9 @@ pub fn lower_all<'a>(
             Some(on) => crate::prior::chain(k, on, &mut tcx),
             None => k,
         };
-        st.prior = Some(Box::new(crate::prior::Prior::of(k, tcx, &st, m.n_funcs, settings)));
+        let adts = Some(cx.lc.tcx.table().clone());
+        let attr_bits = cx.sh.snapshot_attr_bits();
+        st.prior = Some(Box::new(crate::prior::Prior::of(k, tcx, &st, m.n_funcs, settings, adts, attr_bits)));
     }
     // Offload heavy owned `Cx` tables (`Arc<Shared>`, `Tcx`, `LayoutCx` cache, `BaseMap`s, `ceval` scratch) to a
     // `Qos::Utility` thread so `lower_all` never stalls 2–3 ms freeing them synchronously on the critical path.
@@ -801,21 +841,29 @@ mod tests {
         assert_eq!((def.inline_attr_tier, def.inline_attr_tiny_only, def.inline_auto_mode), (1, true, 1));
 
         let o1 = OptPolicy::for_mode(opt_mode::O1, false);
-        assert_eq!((o1.inline_attr_tier, o1.inline_attr_tiny_only, o1.inline_auto_mode), (2, false, 2));
+        assert_eq!((o1.inline_attr_tier, o1.inline_attr_tiny_only, o1.inline_auto_mode, o1.inline_max_depth), (2, false, 1, 3));
+        assert_eq!((o1.inline_user_max_caller, o1.inline_loop_max_nodes), (2048, 0));
+        assert!(o1.mid_opt.enable_sroa && o1.mid_opt.enable_cfg && o1.mid_opt.enable_gvn && !o1.mid_opt.enable_licm);
 
         let o2 = OptPolicy::for_mode(opt_mode::O2, false);
         let o3 = OptPolicy::for_mode(opt_mode::O3, false);
         let o4 = OptPolicy::for_mode(opt_mode::INTENSE_MIN, false);
-        assert_eq!(o2, o3);
-        assert_eq!(o3, o4, "-O4+ maps cleanly to O3 release policy until post-release intense passes");
-        assert_eq!((o3.inline_attr_tier, o3.inline_auto_mode, o3.inline_max_depth), (3, 2, 4));
+        assert_eq!((o2.inline_attr_tier, o2.inline_auto_mode, o2.inline_max_depth, o2.inline_user_max_caller), (3, 2, 4, 4096));
+        assert_eq!((o2.inline_loop_max_nodes, o2.inline_loop_always_only, o2.peephole_unlimited), (80, true, true));
+        assert!(o2.mid_opt.enable_sroa && o2.mid_opt.enable_licm && o2.mid_opt.enable_magic_div && o2.mid_opt.enable_select && o2.mid_opt.unroll_factor == 1);
+        assert!(o3.peephole_unlimited && o3.mid_opt.unroll_factor == 4);
+        assert_eq!(o3, o4, "-O4+ maps cleanly to O3 release policy");
+        assert_eq!((o3.inline_attr_tier, o3.inline_auto_mode, o3.inline_max_depth, o3.inline_user_max_caller), (4, 3, 5, 6144));
+        assert_eq!((o3.inline_loop_max_nodes, o3.inline_loop_always_only), (120, false));
 
         let os = OptPolicy::for_mode(opt_mode::OS, false);
         let oz = OptPolicy::for_mode(opt_mode::OZ, false);
-        assert_eq!(os, oz);
+        assert!(os.inline_size_only && os.mid_opt.enable_size_opt && os.compact_eh);
+        assert!(oz.inline_size_only && oz.mid_opt.enable_size_opt && oz.compact_eh && oz.inline_max_depth == 1);
         assert!(os.inline_attr_tiny_only && os.icf && os.nounwind_lsda);
 
         let pm = OptPolicy::for_mode(opt_mode::FAST, true);
-        assert!(pm.peephole && pm.peephole_unlimited && pm.strip_local_syms && pm.inline_attr_tier == 3);
+        assert!(pm.peephole && pm.peephole_unlimited && pm.strip_local_syms && pm.inline_attr_tier == 3 && !pm.mid_opt.any());
+        assert!(!def.mid_opt.any() && !fast.mid_opt.any(), "DEFAULT and FAST must have zero mid-end overhead");
     }
 }

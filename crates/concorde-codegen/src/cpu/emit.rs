@@ -2,10 +2,11 @@
 
 use super::tables::{
     NO_DIRECT, NO_STENCIL, Tables, cache_reg, const_direct_reg, const_plan, const_value, const_zero_store,
-    direct_reg_icmp_cset, direct_reg_jmp_bcond, direct_reg_jmp_bcond_short, direct_reg_ovf_cset, direct_reg_store,
-    direct_reg_word0, direct_reg_words, patch_ra_reg, patch_rb_reg, skip_x9_base_reg,
+    direct_reg_icmp_cset, direct_reg_jmp_bcond, direct_reg_jmp_bcond_short, direct_reg_ovf_cset,
+    direct_reg_select_csel, direct_reg_store, direct_reg_word0, direct_reg_words, load_idx_cache_reg, patch_ra_reg,
+    patch_rb_reg, skip_x9_base_reg, store_idx_cache_reg, store_val_cache_reg,
 };
-use crate::ir::{Op, is_copyn_16_fast};
+use crate::ir::{Op, copyn_fast_kind};
 use crate::opcodes::*;
 
 /// What `emit_op` needs from the layout, op offsets and block/function tables.
@@ -22,6 +23,11 @@ pub struct EmitCtx<'a> {
     /// One function's ops emitted on their own: its first op and their offsets. Its blocks are found there; a block
     /// outside it (which lowering never names) at the op itself.
     pub local: Option<(usize, &'a [u32])>,
+    /// Raw ARM64 instruction words for `OP_RAW_A64`.
+    pub raw_a64: &'a [u32],
+    /// Optional incremental-patch `.rodata` redirect: `(base_rodata_len, extra_rodata_vaddr)`.
+    /// Any `S_RODATA_A` with `op.a >= base_rodata_len` resolves to `extra_rodata_vaddr + (op.a - base_rodata_len)`.
+    pub extra_rodata: Option<(u32, u64)>,
 }
 
 /// Outcome of one op; the driver turns these into the two status words (highest failing op + 1).
@@ -76,7 +82,10 @@ impl EmitCtx<'_> {
             S_BLOCK_D => self.block(op.d, text_vm, pc)?,
             S_FUNC_A => self.func(op.a, text_vm)?,
             S_DATA_A => l[LF_DATA_VM as usize] + op.a as u64,
-            S_RODATA_A => l[LF_RODATA_VM as usize] + op.a as u64,
+            S_RODATA_A => match self.extra_rodata {
+                Some((base_len, extra_vm)) if op.a >= base_len => extra_vm + (op.a - base_len) as u64,
+                _ => l[LF_RODATA_VM as usize] + op.a as u64,
+            },
             S_GOT_A => l[LF_GOT_VM as usize] + 8 * op.a as u64,
             S_TVAR_A => l[LF_DATA_VM as usize] + l[LF_TVARS_REL as usize] + 24 * op.a as u64,
             _ => 0,
@@ -241,34 +250,109 @@ pub fn emit_op_id(
             }
         }
     } else if op.code == OP_COPYN || op.code == OP_MEMCPY {
-        if is_copyn_16_fast(op) {
-            out[0] = 0xA940_07E0 | ((op.a >> 3) << 15);
-            out[1] = 0xA900_07E0 | ((op.d >> 3) << 15);
-            return OpStatus { no_stencil: false, bad, bad_id };
+        match copyn_fast_kind(op) {
+            1 => {
+                out[0] = 0xB940_03E0 | ((op.a >> 2) << 10);
+                out[1] = 0xB900_03E0 | ((op.d >> 2) << 10);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            2 => {
+                out[0] = 0xF940_03E0 | ((op.a >> 3) << 10);
+                out[1] = 0xF900_03E0 | ((op.d >> 3) << 10);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            3 => {
+                out[0] = 0x3DC0_03E0 | ((op.a >> 4) << 10);
+                out[1] = 0x3D80_03E0 | ((op.d >> 4) << 10);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            4 => {
+                out[0] = 0xA940_07E0 | ((op.a >> 3) << 15);
+                out[1] = 0xA900_07E0 | ((op.d >> 3) << 15);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            5 => {
+                out[0] = 0xA940_07E0 | ((op.a >> 3) << 15);
+                out[1] = 0xF940_03E2 | (((op.a + 16) >> 3) << 10);
+                out[2] = 0xA900_07E0 | ((op.d >> 3) << 15);
+                out[3] = 0xF900_03E2 | (((op.d + 16) >> 3) << 10);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            6 => {
+                out[0] = 0xAD40_07E0 | ((op.a >> 4) << 15);
+                out[1] = 0xAD00_07E0 | ((op.d >> 4) << 15);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            7 => {
+                out[0] = 0x3940_03E0 | (op.a << 10);
+                out[1] = 0x3900_03E0 | (op.d << 10);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            8 => {
+                out[0] = 0x7940_03E0 | ((op.a >> 1) << 10);
+                out[1] = 0x7900_03E0 | ((op.d >> 1) << 10);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            9 => {
+                out[0] = 0x7940_03E0 | ((op.a >> 1) << 10);
+                out[1] = 0x3940_03E1 | ((op.a + 2) << 10);
+                out[2] = 0x7900_03E0 | ((op.d >> 1) << 10);
+                out[3] = 0x3900_03E1 | ((op.d + 2) << 10);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            10 => {
+                out[0] = 0xF940_03E0 | ((op.a >> 3) << 10);
+                out[1] = 0xB940_03E1 | (((op.a + 8) >> 2) << 10);
+                out[2] = 0xF900_03E0 | ((op.d >> 3) << 10);
+                out[3] = 0xB900_03E1 | (((op.d + 8) >> 2) << 10);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            11 => {
+                out[0] = 0xA940_07E0 | ((op.a >> 3) << 15);
+                out[1] = 0xA940_0FE2 | (((op.a + 16) >> 3) << 15);
+                out[2] = 0xA900_07E0 | ((op.d >> 3) << 15);
+                out[3] = 0xA900_0FE2 | (((op.d + 16) >> 3) << 15);
+                return OpStatus { no_stencil: false, bad, bad_id };
+            }
+            _ => {}
         }
         let n = op.b;
-        if op.code == OP_COPYN {
+        let (dst_r, src_r, mut k) = if op.code == OP_COPYN {
             if op.a >= 4096 || op.d >= 4096 {
                 bad = true;
             }
             out[0] = 0x9100_03E0 | (op.d << 10) | 9;
             out[1] = 0x9100_03E0 | (op.a << 10) | 10;
+            (9u32, 10u32, 2usize)
         } else {
             if (op.d & 7) != 0 || (op.a & 7) != 0 || op.d >= 32768 || op.a >= 32768 {
                 bad = true;
             }
-            out[0] = if (skip_first & 1) != 0 {
-                0xAA00_03E9
+            let mut k = 0usize;
+            let dst_r = if skip_first == 1 {
+                0u32
             } else {
-                0xF940_0000 | ((op.d >> 3) << 10) | (31 << 5) | 9
+                out[k] = if skip_first == 3 {
+                    0xAA00_03E9
+                } else {
+                    0xF940_0000 | ((op.d >> 3) << 10) | (31 << 5) | 9
+                };
+                k += 1;
+                9u32
             };
-            out[1] = if (skip_first & 2) != 0 {
-                0xAA00_03EA
+            let src_r = if skip_first == 2 {
+                0u32
             } else {
-                0xF940_0000 | ((op.a >> 3) << 10) | (31 << 5) | 10
+                out[k] = if skip_first == 3 {
+                    0xAA00_03EA
+                } else {
+                    0xF940_0000 | ((op.a >> 3) << 10) | (31 << 5) | 10
+                };
+                k += 1;
+                10u32
             };
-        }
-        let mut k = 2usize;
+            (dst_r, src_r, k)
+        };
         let q32 = n >> 5;
         if q32 >= 4 {
             out[k] = 0xD280_000B | ((q32 & 0xFFFF) << 5);
@@ -277,22 +361,22 @@ pub fn emit_op_id(
                 out[k] = 0xF2A0_000B | (((q32 >> 16) & 0xFFFF) << 5);
                 k += 1;
             }
-            out[k] = 0xACC1_0540;     // ldp q0, q1, [x10], #32
-            out[k + 1] = 0xAC81_0520; // stp q0, q1, [x9], #32
-            out[k + 2] = 0xF100_056B; // subs x11, x11, #1
-            out[k + 3] = 0x54FF_FFA1; // b.ne -12
+            out[k] = 0xACC1_0400 | (src_r << 5);     // ldp q0, q1, [src_r], #32
+            out[k + 1] = 0xAC81_0400 | (dst_r << 5); // stp q0, q1, [dst_r], #32
+            out[k + 2] = 0xF100_056B;                // subs x11, x11, #1
+            out[k + 3] = 0x54FF_FFA1;                // b.ne -12
             k += 4;
         } else {
             for _ in 0..q32 {
-                out[k] = 0xACC1_0540;
-                out[k + 1] = 0xAC81_0520;
+                out[k] = 0xACC1_0400 | (src_r << 5);
+                out[k + 1] = 0xAC81_0400 | (dst_r << 5);
                 k += 2;
             }
         }
         let mut o = 0u32;
         if ((n >> 4) & 1) != 0 {
-            out[k] = 0x3DC0_0140; // ldr q0, [x10]
-            out[k + 1] = 0x3D80_0120; // str q0, [x9]
+            out[k] = 0x3DC0_0000 | (src_r << 5); // ldr q0, [src_r]
+            out[k + 1] = 0x3D80_0000 | (dst_r << 5); // str q0, [dst_r]
             k += 2;
             o = 16;
         }
@@ -302,11 +386,19 @@ pub fn emit_op_id(
                 if (o >> s) >= 4096 {
                     bad = true;
                 }
-                out[k] = (0x3940_0000 | (s << 30)) | (imm << 10) | (10 << 5);
-                out[k + 1] = (0x3900_0000 | (s << 30)) | (imm << 10) | (9 << 5);
+                out[k] = (0x3940_0001 | (s << 30)) | (imm << 10) | (src_r << 5);
+                out[k + 1] = (0x3900_0001 | (s << 30)) | (imm << 10) | (dst_r << 5);
                 k += 2;
                 o += 1 << s;
             }
+        }
+    } else if op.code == OP_RAW_A64 {
+        let start = op.a as usize;
+        let len = op.b as usize;
+        if start.saturating_add(len) > x.raw_a64.len() || len > out.len() {
+            bad_id = true;
+        } else {
+            out[..len].copy_from_slice(&x.raw_a64[start..start + len]);
         }
     } else {
         if id == NO_STENCIL {
@@ -316,7 +408,8 @@ pub fn emit_op_id(
         if drw != NO_DIRECT {
             let need_store = cache_reg(unpack_fd(op.flags)) != 0
                 && (op.flags & FLAG_REG_ONLY_D) == 0
-                && op.code != OP_STORE_IDX;
+                && op.code != OP_STORE_IDX
+                && op.code != OP_CALLIND;
             if drw == 1 {
                 if op.code == OP_JMPNZ || op.code == OP_JMPZ {
                     let v = x.src_value(S_BLOCK_B as u32, op, pc0).unwrap_or_else(|| {
@@ -347,6 +440,9 @@ pub fn emit_op_id(
                 } else if (OP_ICMP_EQ..=OP_ICMP_SLE).contains(&op.code) {
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_icmp_cset(op);
+                } else if op.code == OP_SELECT {
+                    out[0] = direct_reg_word0(op);
+                    out[1] = direct_reg_select_csel(op);
                 } else {
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_store(op);
@@ -360,6 +456,10 @@ pub fn emit_op_id(
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_jmp_bcond(op.code);
                     out[2] = patch_word(0x1400_0000, K_B26 as u32, v, pc0 + 8, &mut bad);
+                } else if op.code == OP_SELECT {
+                    out[0] = direct_reg_word0(op);
+                    out[1] = direct_reg_select_csel(op);
+                    out[2] = direct_reg_store(op);
                 } else {
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_icmp_cset(op);
@@ -376,8 +476,10 @@ pub fn emit_op_id(
         }
         let skip_w0 = (skip_first & 1) as usize;
         let skip_w1 = ((skip_first >> 1) & 1) as usize;
-        let fwd_w3 = (skip_first & 4) != 0;
-        let n_skip = skip_w0 + skip_w1;
+        let skip_w2 = ((skip_first >> 2) & 1) as usize;
+        let fwd_w3 = (skip_first & 8) != 0;
+        let fwd_x9_d = (skip_first & 16) != 0;
+        let n_skip = skip_w0 + skip_w1 + skip_w2;
         let skip_st = usize::from(skip_store);
         let b = &x.t.blob;
         let (info0, info1) = x.t.info(id);
@@ -388,7 +490,9 @@ pub fn emit_op_id(
         let sw = b[4] as usize + (info0 & 0xFFFF) as usize;
         let body_len = if mov_b != 0 {
             out[0] = mov_b;
-            out[1] = if rep_w0 != 0 { rep_w0 } else { b[sw] };
+            if end_w >= 2 {
+                out[1] = if rep_w0 != 0 { rep_w0 } else { b[sw] };
+            }
             if end_w >= 3 {
                 out[2] = if rep_w2 != 0 { rep_w2 } else { b[sw + 2] };
                 out[3..end_w].copy_from_slice(&b[sw + 3..sw + end_w]);
@@ -407,7 +511,7 @@ pub fn emit_op_id(
         } else {
             let mut out_i = 0usize;
             for wi in 0..end_w {
-                if (wi == 0 && skip_w0 != 0) || (wi == 1 && skip_w1 != 0) {
+                if (wi == 0 && skip_w0 != 0) || (wi == 1 && skip_w1 != 0) || (wi == 2 && skip_w2 != 0) {
                     continue;
                 }
                 out[out_i] = if wi == 0 && rep_w0 != 0 {
@@ -430,7 +534,7 @@ pub fn emit_op_id(
                 continue;
             }
             let dst_i = if mov_b != 0 {
-                if wi == 1 || (wi == 0 && rep_w0 != 0) || (wi == 2 && rep_w2 != 0) {
+                if end_w == 1 || wi == 1 || (wi == 0 && rep_w0 != 0) || (wi == 2 && rep_w2 != 0) {
                     continue;
                 }
                 if wi == 0 { 1 } else { wi }
@@ -442,11 +546,13 @@ pub fn emit_op_id(
             } else {
                 if (wi == 0 && (skip_w0 != 0 || rep_w0 != 0))
                     || (wi == 1 && (skip_w1 != 0 || rep_w1 != 0))
-                    || (wi == 2 && rep_w2 != 0)
+                    || (wi == 2 && (skip_w2 != 0 || rep_w2 != 0))
                 {
                     continue;
                 }
-                wi - if wi > 0 { skip_w0 } else { 0 } - if wi > 1 { skip_w1 } else { 0 }
+                wi - if wi > 0 { skip_w0 } else { 0 }
+                    - if wi > 1 { skip_w1 } else { 0 }
+                    - if wi > 2 { skip_w2 } else { 0 }
             };
             let kind = (h >> 8) & 0xFF;
             let src = (h >> 16) & 0xFF;
@@ -457,27 +563,68 @@ pub fn emit_op_id(
             });
             out[dst_i] = patch_word(out[dst_i], kind, v, pc0 + 4 * dst_i as u64, &mut bad);
         }
-        let x9_reg = skip_x9_base_reg(op);
-        if x9_reg != 0 {
+        let is_mem_x9 = matches!(op.code, OP_LOAD | OP_LOAD_IDX | OP_STORE | OP_STORE_IDX);
+        if is_mem_x9 {
+            let x9_reg = skip_x9_base_reg(op);
             let rn_mask = !0x3E0u32;
-            let rn_bits = x9_reg << 5;
+            let base_r = if x9_reg != 0 { x9_reg } else { 0 };
+            let rn_bits = base_r << 5;
             match op.code {
                 OP_LOAD => {
-                    out[0] = (out[0] & rn_mask) | rn_bits;
-                    if op.ty == TY_I128 {
-                        out[1] = (out[1] & rn_mask) | rn_bits;
+                    if skip_w0 != 0 {
+                        out[0] = (out[0] & rn_mask) | rn_bits;
+                        if op.ty == TY_I128 {
+                            out[1] = (out[1] & rn_mask) | rn_bits;
+                        }
                     }
                 }
-                OP_LOAD_IDX => out[1] = (out[1] & rn_mask) | rn_bits,
+                OP_LOAD_IDX => {
+                    let rb_idx = load_idx_cache_reg(op);
+                    let dst2 = 2 - skip_w0 - skip_w1;
+                    if skip_w0 != 0 {
+                        out[dst2] = (out[dst2] & rn_mask) | rn_bits;
+                    }
+                    if rb_idx != 0 {
+                        out[dst2] = (out[dst2] & !(31u32 << 16)) | (rb_idx << 16);
+                    }
+                }
                 OP_STORE => {
                     if op.ty == TY_I128 {
-                        out[2] = (out[2] & rn_mask) | rn_bits;
-                        out[3] = (out[3] & rn_mask) | rn_bits;
+                        if x9_reg != 0 {
+                            out[2] = (out[2] & rn_mask) | rn_bits;
+                            out[3] = (out[3] & rn_mask) | rn_bits;
+                        }
                     } else {
-                        out[2 - n_skip] = (out[2 - n_skip] & rn_mask) | rn_bits;
+                        let ra_st = store_val_cache_reg(op);
+                        let dst2 = 2 - skip_w0 - skip_w1;
+                        if skip_w0 != 0 {
+                            out[dst2] = (out[dst2] & rn_mask) | rn_bits;
+                        }
+                        if ra_st != 0 {
+                            out[dst2] |= ra_st;
+                        } else if fwd_x9_d {
+                            out[0] |= 1;
+                            out[1] |= 1;
+                        }
                     }
                 }
-                OP_STORE_IDX => out[2] = (out[2] & rn_mask) | rn_bits,
+                OP_STORE_IDX => {
+                    let ra_st = store_val_cache_reg(op);
+                    let ri_st = store_idx_cache_reg(op);
+                    let dst3 = 3 - n_skip;
+                    if skip_w0 != 0 {
+                        out[dst3] = (out[dst3] & rn_mask) | rn_bits;
+                    }
+                    if ri_st != 0 {
+                        out[dst3] = (out[dst3] & !(31u32 << 16)) | (ri_st << 16);
+                    }
+                    if ra_st != 0 {
+                        out[body_len - 1] |= ra_st;
+                    } else if fwd_x9_d {
+                        out[0] |= 1;
+                        out[body_len - 1] |= 1;
+                    }
+                }
                 _ => {}
             }
         } else {
@@ -487,7 +634,11 @@ pub fn emit_op_id(
                 let op_wi = if ((info1 >> 22) & 7) != 0 { 2usize } else { 1usize };
                 let op_dst = op_wi - skip_w0 - if op_wi > 1 { skip_w1 } else { 0 };
                 if ra_p != 0 {
-                    out[op_dst] |= ra_p << 5;
+                    if ((out[op_dst] >> 5) & 31) == 0 {
+                        out[op_dst] |= ra_p << 5;
+                    } else {
+                        out[op_dst] |= ra_p << 16;
+                    }
                 }
                 if rb_p != 0 {
                     out[op_dst] = (out[op_dst] & !(31u32 << 16)) | (rb_p << 16);

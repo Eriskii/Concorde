@@ -422,13 +422,13 @@ impl Chk<'_> {
     }
 
     /// The traits of the where-clauses / item bounds (elaborated) of body `bi` whose self type is `sr` (a type
-    /// parameter or rigid projection like `Self::Prev`).
-    pub(crate) fn param_bound_traits(&mut self, bi: usize, sr: u32) -> Vec<u32> {
+    /// parameter or rigid projection like `Self::Prev`), written into `out` sorted.
+    pub(crate) fn param_bound_traits_into(&self, bi: usize, sr: u32, out: &mut Vec<u32>) {
+        out.clear();
         if sr & concorde_ty::consts::CONST_TAG != 0 || !matches!(self.kind(sr), tk::PARAM | tk::ALIAS_PROJ) {
-            return vec![];
+            return;
         }
         let env = self.bi[bi].env;
-        let mut out = vec![];
         for c in self.s.env_list(env) {
             if let concorde_ty::solve_cpu::goal::Clause::Trait { trait_def, args } = *c
                 && self.s.tcx.list(args).first() == Some(&sr)
@@ -438,6 +438,12 @@ impl Chk<'_> {
             }
         }
         out.sort_unstable();
+    }
+
+    /// The traits of the where-clauses / item bounds (elaborated) of body `bi` whose self type is `sr`.
+    pub(crate) fn param_bound_traits(&mut self, bi: usize, sr: u32) -> Vec<u32> {
+        let mut out = vec![];
+        self.param_bound_traits_into(bi, sr, &mut out);
         out
     }
 
@@ -475,12 +481,14 @@ impl Chk<'_> {
                     continue;
                 }
                 let idx = self.ent(a)[1];
-                let name = (0..self.w.defs.len() as u32)
-                    .find(|&d| {
-                        self.w.kind(d) == dk::CONST_PARAM
-                            && self.w.parent(d) == tr
-                            && self.f.param_index.get(&d) == Some(&idx)
-                    })
+                let name = self
+                    .f
+                    .param_defs
+                    .get(&tr)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .find(|&d| self.w.kind(d) == dk::CONST_PARAM && self.f.param_index.get(&d) == Some(&idx))
                     .map_or(0, |d| self.w.defs[d as usize].name);
                 let c = self.s.tcx.intern_list(&[concorde_ty::consts::ck::PARAM, idx, name, 0]);
                 concorde_ty::consts::CONST_TAG | c

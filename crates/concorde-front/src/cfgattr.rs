@@ -39,7 +39,12 @@ fn effective(
     out: &mut Vec<(usize, usize)>,
 ) {
     let t = &ex.toks;
-    if hi > lo + 3 && t.kind[lo] == kind::IDENT && t.aux[lo] == sym::S_CFG_ATTR {
+    if hi > lo + 3
+        && t.kind[lo] == kind::IDENT
+        && t.flags[lo] & concorde_expand::tok::F_RAW == 0
+        && t.aux[lo] == sym::S_CFG_ATTR
+        && kind::is_open(t.kind[lo + 1])
+    {
         let (a, b) = (lo + 2, hi - 1);
         let mut parts = vec![];
         let (mut start, mut i) = (a, a);
@@ -49,7 +54,9 @@ fn effective(
                 continue;
             }
             if t.kind[i] == kind::PUNCT && t.aux[i] == b',' as u32 {
-                parts.push((start, i));
+                if i > start {
+                    parts.push((start, i));
+                }
                 start = i + 1;
             }
             i += 1;
@@ -65,6 +72,16 @@ fn effective(
             }
         }
     } else if lo < hi {
+        // `cfg(...)` sub-attributes emitted by `cfg_attr` were already evaluated and stripped in `Expander::scan_chunk`;
+        // skip them here so `#[cfg_attr(all(), cfg(all()), repr(C))]` lowers to `#[repr(C)]`.
+        if t.kind[lo] == kind::IDENT
+            && t.flags[lo] & concorde_expand::tok::F_RAW == 0
+            && t.aux[lo] == sym::S_CFG
+            && lo + 1 < hi
+            && kind::is_open(t.kind[lo + 1])
+        {
+            return;
+        }
         out.push((lo, hi));
     }
 }

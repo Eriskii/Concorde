@@ -1,0 +1,2164 @@
+//! Native ARM64 machine-code linker (`concorde-opt` -> Mach-O / `JitImage` / `libout`).
+//!
+//! Seamlessly links pre-compiled [`NativeFn`] functions alongside stencil-emitted fallback functions (`None` slots in
+//! `ModuleBuf::native_fns`) in optional BOLT-style hot/cold `ModuleBuf::func_order` layout, with:
+//! - Automatic ±128 MiB far-call veneer islands (`adrp x16; add x16; br x16`) for 128 MiB+ binaries (e.g. `rustc`).
+//! - Exact Apple `__unwind_info` compact unwind (`UNWIND_ARM64_MODE_FRAME` `x19..=x28`/`d8..=d15` & `FRAMELESS`) and
+//!   gap-free GCC LSDA tables (`catch_unwind` + cleanup + `_Unwind_Resume` passthrough).
+//! - Exact DWARF `.eh_frame` CFI for live `JitImage` unwinding.
+//! - Zero overhead on `-O0` / `--fast` (never called when `m.native_fns` and `m.func_order` are both empty).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use concorde_cpu::FxMap;
+
+use crate::cpu::emit::{EmitCtx, emit_op_id};
+use crate::cpu::{
+    CompileError, CpuBackend, CpuImage, CpuTimes, Sink, block_heads, is_bit, link, measure_op_at,
+    par_chunks, reloc, sha256, write_file,
+};
+use crate::ir::{
+    FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, NativeCallSite, NativeFn, NativeReloc, NativeUnwind, Op, RelocTarget,
+    is_near_call, safe_far_reach, with_far_call, with_short_branch,
+};
+use crate::opcodes::*;
+use crate::strip::Funcs;
+use crate::unwind::{
+    ENC_FRAME, ENC_FRAME_X19_X20, ENC_FRAME_X21_X22, ENC_FRAME_X23_X24, ENC_FRAME_X25_X26, ENC_FRAMELESS, ENC_LSDA,
+    ENC_PERSONALITY1, Plan as UnwindPlan, R_ABS,
+};
+
+const PAGE_ENTRIES: usize = 511;
+const UNWIND_SECOND_LEVEL_REGULAR: u32 = 2;
+/// Veneer island spacing in words (`16M` words = `64 MiB`, strictly `< ±128 MiB` `K_B26` reach).
+const ISLAND_STRIDE_WORDS: u32 = 16 * 1024 * 1024;
+/// Conservative direct-branch reach margin in words (`31M` words = `124 MiB`, leaving 4 MiB margin for veneer growth).
+const SAFE_B26_WORDS: u32 = (1 << 25) - (1 << 20);
+/// Minimum `NativeFn` size in ARM64 words to receive true 16-byte (`4`-word) hardware entry alignment.
+const NATIVE_ALIGN16_MIN_WORDS: u32 = 12;
+const ARM64_NOP: u32 = 0xD503_201F;
+
+/// One 3-word ARM64 far-call veneer (`adrp x16, callee@PAGE; add x16, x16, callee@PAGEOFF; br x16`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Veneer {
+    pub word_off: u32,
+    pub callee_fid: u32,
+}
+
+/// Complete planned layout of a module containing [`NativeFn`]s and/or custom `ModuleBuf::func_order`.
+pub(crate) struct NativeLayout {
+    /// Canonical placed functions in strictly ascending `__TEXT.__text` word order (`FuncId.0`).
+    pub order: Vec<u32>,
+    /// Per `FuncId`: word offset in `__TEXT.__text` (`u32::MAX` if dead).
+    pub fn_word_off: Vec<u32>,
+    /// Per `FuncId`: emitted word length (`0` if dead or alias).
+    pub fn_word_len: Vec<u32>,
+    /// Per `FuncId`: word offset used by `reloc::apply` for `__DATA` pointer relocations (falls back to `0` for dead).
+    pub reloc_func_off: Vec<u32>,
+    /// Per `FuncId`: island index `c` for far-call veneer lookup (`veneer_map[(c, callee)]`).
+    pub fn_island: Vec<u32>,
+    /// Veneer entries placed inside `__TEXT.__text`.
+    pub veneers: Vec<Veneer>,
+    /// `(island_idx, callee_fid) -> veneer_word_off`.
+    pub veneer_map: FxMap<(u32, u32), u32>,
+    /// Alignment `nop` gaps `(start_word, count_1_to_3)` inserted before `>= 12`-word `NativeFn`s.
+    pub align_pads: Vec<(u32, u8)>,
+    /// Total code words including any veneer islands and 16-byte alignment padding.
+    pub total_words: u32,
+    /// Word offset of `m.entry_func`.
+    pub entry_off: u32,
+    /// Block-head bitset for stencil-fallback functions.
+    pub stencil_bh: Vec<u32>,
+    /// Whether all stencil-fallback calls are promoted to far `sub=1`.
+    pub stencil_far_calls: bool,
+    /// Per-op far-call bitset for stencil-fallback functions.
+    pub stencil_far_bits: Vec<u32>,
+    /// Live `FuncId` mask (indexed by `FuncId.0`).
+    pub live_ids: Vec<bool>,
+}
+
+/// Computes live `FuncId` mask when `m.n_ops == 0` (pure-`NativeFn` modules with no IR ops).
+fn pure_native_live_ids(m: &ModuleBuf, strip: bool) -> Vec<bool> {
+    let n = m.n_funcs;
+    if !strip {
+        return (0..n).map(|f| m.native_fns.get(f).is_some_and(Option::is_some)).collect();
+    }
+    let mut live = vec![false; n];
+    let mut q = Vec::new();
+    let mark = |fid: u32, live: &mut [bool], q: &mut Vec<u32>| {
+        let i = fid as usize;
+        if i < n && !live[i] && m.native_fns.get(i).is_some_and(Option::is_some) {
+            live[i] = true;
+            q.push(fid);
+        }
+    };
+    mark(m.entry_func, &mut live, &mut q);
+    if let Some((p, _)) = m.personality {
+        mark(p.0, &mut live, &mut q);
+    }
+    for &(_, f) in &m.exports {
+        mark(f, &mut live, &mut q);
+    }
+    for r in &m.relocs {
+        if let RelocTarget::Func(f) = r.target {
+            mark(f.0, &mut live, &mut q);
+        }
+    }
+    for r in &m.tdata_relocs {
+        if let RelocTarget::Func(f) = r.target {
+            mark(f.0, &mut live, &mut q);
+        }
+    }
+    let mut head = 0;
+    while head < q.len() {
+        let fid = q[head] as usize;
+        head += 1;
+        if let Some(Some(nf)) = m.native_fns.get(fid) {
+            for r in &nf.relocs {
+                match *r {
+                    NativeReloc::CallFunc { func, .. }
+                    | NativeReloc::FuncAddr { func, .. }
+                    | NativeReloc::X64Rel32Func { func, .. } => {
+                        mark(func, &mut live, &mut q);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    live
+}
+
+/// Returns `(start_op, end_op)` for a stencil-fallback function `fid`, if it has IR ops.
+#[inline]
+pub(crate) fn stencil_op_range(
+    func_first: &[u32],
+    ops: &[Op],
+    n_ops: usize,
+    fs: Option<&Funcs>,
+    fid: usize,
+) -> Option<(usize, usize)> {
+    let s = *func_first.get(fid)? as usize;
+    if s >= n_ops {
+        return None;
+    }
+    let e = if let Some(f) = fs {
+        let r = f.of_id.get(fid).copied().unwrap_or(u32::MAX);
+        if r != u32::MAX {
+            f.end(r as usize, n_ops) as usize
+        } else {
+            f.holder(s as u32).map_or(n_ops, |r| f.end(r, n_ops) as usize)
+        }
+    } else {
+        let mut idx = s + 1;
+        while idx < n_ops && ops[idx].code != OP_PROLOGUE {
+            idx += 1;
+        }
+        idx
+    };
+    Some((s, e))
+}
+
+/// Measure one stencil-fallback function's exact emitted ARM64 word count.
+fn measure_stencil_fn(
+    tab: &crate::cpu::tables::Tables,
+    ops: &[Op],
+    block_first: &[u32],
+    bh: &[u32],
+    s: usize,
+    e: usize,
+    far_calls: bool,
+    far_bits: &[u32],
+) -> u32 {
+    let mut w = 0u32;
+    for idx in s..e {
+        let far = far_calls || (!far_bits.is_empty() && is_bit(far_bits, idx));
+        w = w.wrapping_add(measure_op_at(ops, tab, bh, block_first, idx, s, e, far).1);
+    }
+    w
+}
+
+const SELF_FUNC_SENTINEL: u32 = u32::MAX;
+const FX_K: u64 = 0x517cc1b727220a95;
+
+#[derive(Clone, Copy)]
+struct U64Out(*mut u64);
+unsafe impl Send for U64Out {}
+unsafe impl Sync for U64Out {}
+impl U64Out {
+    #[inline]
+    fn p(self) -> *mut u64 {
+        self.0
+    }
+}
+
+#[inline]
+fn fx_mix(h: u64, v: u64) -> u64 {
+    (h.rotate_left(5) ^ v).wrapping_mul(FX_K)
+}
+
+#[inline]
+fn resolve_alias(mut fid: u32, alias_of: &[u32]) -> u32 {
+    while let Some(&next) = alias_of.get(fid as usize) {
+        if next == u32::MAX || next == fid {
+            break;
+        }
+        fid = next;
+    }
+    fid
+}
+
+fn compress_aliases(alias_of: &mut [u32]) {
+    for i in 0..alias_of.len() {
+        let mut c = alias_of[i];
+        if c == u32::MAX {
+            continue;
+        }
+        while let Some(&next) = alias_of.get(c as usize) {
+            if next == u32::MAX || next == c {
+                break;
+            }
+            c = next;
+        }
+        alias_of[i] = c;
+    }
+}
+
+/// Round-invariant 64-bit hash of a [`NativeFn`] (`words`/`bytes`, `unwind`, `call_sites`, and non-target reloc fields).
+/// Two `NativeFn`s can only fold if their `base_hash` is identical.
+fn hash_native_base(nf: &NativeFn) -> u64 {
+    let mut h = fx_mix(
+        (nf.words.len() as u64)
+            ^ ((nf.bytes.len() as u64) << 16)
+            ^ ((nf.relocs.len() as u64) << 32)
+            ^ ((nf.call_sites.len() as u64) << 48),
+        (nf.unwind.frame_bytes as u64)
+            | ((nf.unwind.saved_gpr_mask as u64) << 32)
+            | ((nf.unwind.saved_fpr_mask as u64) << 48)
+            | ((nf.unwind.has_fp_lr as u64) << 56)
+            | ((nf.unwind.frameless as u64) << 57),
+    );
+    let mut chunks = nf.words.chunks_exact(2);
+    for pair in &mut chunks {
+        h = fx_mix(h, (pair[0] as u64) | ((pair[1] as u64) << 32));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        h = fx_mix(h, last as u64);
+    }
+    if !nf.bytes.is_empty() {
+        let mut bchunks = nf.bytes.chunks_exact(8);
+        for blk in &mut bchunks {
+            h = fx_mix(h, u64::from_le_bytes(blk.try_into().unwrap()));
+        }
+        if !bchunks.remainder().is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..bchunks.remainder().len()].copy_from_slice(bchunks.remainder());
+            h = fx_mix(h, u64::from_le_bytes(tail));
+        }
+    }
+    for cs in &nf.call_sites {
+        let w = (cs.call_word as u64) | ((cs.lpad_word as u64) << 32) ^ (u64::from(cs.is_catch) << 63);
+        h = fx_mix(h, w);
+    }
+    for &r in &nf.relocs {
+        let (tag, a, b) = match r {
+            NativeReloc::CallFunc { word, is_tail, .. } => (0u64, word as u64, u64::from(is_tail)),
+            NativeReloc::CallExt { word, import, is_tail } => {
+                (1u64, word as u64, (import as u64) | (u64::from(is_tail) << 32))
+            }
+            NativeReloc::FuncAddr { word, func } => (2u64, word as u64, func as u64),
+            NativeReloc::RodataAddr { word, off } => (3u64, word as u64, off as u64),
+            NativeReloc::DataAddr { word, off } => (4u64, word as u64, off as u64),
+            NativeReloc::ExtDataGot { word, import } => (5u64, word as u64, import as u64),
+            NativeReloc::TlsAddr { word, tlv } => (6u64, word as u64, tlv as u64),
+            NativeReloc::JumpTable { word, jmptab } => (7u64, word as u64, jmptab as u64),
+            NativeReloc::Arm64TlsLocalExec { word, tlv } => (8u64, word as u64, tlv as u64),
+            NativeReloc::Arm64TlsDescGot { word, tlv } => (9u64, word as u64, tlv as u64),
+            NativeReloc::X64Rel32Func { off, is_tail, .. } => (10u64, off as u64, u64::from(is_tail)),
+            NativeReloc::X64GotRel32Ext { off, import, is_tail } => {
+                (11u64, off as u64, (import as u64) | (u64::from(is_tail) << 32))
+            }
+            NativeReloc::X64Rel32Rodata { off, ro_off } => (12u64, off as u64, ro_off as u64),
+            NativeReloc::X64Rel32Data { off, data_off } => (13u64, off as u64, data_off as u64),
+            NativeReloc::X64Rel32JumpTable { off, jmptab } => (14u64, off as u64, jmptab as u64),
+            NativeReloc::X64TlsLocalExec { off, tlv } => (15u64, off as u64, tlv as u64),
+            NativeReloc::X64TlsDescGot { off, tlv } => (16u64, off as u64, tlv as u64),
+        };
+        h = fx_mix(h, (tag << 56) ^ (a << 24) ^ b);
+    }
+    h
+}
+
+/// Mixes normalized `CallFunc`/`X64Rel32Func` targets (`self_fid` -> `SELF_FUNC_SENTINEL`, aliases resolved) into `base_hash`.
+#[inline]
+fn hash_native_full(base_hash: u64, nf: &NativeFn, fid: u32, alias_of: &[u32]) -> u64 {
+    let mut h = base_hash;
+    for &r in &nf.relocs {
+        match r {
+            NativeReloc::CallFunc { func, .. } | NativeReloc::X64Rel32Func { func, .. } => {
+                let c = resolve_alias(func, alias_of);
+                let norm = if c == fid { SELF_FUNC_SENTINEL } else { c };
+                h = fx_mix(h, norm as u64);
+            }
+            _ => {}
+        }
+    }
+    h
+}
+
+#[inline]
+fn normalize_native_reloc(r: NativeReloc, self_fid: u32, alias_of: &[u32]) -> NativeReloc {
+    match r {
+        NativeReloc::CallFunc { word, func, is_tail } => {
+            let c = resolve_alias(func, alias_of);
+            let norm = if c == self_fid { SELF_FUNC_SENTINEL } else { c };
+            NativeReloc::CallFunc { word, func: norm, is_tail }
+        }
+        NativeReloc::X64Rel32Func { off, func, is_tail } => {
+            let c = resolve_alias(func, alias_of);
+            let norm = if c == self_fid { SELF_FUNC_SENTINEL } else { c };
+            NativeReloc::X64Rel32Func { off, func: norm, is_tail }
+        }
+        other => other,
+    }
+}
+
+/// Exact structural equality check between two [`NativeFn`]s modulo self-recursive calls and resolved aliases.
+fn native_fns_equal(a: &NativeFn, fid_a: u32, b: &NativeFn, fid_b: u32, alias_of: &[u32]) -> bool {
+    if a.words.len() != b.words.len()
+        || a.bytes.len() != b.bytes.len()
+        || a.relocs.len() != b.relocs.len()
+        || a.call_sites.len() != b.call_sites.len()
+        || a.unwind != b.unwind
+    {
+        return false;
+    }
+    if a.words != b.words || a.bytes != b.bytes || a.call_sites != b.call_sites {
+        return false;
+    }
+    for (&ra, &rb) in a.relocs.iter().zip(&b.relocs) {
+        if normalize_native_reloc(ra, fid_a, alias_of) != normalize_native_reloc(rb, fid_b, alias_of) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Safe O(N) Post-Opt Native ARM64 Machine-Code Identical Code Folding (ICF):
+/// deduplicates address-not-taken live `NativeFn`s with identical ARM64 machine code, normalized relocs
+/// (including self-recursive calls normalized to `SELF_FUNC_SENTINEL` and transitive folded callees across up to
+/// 3 fixed-point rounds), compact unwind metadata, and LSDA call sites.
+///
+/// Address-taken / ABI-rooted functions (`entry_func`, `personality`, `exports`, live data/tdata relocs,
+/// `NativeReloc::FuncAddr`, `OP_FUNCADDR`) are strictly pinned and never folded onto another pinned function
+/// (preserving pointer identity `&f1 != &f2`). Unpinned duplicates MAY fold onto an identical pinned canonical
+/// (promoting the pinned canonical into the hotter `order` position if the unpinned copy appeared earlier).
+fn fold_identical_native_fns(
+    pool: &concorde_cpu::Pool,
+    m: &ModuleBuf,
+    fs: Option<&Funcs>,
+    order: &mut Vec<u32>,
+    alias_of: &mut [u32],
+) -> usize {
+    let n_funcs = m.n_funcs;
+    if !m.has_native_fns() || order.len() < 2 {
+        return 0;
+    }
+    compress_aliases(alias_of);
+
+    let native_slots: Vec<(usize, u32)> = order
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &fid)| m.native_fns.get(fid as usize).and_then(Option::as_ref).map(|_| (pos, fid)))
+        .collect();
+    if native_slots.len() < 2 {
+        return 0;
+    }
+
+    // 1. Mark all address-taken / ABI-rooted `FuncId`s as pinned (exact sound rule matching `strip::fold_identical`).
+    let pinned_fid: Vec<AtomicBool> = (0..n_funcs).map(|_| AtomicBool::new(false)).collect();
+    let pin = |f: u32| {
+        if let Some(slot) = pinned_fid.get(f as usize) {
+            slot.store(true, Ordering::Relaxed);
+        }
+    };
+    pin(m.entry_func);
+    if let Some((p, _)) = m.personality {
+        pin(p.0);
+    }
+    for &(_, f) in &m.exports {
+        pin(f);
+    }
+    let vfe_dead: &[u32] = fs.map_or(&[], |f| &f.vfe_dead);
+    let m_relocs = m.relocs.as_slice();
+    let pin_data_relocs = |lo: usize, hi: usize| {
+        for r in &m_relocs[lo..hi] {
+            if let RelocTarget::Func(f) = r.target
+                && (vfe_dead.is_empty() || vfe_dead.binary_search(&r.at).is_err())
+                && let Some(slot) = pinned_fid.get(f.0 as usize)
+            {
+                slot.store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    if m_relocs.len() >= 16_384 {
+        par_chunks(pool, m_relocs.len(), 4096, &pin_data_relocs);
+    } else {
+        pin_data_relocs(0, m_relocs.len());
+    }
+    for r in &m.tdata_relocs {
+        if let RelocTarget::Func(f) = r.target {
+            pin(f.0);
+        }
+    }
+
+    let native_fns = &m.native_fns;
+    let ops = m.ops();
+    let n_ops = m.n_ops;
+    let ffo = &m.func_first_op.as_slice()[..n_funcs];
+    if n_ops > 0 {
+        let pre = fs.and_then(|f| f.starts.first().copied()).map_or(0, |s| (s as usize).min(n_ops));
+        for op in &ops[..pre] {
+            if op.code == OP_FUNCADDR {
+                pin(op.a);
+            }
+        }
+    }
+    let scan_order_pins = |lo: usize, hi: usize| {
+        for &fid in &order[lo..hi] {
+            let i = fid as usize;
+            if let Some(Some(nf)) = native_fns.get(i) {
+                for &r in &nf.relocs {
+                    match r {
+                        NativeReloc::FuncAddr { func, .. } => {
+                            if let Some(slot) = pinned_fid.get(func as usize) {
+                                slot.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        // On x86_64, `call rel32` (0xE8) and `jmp rel32` (0xE9) are direct calls/tailcalls;
+                        // any other `X64Rel32Func` (e.g. `lea reg, [rip+disp32]`) takes the function's address!
+                        NativeReloc::X64Rel32Func { off, func, .. } => {
+                            let is_direct_branch = off > 0
+                                && matches!(nf.bytes.get(off as usize - 1).copied(), Some(0xE8 | 0xE9));
+                            if !is_direct_branch
+                                && let Some(slot) = pinned_fid.get(func as usize)
+                            {
+                                slot.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if n_ops > 0
+                && let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, i)
+            {
+                for op in &ops[s..e] {
+                    if op.code == OP_FUNCADDR
+                        && let Some(slot) = pinned_fid.get(op.a as usize)
+                    {
+                        slot.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    };
+    if order.len() >= 512 {
+        par_chunks(pool, order.len(), 256, &scan_order_pins);
+    } else {
+        scan_order_pins(0, order.len());
+    }
+    // Propagate pins from any pre-opt alias to its canonical target so pinned aliases never merge onto another pinned fn.
+    for (fid, &canon) in alias_of.iter().enumerate() {
+        if canon != u32::MAX
+            && pinned_fid[fid].load(Ordering::Relaxed)
+            && let Some(slot) = pinned_fid.get(canon as usize)
+        {
+            slot.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // 2. Parallel round-invariant `base_hash` computation + singleton bucket elimination.
+    let mut base_hashes = vec![0u64; native_slots.len()];
+    let bh_out = U64Out(base_hashes.as_mut_ptr());
+    let hash_base_range = |lo: usize, hi: usize| {
+        for idx in lo..hi {
+            let fid = native_slots[idx].1 as usize;
+            let h = hash_native_base(native_fns[fid].as_ref().unwrap());
+            // SAFETY: index `idx` is uniquely owned by this worker.
+            unsafe { *bh_out.p().add(idx) = h };
+        }
+    };
+    if native_slots.len() >= 512 {
+        par_chunks(pool, native_slots.len(), 256, &hash_base_range);
+    } else {
+        hash_base_range(0, native_slots.len());
+    }
+
+    // Only buckets with >= 2 functions and >= 1 unpinned function can ever fold.
+    let mut bucket_counts: FxMap<u64, (u32, u32)> =
+        FxMap::with_capacity_and_hasher(native_slots.len(), Default::default());
+    for (&(_, fid), &bh) in native_slots.iter().zip(&base_hashes) {
+        let is_pinned = pinned_fid[fid as usize].load(Ordering::Relaxed);
+        let e = bucket_counts.entry(bh).or_insert((0, 0));
+        e.0 += 1;
+        if !is_pinned {
+            e.1 += 1;
+        }
+    }
+
+    // `(ord_pos, fid, base_hash, is_pinned)` in exact ascending `order` (hot -> cold) sequence.
+    let mut cands: Vec<(usize, u32, u64, bool)> = Vec::new();
+    for (&(pos, fid), &bh) in native_slots.iter().zip(&base_hashes) {
+        let (tot, unpinned) = bucket_counts[&bh];
+        if tot >= 2 && unpinned >= 1 {
+            cands.push((pos, fid, bh, pinned_fid[fid as usize].load(Ordering::Relaxed)));
+        }
+    }
+    if cands.len() < 2 {
+        return 0;
+    }
+
+    // 3. Up to 3 fixed-point rounds (catches cascading generic monomorphization duplicates calling folded helpers).
+    let mut total_folded = 0usize;
+    for _round in 0..3 {
+        let mut folded_this_round = 0usize;
+        // Key: `(full_hash, words_len)` -> `(cand_idx, ord_pos, canon_fid, canon_pinned)`.
+        let mut canon_first: FxMap<(u64, u32), (usize, usize, u32, bool)> =
+            FxMap::with_capacity_and_hasher(cands.len(), Default::default());
+        let mut canon_extra: FxMap<(u64, u32), Vec<(usize, usize, u32, bool)>> = FxMap::default();
+
+        for cand_idx in 0..cands.len() {
+            let (ord_pos, fid, base_h, is_pinned) = cands[cand_idx];
+            if fid == u32::MAX {
+                continue;
+            }
+            let nf = native_fns[fid as usize].as_ref().unwrap();
+            let full_h = hash_native_full(base_h, nf, fid, alias_of);
+            let key = (full_h, nf.words.len() as u32);
+
+            let mut matched = false;
+            if let Some(entry) = canon_first.get_mut(&key) {
+                let c_nf = native_fns[entry.2 as usize].as_ref().unwrap();
+                if native_fns_equal(c_nf, entry.2, nf, fid, alias_of) {
+                    matched = true;
+                    if !is_pinned {
+                        alias_of[fid as usize] = entry.2;
+                        order[ord_pos] = u32::MAX;
+                        cands[cand_idx].1 = u32::MAX;
+                        folded_this_round += 1;
+                    } else if !entry.3 {
+                        // Promote pinned `fid` into the hotter unpinned canonical's slot `entry.1`.
+                        let old_unpinned = entry.2;
+                        order[entry.1] = fid;
+                        order[ord_pos] = u32::MAX;
+                        alias_of[old_unpinned as usize] = fid;
+                        cands[entry.0].1 = fid;
+                        cands[entry.0].3 = true;
+                        cands[cand_idx].1 = u32::MAX;
+                        entry.2 = fid;
+                        entry.3 = true;
+                        folded_this_round += 1;
+                    }
+                    // Else: both are pinned; keep both at their distinct addresses.
+                }
+            } else {
+                canon_first.insert(key, (cand_idx, ord_pos, fid, is_pinned));
+                matched = true;
+            }
+
+            if !matched {
+                let extras = canon_extra.entry(key).or_default();
+                let mut found = false;
+                for entry in extras.iter_mut() {
+                    let c_nf = native_fns[entry.2 as usize].as_ref().unwrap();
+                    if native_fns_equal(c_nf, entry.2, nf, fid, alias_of) {
+                        found = true;
+                        if !is_pinned {
+                            alias_of[fid as usize] = entry.2;
+                            order[ord_pos] = u32::MAX;
+                            cands[cand_idx].1 = u32::MAX;
+                            folded_this_round += 1;
+                        } else if !entry.3 {
+                            let old_unpinned = entry.2;
+                            order[entry.1] = fid;
+                            order[ord_pos] = u32::MAX;
+                            alias_of[old_unpinned as usize] = fid;
+                            cands[entry.0].1 = fid;
+                            cands[entry.0].3 = true;
+                            cands[cand_idx].1 = u32::MAX;
+                            entry.2 = fid;
+                            entry.3 = true;
+                            folded_this_round += 1;
+                        }
+                        break;
+                    }
+                }
+                if !found {
+                    extras.push((cand_idx, ord_pos, fid, is_pinned));
+                }
+            }
+        }
+
+        if folded_this_round == 0 {
+            break;
+        }
+        total_folded += folded_this_round;
+        compress_aliases(alias_of);
+    }
+
+    if total_folded > 0 {
+        order.retain(|&fid| fid != u32::MAX);
+        compress_aliases(alias_of);
+    }
+    total_folded
+}
+
+/// Plan exact `__TEXT.__text` placement for a module with `NativeFn`s and/or `func_order`, automatically synthesizing
+/// ±128 MiB far-call veneer islands whenever the binary reaches `be.far_threshold` words.
+pub(crate) fn plan_native_layout(
+    be: &CpuBackend,
+    m: &ModuleBuf,
+    strip: bool,
+    fs: Option<&Funcs>,
+) -> Result<NativeLayout, String> {
+    let n_funcs = m.n_funcs;
+    let ffo = &m.func_first_op.as_slice()[..n_funcs];
+    let ops = m.ops();
+    // Guard against any caller passing a stale pre-opt `Funcs` whose `native_live` was built before `m.native_fns`.
+    let recomputed_fs = (strip
+        && m.n_ops > 0
+        && m.has_native_fns()
+        && fs.is_some_and(|f| f.native_live.len() != n_funcs))
+        .then(|| Funcs::reachable(m));
+    let fs = recomputed_fs.as_ref().or(fs);
+    // Map each valid non-zero `OP_PROLOGUE` op offset to its canonical lowest-id `NativeFn` so ICF-aliased
+    // `FuncId`s sharing the same IR prologue redirect straight to the single `NativeFn` (zero duplicate stencils).
+    // Note: `op0 == 0` is excluded because unlowered pure-native `FuncId`s leave `func_first_op` zero-initialized.
+    let mut native_canon_by_op: FxMap<u32, u32> = FxMap::default();
+    if m.n_ops > 0 && m.has_native_fns() {
+        for (fid, nf) in m.native_fns.iter().enumerate().take(n_funcs) {
+            if nf.is_some() {
+                let op0 = ffo[fid];
+                if op0 > 0 && (op0 as usize) < m.n_ops && ops[op0 as usize].code == OP_PROLOGUE {
+                    native_canon_by_op.entry(op0).or_insert(fid as u32);
+                }
+            }
+        }
+    }
+    let live_ids: Vec<bool> = if m.n_ops == 0 {
+        pure_native_live_ids(m, strip)
+    } else if strip && let Some(f) = fs {
+        (0..n_funcs)
+            .map(|fid| {
+                if m.native_fns.get(fid).is_some_and(Option::is_some) {
+                    f.native_live.get(fid).copied().unwrap_or(false)
+                } else if let Some(&canon) = native_canon_by_op.get(&ffo[fid]) {
+                    f.native_live.get(canon as usize).copied().unwrap_or(false)
+                } else {
+                    let r = f.of_id.get(fid).copied().unwrap_or(u32::MAX);
+                    r != u32::MAX && f.live[r as usize]
+                }
+            })
+            .collect()
+    } else {
+        (0..n_funcs)
+            .map(|fid| m.native_fns.get(fid).is_some_and(Option::is_some) || (ffo[fid] as usize) < m.n_ops)
+            .collect()
+    };
+
+    // Build canonical placement order respecting `m.func_order` and deduplicating ICF aliases (both native & stencil).
+    let mut order: Vec<u32> = Vec::with_capacity(n_funcs);
+    let mut seen_fid = vec![false; n_funcs];
+    let mut canon_by_op: FxMap<u32, u32> = FxMap::default();
+    let mut alias_of: Vec<u32> = vec![u32::MAX; n_funcs]; // alias_fid -> canon_fid
+
+    let mut try_push = |fid: u32| {
+        let i = fid as usize;
+        if i >= n_funcs || !live_ids[i] || seen_fid[i] {
+            return;
+        }
+        seen_fid[i] = true;
+        if m.native_fns.get(i).is_some_and(Option::is_some) {
+            order.push(fid);
+        } else if (ffo[i] as usize) < m.n_ops {
+            let op0 = ffo[i];
+            if let Some(&canon) = native_canon_by_op.get(&op0) {
+                alias_of[i] = canon;
+                // Place `canon` at the first hot `func_order` position of any of its aliases if not placed yet.
+                let ci = canon as usize;
+                if live_ids[ci] && !seen_fid[ci] {
+                    seen_fid[ci] = true;
+                    order.push(canon);
+                }
+            } else if let Some(&canon) = canon_by_op.get(&op0) {
+                alias_of[i] = canon;
+            } else {
+                canon_by_op.insert(op0, fid);
+                order.push(fid);
+            }
+        }
+    };
+    for &fid in &m.func_order {
+        try_push(fid);
+    }
+    for fid in 0..n_funcs as u32 {
+        try_push(fid);
+    }
+
+    // Post-Opt Native ARM64 Machine-Code ICF: fold identical live `NativeFn`s (with address-taken safety).
+    fold_identical_native_fns(be.pool, m, fs, &mut order, &mut alias_of);
+
+    let any_stencil = order.iter().any(|&fid| !m.native_fns.get(fid as usize).is_some_and(Option::is_some));
+    let stencil_bh = if any_stencil && m.n_ops > 0 { block_heads(be.pool, m, fs) } else { Vec::new() };
+    let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
+    let native_fns = &m.native_fns;
+    let n_ops = m.n_ops;
+    let tab = &be.tables;
+
+    // Measure every placed function in parallel.
+    let measure_all = |far_calls: bool, far_bits: &[u32]| -> Vec<u32> {
+        let mut lens = vec![0u32; order.len()];
+        let lp = lens.as_mut_ptr() as usize;
+        par_chunks(be.pool, order.len(), 64, &|lo, hi| {
+            for k in lo..hi {
+                let fid = order[k] as usize;
+                let w = if let Some(Some(nf)) = native_fns.get(fid) {
+                    nf.words.len() as u32
+                } else if let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, fid) {
+                    measure_stencil_fn(tab, ops, block_first, &stencil_bh, s, e, far_calls, far_bits)
+                } else {
+                    0
+                };
+                // SAFETY: index `k` is uniquely owned by this worker.
+                unsafe { *(lp as *mut u32).add(k) = w };
+            }
+        });
+        lens
+    };
+
+    let mut lens = measure_all(false, &[]);
+    let island_stride = ISLAND_STRIDE_WORDS.min(be.far_threshold.max(1));
+    let mut fn_word_off = vec![u32::MAX; n_funcs];
+    let mut fn_word_len = vec![0u32; n_funcs];
+    let mut fn_island = vec![0u32; n_funcs];
+    let mut align_pads: Vec<(u32, u8)> = Vec::new();
+    let needs_align16 = |fid: usize, w_len: u32| {
+        w_len >= NATIVE_ALIGN16_MIN_WORDS && native_fns.get(fid).is_some_and(Option::is_some)
+    };
+    let mut acc = 0u32;
+    for (k, &fid) in order.iter().enumerate() {
+        let i = fid as usize;
+        if needs_align16(i, lens[k]) {
+            let pad = (4 - (acc & 3)) & 3;
+            if pad > 0 {
+                align_pads.push((acc, pad as u8));
+                acc = acc.checked_add(pad).ok_or("native code size exceeds 16 GiB")?;
+            }
+        }
+        fn_word_off[i] = acc;
+        fn_word_len[i] = lens[k];
+        fn_island[i] = acc / island_stride;
+        acc = acc.checked_add(lens[k]).ok_or("native code size exceeds 16 GiB")?;
+    }
+    for (i, &canon) in alias_of.iter().enumerate() {
+        if canon != u32::MAX {
+            fn_word_off[i] = fn_word_off[canon as usize];
+            fn_island[i] = fn_island[canon as usize];
+        }
+    }
+
+    let mut veneers: Vec<Veneer> = Vec::new();
+    let mut veneer_map: FxMap<(u32, u32), u32> = FxMap::default();
+    let mut stencil_far_calls = false;
+    let mut stencil_far_bits: Vec<u32> = Vec::new();
+
+    // Far-call handling ONLY when total `.text` reaches `be.far_threshold` (default 128 MiB).
+    if acc >= be.far_threshold {
+        let native_reach = SAFE_B26_WORDS.min(be.far_threshold);
+        let n_islands = (acc / island_stride) as usize + 1;
+        let mut island_targets: Vec<Vec<u32>> = vec![Vec::new(); n_islands];
+        // 1. Detect any `NativeReloc::CallFunc` exceeding `native_reach`.
+        for &fid in &order {
+            let i = fid as usize;
+            let Some(Some(nf)) = m.native_fns.get(i) else { continue };
+            let base = fn_word_off[i];
+            let isl = fn_island[i] as usize;
+            for r in &nf.relocs {
+                if let NativeReloc::CallFunc { word, func, .. } = *r {
+                    let callee = fn_word_off.get(func as usize).copied().unwrap_or(u32::MAX);
+                    if callee != u32::MAX && callee.abs_diff(base.wrapping_add(word)) >= native_reach {
+                        island_targets[isl].push(func);
+                    }
+                }
+            }
+        }
+        for ts in &mut island_targets {
+            ts.sort_unstable();
+            ts.dedup();
+        }
+        // 2. Detect any stencil-fallback near calls exceeding safe reach.
+        if any_stencil && m.n_ops > 0 {
+            let ops = m.ops();
+            let near_calls: u64 = order
+                .iter()
+                .filter(|&&fid| !m.native_fns.get(fid as usize).is_some_and(Option::is_some))
+                .filter_map(|&fid| stencil_op_range(ffo, ops, n_ops, fs, fid as usize))
+                .map(|(s, e)| ops[s..e].iter().filter(|op| is_near_call(op)).count() as u64)
+                .sum();
+            let safe_reach = safe_far_reach(be.far_threshold, near_calls);
+            if safe_reach == 0 {
+                stencil_far_calls = true;
+            } else if near_calls > 0 {
+                stencil_far_bits = vec![0u32; m.n_ops.div_ceil(32)];
+                let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
+                let tab = &be.tables;
+                for &fid in &order {
+                    if m.native_fns.get(fid as usize).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, fid as usize) else { continue };
+                    let mut b = fn_word_off[fid as usize];
+                    for idx in s..e {
+                        let op = &ops[idx];
+                        if is_near_call(op) {
+                            let callee = fn_word_off.get(op.a as usize).copied().unwrap_or(u32::MAX);
+                            if callee != u32::MAX && callee.abs_diff(b) >= safe_reach {
+                                stencil_far_bits[idx >> 5] |= 1u32 << (idx & 31);
+                            }
+                        }
+                        b = b.wrapping_add(measure_op_at(ops, tab, &stencil_bh, block_first, idx, s, e, false).1);
+                    }
+                }
+            }
+            if stencil_far_calls || !stencil_far_bits.is_empty() {
+                lens = measure_all(stencil_far_calls, &stencil_far_bits);
+            }
+        }
+        // 3. Re-place all functions inserting 3-word veneer islands right after each island's last function.
+        align_pads.clear();
+        acc = 0;
+        let mut cur_isl = 0usize;
+        for (k, &fid) in order.iter().enumerate() {
+            let i = fid as usize;
+            let isl = fn_island[i] as usize;
+            while cur_isl < isl {
+                for &callee_fid in &island_targets[cur_isl] {
+                    veneer_map.insert((cur_isl as u32, callee_fid), acc);
+                    veneers.push(Veneer { word_off: acc, callee_fid });
+                    acc = acc.checked_add(3).ok_or("native veneer overflow")?;
+                }
+                cur_isl += 1;
+            }
+            if needs_align16(i, lens[k]) {
+                let pad = (4 - (acc & 3)) & 3;
+                if pad > 0 {
+                    align_pads.push((acc, pad as u8));
+                    acc = acc.checked_add(pad).ok_or("native code size exceeds 16 GiB")?;
+                }
+            }
+            fn_word_off[i] = acc;
+            fn_word_len[i] = lens[k];
+            acc = acc.checked_add(lens[k]).ok_or("native code size exceeds 16 GiB")?;
+        }
+        while cur_isl < n_islands {
+            for &callee_fid in &island_targets[cur_isl] {
+                veneer_map.insert((cur_isl as u32, callee_fid), acc);
+                veneers.push(Veneer { word_off: acc, callee_fid });
+                acc = acc.checked_add(3).ok_or("native veneer overflow")?;
+            }
+            cur_isl += 1;
+        }
+        for (i, &canon) in alias_of.iter().enumerate() {
+            if canon != u32::MAX {
+                fn_word_off[i] = fn_word_off[canon as usize];
+            }
+        }
+    }
+
+    let reloc_func_off: Vec<u32> = fn_word_off.iter().map(|&o| if o == u32::MAX { 0 } else { o }).collect();
+    let entry_off = fn_word_off.get(m.entry_func as usize).copied().filter(|&o| o != u32::MAX).unwrap_or(0);
+
+    Ok(NativeLayout {
+        order,
+        fn_word_off,
+        fn_word_len,
+        reloc_func_off,
+        fn_island,
+        veneers,
+        veneer_map,
+        align_pads,
+        total_words: acc,
+        entry_off,
+        stencil_bh,
+        stencil_far_calls,
+        stencil_far_bits,
+        live_ids,
+    })
+}
+
+#[inline]
+fn patch_adrp(w: u32, target: u64, pc: u64) -> Result<u32, String> {
+    let pg = ((target >> 12) as i64).wrapping_sub((pc >> 12) as i64);
+    if !(-(1 << 20)..(1 << 20)).contains(&pg) {
+        return Err(format!("NativeReloc ADRP out of ±4 GiB range (pc={pc:#x}, target={target:#x})"));
+    }
+    Ok((w & 0x9F00_001F) | (((pg & 3) as u32) << 29) | ((((pg >> 2) & 0x7FFFF) as u32) << 5))
+}
+
+#[inline]
+fn patch_pageoff0(w: u32, target: u64) -> u32 {
+    (w & !0x003F_FC00) | (((target & 0xFFF) as u32) << 10)
+}
+
+#[inline]
+fn patch_pageoff3(w: u32, target: u64) -> Result<u32, String> {
+    if (target & 7) != 0 {
+        return Err(format!("NativeReloc GOT/LDR64 target {target:#x} not 8-byte aligned"));
+    }
+    Ok((w & !0x003F_FC00) | ((((target & 0xFFF) >> 3) as u32) << 10))
+}
+
+#[inline]
+fn patch_b26(w: u32, target: u64, pc: u64) -> Result<u32, String> {
+    let diff = (target as i64).wrapping_sub(pc as i64);
+    if (diff & 3) != 0 {
+        return Err(format!("NativeReloc branch unaligned (pc={pc:#x}, target={target:#x})"));
+    }
+    let rel = diff >> 2;
+    if !(-(1 << 25)..(1 << 25)).contains(&rel) {
+        return Err(format!("NativeReloc branch out of ±128 MiB range (pc={pc:#x}, target={target:#x})"));
+    }
+    Ok((w & 0xFC00_0000) | ((rel & 0x03FF_FFFF) as u32))
+}
+
+/// Target TLS lowering mode for ARM64 [`NativeFn`] relocations.
+#[derive(Clone, Copy)]
+pub(crate) enum NativeTlsMode<'a> {
+    /// Darwin Mach-O TLV descriptor (`tvars_vm + 24 * tlv`, 2-word `adrp+add`).
+    DarwinTlv,
+    /// Linux AArch64 ELF Local-Exec Variant-I (`tpoffs[tlv] = TLS_TCB_SIZE + off`).
+    /// Rewrites the 4-word `MInst::TlsAddr` (`TlsAddr` or `Arm64TlsLocalExec`) in place to
+    /// `mrs x0, tpidr_el0` + offset add (`< 16 MiB` or `movz/movk + add` `>= 16 MiB`).
+    ElfLocalExec(&'a [u32]),
+    /// Linux AArch64 ELF `.so` TLSDESC (`slot_of[tlv] = Some(got_slot)` for 16-byte descriptor).
+    ElfTlsDesc(&'a [Option<usize>]),
+}
+
+/// Copies `nf.words` into `out` and applies every [`NativeReloc`] against exact live virtual addresses with `tls_mode`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_native_words_tls(
+    nf: &NativeFn,
+    fn_vaddr: u64,
+    island: u32,
+    fn_word_off: &[u32],
+    veneer_map: &FxMap<(u32, u32), u32>,
+    l: &[u64; N_LAYOUT],
+    extra_rodata: Option<(u32, u64)>,
+    tls_mode: NativeTlsMode<'_>,
+    out: &mut [u32],
+) -> Result<(), String> {
+    let nw = nf.words.len();
+    if out.len() < nw {
+        return Err(format!("NativeFn buffer too small: need {nw} words, got {}", out.len()));
+    }
+    out[..nw].copy_from_slice(&nf.words);
+    let text_vm = l[LF_TEXT_VM as usize];
+    let rodata_vm = l[LF_RODATA_VM as usize];
+    let got_vm = l[LF_GOT_VM as usize];
+    let data_vm = l[LF_DATA_VM as usize];
+    let tvars_vm = data_vm + l[LF_TVARS_REL as usize];
+
+    for &r in &nf.relocs {
+        match r {
+            NativeReloc::CallFunc { word, func, is_tail: _ } => {
+                let wi = word as usize;
+                if wi >= nw {
+                    return Err(format!("NativeReloc::CallFunc word {wi} OOB (len {nw})"));
+                }
+                let pc = fn_vaddr + 4 * wi as u64;
+                let callee_w = fn_word_off
+                    .get(func as usize)
+                    .copied()
+                    .filter(|&o| o != u32::MAX)
+                    .ok_or_else(|| format!("NativeReloc::CallFunc references dead/unknown func {func}"))?;
+                let target = if let Some(&vw) = veneer_map.get(&(island, func)) {
+                    text_vm + 4 * vw as u64
+                } else {
+                    text_vm + 4 * callee_w as u64
+                };
+                out[wi] = patch_b26(out[wi], target, pc)?;
+            }
+            NativeReloc::CallExt { word, import, is_tail: _ } | NativeReloc::ExtDataGot { word, import } => {
+                let wi = word as usize;
+                if wi + 1 >= nw {
+                    return Err(format!("NativeReloc GOT pair word {wi} OOB (len {nw})"));
+                }
+                let pc = fn_vaddr + 4 * wi as u64;
+                let target = got_vm + 8 * import as u64;
+                out[wi] = patch_adrp(out[wi], target, pc)?;
+                out[wi + 1] = patch_pageoff3(out[wi + 1], target)?;
+            }
+            NativeReloc::FuncAddr { word, func } => {
+                let wi = word as usize;
+                if wi + 1 >= nw {
+                    return Err(format!("NativeReloc::FuncAddr word {wi} OOB (len {nw})"));
+                }
+                let pc = fn_vaddr + 4 * wi as u64;
+                let callee_w = fn_word_off
+                    .get(func as usize)
+                    .copied()
+                    .filter(|&o| o != u32::MAX)
+                    .ok_or_else(|| format!("NativeReloc::FuncAddr references dead/unknown func {func}"))?;
+                let target = text_vm + 4 * callee_w as u64;
+                out[wi] = patch_adrp(out[wi], target, pc)?;
+                out[wi + 1] = patch_pageoff0(out[wi + 1], target);
+            }
+            NativeReloc::RodataAddr { word, off } | NativeReloc::JumpTable { word, jmptab: off } => {
+                let wi = word as usize;
+                if wi + 1 >= nw {
+                    return Err(format!("NativeReloc::RodataAddr word {wi} OOB (len {nw})"));
+                }
+                let pc = fn_vaddr + 4 * wi as u64;
+                let target = match extra_rodata {
+                    Some((base_len, extra_vm)) if off >= base_len => extra_vm + (off - base_len) as u64,
+                    _ => rodata_vm + off as u64,
+                };
+                out[wi] = patch_adrp(out[wi], target, pc)?;
+                out[wi + 1] = patch_pageoff0(out[wi + 1], target);
+            }
+            NativeReloc::DataAddr { word, off } => {
+                let wi = word as usize;
+                if wi + 1 >= nw {
+                    return Err(format!("NativeReloc::DataAddr word {wi} OOB (len {nw})"));
+                }
+                let pc = fn_vaddr + 4 * wi as u64;
+                let target = data_vm + off as u64;
+                out[wi] = patch_adrp(out[wi], target, pc)?;
+                out[wi + 1] = patch_pageoff0(out[wi + 1], target);
+            }
+            NativeReloc::TlsAddr { word, tlv } | NativeReloc::Arm64TlsLocalExec { word, tlv } => {
+                let wi = word as usize;
+                match tls_mode {
+                    NativeTlsMode::DarwinTlv => {
+                        if matches!(r, NativeReloc::Arm64TlsLocalExec { .. }) {
+                            return Err("Arm64TlsLocalExec relocation cannot be linked into Darwin Mach-O".into());
+                        }
+                        if wi + 1 >= nw {
+                            return Err(format!("NativeReloc::TlsAddr word {wi} OOB (len {nw})"));
+                        }
+                        let pc = fn_vaddr + 4 * wi as u64;
+                        let target = tvars_vm + 24 * tlv as u64;
+                        out[wi] = patch_adrp(out[wi], target, pc)?;
+                        out[wi + 1] = patch_pageoff0(out[wi + 1], target);
+                    }
+                    NativeTlsMode::ElfLocalExec(tpoffs) => {
+                        if wi + 3 >= nw {
+                            return Err(format!("ARM64 ELF Local-Exec TLS word {wi} OOB (len {nw})"));
+                        }
+                        let tp = *tpoffs
+                            .get(tlv as usize)
+                            .ok_or_else(|| format!("ARM64 ELF Local-Exec TLS index {tlv} OOB"))?;
+                        out[wi] = 0xD53B_D040; // mrs x0, tpidr_el0
+                        if tp < (1 << 24) {
+                            let hi = (tp >> 12) & 0xFFF;
+                            let lo = tp & 0xFFF;
+                            out[wi + 1] = if hi != 0 { 0x9140_0000 | (hi << 10) } else { ARM64_NOP };
+                            out[wi + 2] = if lo != 0 { 0x9100_0000 | (lo << 10) } else { ARM64_NOP };
+                            out[wi + 3] = ARM64_NOP;
+                        } else {
+                            out[wi + 1] = 0xD280_0010 | ((tp & 0xFFFF) << 5); // movz x16, #lo16
+                            out[wi + 2] = 0xF2A0_0010 | (((tp >> 16) & 0xFFFF) << 5); // movk x16, #hi16, lsl #16
+                            out[wi + 3] = 0x8B10_0000; // add x0, x0, x16
+                        }
+                    }
+                    NativeTlsMode::ElfTlsDesc(_) => {
+                        return Err("4-word Local-Exec/Darwin TLS NativeFn cannot be linked into ELF .so TLSDESC".into());
+                    }
+                }
+            }
+            NativeReloc::Arm64TlsDescGot { word, tlv } => {
+                let NativeTlsMode::ElfTlsDesc(slot_of) = tls_mode else {
+                    return Err("Arm64TlsDescGot relocation requires ELF .so TLSDESC mode".into());
+                };
+                let wi = word as usize;
+                if wi + 2 >= nw {
+                    return Err(format!("NativeReloc::Arm64TlsDescGot word {wi} OOB (len {nw})"));
+                }
+                let slot = slot_of
+                    .get(tlv as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| format!("NativeReloc::Arm64TlsDescGot tlv {tlv} has no GOT descriptor"))?;
+                let pc = fn_vaddr + 4 * wi as u64;
+                let target = got_vm + 8 * slot as u64;
+                out[wi] = patch_adrp(out[wi], target, pc)?;
+                out[wi + 1] = patch_pageoff3(out[wi + 1], target)?;
+                out[wi + 2] = patch_pageoff0(out[wi + 2], target);
+            }
+            NativeReloc::X64Rel32Func { .. }
+            | NativeReloc::X64GotRel32Ext { .. }
+            | NativeReloc::X64Rel32Rodata { .. }
+            | NativeReloc::X64Rel32Data { .. }
+            | NativeReloc::X64Rel32JumpTable { .. }
+            | NativeReloc::X64TlsLocalExec { .. }
+            | NativeReloc::X64TlsDescGot { .. } => {
+                return Err(format!("unsupported x86_64 NativeReloc {r:?} in ARM64 linker"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Emits all placed native functions, stencil-fallback functions, and far-call veneers in parallel into `out_text`
+/// (starting at word `0` of `__TEXT.__text`, Darwin TLS).
+pub(crate) fn emit_native_words(
+    be: &CpuBackend,
+    m: &ModuleBuf,
+    fs: Option<&Funcs>,
+    layout: &NativeLayout,
+    l: &[u64; N_LAYOUT],
+    extra_rodata: Option<(u32, u64)>,
+    out_text: &mut [u32],
+) -> Result<(), String> {
+    emit_native_words_tls(be, m, fs, layout, l, extra_rodata, NativeTlsMode::DarwinTlv, out_text)
+}
+
+/// Emits all placed native functions, stencil-fallback functions, and far-call veneers in parallel into `out_text`
+/// with explicit `tls_mode` (`DarwinTlv`, `ElfLocalExec`, or `ElfTlsDesc`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_native_words_tls(
+    be: &CpuBackend,
+    m: &ModuleBuf,
+    fs: Option<&Funcs>,
+    layout: &NativeLayout,
+    l: &[u64; N_LAYOUT],
+    extra_rodata: Option<(u32, u64)>,
+    tls_mode: NativeTlsMode<'_>,
+    out_text: &mut [u32],
+) -> Result<(), String> {
+    let text_vm = l[LF_TEXT_VM as usize];
+    let ops = m.ops();
+    let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
+    let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
+    let native_fns = &m.native_fns;
+    let raw_a64 = &m.raw_a64;
+    let n_ops = m.n_ops;
+    let tab = &be.tables;
+    let out_base = out_text.as_mut_ptr() as usize;
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    par_chunks(be.pool, layout.order.len(), 64, &|lo, hi| {
+        let mut local_offs = Vec::new();
+        for &fid in &layout.order[lo..hi] {
+            let i = fid as usize;
+            let w0 = layout.fn_word_off[i] as usize;
+            let nw = layout.fn_word_len[i] as usize;
+            if nw == 0 {
+                continue;
+            }
+            let fn_vaddr = text_vm + 4 * w0 as u64;
+            // SAFETY: every function in `layout.order` owns a disjoint slice `[w0..w0 + nw)` of `out_text`.
+            let dst = unsafe { std::slice::from_raw_parts_mut((out_base as *mut u32).add(w0), nw) };
+            if let Some(Some(nf)) = native_fns.get(i) {
+                if let Err(e) = patch_native_words_tls(
+                    nf,
+                    fn_vaddr,
+                    layout.fn_island[i],
+                    &layout.fn_word_off,
+                    &layout.veneer_map,
+                    l,
+                    extra_rodata,
+                    tls_mode,
+                    dst,
+                ) {
+                    let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.is_none() {
+                        *g = Some(format!("func {fid}: {e}"));
+                    }
+                    return;
+                }
+            } else if let Some((s, e)) = stencil_op_range(func_first, ops, n_ops, fs, i) {
+                local_offs.clear();
+                local_offs.reserve(e - s);
+                let mut cur = w0 as u32;
+                for idx in s..e {
+                    local_offs.push(cur);
+                    let far = layout.stencil_far_calls
+                        || (!layout.stencil_far_bits.is_empty() && is_bit(&layout.stencil_far_bits, idx));
+                    cur = cur.wrapping_add(
+                        measure_op_at(ops, tab, &layout.stencil_bh, block_first, idx, s, e, far).1,
+                    );
+                }
+                let lctx = EmitCtx {
+                    t: tab,
+                    op_off: &[],
+                    block_first,
+                    func_first,
+                    layout: l,
+                    func_off: Some(&layout.fn_word_off),
+                    local: Some((s, &local_offs)),
+                    raw_a64,
+                    extra_rodata,
+                };
+                for idx in s..e {
+                    let far = layout.stencil_far_calls
+                        || (!layout.stencil_far_bits.is_empty() && is_bit(&layout.stencil_far_bits, idx));
+                    let (id, w, skip, skip_st, mov_d, ft) =
+                        measure_op_at(ops, tab, &layout.stencil_bh, block_first, idx, s, e, far);
+                    if ft || w == 0 {
+                        continue;
+                    }
+                    let op_i = with_far_call(with_short_branch(ops[idx], idx, s, e, block_first), far);
+                    let can_prev = skip == 0 && idx > s && !is_bit(&layout.stencil_bh, idx);
+                    let mov_b = if can_prev { tab.forward_b_mov(&ops[idx - 1], &op_i, id) } else { 0 };
+                    let fwd_x9 = can_prev && mov_b == 0 && tab.can_forward_x9(&ops[idx - 1], &op_i, id);
+                    let op_w = (local_offs[idx - s] as usize) - w0;
+                    let pc = fn_vaddr + 4 * op_w as u64;
+                    let st = emit_op_id(&lctx, &op_i, id, skip, skip_st, mov_b, fwd_x9, mov_d, &mut dst[op_w..op_w + w as usize], pc);
+                    if st.no_stencil || st.bad || st.bad_id {
+                        let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.is_none() {
+                            *g = Some(format!("stencil fallback func {fid} op {idx} ({op_i:?}) failed: {st:?}"));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
+    }
+
+    // Fill any 16-byte alignment gaps before `>= 12`-word `NativeFn`s with ARM64 `nop` (`0xD503_201F`).
+    for &(w0, pad) in &layout.align_pads {
+        let s = w0 as usize;
+        for w in &mut out_text[s..s + pad as usize] {
+            *w = ARM64_NOP;
+        }
+    }
+
+    // Emit any synthesized 3-word far-call veneers: `adrp x16; add x16, x16, #lo; br x16`.
+    for v in &layout.veneers {
+        let w0 = v.word_off as usize;
+        let pc = text_vm + 4 * w0 as u64;
+        let callee_w = layout.fn_word_off[v.callee_fid as usize];
+        let target = text_vm + 4 * callee_w as u64;
+        out_text[w0] = patch_adrp(0x9000_0010, target, pc)?;
+        out_text[w0 + 1] = patch_pageoff0(0x9100_0210, target);
+        out_text[w0 + 2] = 0xD61F_0200; // br x16
+    }
+    Ok(())
+}
+
+fn push_uleb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// Builds a complete, gap-free GCC LSDA (`__gcc_except_tab`) covering `[0 .. 4 * words_len)` for a [`NativeFn`]
+/// whose `call_sites` is non-empty. Every byte not covered by a landing pad gets an explicit `(lp=0, action=0)`
+/// entry so `rust_eh_personality` continues unwinding across `_Unwind_Resume` instead of calling `abort()`.
+pub(crate) fn build_native_lsda_bytes(words_len: u32, call_sites: &[NativeCallSite]) -> Vec<u8> {
+    let fn_bytes = (words_len as u64) * 4;
+    let mut sorted: Vec<NativeCallSite> = call_sites.to_vec();
+    sorted.sort_unstable_by_key(|c| c.call_word);
+    let any_catch = sorted.iter().any(|c| c.is_catch);
+
+    // Partition [0 .. fn_bytes) cleanly with no gaps.
+    let mut cs_buf = Vec::with_capacity(sorted.len() * 12 + 16);
+    let mut cur = 0u64;
+    let mut idx = 0usize;
+    while idx < sorted.len() {
+        let cs = sorted[idx];
+        let start = (cs.call_word as u64) * 4;
+        if start > cur {
+            push_uleb(&mut cs_buf, cur);
+            push_uleb(&mut cs_buf, start - cur);
+            push_uleb(&mut cs_buf, 0);
+            cs_buf.push(0);
+            cur = start;
+        }
+        // Merge consecutive call words sharing identical `(lpad_word, is_catch)`.
+        let mut end = (start + 4).min(fn_bytes);
+        while idx + 1 < sorted.len()
+            && sorted[idx + 1].lpad_word == cs.lpad_word
+            && sorted[idx + 1].is_catch == cs.is_catch
+            && (sorted[idx + 1].call_word as u64) * 4 == end
+        {
+            idx += 1;
+            end = (end + 4).min(fn_bytes);
+        }
+        if end > cur {
+            push_uleb(&mut cs_buf, cur);
+            push_uleb(&mut cs_buf, end - cur);
+            push_uleb(&mut cs_buf, (cs.lpad_word as u64) * 4);
+            cs_buf.push(u8::from(cs.is_catch));
+            cur = end;
+        }
+        idx += 1;
+    }
+    if cur < fn_bytes {
+        push_uleb(&mut cs_buf, cur);
+        push_uleb(&mut cs_buf, fn_bytes - cur);
+        push_uleb(&mut cs_buf, 0);
+        cs_buf.push(0);
+    }
+
+    let mut out = Vec::with_capacity(cs_buf.len() + 8);
+    out.extend_from_slice(&[0xFF, 0xFF, 0x01]);
+    push_uleb(&mut out, cs_buf.len() as u64);
+    out.extend_from_slice(&cs_buf);
+    if any_catch {
+        out.extend_from_slice(&[0x01, 0x00]); // action record 1: catch-all (type index 1, next 0)
+    }
+    out
+}
+
+/// Builds exact GCC LSDA bytes for a stencil-fallback function whose exact op word offsets are known.
+pub(crate) fn build_stencil_lsda_bytes(
+    be: &CpuBackend,
+    m: &ModuleBuf,
+    layout: &NativeLayout,
+    s: usize,
+    e: usize,
+    fn_words: u32,
+) -> Result<Option<Vec<u8>>, String> {
+    let ops = m.ops();
+    let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+    let tab = &be.tables;
+
+    let mut any_pad = false;
+    for op in &ops[s..e] {
+        if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && (op.b & !LPAD_CATCH) != 0 {
+            any_pad = true;
+            break;
+        }
+    }
+    if !any_pad {
+        return Ok(None);
+    }
+
+    // Measure exact local word offsets within this stencil function.
+    let mut local_w = Vec::with_capacity(e - s);
+    let mut cur = 0u32;
+    for idx in s..e {
+        local_w.push(cur);
+        let far = layout.stencil_far_calls
+            || (!layout.stencil_far_bits.is_empty() && is_bit(&layout.stencil_far_bits, idx));
+        cur += measure_op_at(ops, tab, &layout.stencil_bh, blocks, idx, s, e, far).1;
+    }
+
+    let mut sites: Vec<(u32, u32)> = Vec::new();
+    for idx in s..e {
+        let op = &ops[idx];
+        if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && sites.last().is_none_or(|x| x.1 != op.b) {
+            sites.push((local_w[idx - s], op.b));
+        }
+    }
+    let fn_bytes = (fn_words as u64) * 4;
+    let any_catch = sites.iter().any(|x| (x.1 & LPAD_CATCH) != 0);
+    let mut cs_buf = Vec::new();
+    for (k, &(w_start, v)) in sites.iter().enumerate() {
+        let b_start = (w_start as u64) * 4;
+        let b_end = sites.get(k + 1).map_or(fn_bytes, |next| (next.0 as u64) * 4);
+        let pad = v & !LPAD_CATCH;
+        let lp_bytes = if pad != 0 {
+            let bop = *blocks
+                .get(pad as usize - 1)
+                .ok_or_else(|| format!("stencil fallback landing pad block {pad} OOB"))? as usize;
+            if bop < s || bop >= e {
+                return Err(format!("stencil fallback landing pad block {pad} outside function"));
+            }
+            (local_w[bop - s] as u64) * 4
+        } else {
+            0
+        };
+        push_uleb(&mut cs_buf, b_start);
+        push_uleb(&mut cs_buf, b_end.saturating_sub(b_start));
+        push_uleb(&mut cs_buf, lp_bytes);
+        cs_buf.push(u8::from(pad != 0 && (v & LPAD_CATCH) != 0));
+    }
+    let mut out = Vec::with_capacity(cs_buf.len() + 8);
+    out.extend_from_slice(&[0xFF, 0xFF, 0x01]);
+    push_uleb(&mut out, cs_buf.len() as u64);
+    out.extend_from_slice(&cs_buf);
+    if any_catch {
+        out.extend_from_slice(&[0x01, 0x00]);
+    }
+    Ok(Some(out))
+}
+
+/// DWARF `.eh_frame` ARM64 CFI instructions for a [`NativeUnwind`] (for live `JitImage` unwinding).
+pub(crate) fn aarch64_cfi_for_native(u: NativeUnwind) -> Vec<u8> {
+    if u.frameless && !u.has_fp_lr {
+        if u.frame_bytes == 0 {
+            return Vec::new();
+        }
+        let mut cfi = vec![0x0E]; // DW_CFA_def_cfa_offset
+        push_uleb(&mut cfi, u.frame_bytes as u64);
+        return cfi;
+    }
+    let mut cfi = vec![
+        0x0C, 29, 16, // DW_CFA_def_cfa x29, 16
+        0x80 | 30, 1, // DW_CFA_offset x30, -8
+        0x80 | 29, 2, // DW_CFA_offset x29, -16
+    ];
+    let mut off = 16u64;
+    for pair in 0..5u16 {
+        if ((u.saved_gpr_mask >> (2 * pair)) & 3) != 0 {
+            let lo_reg = (19 + 2 * pair) as u8;
+            let hi_reg = lo_reg + 1;
+            // `stp x{hi}, x{lo}, [x29, #-off]`: `lo` at `CFA - (off + 8)`, `hi` at `CFA - (off + 16)`.
+            cfi.push(0x80 | lo_reg);
+            push_uleb(&mut cfi, (off + 8) / 8);
+            cfi.push(0x80 | hi_reg);
+            push_uleb(&mut cfi, (off + 16) / 8);
+            off += 16;
+        }
+    }
+    for pair in 0..4u8 {
+        if ((u.saved_fpr_mask >> (2 * pair)) & 3) != 0 {
+            let lo_reg = (72 + 2 * pair) as u64; // DWARF d8..d15 = 72..79
+            let hi_reg = lo_reg + 1;
+            cfi.push(0x05); // DW_CFA_offset_extended
+            push_uleb(&mut cfi, lo_reg);
+            push_uleb(&mut cfi, (off + 8) / 8);
+            cfi.push(0x05);
+            push_uleb(&mut cfi, hi_reg);
+            push_uleb(&mut cfi, (off + 16) / 8);
+            off += 16;
+        }
+    }
+    cfi
+}
+
+/// Builds exact Apple `__unwind_info` + `__gcc_except_tab` in strictly ascending `layout.order` address order.
+/// Uses direct word offsets in `R_ABS` records so `unwind::apply(..., |w| w, &l, out)` patches everything in one pass!
+pub(crate) fn build_native_unwind(
+    be: &CpuBackend,
+    m: &ModuleBuf,
+    fs: Option<&Funcs>,
+    layout: &NativeLayout,
+    base: u32,
+    pers_at: u32,
+) -> Result<UnwindPlan, String> {
+    let ops = m.ops();
+    // Collect `(fn_word_off, compact_encoding, Option<lsda_bytes>)` in exact ascending `layout.order`!
+    let mut ents: Vec<(u32, u32)> = Vec::new();
+    let mut lsda_entries: Vec<(u32, u32)> = Vec::new(); // (fn_word_off, rel_off_into_lsda_blob)
+    let mut lsda_blob: Vec<u8> = Vec::new();
+    let mut lsda_dedup: FxMap<Vec<u8>, u32> = FxMap::default();
+
+    for &fid in &layout.order {
+        let i = fid as usize;
+        let w_off = layout.fn_word_off[i];
+        let w_len = layout.fn_word_len[i];
+        if w_len == 0 {
+            continue;
+        }
+        let (enc, lsda_opt) = if let Some(Some(nf)) = m.native_fns.get(i) {
+            let has_lsda = !nf.call_sites.is_empty();
+            let e = nf.unwind.compact_unwind_encoding(has_lsda);
+            let l = has_lsda.then(|| build_native_lsda_bytes(w_len, &nf.call_sites));
+            (e, l)
+        } else if let Some((s, e)) = stencil_op_range(&m.func_first_op.as_slice()[..m.n_funcs], ops, m.n_ops, fs, i) {
+            let (ty, sub) = ops
+                .get(s)
+                .filter(|op| op.code == OP_PROLOGUE)
+                .map_or((TY_I64, 0u16), |op| (op.ty, op.flags & 7));
+            let lsda = build_stencil_lsda_bytes(be, m, layout, s, e, w_len)?;
+            let has_lsda = lsda.is_some();
+            let base_enc = match (ty, sub) {
+                (TY_I64, 4) if !has_lsda => ENC_FRAMELESS,
+                (TY_I64, 5) | (TY_PTR, 3) => ENC_FRAME | ENC_FRAME_X19_X20,
+                (TY_I64, 6 | 7) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22,
+                (TY_PTR, 4 | 5) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24,
+                (TY_PTR, 6 | 7) => {
+                    ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24 | ENC_FRAME_X25_X26
+                }
+                _ => ENC_FRAME,
+            };
+            let enc = if has_lsda { base_enc | ENC_LSDA | ENC_PERSONALITY1 } else { base_enc };
+            (enc, lsda)
+        } else {
+            continue;
+        };
+
+        if let Some(bytes) = lsda_opt {
+            ents.push((w_off, enc));
+            let rel = if m.compact_eh {
+                if let Some(&existing) = lsda_dedup.get(&bytes) {
+                    existing
+                } else {
+                    let pos = lsda_blob.len() as u32;
+                    lsda_blob.extend_from_slice(&bytes);
+                    lsda_dedup.insert(bytes, pos);
+                    pos
+                }
+            } else {
+                let pos = lsda_blob.len() as u32;
+                lsda_blob.extend_from_slice(&bytes);
+                pos
+            };
+            lsda_entries.push((w_off, rel));
+        } else if ents.last().is_none_or(|e| e.1 != enc) {
+            ents.push((w_off, enc));
+        }
+    }
+
+    let n_pages = ents.len().div_ceil(PAGE_ENTRIES);
+    let pers_off = 28u32;
+    let index_off = pers_off + 4;
+    let lsda_index_off = index_off + 12 * (n_pages as u32 + 1);
+    let pages_off = lsda_index_off + 8 * lsda_entries.len() as u32;
+    let mut page_offs = Vec::with_capacity(n_pages);
+    let mut info_len = pages_off;
+    for p in 0..n_pages {
+        page_offs.push(info_len);
+        let cnt = (ents.len() - p * PAGE_ENTRIES).min(PAGE_ENTRIES) as u32;
+        info_len += 8 + 8 * cnt;
+    }
+
+    let mut b = Vec::with_capacity(info_len as usize + lsda_blob.len());
+    let mut patches = Vec::with_capacity(1 + lsda_entries.len());
+    let mut recs = Vec::with_capacity(n_pages + 1 + lsda_entries.len() + ents.len());
+    let put = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+    let abs = |recs: &mut Vec<[u32; 4]>, b: &mut Vec<u8>, word_off: u32| {
+        recs.push([base + b.len() as u32, R_ABS, word_off, 0]);
+        b.extend_from_slice(&[0; 4]);
+    };
+
+    for v in [1, pers_off, 0, pers_off, 1, index_off, n_pages as u32 + 1] {
+        put(&mut b, v);
+    }
+    patches.push([b.len() as u32, 4, LF_DATA_OFF as u32, pers_at]);
+    put(&mut b, 0);
+
+    let mut lsda_before = 0u32;
+    for p in 0..n_pages {
+        let page = &ents[p * PAGE_ENTRIES..((p + 1) * PAGE_ENTRIES).min(ents.len())];
+        abs(&mut recs, &mut b, page[0].0);
+        put(&mut b, page_offs[p]);
+        put(&mut b, lsda_index_off + 8 * lsda_before);
+        lsda_before += page.iter().filter(|e| (e.1 & ENC_LSDA) != 0).count() as u32;
+    }
+    abs(&mut recs, &mut b, layout.total_words);
+    put(&mut b, 0);
+    put(&mut b, lsda_index_off + 8 * lsda_before);
+
+    for &(w_off, rel) in &lsda_entries {
+        abs(&mut recs, &mut b, w_off);
+        patches.push([b.len() as u32, 4, LF_RO_OFF as u32, base + info_len + rel]);
+        put(&mut b, 0);
+    }
+    for p in 0..n_pages {
+        let page = &ents[p * PAGE_ENTRIES..((p + 1) * PAGE_ENTRIES).min(ents.len())];
+        put(&mut b, UNWIND_SECOND_LEVEL_REGULAR);
+        put(&mut b, 8 | ((page.len() as u32) << 16));
+        for &(w_off, enc) in page {
+            abs(&mut recs, &mut b, w_off);
+            put(&mut b, enc);
+        }
+    }
+    b.extend_from_slice(&lsda_blob);
+    Ok(UnwindPlan { bytes: b, info_len, patches, recs, bad_pad: None })
+}
+
+/// Complete Mach-O ARM64 compilation path for modules carrying `NativeFn`s and/or `func_order`.
+pub(crate) fn compile_native_macho(
+    be: &CpuBackend,
+    m: &ModuleBuf,
+    ident: &str,
+    sink: Sink<'_>,
+) -> Result<(Option<CpuImage>, CpuTimes), CompileError> {
+    crate::macho::check_ids(m).map_err(CompileError::Other)?;
+    let t_all = Instant::now();
+    let mut tm = CpuTimes::default();
+    let pool = be.pool;
+
+    // 1. Reachability (always recomputed over `NativeFn::relocs` + stencil `m.ops` when `be.strip` & `m.n_ops > 0`).
+    let t = Instant::now();
+    let owned_fs = (be.strip && m.n_ops > 0).then(|| Funcs::reachable(m));
+    let fs = owned_fs.as_ref();
+    tm.strip_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // 2. Plan unified native + stencil + far-call veneer layout in `m.func_order`.
+    let t = Instant::now();
+    let nlayout = plan_native_layout(be, m, be.strip, fs).map_err(CompileError::Other)?;
+    tm.funcs = m.n_funcs;
+    tm.kept_funcs = nlayout.order.len();
+    tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // 3. Build exact Apple `__unwind_info` + LSDA + Mach-O static image template.
+    let t = Instant::now();
+    let ubase = (m.rodata.len() as u32 + 15) & !15;
+    let uplan = match m.personality {
+        Some((_, pers_at)) => Some(
+            build_native_unwind(be, m, fs, &nlayout, ubase, pers_at).map_err(CompileError::Other)?,
+        ),
+        None => None,
+    };
+    let mut img = crate::macho::build_image_for_native(m, ident, fs, uplan, &nlayout.live_ids, &nlayout.fn_word_off);
+    if let Some(e) = img.error.take() {
+        return Err(CompileError::Other(e));
+    }
+    tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let t = Instant::now();
+    let l = link::layout(nlayout.total_words as u64, nlayout.entry_off, &img);
+    let file_size = l[LF_FILE_SIZE as usize] as usize;
+    let text_words = l[LF_TEXT_WORDS as usize] as usize;
+    let text_w0 = (l[LF_TEXT_OFF as usize] >> 2) as usize;
+    let mut out = vec![0u32; file_size.div_ceil(4)];
+    link::image_patch(&mut img.blob, &img.patches, &l);
+    let out_ptr = out.as_mut_ptr() as usize;
+    {
+        let blob = &img.blob;
+        let mut pieces = Vec::new();
+        for r in &img.regions {
+            let dest = link::region_dest(r, &l);
+            for off in (0..r[1] as usize).step_by(1 << 16) {
+                pieces.push((r[0] as usize + off, dest + off, (r[1] as usize - off).min(1 << 16)));
+            }
+        }
+        par_chunks(pool, pieces.len(), 8, &|lo, hi| {
+            for &(src, dst, len) in &pieces[lo..hi] {
+                // SAFETY: non-overlapping Mach-O template regions copied into `out`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(blob.as_ptr().add(src), (out_ptr as *mut u8).add(dst), len);
+                }
+            }
+        });
+    }
+    tm.layout_image_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // 4. Emit all native + stencil + veneer words in parallel and apply `__DATA` relocs + unwind/sym/export offsets.
+    let t = Instant::now();
+    emit_native_words(be, m, fs, &nlayout, &l, None, &mut out[text_w0..text_w0 + text_words])
+        .map_err(CompileError::Other)?;
+    let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
+    reloc::apply(&img.relocs, &[], func_first, Some(&nlayout.reloc_func_off), &l, out.as_mut_ptr() as *mut u8);
+    // All `R_ABS`, `R_SYM`, and `R_EXPORT` records directly carry final word offsets!
+    crate::unwind::apply(&img.unwind_recs, |w| w, &l, out.as_mut_ptr() as *mut u8);
+    tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // 5. Ad-hoc SHA-256 `CodeDirectory` (4 KiB pages in parallel).
+    let t = Instant::now();
+    let nslots = l[LF_NSLOTS as usize] as usize;
+    let sig_off = l[LF_SIG_OFF as usize] as usize;
+    let hash_base = sig_off + 20 + l[LF_HASH_OFF as usize] as usize;
+    let sha_chunk = nslots.div_ceil(pool.threads() * 8).clamp(16, 128);
+    let out_bytes = out.as_mut_ptr() as usize;
+    par_chunks(pool, nslots, sha_chunk, &|lo, hi| {
+        for g in lo..hi {
+            let start = g * 4096;
+            let end = (start + 4096).min(sig_off);
+            // SAFETY: disjoint read `[start..end)` and write `[hash_base + 32*g .. +32)`.
+            unsafe {
+                let bytes = std::slice::from_raw_parts((out_bytes as *const u8).add(start), end - start);
+                let h = sha256(bytes);
+                std::ptr::copy_nonoverlapping(h.as_ptr(), (out_bytes as *mut u8).add(hash_base + 32 * g), 32);
+            }
+        }
+    });
+    tm.sha_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    tm.file_bytes = file_size;
+    tm.text_bytes = text_words * 4;
+    let img_out = CpuImage { words: out, len: file_size };
+    let t = Instant::now();
+    let img_out = match sink {
+        Sink::Memory => Some(img_out),
+        Sink::File(path) => {
+            write_file(pool, path, img_out.bytes()).map_err(CompileError::Other)?;
+            None
+        }
+    };
+    tm.write_ms = t.elapsed().as_secs_f64() * 1e3;
+    tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+    Ok((img_out, tm))
+}
+
+#[allow(dead_code)]
+const _FAR_CHECK: u32 = FAR_CALL_WORDS;
+
+// ============================================================================
+// x86_64 Native Byte-Code Linker (`NativeFn::bytes` + x86_64 stencil fallback)
+// ============================================================================
+
+/// Minimum x86_64 `NativeFn` size in bytes to receive 16-byte hardware entry alignment (`0x90` NOP padding).
+const X64_ALIGN16_MIN_BYTES: u32 = 16;
+
+/// Complete planned byte layout of an x86_64 ELF module carrying byte-coded [`NativeFn`]s and/or `func_order`.
+pub(crate) struct X64NativeLayout {
+    /// Canonical placed functions in strictly ascending `.text` byte order (`FuncId.0`).
+    pub order: Vec<u32>,
+    /// Per `FuncId`: byte offset in `.text` (`u32::MAX` if dead).
+    pub fn_byte_off: Vec<u32>,
+    /// Per `FuncId`: emitted byte length (`0` if dead or alias).
+    pub fn_byte_len: Vec<u32>,
+    /// Per `FuncId`: byte offset used for `.data`/`.tdata` pointer relocations (`0` if dead).
+    pub reloc_func_off: Vec<u32>,
+    /// Per-op byte offset relative to `.text` code start for stencil-fallback functions (`length == m.n_ops`).
+    pub op_byte_off: Vec<u32>,
+    /// Alignment `0x90` NOP gaps `(start_byte, count_1_to_15)` before `>= 16`-byte `NativeFn`s.
+    pub align_pads: Vec<(u32, u8)>,
+    /// Exact total emitted code bytes.
+    pub total_bytes: u32,
+    /// Entry function byte offset relative to `.text` code start.
+    pub entry_off: u32,
+    /// Live `FuncId` mask (indexed by `FuncId.0`).
+    pub live_ids: Vec<bool>,
+}
+
+/// Plans unified x86_64 byte-coded `NativeFn` + stencil-fallback `.text` layout with BOLT `m.func_order`,
+/// Post-Opt Native ICF, and 16-byte hardware alignment.
+pub(crate) fn plan_x64_native_layout(
+    pool: &concorde_cpu::Pool,
+    m: &ModuleBuf,
+    strip: bool,
+    fs: Option<&Funcs>,
+) -> Result<X64NativeLayout, String> {
+    let n_funcs = m.n_funcs;
+    let n_ops = m.n_ops;
+    let ffo = &m.func_first_op.as_slice()[..n_funcs];
+    let ops = m.ops();
+    // Guard against any caller passing a stale pre-opt `Funcs` whose `native_live` was built before `m.native_fns`.
+    let recomputed_fs = (strip
+        && n_ops > 0
+        && m.has_native_fns()
+        && fs.is_some_and(|f| f.native_live.len() != n_funcs))
+        .then(|| Funcs::reachable(m));
+    let fs = recomputed_fs.as_ref().or(fs);
+    // Map each valid non-zero `OP_PROLOGUE` op offset to its canonical lowest-id `NativeFn` so ICF-aliased
+    // `FuncId`s sharing the same IR prologue redirect straight to the single `NativeFn` (zero duplicate stencils).
+    let mut native_canon_by_op: FxMap<u32, u32> = FxMap::default();
+    if n_ops > 0 && m.has_native_fns() {
+        for (fid, nf) in m.native_fns.iter().enumerate().take(n_funcs) {
+            if nf.is_some() {
+                let op0 = ffo[fid];
+                if op0 > 0 && (op0 as usize) < n_ops && ops[op0 as usize].code == OP_PROLOGUE {
+                    native_canon_by_op.entry(op0).or_insert(fid as u32);
+                }
+            }
+        }
+    }
+
+    let live_ids: Vec<bool> = if n_ops == 0 {
+        pure_native_live_ids(m, strip)
+    } else if strip && let Some(f) = fs {
+        (0..n_funcs)
+            .map(|fid| {
+                if m.native_fns.get(fid).is_some_and(Option::is_some) {
+                    f.native_live.get(fid).copied().unwrap_or(false)
+                } else if let Some(&canon) = native_canon_by_op.get(&ffo[fid]) {
+                    f.native_live.get(canon as usize).copied().unwrap_or(false)
+                } else {
+                    let r = f.of_id.get(fid).copied().unwrap_or(u32::MAX);
+                    f.native_live.get(fid).copied().unwrap_or(false) || (r != u32::MAX && f.live[r as usize])
+                }
+            })
+            .collect()
+    } else {
+        (0..n_funcs)
+            .map(|fid| {
+                m.native_fns.get(fid).is_some_and(Option::is_some)
+                    || ffo.get(fid).copied().is_some_and(|o| (o as usize) < n_ops)
+            })
+            .collect()
+    };
+
+    // Build canonical placement order respecting `m.func_order` and deduplicating ICF aliases (both native & stencil).
+    let mut order: Vec<u32> = Vec::with_capacity(n_funcs);
+    let mut seen_fid = vec![false; n_funcs];
+    let mut canon_by_op: FxMap<u32, u32> = FxMap::default();
+    let mut alias_of = vec![u32::MAX; n_funcs];
+
+    let mut try_push = |fid: u32| {
+        let i = fid as usize;
+        if i >= n_funcs || !live_ids[i] || seen_fid[i] {
+            return;
+        }
+        seen_fid[i] = true;
+        if m.native_fns.get(i).is_some_and(Option::is_some) {
+            order.push(fid);
+        } else if (ffo[i] as usize) < n_ops {
+            let op0 = ffo[i];
+            if let Some(&canon) = native_canon_by_op.get(&op0) {
+                alias_of[i] = canon;
+                let ci = canon as usize;
+                if live_ids[ci] && !seen_fid[ci] {
+                    seen_fid[ci] = true;
+                    order.push(canon);
+                }
+            } else if let Some(&canon) = canon_by_op.get(&op0) {
+                alias_of[i] = canon;
+            } else {
+                canon_by_op.insert(op0, fid);
+                order.push(fid);
+            }
+        }
+    };
+    for &fid in &m.func_order {
+        try_push(fid);
+    }
+    for fid in 0..n_funcs as u32 {
+        try_push(fid);
+    }
+
+    // Post-Opt Native x86_64 Machine-Code ICF (`fold_identical_native_fns` handles `bytes` + `X64Rel32Func`).
+    let _icf_folded = fold_identical_native_fns(pool, m, fs, &mut order, &mut alias_of);
+
+    let tab = crate::x86::table::X86Tables::global();
+    let mut fn_byte_off = vec![u32::MAX; n_funcs];
+    let mut fn_byte_len = vec![0u32; n_funcs];
+    let mut op_byte_off = vec![0u32; n_ops];
+    let mut align_pads: Vec<(u32, u8)> = Vec::new();
+    let mut acc = 0u32;
+
+    for &fid in &order {
+        let i = fid as usize;
+        if let Some(Some(nf)) = m.native_fns.get(i) {
+            if !nf.is_byte_code() {
+                return Err(format!("x86_64 ELF linker received non-byte-code NativeFn for func {fid}"));
+            }
+            let len = nf.bytes.len() as u32;
+            if len >= X64_ALIGN16_MIN_BYTES {
+                let pad = (16 - (acc & 15)) & 15;
+                if pad > 0 {
+                    align_pads.push((acc, pad as u8));
+                    acc = acc.checked_add(pad).ok_or("x86_64 native code size exceeds 4 GiB")?;
+                }
+            }
+            fn_byte_off[i] = acc;
+            fn_byte_len[i] = len;
+            acc = acc.checked_add(len).ok_or("x86_64 native code size exceeds 4 GiB")?;
+        } else if n_ops > 0
+            && let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, i)
+        {
+            fn_byte_off[i] = acc;
+            let start = acc;
+            for idx in s..e {
+                op_byte_off[idx] = acc;
+                let sz = crate::x86::emit::measure_op(tab, &ops[idx]);
+                acc = acc.checked_add(sz).ok_or("x86_64 stencil code size exceeds 4 GiB")?;
+            }
+            fn_byte_len[i] = acc - start;
+        }
+    }
+
+    for i in 0..n_funcs {
+        let mut canon = alias_of[i];
+        if canon != u32::MAX {
+            while alias_of[canon as usize] != u32::MAX && alias_of[canon as usize] != canon {
+                canon = alias_of[canon as usize];
+            }
+            fn_byte_off[i] = fn_byte_off[canon as usize];
+        }
+    }
+
+    let reloc_func_off: Vec<u32> = fn_byte_off.iter().map(|&o| if o == u32::MAX { 0 } else { o }).collect();
+    let entry_off = fn_byte_off.get(m.entry_func as usize).copied().filter(|&o| o != u32::MAX).unwrap_or(0);
+
+    Ok(X64NativeLayout {
+        order,
+        fn_byte_off,
+        fn_byte_len,
+        reloc_func_off,
+        op_byte_off,
+        align_pads,
+        total_bytes: acc,
+        entry_off,
+        live_ids,
+    })
+}
+
+#[inline]
+fn patch_x64_rel32(out: &mut [u8], off: u32, target: u64, fn_vaddr: u64) -> Result<(), String> {
+    let at = off as usize;
+    if at + 4 > out.len() {
+        return Err(format!("x86_64 NativeReloc disp32 offset {at} OOB (len {})", out.len()));
+    }
+    let pc_next = fn_vaddr + at as u64 + 4;
+    let diff = (target as i64).wrapping_sub(pc_next as i64);
+    if !((i32::MIN as i64)..=(i32::MAX as i64)).contains(&diff) {
+        return Err(format!("x86_64 NativeReloc rel32 out of ±2 GiB range (pc_next={pc_next:#x}, target={target:#x})"));
+    }
+    out[at..at + 4].copy_from_slice(&(diff as i32).to_le_bytes());
+    Ok(())
+}
+
+/// Emits all placed x86_64 byte-coded `NativeFn`s and stencil-fallback functions in parallel into `out_text`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_x64_native_bytes(
+    pool: &concorde_cpu::Pool,
+    m: &ModuleBuf,
+    fs: Option<&Funcs>,
+    layout: &X64NativeLayout,
+    l: &[u64; N_LAYOUT],
+    tls_tpoffs: &[u32],
+    tlsdesc_slot_of: &[Option<usize>],
+    out_text: &mut [u8],
+) -> Result<(), String> {
+    let text_vm = l[LF_TEXT_VM as usize];
+    let rodata_vm = l[LF_RODATA_VM as usize];
+    let got_vm = l[LF_GOT_VM as usize];
+    let data_vm = l[LF_DATA_VM as usize];
+    let ops = m.ops();
+    let n_ops = m.n_ops;
+    let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
+    let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
+    let native_fns = &m.native_fns;
+    let tab = crate::x86::table::X86Tables::global();
+    let out_base = out_text.as_mut_ptr() as usize;
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    par_chunks(pool, layout.order.len(), 64, &|lo, hi| {
+        let ctx = crate::x86::emit::X86EmitCtx {
+            t: tab,
+            op_byte_off: &layout.op_byte_off,
+            block_first,
+            func_first,
+            layout: l,
+            func_byte_off: Some(&layout.reloc_func_off),
+        };
+        for &fid in &layout.order[lo..hi] {
+            let i = fid as usize;
+            let b0 = layout.fn_byte_off[i] as usize;
+            let nb = layout.fn_byte_len[i] as usize;
+            if nb == 0 {
+                continue;
+            }
+            let fn_vaddr = text_vm + b0 as u64;
+            // SAFETY: every function in `layout.order` owns a disjoint slice `[b0..b0 + nb)` of `out_text`.
+            let dst = unsafe { std::slice::from_raw_parts_mut((out_base as *mut u8).add(b0), nb) };
+            if let Some(Some(nf)) = native_fns.get(i) {
+                dst.copy_from_slice(&nf.bytes);
+                for &r in &nf.relocs {
+                    let res = match r {
+                        NativeReloc::X64Rel32Func { off, func, .. } => {
+                            let callee = layout
+                                .fn_byte_off
+                                .get(func as usize)
+                                .copied()
+                                .filter(|&o| o != u32::MAX)
+                                .ok_or_else(|| format!("X64Rel32Func references dead/unknown func {func}"));
+                            callee.and_then(|co| patch_x64_rel32(dst, off, text_vm + co as u64, fn_vaddr))
+                        }
+                        NativeReloc::X64GotRel32Ext { off, import, .. } => {
+                            patch_x64_rel32(dst, off, got_vm + 8 * import as u64, fn_vaddr)
+                        }
+                        NativeReloc::X64Rel32Rodata { off, ro_off }
+                        | NativeReloc::X64Rel32JumpTable { off, jmptab: ro_off } => {
+                            patch_x64_rel32(dst, off, rodata_vm + ro_off as u64, fn_vaddr)
+                        }
+                        NativeReloc::X64Rel32Data { off, data_off } => {
+                            patch_x64_rel32(dst, off, data_vm + data_off as u64, fn_vaddr)
+                        }
+                        NativeReloc::X64TlsLocalExec { off, tlv } => {
+                            let at = off as usize;
+                            if at + 4 > dst.len() {
+                                Err(format!("X64TlsLocalExec offset {at} OOB (len {})", dst.len()))
+                            } else if let Some(&tp) = tls_tpoffs.get(tlv as usize) {
+                                // Variant II (x86_64): `%fs:0 - tpoff` (negative 32-bit displacement).
+                                let neg_tp = (tp as i32).wrapping_neg();
+                                dst[at..at + 4].copy_from_slice(&neg_tp.to_le_bytes());
+                                Ok(())
+                            } else {
+                                Err(format!("X64TlsLocalExec tlv {tlv} OOB"))
+                            }
+                        }
+                        NativeReloc::X64TlsDescGot { off, tlv } => {
+                            if let Some(Some(slot)) = tlsdesc_slot_of.get(tlv as usize).copied() {
+                                patch_x64_rel32(dst, off, got_vm + 8 * slot as u64, fn_vaddr)
+                            } else {
+                                Err(format!("X64TlsDescGot tlv {tlv} has no GOT descriptor"))
+                            }
+                        }
+                        other => Err(format!("unsupported non-x86_64 NativeReloc {other:?} in x86_64 ELF linker")),
+                    };
+                    if let Err(e) = res {
+                        let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.is_none() {
+                            *g = Some(format!("func {fid}: {e}"));
+                        }
+                        return;
+                    }
+                }
+            } else if let Some((s, e)) = stencil_op_range(func_first, ops, n_ops, fs, i) {
+                for idx in s..e {
+                    let op = &ops[idx];
+                    let sz = crate::x86::emit::measure_op(tab, op) as usize;
+                    if sz == 0 {
+                        continue;
+                    }
+                    let op_b = layout.op_byte_off[idx] as usize - b0;
+                    let pc = fn_vaddr + op_b as u64;
+                    let st = crate::x86::emit::emit_op(&ctx, op, &mut dst[op_b..op_b + sz], pc);
+                    if st.no_stencil || st.bad || st.bad_id {
+                        let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.is_none() {
+                            *g = Some(format!("x86_64 stencil fallback func {fid} op {idx} ({op:?}) failed: {st:?}"));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
+    }
+
+    // Fill 16-byte alignment gaps with x86_64 `nop` (`0x90`).
+    for &(b0, pad) in &layout.align_pads {
+        let s = b0 as usize;
+        out_text[s..s + pad as usize].fill(0x90);
+    }
+    Ok(())
+}
+
+/// DWARF `.eh_frame` x86_64 SysV CFI instructions for a byte-coded [`NativeUnwind`].
+/// CIE starts with `CFA = rsp + 8, rip at CFA - 8`.
+pub(crate) fn x86_cfi_for_native(u: NativeUnwind) -> Vec<u8> {
+    if u.frameless && !u.has_fp_lr {
+        if u.frame_bytes == 0 {
+            return Vec::new();
+        }
+        let mut cfi = vec![0x0E]; // DW_CFA_def_cfa_offset
+        push_uleb(&mut cfi, 8 + u.frame_bytes as u64);
+        return cfi;
+    }
+    // Frame pointer prologue: `push rbp; mov rbp, rsp` -> `CFA = rbp + 16`, `rbp` (DWARF reg 6) at `CFA - 16`.
+    let mut cfi = vec![
+        0x0C, 6, 16, // DW_CFA_def_cfa rbp(6), 16
+        0x80 | 6, 2, // DW_CFA_offset rbp(6), -16
+    ];
+    // SysV callee-saved GPRs in `saved_gpr_mask` bits 0..=4: `rbx(3), r12(12), r13(13), r14(14), r15(15)`.
+    const SYSV_DWARF_REGS: [u8; 5] = [3, 12, 13, 14, 15];
+    let mut fact = 3u64;
+    for (bit, &dreg) in SYSV_DWARF_REGS.iter().enumerate() {
+        if ((u.saved_gpr_mask >> bit) & 1) != 0 {
+            cfi.push(0x80 | dreg);
+            push_uleb(&mut cfi, fact);
+            fact += 1;
+        }
+    }
+    cfi
+}
+
+/// Builds a gap-free GCC LSDA (`.gcc_except_table`) covering `[0 .. bytes_len)` for a byte-coded x86_64 [`NativeFn`].
+/// `cs.call_word` stores the byte offset of `call_end - 1` (`[start, start + 1)` matches `return_ip - 1`) and
+/// `cs.lpad_word` stores the exact landing-pad byte offset.
+pub(crate) fn build_x64_native_lsda_bytes(bytes_len: u32, call_sites: &[NativeCallSite]) -> Vec<u8> {
+    let fn_bytes = bytes_len as u64;
+    let mut sorted: Vec<NativeCallSite> = call_sites.to_vec();
+    sorted.sort_unstable_by_key(|c| c.call_word);
+    let any_catch = sorted.iter().any(|c| c.is_catch);
+
+    let mut cs_buf = Vec::with_capacity(sorted.len() * 12 + 16);
+    let mut cur = 0u64;
+    for cs in sorted {
+        let start = cs.call_word as u64;
+        if start > cur {
+            push_uleb(&mut cs_buf, cur);
+            push_uleb(&mut cs_buf, start - cur);
+            push_uleb(&mut cs_buf, 0);
+            cs_buf.push(0);
+            cur = start;
+        }
+        let end = (start + 1).min(fn_bytes);
+        if end > cur {
+            push_uleb(&mut cs_buf, cur);
+            push_uleb(&mut cs_buf, end - cur);
+            push_uleb(&mut cs_buf, cs.lpad_word as u64);
+            cs_buf.push(u8::from(cs.is_catch));
+            cur = end;
+        }
+    }
+    if cur < fn_bytes {
+        push_uleb(&mut cs_buf, cur);
+        push_uleb(&mut cs_buf, fn_bytes - cur);
+        push_uleb(&mut cs_buf, 0);
+        cs_buf.push(0);
+    }
+
+    let mut out = Vec::with_capacity(cs_buf.len() + 8);
+    out.extend_from_slice(&[0xFF, 0xFF, 0x01]);
+    push_uleb(&mut out, cs_buf.len() as u64);
+    out.extend_from_slice(&cs_buf);
+    if any_catch {
+        out.extend_from_slice(&[0x01, 0x00]);
+    }
+    out
+}
+
+/// Builds exact GCC LSDA bytes for an x86_64 stencil-fallback function inside `X64NativeLayout`.
+pub(crate) fn build_x64_stencil_lsda_bytes(
+    m: &ModuleBuf,
+    layout: &X64NativeLayout,
+    s: usize,
+    e: usize,
+    fn_start_b: u32,
+    fn_bytes: u32,
+) -> Result<Option<Vec<u8>>, String> {
+    let ops = m.ops();
+    let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+    let mut any_pad = false;
+    for op in &ops[s..e] {
+        if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && (op.b & !LPAD_CATCH) != 0 {
+            any_pad = true;
+            break;
+        }
+    }
+    if !any_pad {
+        return Ok(None);
+    }
+    let mut sites: Vec<(u32, u32)> = Vec::new();
+    for idx in s..e {
+        let op = &ops[idx];
+        if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && sites.last().is_none_or(|x| x.1 != op.b) {
+            sites.push((layout.op_byte_off[idx].saturating_sub(fn_start_b), op.b));
+        }
+    }
+    let fn_len = fn_bytes as u64;
+    let any_catch = sites.iter().any(|x| (x.1 & LPAD_CATCH) != 0);
+    let mut cs_buf = Vec::new();
+    for (k, &(b_start_u32, v)) in sites.iter().enumerate() {
+        let b_start = b_start_u32 as u64;
+        let b_end = sites.get(k + 1).map_or(fn_len, |next| next.0 as u64);
+        let pad = v & !LPAD_CATCH;
+        let lp_bytes = if pad != 0 {
+            let bop = *blocks
+                .get(pad as usize - 1)
+                .ok_or_else(|| format!("x86_64 stencil fallback landing pad block {pad} OOB"))? as usize;
+            if bop < s || bop >= e {
+                return Err(format!("x86_64 stencil fallback landing pad block {pad} outside function"));
+            }
+            layout.op_byte_off[bop].saturating_sub(fn_start_b) as u64
+        } else {
+            0
+        };
+        push_uleb(&mut cs_buf, b_start);
+        push_uleb(&mut cs_buf, b_end.saturating_sub(b_start));
+        push_uleb(&mut cs_buf, lp_bytes);
+        cs_buf.push(u8::from(pad != 0 && (v & LPAD_CATCH) != 0));
+    }
+    let mut out = Vec::with_capacity(cs_buf.len() + 8);
+    out.extend_from_slice(&[0xFF, 0xFF, 0x01]);
+    push_uleb(&mut out, cs_buf.len() as u64);
+    out.extend_from_slice(&cs_buf);
+    if any_catch {
+        out.extend_from_slice(&[0x01, 0x00]);
+    }
+    Ok(Some(out))
+}

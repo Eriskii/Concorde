@@ -142,3 +142,58 @@ impl<T: Copy> Raw<T> {
         unsafe { std::slice::from_raw_parts(self.ptr.add(lo), hi - lo) }
     }
 }
+
+/// Read-only memory-mapped file (`PROT_READ | MAP_PRIVATE`) for zero-copy snapshot loading.
+pub struct MappedFile {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: read-only mapping (`PROT_READ`), immutable for its entire lifetime.
+unsafe impl Send for MappedFile {}
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    /// Opens `path` read-only and maps its entire byte range directly from the OS page cache.
+    pub fn open(path: &std::path::Path) -> Result<Self, String> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let meta = file.metadata().map_err(|e| format!("stat {}: {e}", path.display()))?;
+        let len = usize::try_from(meta.len()).map_err(|_| format!("file too large: {}", path.display()))?;
+        if len == 0 {
+            return Ok(Self { ptr: NonNull::dangling(), len: 0 });
+        }
+        // SAFETY: valid open fd, `len > 0`, read-only private mapping.
+        let base = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if base == libc::MAP_FAILED {
+            return Err(format!("mmap {} ({len} bytes) failed: {}", path.display(), std::io::Error::last_os_error()));
+        }
+        // Hint sequential read-ahead to the kernel so parallel checksum/unpack streams cleanly from page cache.
+        // SAFETY: `base..base+len` is a valid mapping just created above.
+        unsafe {
+            let _ = libc::madvise(base, len, libc::MADV_SEQUENTIAL);
+        }
+        Ok(Self { ptr: NonNull::new(base.cast()).ok_or("mmap returned null")?, len })
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: valid read-only mapping of `self.len` bytes for `&self`'s lifetime.
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            // SAFETY: `self.ptr..self.ptr + self.len` was mapped by `MappedFile::open`.
+            unsafe {
+                libc::munmap(self.ptr.as_ptr().cast(), self.len);
+            }
+        }
+    }
+}

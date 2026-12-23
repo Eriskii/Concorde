@@ -56,7 +56,7 @@ impl Fx<'_, '_, '_> {
         if self.cx.target.arch == concorde_load::Arch::X86_64 {
             return Err(format!("ARM64 inline asm marker {idx} reached on x86_64 target"));
         }
-        let asm = self.cx.prov.ex.inline_asms.get(idx).cloned().ok_or_else(|| format!("inline asm record {idx} missing"))?;
+        let asm = self.cx.need_prov("inline_asm")?.ex.inline_asms.get(idx).cloned().ok_or_else(|| format!("inline asm record {idx} missing"))?;
         if stmts.len() < 2 {
             return Err(format!("inline asm block {idx} missing input statement"));
         }

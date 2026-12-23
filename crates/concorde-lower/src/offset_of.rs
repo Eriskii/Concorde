@@ -121,7 +121,7 @@ impl Fx<'_, '_, '_> {
 
     /// The source tokens of node `n` (its expander node's range).
     fn builtin_tokens(&self, n: u32) -> Option<Vec<String>> {
-        let ex = self.cx.prov.ex;
+        let ex = self.cx.prov.as_ref()?.ex;
         let old = *self.tb.body.old.get(n as usize)? as usize;
         let (lo, hi) = (*ex.arena.tok_lo.get(old)? as usize, *ex.arena.tok_hi.get(old)? as usize);
         let mut out = vec![];
@@ -341,7 +341,8 @@ impl Fx<'_, '_, '_> {
         use concorde_resolve::consts::{NONE, NS_TYPE, res, seg};
         use concorde_resolve::query::Query;
         let body_def = self.tb.def;
-        let scope = self.cx.prov.dump.defs.get(body_def as usize)?.module;
+        let prov = self.cx.prov.as_ref()?;
+        let scope = prov.dump.defs.get(body_def as usize)?.module;
         if scope == NONE {
             return None;
         }
@@ -359,8 +360,8 @@ impl Fx<'_, '_, '_> {
             };
             q_segs.push(w);
         }
-        let arena = self.cx.prov.refs.corpus.input().arena;
-        let out = self.cx.prov.refs.resolved.query_cpu(
+        let arena = prov.refs.corpus.input().arena;
+        let out = prov.refs.resolved.query_cpu(
             &arena,
             &[Query { segs: q_segs, scope, def: body_def, ns: NS_TYPE }],
         );
@@ -381,7 +382,7 @@ impl Fx<'_, '_, '_> {
         }
         let last = *names.last().ok_or("offset_of: no type")?;
         let w = self.cx.w;
-        let specs = &self.cx.prov.refs.corpus.specs;
+        let specs = &self.cx.need_prov("offset_of_def")?.refs.corpus.specs;
         let body_def = self.tb.def;
         let krate = self.cx.f.krate.get(body_def as usize).copied();
         let module = self.cx.f.module_of.get(body_def as usize).copied();

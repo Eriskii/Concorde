@@ -17,7 +17,7 @@
 //! function's end). Every call is covered, those without a landing pad by an entry with none (the personality then
 //! continues unwinding: `_Unwind_Resume` itself is such a call).
 
-use concorde_cpu::shared_pool;
+use concorde_cpu::{FxMap, shared_pool};
 
 use crate::cpu::par_chunks;
 use crate::ir::{LPAD_CATCH, ModuleBuf, Op, op_bound, with_far_call};
@@ -220,12 +220,70 @@ pub(crate) fn push_lsda_bounded(
     bad
 }
 
+/// Normalized op tuple for provably width-identical LSDA deduplication (`compact_eh` / `-Oz`):
+/// preserves every field that can affect emitted code size, forwarding, or call-site/landing-pad offsets while
+/// abstracting away callee/symbol ids and absolute block ids (replaced by function-relative op offsets).
+#[inline]
+fn norm_lsda_op(op: &Op, s: u32, blocks: &[u32]) -> (u8, u8, u16, u32, u32, u32) {
+    let rel_blk = |bid: u32| -> u32 {
+        blocks.get(bid as usize).map_or(u32::MAX, |&o| o.wrapping_sub(s))
+    };
+    let rel_pad = |b: u32| -> u32 {
+        let pad = b & !LPAD_CATCH;
+        if pad == 0 {
+            0
+        } else {
+            let r = blocks.get(pad as usize - 1).map_or(u32::MAX, |&o| o.wrapping_sub(s));
+            (r & !LPAD_CATCH) | (b & LPAD_CATCH)
+        }
+    };
+    match op.code {
+        OP_CALL | OP_CALLIND | OP_CALLEXT => (op.code, op.ty, op.flags, op.d, 0, rel_pad(op.b)),
+        OP_TAILCALL | OP_FUNCADDR | OP_GLOBALADDR => (op.code, op.ty, op.flags, op.d, 0, op.b),
+        OP_BR => (op.code, op.ty, op.flags, op.d, rel_blk(op.a), op.b),
+        OP_JMPNZ | OP_JMPZ | OP_BR_OVF => (op.code, op.ty, op.flags, op.d, op.a, rel_blk(op.b)),
+        OP_JMP_EQ..=OP_JMP_SLE => (op.code, op.ty, op.flags, rel_blk(op.d), op.a, op.b),
+        OP_RAW_A64 => (op.code, op.ty, op.flags, op.d, 0, op.b),
+        _ => (op.code, op.ty, op.flags, op.d, op.a, op.b),
+    }
+}
+
+/// Fast 64-bit structural hash of a function's normalized ops for LSDA deduplication (`compact_eh`).
+pub(crate) fn lsda_shape_hash(ops: &[Op], blocks: &[u32], s: u32, e: u32) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64 ^ ((e - s) as u64);
+    for op in &ops[s as usize..e as usize] {
+        let (c, ty, fl, d, a, b) = norm_lsda_op(op, s, blocks);
+        let w0 = (c as u64) | ((ty as u64) << 8) | ((fl as u64) << 16) | ((d as u64) << 32);
+        let w1 = (a as u64) | ((b as u64) << 32);
+        h = (h ^ w0).wrapping_mul(0x100_0000_01B3);
+        h = (h ^ w1).wrapping_mul(0x100_0000_01B3);
+    }
+    h
+}
+
+/// Exact structural verification that two functions emit byte-for-byte identical call-site & landing-pad LSDA offsets.
+pub(crate) fn lsda_shape_eq(ops: &[Op], blocks: &[u32], s1: u32, e1: u32, s2: u32, e2: u32) -> bool {
+    let len = (e1 - s1) as usize;
+    if len != (e2 - s2) as usize {
+        return false;
+    }
+    let a = &ops[s1 as usize..e1 as usize];
+    let b = &ops[s2 as usize..e2 as usize];
+    for k in 0..len {
+        if norm_lsda_op(&a[k], s1, blocks) != norm_lsda_op(&b[k], s2, blocks) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn plan_with_far(m: &ModuleBuf, base: u32, pers_at: u32, funcs: &Funcs, may_be_far: bool) -> Plan {
     let ops = m.ops();
     let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
-    plan_raw(ops, blocks, base, pers_at, funcs, may_be_far, true)
+    plan_raw(ops, blocks, base, pers_at, funcs, may_be_far, m.compact_eh, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_raw(
     ops: &[Op],
     blocks: &[u32],
@@ -233,6 +291,7 @@ fn plan_raw(
     pers_at: u32,
     funcs: &Funcs,
     may_be_far: bool,
+    compact_eh: bool,
     parallel: bool,
 ) -> Plan {
     let n = ops.len() as u32;
@@ -288,6 +347,34 @@ fn plan_raw(
         info_len += 8 + 8 * cnt;
     }
 
+    // When `compact_eh` (`-Oz` / `--compact-eh`) is enabled and calls are uniform (`!may_be_far`), deduplicate
+    // structurally-identical LSDAs so duplicate cleanup/catch functions share a single `__gcc_except_tab` entry.
+    let (emit_lsda_funcs, lsda_canon): (Vec<usize>, Option<Vec<usize>>) = if compact_eh && !may_be_far && lsda_funcs.len() > 1 {
+        let mut by_key: FxMap<(u64, u32), Vec<usize>> =
+            FxMap::with_capacity_and_hasher(lsda_funcs.len(), Default::default());
+        let mut unique: Vec<usize> = Vec::with_capacity(lsda_funcs.len());
+        let mut map: Vec<usize> = Vec::with_capacity(lsda_funcs.len());
+        for &fi in &lsda_funcs {
+            let (s, e) = (starts[fi], end_of(fi));
+            let key = (lsda_shape_hash(ops, blocks, s, e), e - s);
+            let cands = by_key.entry(key).or_default();
+            if let Some(&u_idx) = cands
+                .iter()
+                .find(|&&u| lsda_shape_eq(ops, blocks, starts[unique[u]], end_of(unique[u]), s, e))
+            {
+                map.push(u_idx);
+            } else {
+                let u_idx = unique.len();
+                unique.push(fi);
+                cands.push(u_idx);
+                map.push(u_idx);
+            }
+        }
+        (unique, Some(map))
+    } else {
+        (lsda_funcs.clone(), None)
+    };
+
     // The LSDAs, after the info: built lock-free in chunks of 256 functions in parallel, then copied directly into `b`
     // and `recs` (avoiding per-function `Mutex`es, per-function `Vec` churn, and an intermediate `lsda` buffer).
     #[derive(Default)]
@@ -298,7 +385,7 @@ fn plan_raw(
         bad_pad: Option<u32>,
     }
     const LSDA_CHUNK: usize = 256;
-    let n_chunks = lsda_funcs.len().div_ceil(LSDA_CHUNK);
+    let n_chunks = emit_lsda_funcs.len().div_ceil(LSDA_CHUNK);
     let mut chunks: Vec<LsdaChunk> = (0..n_chunks).map(|_| LsdaChunk::default()).collect();
     if n_chunks > 0 {
         let chunks_base = chunks.as_mut_ptr() as usize;
@@ -306,13 +393,13 @@ fn plan_raw(
             let mut sites = Vec::with_capacity(16);
             for c in lo_c..hi_c {
                 let f_lo = c * LSDA_CHUNK;
-                let f_hi = (f_lo + LSDA_CHUNK).min(lsda_funcs.len());
+                let f_hi = (f_lo + LSDA_CHUNK).min(emit_lsda_funcs.len());
                 let cnt = f_hi - f_lo;
                 let mut bytes = Vec::with_capacity(cnt * 24);
                 let mut recs = Vec::with_capacity(cnt * 6);
                 let mut rel_at = Vec::with_capacity(cnt);
                 let mut bad_pad = None;
-                for &fi in &lsda_funcs[f_lo..f_hi] {
+                for &fi in &emit_lsda_funcs[f_lo..f_hi] {
                     rel_at.push(bytes.len() as u32);
                     let bad = push_lsda_of(
                         ops,
@@ -405,14 +492,29 @@ fn plan_raw(
     abs(&mut recs, &mut b, n);
     put(&mut b, 0);
     put(&mut b, lsda_index_off + 8 * lsda_before);
-    for (c, ch) in chunks.iter().enumerate() {
-        let f_lo = c * LSDA_CHUNK;
-        let b_base = base + info_len + byte_bases[c] as u32;
-        for (j, &rel) in ch.rel_at.iter().enumerate() {
-            let fi = lsda_funcs[f_lo + j];
+    if let Some(canon) = &lsda_canon {
+        let mut unique_ro_off = Vec::with_capacity(emit_lsda_funcs.len());
+        for (c, ch) in chunks.iter().enumerate() {
+            let b_base = base + info_len + byte_bases[c] as u32;
+            for &rel in &ch.rel_at {
+                unique_ro_off.push(b_base + rel);
+            }
+        }
+        for (&fi, &u_idx) in lsda_funcs.iter().zip(canon) {
             abs(&mut recs, &mut b, starts[fi]);
-            patches.push([b.len() as u32, 4, LF_RO_OFF as u32, b_base + rel]);
+            patches.push([b.len() as u32, 4, LF_RO_OFF as u32, unique_ro_off[u_idx]]);
             put(&mut b, 0);
+        }
+    } else {
+        for (c, ch) in chunks.iter().enumerate() {
+            let f_lo = c * LSDA_CHUNK;
+            let b_base = base + info_len + byte_bases[c] as u32;
+            for (j, &rel) in ch.rel_at.iter().enumerate() {
+                let fi = lsda_funcs[f_lo + j];
+                abs(&mut recs, &mut b, starts[fi]);
+                patches.push([b.len() as u32, 4, LF_RO_OFF as u32, b_base + rel]);
+                put(&mut b, 0);
+            }
         }
     }
     for p in 0..n_pages {
@@ -549,8 +651,8 @@ mod tests {
         fs.live = live;
 
         for may_be_far in [false, true] {
-            let par = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, may_be_far, true);
-            let ser = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, may_be_far, false);
+            let par = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, may_be_far, false, true);
+            let ser = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, may_be_far, false, false);
             assert!(par.bytes.len() - par.info_len as usize >= (256 << 10), "must exercise parallel LSDA copy");
             assert_eq!(par.info_len, ser.info_len);
             assert_eq!(par.bad_pad, ser.bad_pad);
@@ -559,11 +661,25 @@ mod tests {
             assert_eq!(par.bytes, ser.bytes);
         }
 
+        // Verify compact_eh LSDA deduplication shrinks identical LSDAs and stays parallel == serial bit-exact!
+        let cmp_par = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, false, true, true);
+        let cmp_ser = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, false, true, false);
+        let full = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, false, false, false);
+        assert_eq!(cmp_par.bytes, cmp_ser.bytes);
+        assert_eq!(cmp_par.patches, cmp_ser.patches);
+        assert_eq!(cmp_par.recs, cmp_ser.recs);
+        assert!(
+            cmp_par.bytes.len() < full.bytes.len() / 2,
+            "compact_eh must shrink duplicate LSDAs significantly ({} vs {})",
+            cmp_par.bytes.len(),
+            full.bytes.len()
+        );
+
         let bad_idx = ops.iter().position(|op| op.code == OP_CALL && op.b != 0).unwrap();
         let orig_b = ops[bad_idx].b;
         ops[bad_idx].b = (blocks.len() as u32) + 99;
-        let par_bad = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, false, true);
-        let ser_bad = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, false, false);
+        let par_bad = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, false, false, true);
+        let ser_bad = plan_raw(&ops, &blocks, 0x2000, 0x100, &fs, false, false, false);
         assert_eq!(par_bad.bad_pad, ser_bad.bad_pad);
         assert!(par_bad.bad_pad.is_some());
         ops[bad_idx].b = orig_b;

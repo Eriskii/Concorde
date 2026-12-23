@@ -41,7 +41,10 @@ pub struct Image {
 /// functions statics point at must exist (each back end fails with the same message otherwise).
 pub fn check_ids_opt(m: &ModuleBuf, require_entry: bool) -> Result<(), String> {
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
-    let ok = |f: u32| ffo.get(f as usize).is_some_and(|&o| (o as usize) < m.n_ops);
+    let ok = |f: u32| {
+        ffo.get(f as usize).is_some_and(|&o| (o as usize) < m.n_ops)
+            || m.native_fns.get(f as usize).is_some_and(Option::is_some)
+    };
     if require_entry && !ok(m.entry_func) {
         return Err(format!("codegen error: the entry function {} does not exist", m.entry_func));
     }
@@ -1182,6 +1185,260 @@ pub(crate) fn build_image_with_far(
     shape: &mut dyn FnMut(Shape, u64),
 ) -> Image {
     plan_image_with_far(m, ident, funcs, may_be_far, shape).into_image(m, funcs)
+}
+
+/// Builds a Mach-O static image template for the native/reordered ARM64 linker (`native.rs`), using prebuilt
+/// `uplan` (sorted in exact `layout.order` address order) and direct word-offset `R_SYM`/`R_EXPORT` records.
+pub(crate) fn build_image_for_native(
+    m: &ModuleBuf,
+    ident: &str,
+    funcs: Option<&Funcs>,
+    uplan: Option<crate::unwind::Plan>,
+    live_ids: &[bool],
+    fn_word_off: &[u32],
+) -> Image {
+    assert!(ident.len() < IDENT_MAX);
+    let mut regions = Vec::with_capacity(6);
+    let mut patches = Vec::new();
+    let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+    let it = import_table(m);
+    let plan = plan_data(m, &it, funcs);
+    fixups(m, &plan, &it, &mut wf);
+    let fixups_len = wf.buf.len() as u32;
+
+    // Export trie using direct `fn_word_off[fid]` values in `R_EXPORT` records.
+    let ex = {
+        let mut items: Vec<(&[u8], u32)> = Vec::new();
+        for (name, f) in &m.exports {
+            let f = *f;
+            let b = name.as_bytes();
+            if b.is_empty() || b.contains(&0) {
+                continue;
+            }
+            if live_ids.get(f as usize).copied().unwrap_or(false)
+                && let Some(&w) = fn_word_off.get(f as usize).filter(|&&o| o != u32::MAX)
+            {
+                items.push((b, w));
+            }
+        }
+        if items.is_empty() {
+            ExportTrie { bytes: Vec::new(), recs: Vec::new() }
+        } else {
+            items.sort_unstable();
+            items.dedup_by_key(|x| x.0);
+            let mut nodes = Vec::with_capacity(items.len() * 2);
+            build_trie_node(&mut nodes, &items, 0);
+            let n = nodes.len();
+            let mut offs = vec![0u32; n];
+            let mut term_sizes = vec![0usize; n];
+            for (i, nd) in nodes.iter().enumerate() {
+                if nd.op.is_some() {
+                    term_sizes[i] = 6;
+                }
+            }
+            loop {
+                let mut changed = false;
+                let mut cur = 0u32;
+                for i in 0..n {
+                    if offs[i] != cur {
+                        offs[i] = cur;
+                        changed = true;
+                    }
+                    let ts = term_sizes[i];
+                    cur += (uleb_len(ts as u64) + ts + 1) as u32;
+                    for &(label, child) in &nodes[i].edges {
+                        cur += (label.len() + 1 + uleb_len(offs[child] as u64)) as u32;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let total = offs.last().copied().unwrap_or(0) as usize + 64;
+            let mut bytes = Vec::with_capacity(total);
+            let mut recs = Vec::with_capacity(items.len());
+            let push_uleb = |b: &mut Vec<u8>, mut v: u64| loop {
+                let x = (v & 0x7F) as u8;
+                v >>= 7;
+                if v == 0 {
+                    b.push(x);
+                    return;
+                }
+                b.push(x | 0x80);
+            };
+            for (i, nd) in nodes.iter().enumerate() {
+                let ts = term_sizes[i];
+                push_uleb(&mut bytes, ts as u64);
+                if let Some(word_off) = nd.op {
+                    bytes.push(0);
+                    let pos = fixups_len + bytes.len() as u32;
+                    recs.push([pos, crate::unwind::R_EXPORT | (5 << 8), word_off, 0]);
+                    bytes.extend_from_slice(&[0; 5]);
+                }
+                bytes.push(nd.edges.len() as u8);
+                for &(label, child) in &nd.edges {
+                    bytes.extend_from_slice(label);
+                    bytes.push(0);
+                    push_uleb(&mut bytes, offs[child] as u64);
+                }
+            }
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+            ExportTrie { bytes, recs }
+        }
+    };
+    let exports_len = ex.bytes.len() as u32;
+
+    let ubase = (m.rodata.len() as u32 + 15) & !15;
+    let usects = uplan.as_ref().map(|p| UnwindSects {
+        base: ubase,
+        info_len: p.info_len,
+        lsda_len: p.bytes.len() as u32 - p.info_len,
+    });
+    let ro_pad = match &uplan {
+        Some(u) => (ubase + u.bytes.len() as u32 + 15) & !15,
+        None => ubase,
+    };
+    let got_size = got_pages(m) * PAGE;
+
+    // Symbol table (`LC_SYMTAB`) using direct `fn_word_off[fid]` in `R_SYM` records, ordered by ascending word offset.
+    let mut sym_items: Vec<(u32, u32)> = Vec::new(); // (word_off, fid)
+    for (fid, name) in m.names.iter().enumerate().take(m.n_funcs) {
+        if !name.is_empty()
+            && live_ids.get(fid).copied().unwrap_or(false)
+            && let Some(&w) = fn_word_off.get(fid).filter(|&&o| o != u32::MAX)
+        {
+            sym_items.push((w, fid as u32));
+        }
+    }
+    sym_items.sort_unstable();
+    sym_items.dedup_by_key(|x| x.0);
+    let nsyms = sym_items.len() as u32;
+    let strlen = if nsyms == 0 {
+        16usize
+    } else {
+        2 + sym_items.iter().map(|&(_, fid)| m.names[fid as usize].len() + 1).sum::<usize>()
+    };
+    let strsize = if nsyms == 0 { 16u32 } else { ((strlen + 15) & !15) as u32 };
+    let sym_total_bytes = if nsyms == 0 { 16usize } else { (nsyms as usize) * 16 + strsize as usize };
+
+    let le_len = fixups_len + exports_len + sym_total_bytes as u32;
+    let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
+    let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+    header(m, &mut wh, fixups_len, exports_len, &plan, usects, nsyms, strsize);
+    let text_off = ((wh.buf.len() as u32) + 15) & !15;
+    wh.pad_to(4);
+
+    let hdr_len = wh.buf.len();
+    let le_start = hdr_len;
+    let cd_start = le_start + le_len as usize;
+    let mut wc = W { buf: Vec::new(), base: cd_start, patches: Vec::new() };
+    codedir(ident, hash_off, &mut wc);
+    let got_start = cd_start + wc.buf.len();
+    let got_len = m.imports.len() * 8;
+    let ro_start = got_start + got_len;
+    let has_ro = uplan.is_some() || ro_pad > 0;
+    let ro_region_len = if has_ro { ro_pad as usize } else { 0 };
+    let data_start = ro_start + ro_region_len;
+    let data_pad = plan.total;
+    let total_blob = data_start + data_pad as usize;
+
+    patches.append(&mut wh.patches);
+    regions.push([0, hdr_len as u32, LF_ZERO as u32, 0]);
+    for p in &mut wf.patches {
+        p[0] += le_start as u32;
+    }
+    patches.append(&mut wf.patches);
+    regions.push([le_start as u32, le_len, LF_LE_OFF as u32, 0]);
+    patches.append(&mut wc.patches);
+    regions.push([cd_start as u32, wc.buf.len() as u32, LF_SIG_OFF as u32, 0]);
+    if !m.imports.is_empty() {
+        regions.push([got_start as u32, got_len as u32, LF_GOT_OFF as u32, 0]);
+    }
+    if let Some(u) = &uplan {
+        let at = (ro_start + ubase as usize) as u32;
+        patches.extend(u.patches.iter().map(|p| [p[0] + at, p[1], p[2], p[3]]));
+        regions.push([ro_start as u32, ro_pad, LF_RO_OFF as u32, 0]);
+    } else if ro_pad > 0 {
+        regions.push([ro_start as u32, ro_pad, LF_RO_OFF as u32, 0]);
+    }
+    if data_pad > 0 {
+        regions.push([data_start as u32, data_pad, LF_DATA_OFF as u32, 0]);
+    }
+
+    let mut blob = vec![0u8; total_blob];
+    blob[..hdr_len].copy_from_slice(&wh.buf);
+    blob[le_start..le_start + fixups_len as usize].copy_from_slice(&wf.buf);
+    if !ex.bytes.is_empty() {
+        let ex_off = le_start + fixups_len as usize;
+        blob[ex_off..ex_off + exports_len as usize].copy_from_slice(&ex.bytes);
+    }
+    blob[cd_start..cd_start + wc.buf.len()].copy_from_slice(&wc.buf);
+    if !it.ordinal.is_empty() {
+        let n = it.ordinal.len() as u64;
+        for i in 0..n {
+            let next = if i + 1 < n && (i + 1) % GOT_PER_PAGE != 0 { 2u64 } else { 0 };
+            let off = got_start + (i as usize) * 8;
+            blob[off..off + 8].copy_from_slice(&(it.ordinal[i as usize] as u64 | next << 51 | 1u64 << 63).to_le_bytes());
+        }
+    }
+    if let Some(u) = &uplan {
+        par_copy_bytes(&mut blob[ro_start..ro_start + m.rodata.len()], &m.rodata);
+        let u_off = ro_start + ubase as usize;
+        par_copy_bytes(&mut blob[u_off..u_off + u.bytes.len()], &u.bytes);
+    } else if ro_pad > 0 {
+        par_copy_bytes(&mut blob[ro_start..ro_start + m.rodata.len()], &m.rodata);
+    }
+    if data_pad > 0 {
+        plan.write_into(m, &mut blob[data_start..data_start + data_pad as usize]);
+    }
+
+    // Write local symbol table entries (`nlist_64` + string table) and collect `R_SYM` records.
+    let mut sym_recs = Vec::with_capacity(sym_items.len());
+    if nsyms > 0 {
+        let sym_le_at = fixups_len + exports_len;
+        let sym_blob_off = le_start + sym_le_at as usize;
+        let str_blob_off = sym_blob_off + (nsyms as usize) * 16;
+        blob[str_blob_off] = b' ';
+        blob[str_blob_off + 1] = 0;
+        let mut strx = 2usize;
+        let vm_hi = (VM_BASE >> 32) as u32;
+        for (idx, &(word_off, fid)) in sym_items.iter().enumerate() {
+            let name = m.names[fid as usize].as_bytes();
+            let ent = sym_blob_off + idx * 16;
+            blob[ent..ent + 4].copy_from_slice(&(strx as u32).to_le_bytes());
+            blob[ent + 4] = 0x0E; // N_SECT
+            blob[ent + 5] = 1;    // __text
+            blob[ent + 6..ent + 8].copy_from_slice(&0u16.to_le_bytes());
+            blob[ent + 8..ent + 12].copy_from_slice(&0u32.to_le_bytes());
+            blob[ent + 12..ent + 16].copy_from_slice(&vm_hi.to_le_bytes());
+            blob[str_blob_off + strx..str_blob_off + strx + name.len()].copy_from_slice(name);
+            blob[str_blob_off + strx + name.len()] = 0;
+            strx += name.len() + 1;
+            sym_recs.push([sym_le_at + (idx as u32) * 16 + 8, crate::unwind::R_SYM, word_off, 0]);
+        }
+    }
+
+    let mut unwind_recs = uplan.map_or_else(Vec::new, |u| u.recs);
+    unwind_recs.reserve(ex.recs.len() + sym_recs.len());
+    unwind_recs.extend_from_slice(&ex.recs);
+    unwind_recs.extend_from_slice(&sym_recs);
+
+    Image {
+        blob,
+        regions,
+        patches,
+        text_off,
+        ro_pad,
+        data_pad,
+        fixups_len,
+        le_len,
+        hash_off,
+        got_size,
+        relocs: plan.relocs,
+        tvars_rel: plan.tvars_off,
+        unwind_recs,
+        error: None,
+    }
 }
 
 #[cfg(test)]

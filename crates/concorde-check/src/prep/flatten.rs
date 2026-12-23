@@ -608,7 +608,7 @@ pub fn flatten_fn_lazy(ex: &Expander, fnode: u32, lb: &LazyBody, def: u32) -> Op
 /// rustc reaches by stripping the macro's mark) of the same name; a label a macro expansion declares gets a payload of
 /// its own (`LABEL_TAG | node`), and the uses matched to it take that payload, so the checker and the lowerer, which
 /// compare payloads, follow. Labels outside expansions keep their symbol.
-fn label_hygiene(toks: &Toks, b: &mut Body) {
+pub(crate) fn label_hygiene(toks: &Toks, b: &mut Body) {
     const LABEL_TAG: u32 = 0xC000_0000;
     let ctx = |b: &Body, n: u32| toks.ctx.get(b.tok[n as usize] as usize).copied().unwrap_or(0);
     // The label node of a labeled loop or block.
@@ -681,7 +681,7 @@ pub fn mark_async_closures(b: &mut Body) {
 }
 
 /// Zero-allocation integer literal parser matching `u64::from_str_radix` after `_` removal and suffix trim.
-fn parse_int_lit(bytes: &[u8]) -> u64 {
+pub(crate) fn parse_int_lit(bytes: &[u8]) -> u64 {
     let (digits, radix) = if let Some(r) = bytes.strip_prefix(b"0x") {
         (r, 16u64)
     } else if let Some(r) = bytes.strip_prefix(b"0b") {
@@ -727,7 +727,7 @@ fn parse_float_str(s: &str) -> u64 {
     s[..end].parse::<f64>().unwrap_or(f64::NAN).to_bits()
 }
 
-fn parse_float_lit(text: &[u8]) -> u64 {
+pub(crate) fn parse_float_lit(text: &[u8]) -> u64 {
     let mut buf = [0u8; 64];
     let stripped = if !text.contains(&b'_') {
         Some(text)
@@ -753,7 +753,7 @@ fn parse_float_lit(text: &[u8]) -> u64 {
 }
 
 /// One (possibly escaped) character at the start of `b`: its code point (or byte for `\x` escapes) and bytes consumed.
-fn unescape_one(b: &[u8]) -> (u32, usize) {
+pub(crate) fn unescape_one(b: &[u8]) -> (u32, usize) {
     let Some(&first) = b.first() else { return (0, 1) };
     if first != b'\\' {
         if first < 0x80 {

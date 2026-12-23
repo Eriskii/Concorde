@@ -338,17 +338,26 @@ impl Expander {
                         // test_u32_u128` calls a fn that only `cfg(test)` declares.
                         let item = a.parent[i];
                         kills.push((item, a.end(item as usize) as u32));
-                    } else if p == self.names.cfg {
+                    } else if p == self.names.cfg || p == self.names.cfg_attr {
                         let (clo, chi) = self.attr_content(i);
-                        // `cfg ( pred )`
                         if chi > clo + 2 {
                             let cx = CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
                             let cr = crate_of_cached(i);
-                            match cx.eval(&self.crates[cr].cfg, clo + 2, chi - 1) {
+                            let res = if p == self.names.cfg {
+                                if self.toks.flags[clo] & F_RAW == 0 && kind::is_open(self.toks.kind[clo + 1]) {
+                                    cx.eval(&self.crates[cr].cfg, clo + 2, chi - 1)
+                                } else {
+                                    Ok(true)
+                                }
+                            } else {
+                                self.eval_cfg_attr_cfgs(&cx, cr, clo, chi)
+                            };
+                            match res {
                                 Ok(false) => {
                                     let (target, end) = self.cfg_target(i);
-                                    // A false `#![cfg]` of a crate root empties the crate (rustc keeps the crate,
-                                    // without items or attributes); of a module file, it removes the module.
+                                    // A false `#![cfg]` / `#![cfg_attr(..., cfg(...))]` of a crate root empties the
+                                    // crate (rustc keeps the crate, without items or attributes); of a module file, it
+                                    // removes the module.
                                     let crate_root =
                                         a.kind(target) == k::FILE && self.root_crate.contains_key(&(target as u32));
                                     kills.push((target as u32 + crate_root as u32, end as u32));

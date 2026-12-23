@@ -405,6 +405,10 @@ pub fn splice(
     if old.capacity() < total as usize {
         old.reserve(total as usize);
     }
+    // Re-sort Pass 2 by actual post-expansion node count (`walked[j].n`) so macro-expanded files start first instead
+    // of becoming tail stragglers after being scheduled by their tiny pre-expansion file size.
+    let mut by_size = by_size;
+    by_size.sort_unstable_by_key(|&j| Reverse(walked[j].n));
     // Pass 2: every file's rows and runs written in place.
     let cfg_attr: Mutex<CfgAttrStats> = Mutex::new(CfgAttrStats::default());
     let head_cap = AtomicUsize::new(0);

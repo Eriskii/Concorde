@@ -18,17 +18,27 @@ mod deferred;
 pub mod digest;
 pub mod early;
 mod errors;
+pub mod inc_diff;
 pub mod inputs;
 pub mod macros;
 pub mod run;
 mod side;
+pub mod snapshot;
 pub mod splice;
 mod upload;
 pub mod world;
 
 pub use cfgattr::CfgAttrStats;
 pub use concorde_load::TargetSpec;
+pub use inc_diff::{
+    ChangedFnBody, FileFingerprint, IncEdit, ItemFingerprint, ModifiedFile, ReparsedBody, classify_edit,
+    fingerprint_file, fingerprint_files, reparse_body_tokens,
+};
 pub use run::{Front, HostBack, Options, ShareOpts, Timings, run, run_shared, run_with};
+pub use snapshot::{
+    CrateFingerprint, FrontSnapshot, SNAPSHOT_MAGIC, SNAPSHOT_SCHEMA_VERSION, SnapshotHeader, run_from_snapshot,
+    run_from_snapshot_with,
+};
 pub use world::{World, WorldRest};
 
 /// Every library the front half runs, for `concorde_gpu::boot_at_start!(concorde_front::specs)`: with it the shaders are

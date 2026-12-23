@@ -106,7 +106,7 @@ pub(crate) fn generate(
     let (facts, sworld) = tables;
     let prior = lowered.ls.prior.take().filter(|_| keep);
     let mut undo = prior.as_ref().map(|_| crate::codegen::Undo::default());
-    if !keep && !cfg.pm_host {
+    if !keep && !cfg.pm_host && !cfg.in_memory {
         let pm = world.ex.pm.take();
         let (mut gpu, rest) = world.into_parts();
         let r = std::thread::scope(|scope| {
@@ -158,6 +158,68 @@ pub(crate) fn finish_teardown(
 fn dedup_strs<'a>(it: impl IntoIterator<Item = &'a String>) -> Vec<String> {
     let mut seen = concorde_cpu::FxSet::default();
     it.into_iter().filter(|s| seen.insert(s.as_str())).cloned().collect()
+}
+
+/// Maps driver `opt_mode` (`concorde_lower::opt_mode`) to `concorde_opt::OptConfig::opt_mode`.
+/// Returns `0` (disabled, `0.000 ms` overhead) for `-O0` (`DEFAULT`) and `--fast` (`FAST`).
+#[inline]
+pub(crate) fn ssa_opt_mode(opt_mode: u8) -> u8 {
+    use concorde_lower::opt_mode as om;
+    match opt_mode {
+        om::DEFAULT | om::FAST => 0,
+        om::O1 => 1,
+        om::O2 => 2,
+        om::O3 => 3,
+        om::INTENSE_MIN..=250 => 4,
+        om::OS => 5,
+        om::OZ => 6,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn ssa_opt_mode_for(cfg: &Cfg, no_ssa_env: bool) -> Option<(u8, concorde_opt::OptTarget)> {
+    if cfg.pm_host || no_ssa_env {
+        return None;
+    }
+    let opt_target = match (cfg.target.arch, cfg.target.os) {
+        (concorde_load::Arch::Aarch64, concorde_load::Os::MacOs) => concorde_opt::OptTarget::Arm64Macos,
+        (concorde_load::Arch::Aarch64, concorde_load::Os::Linux | concorde_load::Os::None) => {
+            concorde_opt::OptTarget::Arm64Linux
+        }
+        (concorde_load::Arch::X86_64, concorde_load::Os::Linux) => concorde_opt::OptTarget::X86_64Linux,
+        _ => return None,
+    };
+    let mode = ssa_opt_mode(cfg.opt_mode);
+    (mode > 0).then_some((mode, opt_target))
+}
+
+#[inline]
+fn should_run_ssa_opt(cfg: &Cfg) -> Option<(u8, concorde_opt::OptTarget)> {
+    // Fast path: check cheap scalar fields first so `-O0` and `--fast` never even touch `std::env`.
+    let spec = ssa_opt_mode_for(cfg, false)?;
+    std::env::var_os("CONCORDE_NO_SSA_OPT").is_none().then_some(spec)
+}
+
+#[inline]
+fn should_run_superopt_for(cfg: &Cfg, allow_bs_env: bool) -> bool {
+    cfg.superopt && !cfg.pm_host && (!cfg.build_script || allow_bs_env)
+}
+
+/// Whether Wave 65 (or legacy) superoptimization should run on this build: skips proc-macro hosts and
+/// Cargo `build_script_build` scripts by default so `-O4 --superopt-budget=15s` spends 100% of its
+/// budget on the target crate unless `CONCORDE_SUPEROPT_BUILD_SCRIPTS=1` opts in.
+#[inline]
+fn should_run_superopt(cfg: &Cfg) -> bool {
+    if !cfg.superopt || cfg.pm_host {
+        return false;
+    }
+    if !cfg.build_script {
+        return true;
+    }
+    let allow = std::env::var_os("CONCORDE_SUPEROPT_BUILD_SCRIPTS")
+        .is_some_and(|v| !v.is_empty() && v != "0");
+    should_run_superopt_for(cfg, allow)
 }
 
 /// Generates, links, and codesigns `lowered.m`, recording stubs/rejections (`undo` records mutations for shared-world
@@ -221,6 +283,87 @@ pub(crate) fn codegen(
             };
             let t_imports = ms(t);
             let mut runs = vec![];
+            // Wave 58: Rodata deduplication & string-tail merging (`--merge-rodata`, auto-on in `-Os`/`-Oz`).
+            // Runs before `concorde-opt` so deduplicated rodata offsets lift straight into `NativeReloc::RodataAddr`.
+            let rodata_note = if cfg.merge_rodata && !cfg.pm_host {
+                let t_ro = Instant::now();
+                let st = concorde_codegen::strip::merge_rodata(m);
+                Some((st, ms(t_ro)))
+            } else {
+                None
+            };
+            // Wave 63 + Wave 65: Native ARM64 SSA + Whole-Program Fat-LTO Optimizing Backend (`-O1`..`-O4`/`-Omax`/`-Os`/`-Oz`),
+            // with Wave 65 SOTA superoptimization (`-O4`/`--superopt`) running directly over native `SsaFn`s before `emit_a64`
+            // (eliminating all legacy `OP_RAW_A64` stencil fallbacks!).
+            // Strictly bypassed with 0.000 ms overhead on `-O0` (`DEFAULT`), `--fast` (`FAST`), and `CONCORDE_NO_SSA_OPT=1`.
+            let mut ssa_superopt_note: Option<(concorde_superopt::PortfolioStats, f64)> = None;
+            let run_superopt = should_run_superopt(cfg);
+            let ssa_opt_note = if let Some((mode, opt_target)) = should_run_ssa_opt(cfg) {
+                let t_opt = Instant::now();
+                let _s = trace::span("codegen: concorde-opt (SSA + Fat-LTO + Native Backend)");
+                let ocfg = concorde_opt::OptConfig::for_mode_target(mode, opt_target);
+                let st = if run_superopt {
+                    let default_budget = if matches!(cfg.opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250) {
+                        concorde_superopt::BudgetSpec::Duration(std::time::Duration::from_secs(10))
+                    } else {
+                        concorde_superopt::BudgetSpec::Duration(std::time::Duration::from_secs(2))
+                    };
+                    let budget = cfg.superopt_budget.unwrap_or(default_budget);
+                    let cache_path = if cfg.no_superopt_cache {
+                        None
+                    } else {
+                        cfg.superopt_cache
+                            .clone()
+                            .or_else(|| Some(concorde_superopt::lemma_db::LemmaDb::default_cache_path()))
+                    };
+                    let pcfg = concorde_superopt::PortfolioCfg {
+                        budget,
+                        cache_path,
+                        // Never run the Apple Silicon `MAP_JIT` cycle-counter oracle on non-host cross targets!
+                        enable_oracle: cfg.superopt_oracle && cfg.target.is_host(),
+                        progress: cfg.superopt_progress,
+                        use_gpu: concorde_cpu::Capabilities::global().has_gpu(),
+                        prefer_size: matches!(
+                            cfg.opt_mode,
+                            concorde_lower::opt_mode::OS | concorde_lower::opt_mode::OZ
+                        ),
+                        ..concorde_superopt::PortfolioCfg::default()
+                    };
+                    concorde_opt::optimize_module_with_hook(m, ocfg, |fns, inner_cfg| {
+                        let t_so = Instant::now();
+                        let _so_span = trace::span("codegen: wave65 ssa superopt");
+                        let pst = crate::superopt_ssa::run_ssa_superopt(fns, inner_cfg, pcfg.clone());
+                        ssa_superopt_note = Some((pst, ms(t_so)));
+                    })
+                } else {
+                    concorde_opt::optimize_module(m, ocfg)
+                };
+                Some((mode, st, ms(t_opt)))
+            } else {
+                None
+            };
+            // Legacy IR-level superoptimizer (ONLY when native SSA superopt did not run, e.g. `-O0 --superopt`,
+            // `CONCORDE_NO_SSA_OPT=1`, or non-Mach-O targets).
+            let superopt_note = if run_superopt && ssa_superopt_note.is_none() {
+                let t_so = Instant::now();
+                let budget = cfg.superopt_budget_ms.unwrap_or(if cfg.opt_mode >= 250 { 5000 } else { 500 });
+                let mut scfg = if cfg.opt_mode >= 250 {
+                    concorde_superopt::SuperoptCfg::omax(budget)
+                } else {
+                    concorde_superopt::SuperoptCfg::o3(budget)
+                };
+                scfg.allow_raw_a64 = matches!(cfg.target.arch, concorde_load::Arch::Aarch64);
+                scfg.use_gpu = concorde_cpu::Capabilities::global().has_gpu();
+                scfg.prefer_size = matches!(cfg.opt_mode, concorde_lower::opt_mode::OS | concorde_lower::opt_mode::OZ);
+                let st = concorde_superopt::superopt_module(m, scfg);
+                Some((st, ms(t_so)))
+            } else {
+                None
+            };
+            // Wave 58: Compact EH / LSDA deduplication (`--compact-eh`, auto-on in `-Oz`).
+            if cfg.compact_eh && !cfg.pm_host {
+                m.compact_eh = true;
+            }
             // Strip local `LC_SYMTAB` symbols on ephemeral `/tmp/concorde-pm-*/host` binaries (shrinking `strtab` +
             // SHA-256 `codesign` overhead by ~30-40%), restoring `m.names` afterwards if `undo` will hand the shared
             // module back to the target program's build (`RUST_BACKTRACE=1` on the target binary stays 100% intact).
@@ -241,29 +384,56 @@ pub(crate) fn codegen(
                 None
             };
             let restore_names = saved_names.is_some() && undo.is_some();
-            let cg_res = crate::codegen::compile(
-                m,
-                &cfg.out,
-                cfg.target,
-                cfg.output_kind,
-                cfg.static_pie,
-                cfg.pm_host,
-                ls,
-                paths,
-                cfg.keep_going,
-                &mut runs,
-                gpu,
-                undo,
-                crate::codegen::on_gpu_for(cfg.build_script),
-            );
+            let (cg_rej, used_gpu) = if cfg.in_memory && !cfg.pm_host {
+                let jit = crate::codegen::compile_in_memory(m, &mut runs)?;
+                if let Some(slot) = &cfg.jit_out {
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::pipeline::SendJit(jit));
+                }
+                (vec![], false)
+            } else if cfg.incremental.is_some() && !cfg.pm_host {
+                let (rej, pm, used_gpu) = crate::codegen::compile_incremental_patch_map(
+                    m,
+                    &cfg.out,
+                    cfg.target,
+                    cfg.output_kind,
+                    cfg.static_pie,
+                    cfg.pm_host,
+                    ls,
+                    paths,
+                    cfg.keep_going,
+                    &mut runs,
+                    gpu,
+                    undo,
+                    crate::codegen::on_gpu_for(cfg.build_script),
+                )?;
+                if let (Some(pm), Some(slot)) = (pm, &cfg.patch_map_out) {
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(pm);
+                }
+                (rej, used_gpu)
+            } else {
+                crate::codegen::compile(
+                    m,
+                    &cfg.out,
+                    cfg.target,
+                    cfg.output_kind,
+                    cfg.static_pie,
+                    cfg.pm_host,
+                    ls,
+                    paths,
+                    cfg.keep_going,
+                    &mut runs,
+                    gpu,
+                    undo,
+                    crate::codegen::on_gpu_for(cfg.build_script),
+                )?
+            };
             if let Some(names) = saved_names
                 && restore_names
             {
                 m.names = names;
             }
-            let (cg_rej, used_gpu) = cg_res?;
             rejected.extend(cg_rej);
-            Ok::<_, String>((rejected, t_imports, runs, used_gpu))
+            Ok::<_, String>((rejected, t_imports, runs, used_gpu, ssa_opt_note, ssa_superopt_note, superopt_note, rodata_note))
         };
         (cg(), h.map(|h| h.join().expect("scoreboard thread")))
     });
@@ -275,14 +445,73 @@ pub(crate) fn codegen(
     } else {
         sc.take_lowering_reach(ls);
     }
-    let (rejected, t_imports, runs, used_gpu) = cg?;
+    let (rejected, t_imports, runs, used_gpu, ssa_opt_note, ssa_superopt_note, superopt_note, rodata_note) = cg?;
+    let ssa_opt_ms = ssa_opt_note.as_ref().map(|&(_, _, opt_ms)| opt_ms);
+    if let Some((pst, so_ms)) = ssa_superopt_note {
+        let msg = format!("superopt-ssa ({so_ms:.1} ms): {}", pst.format_summary());
+        if cfg.superopt_stats {
+            eprintln!("[superopt] {msg}");
+        }
+        sc.notes.push(msg);
+    }
+    if let Some((mode, st, opt_ms)) = ssa_opt_note {
+        let label = match mode {
+            5 => "Os",
+            6 => "Oz",
+            _ => "",
+        };
+        let tier = if label.is_empty() { format!("O{mode}") } else { label.to_string() };
+        sc.notes.push(format!(
+            "ssa_opt ({tier}, {opt_ms:.1} ms): lifted={}/{} native={} fallback={} inlined={} sroa={} prom={} vec={} bce={} tce={} (lift={:.1} inl={:.1} mid={:.1} back={:.1} ms)",
+            st.lifted_fns,
+            st.total_fns,
+            st.native_fns,
+            st.fallback_fns,
+            st.inlined_calls,
+            st.sroa_slots,
+            st.promoted_slots,
+            st.vectorized_loops,
+            st.bce_removed,
+            st.tce_applied,
+            st.lift_ms,
+            st.inline_ms,
+            st.mid_opt_ms,
+            st.backend_ms,
+        ));
+    }
+    if let Some((st, so_ms)) = superopt_note {
+        let msg = format!(
+            "superopt ({so_ms:.1} ms): windows={} cands={} proven={} cegis_ce={} rewrites={} (raw_a64={}) ops_saved={}",
+            st.windows_scanned,
+            st.candidates_tested,
+            st.prover_proven,
+            st.counterexamples_found,
+            st.rewrites_applied,
+            st.raw_a64_rewrites,
+            st.ops_saved,
+        );
+        if cfg.superopt_stats {
+            eprintln!("[superopt] {msg}");
+        }
+        sc.notes.push(msg);
+    }
+    if let Some((st, ro_ms)) = rodata_note
+        && (cfg.timings || st.before_bytes > st.after_bytes)
+    {
+        sc.notes.push(format!(
+            "merge_rodata ({ro_ms:.1} ms): {} -> {} B (exact_dedup={}, suffix_merged={})",
+            st.before_bytes, st.after_bytes, st.exact_deduped, st.suffix_merged
+        ));
+    }
     if want_score {
         sc.take_rejected(&rejected, ls, paths);
     } else {
         sc.take_rejected_reach(&rejected, ls, paths);
     }
-    let who = if used_gpu { "gpu" } else { "cpu" };
-    if cfg.target.is_elf() {
+    let who = if cfg.in_memory { "jit" } else if used_gpu { "gpu" } else { "cpu" };
+    if cfg.in_memory {
+        sc.stage("codegen + MAP_JIT (in-memory, 0 B disk)", ms(t));
+    } else if cfg.target.is_elf() {
         sc.stage(&format!("codegen + elf ({who})"), ms(t));
     } else {
         sc.stage(&format!("codegen + link + sign ({who})"), ms(t));
@@ -291,11 +520,102 @@ pub(crate) fn codegen(
     if cfg.target.is_macho() {
         sc.stage_sub("imports libSystem lacks (stubs)", t_imports);
     }
+    if let Some(opt_ms) = ssa_opt_ms {
+        sc.stage_sub("ssa opt + native arm64 backend", opt_ms);
+    }
     for (i, r) in runs.iter().enumerate() {
         sc.stage_sub(&format!("back end run {} (then stubs what it rejected)", i + 1), *r);
     }
-    if want_score {
+    if want_score && !cfg.in_memory {
         sc.out_bytes = std::fs::metadata(&cfg.out).map_or(0, |m| m.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::cfg_of;
+    use concorde_lower::opt_mode as om;
+
+    fn cfg_for(target: &str, args: &[&str]) -> Cfg {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let spec = concorde_load::TargetSpec::from_triple(target).expect("valid target triple");
+        cfg_of(&owned, 2021, spec)
+    }
+
+    #[test]
+    fn ssa_opt_mode_maps_all_opt_tiers_and_skips_o0_and_fast() {
+        assert_eq!(ssa_opt_mode(om::DEFAULT), 0);
+        assert_eq!(ssa_opt_mode(om::FAST), 0);
+        assert_eq!(ssa_opt_mode(om::O1), 1);
+        assert_eq!(ssa_opt_mode(om::O2), 2);
+        assert_eq!(ssa_opt_mode(om::O3), 3);
+        assert_eq!(ssa_opt_mode(om::INTENSE_MIN), 4);
+        assert_eq!(ssa_opt_mode(250), 4);
+        assert_eq!(ssa_opt_mode(om::OS), 5);
+        assert_eq!(ssa_opt_mode(om::OZ), 6);
+    }
+
+    #[test]
+    fn ssa_opt_gating_respects_mode_target_pm_host_and_escape_hatch() {
+        use concorde_opt::OptTarget;
+        let base = |extra: &[&str]| cfg_for("aarch64-apple-darwin", extra);
+        assert_eq!(ssa_opt_mode_for(&base(&[]), false), None);
+        assert_eq!(ssa_opt_mode_for(&base(&["-O0"]), false), None);
+        assert_eq!(ssa_opt_mode_for(&base(&["--fast"]), false), None);
+        assert_eq!(ssa_opt_mode_for(&base(&["-O1"]), false), Some((1, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-O2"]), false), Some((2, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-O3"]), false), Some((3, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-O4"]), false), Some((4, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-Omax"]), false), Some((4, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-Os"]), false), Some((5, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-Oz"]), false), Some((6, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-O3"]), true), None);
+
+        let mut pm = base(&["-O3"]);
+        pm.pm_host = true;
+        assert_eq!(ssa_opt_mode_for(&pm, false), None);
+
+        // Wave 73: All 3 Concorde 1.0 targets (ARM64 macOS, ARM64 Linux ELF, x86_64 Linux ELF) are enabled!
+        let arm64_linux = cfg_for("aarch64-unknown-linux-gnu", &["-O3"]);
+        assert_eq!(ssa_opt_mode_for(&arm64_linux, false), Some((3, OptTarget::Arm64Linux)));
+        let arm64_musl = cfg_for("aarch64-unknown-linux-musl", &["-O2"]);
+        assert_eq!(ssa_opt_mode_for(&arm64_musl, false), Some((2, OptTarget::Arm64Linux)));
+        let x64_linux = cfg_for("x86_64-unknown-linux-gnu", &["-O3"]);
+        assert_eq!(ssa_opt_mode_for(&x64_linux, false), Some((3, OptTarget::X86_64Linux)));
+        let x64_musl = cfg_for("x86_64-unknown-linux-musl", &["-O4"]);
+        assert_eq!(ssa_opt_mode_for(&x64_musl, false), Some((4, OptTarget::X86_64Linux)));
+        // `-O0` and `--fast` remain 0-overhead disabled on Linux targets too.
+        assert_eq!(ssa_opt_mode_for(&cfg_for("x86_64-unknown-linux-gnu", &["-O0"]), false), None);
+        assert_eq!(ssa_opt_mode_for(&cfg_for("aarch64-unknown-linux-gnu", &["--fast"]), false), None);
+
+        let x86_mac = cfg_for("x86_64-apple-darwin", &["-O3"]);
+        assert_eq!(ssa_opt_mode_for(&x86_mac, false), None);
+    }
+
+    #[test]
+    fn superopt_skips_build_scripts_and_pm_hosts_unless_opted_in() {
+        let normal = cfg_for("aarch64-apple-darwin", &["-O4", "--superopt-budget=6h"]);
+        assert!(should_run_superopt_for(&normal, false));
+        assert_eq!(
+            normal.superopt_budget,
+            Some(concorde_superopt::BudgetSpec::Duration(std::time::Duration::from_secs(6 * 3600)))
+        );
+
+        let mut bs = cfg_for("aarch64-apple-darwin", &["-O4", "--superopt-budget=6h"]);
+        bs.build_script = true;
+        assert!(!should_run_superopt_for(&bs, false), "build scripts must skip superopt by default");
+        assert!(should_run_superopt_for(&bs, true), "CONCORDE_SUPEROPT_BUILD_SCRIPTS=1 opts build scripts in");
+
+        let mut pm = normal;
+        pm.pm_host = true;
+        assert!(!should_run_superopt_for(&pm, false));
+        assert!(!should_run_superopt_for(&pm, true));
+
+        let inf = cfg_for("aarch64-apple-darwin", &["-O4", "--superopt-budget=inf"]);
+        assert!(should_run_superopt_for(&inf, false));
+        assert_eq!(inf.superopt_budget, Some(concorde_superopt::BudgetSpec::Infinite));
+        assert!(!concorde_superopt::BudgetSpec::Infinite.is_expired(Instant::now()));
+    }
 }

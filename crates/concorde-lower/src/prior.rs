@@ -86,6 +86,10 @@ pub struct Prior {
     /// The merged module's functions (every id below is the prior's).
     pub n_funcs: usize,
     pub settings: Settings,
+    /// Prebuilt `AdtTable` (with `known::apply` applied) for zero-GPU pack-only dirty lowering.
+    pub adts: Option<std::sync::Arc<concorde_layout::AdtTable>>,
+    /// Per-def cached attribute bits (`Shared::snapshot_attr_bits`) for zero-GPU pack-only dirty lowering.
+    pub attr_bits: Vec<u32>,
 }
 
 /// A prior lowering as a later one of the same world takes it: the prior, and the maps between its interner and defs
@@ -137,7 +141,7 @@ impl OnPrior {
     }
 
     /// The prior's def for this world's `d` (`None`: one the prior's world does not have).
-    fn host_def(&self, d: u32) -> Option<u32> {
+    pub(crate) fn host_def(&self, d: u32) -> Option<u32> {
         if d == UNSET || d < self.defs.n_real {
             return Some(d);
         }
@@ -392,7 +396,15 @@ pub(crate) fn chain(mut k: Kept, on: &OnPrior, tcx: &mut Tcx) -> Kept {
 impl Prior {
     /// The prior a finished lowering leaves (`k`, its main context's interner `tcx`, its counts and stubs `st`, its
     /// module's `n_funcs`).
-    pub(crate) fn of(k: Kept, tcx: Tcx, st: &crate::worklist::Stats, n_funcs: usize, settings: Settings) -> Prior {
+    pub(crate) fn of(
+        k: Kept,
+        tcx: Tcx,
+        st: &crate::worklist::Stats,
+        n_funcs: usize,
+        settings: Settings,
+        adts: Option<std::sync::Arc<concorde_layout::AdtTable>>,
+        attr_bits: Vec<u32>,
+    ) -> Prior {
         let (mut forms, mut by_hash, mut fid) = k.claims;
         let mut keys = vec![PKey::None; n_funcs];
         for (g, &f) in fid.iter().enumerate() {
@@ -453,6 +465,8 @@ impl Prior {
             ext_calls: k.ext_calls,
             n_funcs,
             settings,
+            adts,
+            attr_bits,
         }
     }
 

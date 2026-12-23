@@ -183,8 +183,8 @@ fn array_elem_move_paths_disjoint_from_subslice() {
     // Moving element 0 of `[T; 2]` allows accessing element 1 or `Sub { from: 1, to: 0 }`,
     // while accessing whole `arr` or element 0 reports E0382.
     let mut t = T::new(1);
-    let e0 = Place::local(0).with(Proj::Elem { i: 0, j: 1 });
-    let e1 = Place::local(0).with(Proj::Elem { i: 1, j: 0 });
+    let e0 = Place::local(0).with(Proj::Elem { i: 0, j: 1, min_len: 2 });
+    let e1 = Place::local(0).with(Proj::Elem { i: 1, j: 0, min_len: 2 });
     let rest = Place::local(0).with(Proj::Sub { from: 1, to: 0 });
     let p_e0 = t.ir.paths.len() as u32;
     t.ir.paths.push(e0);
@@ -236,6 +236,9 @@ mod e2e {
         fn_len: u32,
         fn_id_ref: u32,
         fn_consume_ref: u32,
+        fn_impl_fut_split: u32,
+        fn_impl_fut_elided: u32,
+        fn_opaque_non_split: u32,
         d_box: u32,
         d_copy: u32,
         d_none: u32,
@@ -269,6 +272,7 @@ mod e2e {
         ty_raw_arr_noncopy_2: u32,
         ty_option_noncopy: u32,
         ty_ref_option_noncopy: u32,
+        ty_opaque_fut: u32,
     }
 
     impl Env {
@@ -319,6 +323,82 @@ mod e2e {
             let _rt = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
             ar_size[ar_len as usize] = ar_head.len() as u32 - ar_len;
 
+            // Symbols: 0="'static", 1="'_", 2="Self", 3="'a", 4="Future", 5="Output".
+            f.syms = vec!["'static".into(), "'_".into(), "Self".into(), "'a".into(), "Future".into(), "Output".into()];
+            f.crate_edition = vec![2024];
+
+            // Header AST for `fn impl_fut_split<'a>(keep: &'a NonCopy, tmp: &NonCopy) -> impl Future<Output = &'a NonCopy>`:
+            // edition 2024 captures both `keep` and `tmp` in `OUT.INNER`, while `Output = &'a NonCopy` sits in `OUT.TOP`.
+            let ar_impl_fut_split = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::FN, k::F_HAS_RET, 0);
+            let gens = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::GENERICS, 0, 0);
+            let _lta = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::LIFETIME_PARAM, 0, 3);
+            ar_size[gens as usize] = ar_head.len() as u32 - gens;
+            let ps = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAMS, 0, 0);
+            let p0 = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAM, 0, 0);
+            let p0t = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_REF, 0, 0);
+            let _p0lt = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::LIFETIME, 0, 3);
+            let _p0i = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
+            ar_size[p0t as usize] = ar_head.len() as u32 - p0t;
+            ar_size[p0 as usize] = ar_head.len() as u32 - p0;
+            let p1 = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAM, 0, 0);
+            let p1t = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_REF, 0, 0);
+            let _p1i = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
+            ar_size[p1t as usize] = ar_head.len() as u32 - p1t;
+            ar_size[p1 as usize] = ar_head.len() as u32 - p1;
+            ar_size[ps as usize] = ar_head.len() as u32 - ps;
+            let rt = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_IMPL, 0, 0);
+            let tb = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TRAIT_BOUND, 0, 0);
+            let seg = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PATH_SEG, 0, 4);
+            let ab = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::ASSOC_BINDING, 0, 5);
+            let out_ty = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_REF, 0, 0);
+            let _out_lt = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::LIFETIME, 0, 3);
+            let _out_i = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
+            ar_size[out_ty as usize] = ar_head.len() as u32 - out_ty;
+            ar_size[ab as usize] = ar_head.len() as u32 - ab;
+            ar_size[seg as usize] = ar_head.len() as u32 - seg;
+            ar_size[tb as usize] = ar_head.len() as u32 - tb;
+            ar_size[rt as usize] = ar_head.len() as u32 - rt;
+            ar_size[ar_impl_fut_split as usize] = ar_head.len() as u32 - ar_impl_fut_split;
+
+            // Header AST for `fn impl_fut_elided(tmp: &NonCopy) -> impl Future<Output = &NonCopy>`:
+            // elided `Output` lifetime ties `tmp` directly into `OUT.TOP` (awaiting and returning must still be E0515).
+            let ar_impl_fut_elided = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::FN, k::F_HAS_RET, 0);
+            let ps = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAMS, 0, 0);
+            let p0 = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAM, 0, 0);
+            let p0t = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_REF, 0, 0);
+            let _p0i = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
+            ar_size[p0t as usize] = ar_head.len() as u32 - p0t;
+            ar_size[p0 as usize] = ar_head.len() as u32 - p0;
+            ar_size[ps as usize] = ar_head.len() as u32 - ps;
+            let rt = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_IMPL, 0, 0);
+            let tb = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TRAIT_BOUND, 0, 0);
+            let seg = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PATH_SEG, 0, 4);
+            let ab = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::ASSOC_BINDING, 0, 5);
+            let out_ty = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_REF, 0, 0);
+            let _out_i = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
+            ar_size[out_ty as usize] = ar_head.len() as u32 - out_ty;
+            ar_size[ab as usize] = ar_head.len() as u32 - ab;
+            ar_size[seg as usize] = ar_head.len() as u32 - seg;
+            ar_size[tb as usize] = ar_head.len() as u32 - tb;
+            ar_size[rt as usize] = ar_head.len() as u32 - rt;
+            ar_size[ar_impl_fut_elided as usize] = ar_head.len() as u32 - ar_impl_fut_elided;
+
+            // Header AST for `fn opaque_non_split(tmp: &NonCopy) -> impl Future` (no `Output` binding -> unsplit).
+            let ar_opaque_non_split = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::FN, k::F_HAS_RET, 0);
+            let ps = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAMS, 0, 0);
+            let p0 = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PARAM, 0, 0);
+            let p0t = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_REF, 0, 0);
+            let _p0i = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_PATH, 0, 0);
+            ar_size[p0t as usize] = ar_head.len() as u32 - p0t;
+            ar_size[p0 as usize] = ar_head.len() as u32 - p0;
+            ar_size[ps as usize] = ar_head.len() as u32 - ps;
+            let rt = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TY_IMPL, 0, 0);
+            let tb = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::TRAIT_BOUND, 0, 0);
+            let _seg = push_ar(&mut ar_head, &mut ar_size, &mut ar_payload, k::PATH_SEG, 0, 4);
+            ar_size[tb as usize] = ar_head.len() as u32 - tb;
+            ar_size[rt as usize] = ar_head.len() as u32 - rt;
+            ar_size[ar_opaque_non_split as usize] = ar_head.len() as u32 - ar_opaque_non_split;
+
             let add_def = |w: &mut World, kind: u32, parent: u32, node: u32| -> u32 {
                 let d = w.defs.len() as u32;
                 w.defs.push(DefInfo { kind, parent, name: d, node });
@@ -335,6 +415,9 @@ mod e2e {
             let fn_len = add_def(&mut w, dk::ASSOC_FN, 0, ar_len);
             let fn_id_ref = add_def(&mut w, dk::FN, 0, ar_id_ref);
             let fn_consume_ref = add_def(&mut w, dk::FN, 0, u32::MAX);
+            let fn_impl_fut_split = add_def(&mut w, dk::FN, 0, ar_impl_fut_split);
+            let fn_impl_fut_elided = add_def(&mut w, dk::FN, 0, ar_impl_fut_elided);
+            let fn_opaque_non_split = add_def(&mut w, dk::FN, 0, ar_opaque_non_split);
             let d_drop = add_def(&mut w, dk::TRAIT, 0, u32::MAX);
             let d_copy = add_def(&mut w, dk::TRAIT, 0, u32::MAX);
             let d_box = add_def(&mut w, dk::STRUCT, 0, u32::MAX);
@@ -393,6 +476,7 @@ mod e2e {
             let opt_args = tcx.intern_list(&[ty_noncopy]);
             let ty_option_noncopy = tcx.mk(tk::ADT, d_option, opt_args);
             let ty_ref_option_noncopy = tcx.mk(tk::REF, ty_option_noncopy, 0);
+            let ty_opaque_fut = tcx.mk(tk::ALIAS_OPAQUE, 0, empty_list);
 
             w.ty_of[d_drop_adt_f0 as usize] = ty_noncopy;
             w.ty_of[d_drop_adt_f1 as usize] = ty_i32;
@@ -443,6 +527,9 @@ mod e2e {
                 fn_len,
                 fn_id_ref,
                 fn_consume_ref,
+                fn_impl_fut_split,
+                fn_impl_fut_elided,
+                fn_opaque_non_split,
                 d_box,
                 d_copy,
                 d_none,
@@ -476,6 +563,7 @@ mod e2e {
                 ty_raw_arr_noncopy_2,
                 ty_option_noncopy,
                 ty_ref_option_noncopy,
+                ty_opaque_fut,
             }
         }
 
@@ -1425,6 +1513,202 @@ mod e2e {
             ty: env.ty_unit, params: vec![], ret: env.ty_unit,
         });
         assert_eq!(env.run(&tb, &mut sc), vec![382]);
+    }
+
+    #[test]
+    fn check_subset_incremental_exact_match() {
+        use std::sync::Arc;
+        let env = Env::new();
+        let cx = env.cx();
+        let make_err = || {
+            Arc::new(env.build_param(env.ty_noncopy, false, env.ty_unit, |a, x, blk| {
+                let r = a.let_init(blk, 0, 2, env.ty_ref_noncopy, |a, st| {
+                    a.ref_expr(st, false, env.ty_ref_noncopy, |a, rf| { a.local_path(rf, x, env.ty_noncopy); });
+                });
+                a.call_var_stmt(blk, env.fn_consume_ref, x, env.ty_noncopy, env.ty_unit);
+                a.call_var_stmt(blk, env.fn_consume_ref, r, env.ty_ref_noncopy, env.ty_unit);
+            }))
+        };
+        let make_ok = || {
+            Arc::new(env.build_param(env.ty_noncopy, false, env.ty_unit, |a, x, blk| {
+                let r = a.let_init(blk, 0, 2, env.ty_ref_noncopy, |a, st| {
+                    a.ref_expr(st, false, env.ty_ref_noncopy, |a, rf| { a.local_path(rf, x, env.ty_noncopy); });
+                });
+                a.call_var_stmt(blk, env.fn_consume_ref, r, env.ty_ref_noncopy, env.ty_unit);
+                a.call_var_stmt(blk, env.fn_consume_ref, x, env.ty_noncopy, env.ty_unit);
+            }))
+        };
+        let bodies = vec![make_ok(), make_err(), make_ok(), make_err(), make_ok(), make_err(), make_ok(), make_err()];
+
+        // Empty subset: zero bodies checked.
+        let (e0, st0) = concorde_borrowck::check_subset(&cx, &bodies, &[], 4);
+        assert!(e0.is_empty() && st0.bodies == 0);
+
+        // Single-body fast path (clean & erroring).
+        let (e1, st1) = concorde_borrowck::check_subset(&cx, &bodies, &[2], 4);
+        assert!(e1.is_empty() && st1.bodies == 1);
+        let (e2, st2) = concorde_borrowck::check_subset(&cx, &bodies, &[3], 4);
+        assert_eq!(st2.bodies, 1);
+        assert_eq!(e2.len(), 1);
+        assert_eq!(e2[0].index, 3);
+        assert_eq!(e2[0].errors.iter().map(|e| e.code).collect::<Vec<_>>(), vec![505]);
+
+        // Unsorted, duplicated, and out-of-bounds indices over >4 bodies (parallel path) match `check_all` bit-for-bit.
+        let subset = [7, 1, 999, 5, 1, 2, 0, 3, 7];
+        let mut which = vec![false; bodies.len()];
+        for &i in &subset {
+            if i < which.len() {
+                which[i] = true;
+            }
+        }
+        let (want, _) = concorde_borrowck::check_all(&cx, &bodies, &which, 1);
+        for threads in [1, 4] {
+            let (got, st) = concorde_borrowck::check_subset(&cx, &bodies, &subset, threads);
+            assert_eq!(st.bodies, 6);
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.index, w.index);
+                assert_eq!(g.def, w.def);
+                assert_eq!(g.errors, w.errors);
+            }
+        }
+    }
+
+    #[test]
+    fn e0515_impl_future_rpit_and_branch_split_future_propagation() {
+        let env = Env::new();
+        let mut sc = Scratch::default();
+
+        let emit_split_call = |a: &mut Ast, parent: u32, keep: u32, local: Option<u32>| {
+            a.call_def(parent, env.fn_impl_fut_split, env.ty_opaque_fut, |a, call| {
+                a.local_path(call, keep, env.ty_ref_noncopy);
+                if let Some(loc) = local {
+                    a.ref_expr(call, false, env.ty_ref_noncopy, |a, rf| {
+                        a.local_path(rf, loc, env.ty_noncopy);
+                    });
+                } else {
+                    a.local_path(call, keep, env.ty_ref_noncopy);
+                }
+            });
+        };
+
+        // 1. Clean (no false E0515): `let local = make_noncopy(); impl_fut_split(keep, &local).await` returned.
+        let tb = env.build_param(env.ty_ref_noncopy, false, env.ty_ref_noncopy, |a, keep, blk| {
+            let local = a.let_init(blk, 0, 10, env.ty_noncopy, |a, st| {
+                a.call_def(st, env.fn_make_noncopy, env.ty_noncopy, |_, _| {});
+            });
+            a.node(k::E_AWAIT, 0, 0, blk, env.ty_ref_noncopy, |a, aw| {
+                emit_split_call(a, aw, keep, Some(local));
+            });
+        });
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        // 2. Soundness (real E0515): returning un-awaited `impl_fut_split(keep, &local)` capturing `&local`.
+        let tb = env.build_param(env.ty_ref_noncopy, false, env.ty_opaque_fut, |a, keep, blk| {
+            let local = a.let_init(blk, 0, 10, env.ty_noncopy, |a, st| {
+                a.call_def(st, env.fn_make_noncopy, env.ty_noncopy, |_, _| {});
+            });
+            emit_split_call(a, blk, keep, Some(local));
+        });
+        assert_eq!(env.run(&tb, &mut sc), vec![515]);
+
+        // 3. Soundness (real E0515): `impl_fut_elided(&local).await` (elided `Output = &NonCopy` borrows `&local`).
+        let tb = env.build(env.ty_ref_noncopy, |a, blk| {
+            let local = a.let_init(blk, 0, 10, env.ty_noncopy, |a, st| {
+                a.call_def(st, env.fn_make_noncopy, env.ty_noncopy, |_, _| {});
+            });
+            a.node(k::E_AWAIT, 0, 0, blk, env.ty_ref_noncopy, |a, aw| {
+                a.call_def(aw, env.fn_impl_fut_elided, env.ty_opaque_fut, |a, call| {
+                    a.ref_expr(call, false, env.ty_ref_noncopy, |a, rf| {
+                        a.local_path(rf, local, env.ty_noncopy);
+                    });
+                });
+            });
+        });
+        assert_eq!(env.run(&tb, &mut sc), vec![515]);
+
+        // 4. Clean (no false E0515): `if true { impl_fut_split(keep, &local) } else { impl_fut_split(keep, keep) }.await`.
+        let tb = env.build_param(env.ty_ref_noncopy, false, env.ty_ref_noncopy, |a, keep, blk| {
+            let local = a.let_init(blk, 0, 10, env.ty_noncopy, |a, st| {
+                a.call_def(st, env.fn_make_noncopy, env.ty_noncopy, |_, _| {});
+            });
+            a.node(k::E_AWAIT, 0, 0, blk, env.ty_ref_noncopy, |a, aw| {
+                a.node(k::E_IF, k::F_HAS_ELSE, 0, aw, env.ty_opaque_fut, |a, iff| {
+                    a.push(k::E_LIT, 0, 0, iff, env.ty_bool);
+                    a.block(iff, env.ty_opaque_fut, |a, tb_| emit_split_call(a, tb_, keep, Some(local)));
+                    a.block(iff, env.ty_opaque_fut, |a, eb_| emit_split_call(a, eb_, keep, None));
+                });
+            });
+        });
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        // 5. Clean (no false E0515): `match true { _ => impl_fut_split(keep, &local), _ => impl_fut_split(keep, keep) }.await`.
+        let tb = env.build_param(env.ty_ref_noncopy, false, env.ty_ref_noncopy, |a, keep, blk| {
+            let local = a.let_init(blk, 0, 10, env.ty_noncopy, |a, st| {
+                a.call_def(st, env.fn_make_noncopy, env.ty_noncopy, |_, _| {});
+            });
+            a.node(k::E_AWAIT, 0, 0, blk, env.ty_ref_noncopy, |a, aw| {
+                a.node(k::E_MATCH, 0, 0, aw, env.ty_opaque_fut, |a, m| {
+                    a.push(k::E_LIT, 0, 0, m, env.ty_bool);
+                    a.node(k::ARM, 0, 0, m, env.ty_opaque_fut, |a, arm| {
+                        a.push(k::PAT_WILD, 0, 0, arm, env.ty_bool);
+                        emit_split_call(a, arm, keep, Some(local));
+                    });
+                    a.node(k::ARM, 0, 0, m, env.ty_opaque_fut, |a, arm| {
+                        a.push(k::PAT_WILD, 0, 0, arm, env.ty_bool);
+                        emit_split_call(a, arm, keep, None);
+                    });
+                });
+            });
+        });
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        // 6. Clean (no false E0515): `(impl_fut_split(keep, &local)?).await` (`E_TRY` preserves `VF_SPLIT_FUTURE`).
+        let tb = env.build_param(env.ty_ref_noncopy, false, env.ty_ref_noncopy, |a, keep, blk| {
+            let local = a.let_init(blk, 0, 10, env.ty_noncopy, |a, st| {
+                a.call_def(st, env.fn_make_noncopy, env.ty_noncopy, |_, _| {});
+            });
+            a.node(k::E_AWAIT, 0, 0, blk, env.ty_ref_noncopy, |a, aw| {
+                a.node(k::E_TRY, 0, 0, aw, env.ty_opaque_fut, |a, tr| {
+                    emit_split_call(a, tr, keep, Some(local));
+                });
+            });
+        });
+        assert_eq!(env.run(&tb, &mut sc), Vec::<u16>::new());
+
+        // 7. Soundness (real E0515): returning un-awaited `if true { impl_fut_split(keep, &local) } else { ... }`.
+        let tb = env.build_param(env.ty_ref_noncopy, false, env.ty_opaque_fut, |a, keep, blk| {
+            let local = a.let_init(blk, 0, 10, env.ty_noncopy, |a, st| {
+                a.call_def(st, env.fn_make_noncopy, env.ty_noncopy, |_, _| {});
+            });
+            a.node(k::E_IF, k::F_HAS_ELSE, 0, blk, env.ty_opaque_fut, |a, iff| {
+                a.push(k::E_LIT, 0, 0, iff, env.ty_bool);
+                a.block(iff, env.ty_opaque_fut, |a, tb_| emit_split_call(a, tb_, keep, Some(local)));
+                a.block(iff, env.ty_opaque_fut, |a, eb_| emit_split_call(a, eb_, keep, None));
+            });
+        });
+        assert_eq!(env.run(&tb, &mut sc), vec![515]);
+
+        // 8. Soundness (real E0515): mixed split + non-split `if` branches must NOT propagate `VF_SPLIT_FUTURE`.
+        let tb = env.build_param(env.ty_ref_noncopy, false, env.ty_ref_noncopy, |a, keep, blk| {
+            let local = a.let_init(blk, 0, 10, env.ty_noncopy, |a, st| {
+                a.call_def(st, env.fn_make_noncopy, env.ty_noncopy, |_, _| {});
+            });
+            a.node(k::E_AWAIT, 0, 0, blk, env.ty_ref_noncopy, |a, aw| {
+                a.node(k::E_IF, k::F_HAS_ELSE, 0, aw, env.ty_opaque_fut, |a, iff| {
+                    a.push(k::E_LIT, 0, 0, iff, env.ty_bool);
+                    a.block(iff, env.ty_opaque_fut, |a, tb_| emit_split_call(a, tb_, keep, Some(local)));
+                    a.block(iff, env.ty_opaque_fut, |a, eb_| {
+                        a.call_def(eb_, env.fn_opaque_non_split, env.ty_opaque_fut, |a, call| {
+                            a.ref_expr(call, false, env.ty_ref_noncopy, |a, rf| {
+                                a.local_path(rf, local, env.ty_noncopy);
+                            });
+                        });
+                    });
+                });
+            });
+        });
+        assert_eq!(env.run(&tb, &mut sc), vec![515]);
     }
 }
 

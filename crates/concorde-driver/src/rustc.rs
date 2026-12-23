@@ -18,10 +18,11 @@ const HOST: &str = TargetSpec::HOST.triple;
 /// rustc's options that take a value (as the next argument, after `=` for the long ones, or glued to the short ones).
 const WITH_VALUE: &[&str] = &[
     "-o", "-L", "-l", "-C", "-Z", "-A", "-W", "-D", "-F", "--cfg", "--check-cfg", "--crate-name", "--crate-type",
-    "--edition", "--emit", "--print", "--out-dir", "--extern", "--cap-lints", "--error-format", "--json", "--color",
-    "--target", "--remap-path-prefix", "--remap-path-scope", "--env-set", "--diagnostic-width", "--sysroot",
-    "--explain", "--codegen", "--allow", "--warn", "--deny", "--forbid", "--force-warn", "--extern-location",
-    "--crate-attr", "--unpretty", "--units",
+    "--edition", "--emit", "--print", "--out-dir", "--out", "--extern", "--cap-lints", "--error-format", "--json",
+    "--color", "--target", "--remap-path-prefix", "--remap-path-scope", "--env-set", "--diagnostic-width", "--sysroot",
+    "--std-pack", "--explain", "--codegen", "--allow", "--warn", "--deny", "--forbid", "--force-warn",
+    "--extern-location", "--crate-attr", "--unpretty", "--units", "--threads",
+    "--superopt-budget", "--superopt-cache",
 ];
 
 /// Valid `--crate-type` values accepted by rustc and Concorde.
@@ -73,8 +74,8 @@ const KNOWN_CODEGEN_OPTS: &[&str] = &[
     "linker-flavor", "linker-plugin-lto", "llvm-args", "lto", "metadata", "no-prepopulate-passes", "no-redzone",
     "no-stack-check", "no-vectorize-loops", "no-vectorize-slp", "opt-level", "overflow-checks", "panic", "passes",
     "prefer-dynamic", "profile-generate", "profile-use", "relocation-model", "relro-level", "remark", "rpath",
-    "save-temps", "soft-float", "split-debuginfo", "strip", "symbol-mangling-version", "target-cpu", "target-feature",
-    "unsafe-allow-abi-mismatch", "use-sync-unwind",
+    "save-temps", "soft-float", "split-debuginfo", "strip", "superopt-budget", "symbol-mangling-version",
+    "target-cpu", "target-feature", "unsafe-allow-abi-mismatch", "use-sync-unwind",
 ];
 
 const KNOWN_UNSTABLE_OPTS: &[&str] = &[
@@ -113,13 +114,17 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
         if matches!(
             a,
             "-v" | "-V" | "-vV" | "-Vv" | "-h" | "-g" | "-O" | "--version" | "--verbose" | "--help" | "--test"
-                | "--fast" | "--timings" | "--dump-ir" | "--no-borrowck"
+                | "--fast" | "--timings" | "--dump-ir" | "--no-borrowck" | "--precompiled-std" | "--incremental"
+                | "--superopt" | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle"
+                | "--superopt-progress" | "--merge-rodata" | "--compact-eh" | "--in-memory" | "--mem"
         ) {
             i += 1;
             continue;
         }
         if let Some(lvl) = a.strip_prefix("-O").filter(|s| !s.is_empty()) {
-            if matches!(lvl, "0" | "1" | "2" | "3" | "s" | "S" | "z" | "Z") || lvl.bytes().all(|b| b.is_ascii_digit()) {
+            if matches!(lvl, "0" | "1" | "2" | "3" | "s" | "S" | "z" | "Z" | "max" | "MAX" | "fast" | "FAST")
+                || lvl.bytes().all(|b| b.is_ascii_digit())
+            {
                 i += 1;
                 continue;
             }
@@ -139,7 +144,7 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
         }
         if let Some((flag, val)) = a.split_once('=')
             && flag.starts_with("--")
-            && WITH_VALUE.contains(&flag)
+            && (WITH_VALUE.contains(&flag) || flag == "--incremental")
         {
             if flag == "--codegen" {
                 check_kv("codegen", KNOWN_CODEGEN_OPTS, val)?;
@@ -168,7 +173,10 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
 /// Whether the command line is rustc's: `concorde rustc ..`, or a first argument that is not a concorde command.
 pub fn wanted(args: &[String]) -> bool {
     !crate::chip_test::is_requested(args)
-        && !matches!(args.get(1).map(String::as_str), None | Some("build" | "check" | "cargo" | "scoreboard"))
+        && !matches!(
+            args.get(1).map(String::as_str),
+            None | Some("build" | "check" | "cargo" | "scoreboard" | "precompile-std" | "precompile" | "run" | "watch")
+        )
 }
 
 /// Whether `args` is a check-only invocation (`--emit=metadata` without `link`).
@@ -211,9 +219,19 @@ fn prints_end_run(prints: &[String]) -> bool {
     prints.iter().all(|p| !p.starts_with("native-static-libs") && !p.starts_with("link-args"))
 }
 
-/// The arguments after the program name (and after `rustc`, if given).
+/// Whether `arg` is a `rustc` wrapper prefix (`"rustc"` or a path whose file name is `"rustc"`, e.g. from
+/// `RUSTC_WRAPPER=concorde`). Never matches source files such as `"rustc.rs"`.
+fn is_rustc_wrapper_prefix(arg: &str) -> bool {
+    arg == "rustc" || Path::new(arg).file_name().is_some_and(|n| n == "rustc")
+}
+
+/// The arguments after the program name (and after `rustc` or a `RUSTC_WRAPPER` `.../bin/rustc` path, if given).
 pub fn args_of(args: &[String]) -> &[String] {
-    let skip = if args.get(1).is_some_and(|a| a == "rustc") { 2 } else { 1 };
+    let skip = if args.get(1).is_some_and(|a| a == "rustc" || (args.len() > 2 && is_rustc_wrapper_prefix(a))) {
+        2
+    } else {
+        1
+    };
     args.get(skip..).unwrap_or(&[])
 }
 
@@ -883,6 +901,26 @@ mod tests {
     #[test]
     fn validates_flags_crate_types_response_files_and_error_codes() {
         assert!(validate_args(&v(&["--edition=2024", "-O2", "-C", "opt-level=3", "-C", "dwarf-version=4", "-C", "unsafe-allow-abi-mismatch=fixed-x18", "-Z", "ub-checks=no", "a.rs"])).is_ok());
+        assert!(validate_args(&v(&[
+            "-Omax", "--superopt", "-C", "superopt-budget=250", "--superopt-stats", "--merge-rodata", "--compact-eh",
+            "--precompiled-std", "--std-pack", "/tmp/std.cpack", "--incremental", "--incremental=/tmp/inc",
+            "--in-memory", "a.rs",
+        ])).is_ok());
+        assert!(!wanted(&v(&["concorde", "precompile-std"])));
+        assert!(!wanted(&v(&["concorde", "precompile", "lib.rs"])));
+        assert!(!wanted(&v(&["concorde", "run", "--in-memory", "main.rs"])));
+        assert!(!wanted(&v(&["concorde", "watch", "--in-memory", "main.rs"])));
+        assert!(validate_args(&v(&["--threads", "4", "--threads=6", "a.rs"])).is_ok());
+        assert!(validate_args(&v(&[
+            "--superopt-budget", "6h", "--superopt-budget=inf",
+            "--superopt-cache", "/tmp/l.db", "--no-superopt-cache",
+            "--superopt-oracle", "--superopt-progress", "a.rs",
+        ])).is_ok());
+        assert_eq!(
+            args_of(&v(&["concorde", "/Users/dev/.rustup/toolchains/stable/bin/rustc", "--crate-name", "coda", "src/lib.rs"])),
+            v(&["--crate-name", "coda", "src/lib.rs"])
+        );
+        assert_eq!(args_of(&v(&["concorde", "rustc.rs"])), v(&["rustc.rs"]));
         assert!(validate_args(&v(&["--typo-flag", "a.rs"])).is_err());
         assert!(validate_args(&v(&["-Z", "bogus", "a.rs"])).is_err());
         assert!(validate_args(&v(&["-C", "bogus=1", "a.rs"])).is_err());

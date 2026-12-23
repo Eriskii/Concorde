@@ -114,6 +114,7 @@ pub enum FileKind {
     Include,
 }
 
+#[derive(Clone, Debug)]
 pub struct FileRow {
     pub crate_id: u16,
     pub kind: FileKind,
@@ -126,12 +127,14 @@ pub struct FileRow {
 }
 
 /// An `include_str!` / `include_bytes!` target, read but not lexed.
+#[derive(Clone, Debug)]
 pub struct DataFile {
     pub path: PathBuf,
     pub includer: u32,
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
 pub struct CrateRow {
     pub name: String,
     pub edition: u16,
@@ -145,6 +148,7 @@ pub struct CrateRow {
     pub cfgs: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
 pub struct ModuleRow {
     pub crate_id: u16,
     /// Parent module, `NONE` for a crate root.
@@ -357,4 +361,65 @@ impl Loaded {
             &self.src()[lo as usize..hi as usize]
         }
     }
+
+    /// Reconstructs a lightweight metadata-only `Loaded` (used by `concorde-front` snapshot loading after `Expander`
+    /// already owns the full token/source/symbol/arena columns).
+    pub fn from_meta(meta: LoadedMeta) -> Result<Loaded, String> {
+        let cap = Capacity {
+            src_bytes: 4096,
+            tokens: 1,
+            nodes: 1,
+            symbols: (concorde_lex::sym::FIRST_DYNAMIC as usize + 64).next_power_of_two(),
+        };
+        let mut opts = LoadOptions::new(meta.library);
+        opts.target = meta.target;
+        Ok(Loaded {
+            src: SrcRegion::alloc(cap.src_bytes)?,
+            src_len: meta.src_len,
+            cols: Arc::new(Columns::new(&cap)?),
+            syms: Arc::new(SymTab::new(cap.symbols)?),
+            n_tokens: meta.n_tokens,
+            n_nodes: meta.n_nodes,
+            files: meta.files,
+            file_start: meta.file_start,
+            file_tok: meta.file_tok,
+            file_node: meta.file_node,
+            file_err: meta.file_err,
+            crates: meta.crates,
+            modules: meta.modules,
+            branches: meta.branches,
+            data: meta.data,
+            diags: meta.diags,
+            missing_mods: meta.missing_mods,
+            stats: LoadStats::default(),
+            st: State {
+                opts,
+                crate_cfg: Vec::new(),
+                file_cx: Vec::new(),
+                name_fixups: Vec::new(),
+                inflight: None,
+            },
+        })
+    }
+}
+
+/// Lightweight metadata of a [`Loaded`] output (everything downstream of `concorde-front::adapt` reads).
+#[derive(Clone, Debug)]
+pub struct LoadedMeta {
+    pub library: PathBuf,
+    pub target: TargetSpec,
+    pub src_len: usize,
+    pub n_tokens: usize,
+    pub n_nodes: usize,
+    pub files: Vec<FileRow>,
+    pub file_start: Vec<u32>,
+    pub file_tok: Vec<u32>,
+    pub file_node: Vec<u32>,
+    pub file_err: Vec<u32>,
+    pub crates: Vec<CrateRow>,
+    pub modules: Vec<ModuleRow>,
+    pub branches: Vec<BranchRow>,
+    pub data: Vec<DataFile>,
+    pub diags: Vec<Diag>,
+    pub missing_mods: Vec<(u32, String)>,
 }

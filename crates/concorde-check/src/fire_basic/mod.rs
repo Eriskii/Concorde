@@ -609,10 +609,10 @@ impl Chk<'_> {
                 }
             }
         }
+        let r = self.shallow(ret);
+        let re = self.ent(r);
         if is_res {
             let arg1 = self.list_ref(e[2]).get(1).copied().unwrap_or(0);
-            let r = self.shallow(ret);
-            let re = self.ent(r);
             if re[0] == tk::ADT && re[1] == self.lang.result {
                 let ev = self.shallow(self.list_ref(re[2])[1]);
                 if self.is_infer(ev) || self.has_vars(arg1) {
@@ -623,10 +623,37 @@ impl Chk<'_> {
                         self.unify(ev, arg1);
                     } else if self.lang.from != u32::MAX {
                         let l = self.s.tcx.intern_list(&[ev, arg1]);
-                        self.push(pk::OBLIG, bi, NONE, self.lang.from, l, 0);
+                        self.push(pk::OBLIG, bi, p.node, self.lang.from, l, 0);
                     }
+                } else if ev != arg1
+                    && !matches!(self.kind(ev), tk::ERROR | tk::NEVER)
+                    && !matches!(self.kind(arg1), tk::ERROR | tk::NEVER)
+                    && self.lang.from != u32::MAX
+                {
+                    let l = self.s.tcx.intern_list(&[ev, arg1]);
+                    self.push(pk::OBLIG, bi, p.node, self.lang.from, l, 0);
                 }
+            } else if !self.is_infer(r)
+                && !matches!(re[0], tk::ERROR | tk::NEVER)
+                && self.lang.from_residual != NONE
+                && self.lang.infallible != NONE
+            {
+                let inf = self.adt(self.lang.infallible, &[]);
+                let resid = self.adt(self.lang.result, &[inf, arg1]);
+                let l = self.s.tcx.intern_list(&[r, resid]);
+                self.push(pk::OBLIG, bi, p.node, self.lang.from_residual, l, 0);
             }
+        } else if is_opt
+            && !(re[0] == tk::ADT && re[1] == self.lang.option)
+            && !self.is_infer(r)
+            && !matches!(re[0], tk::ERROR | tk::NEVER)
+            && self.lang.from_residual != NONE
+            && self.lang.infallible != NONE
+        {
+            let inf = self.adt(self.lang.infallible, &[]);
+            let resid = self.adt(self.lang.option, &[inf]);
+            let l = self.s.tcx.intern_list(&[r, resid]);
+            self.push(pk::OBLIG, bi, p.node, self.lang.from_residual, l, 0);
         }
         Fire::Done
     }

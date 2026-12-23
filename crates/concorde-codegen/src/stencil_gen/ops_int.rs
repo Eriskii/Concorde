@@ -390,4 +390,106 @@ pub fn define(g: &mut Gen) {
     unary_and_ext(g);
     overflow(g);
     compares(g);
+
+    // Branchless conditional select (`OP_SELECT`):
+    // - sub 0: `d = (cond_byte(a) != 0) ? *(ty*)(b) : *(ty*)(b + sizeof(ty))`
+    // - sub 1: `d = (cond_byte(a) != 0) ? slot(b) : 0`
+    // Load `cond` into `w0` (`cons = 1`) and `true_val` into `r1` (`cons_b = 1..=4` on sub 1) so preceding
+    // `OP_ICMP_*` forwards `w0` directly without spilling `[sp, #cond]`.
+    for &ty in &CMP_IMM_UTYS {
+        let s = sz(ty);
+        let sf = s == 3;
+        let plus = [S_PLUS1, S_PLUS2, S_PLUS4, S_PLUS8][s as usize];
+        let mut a = Asm::new();
+        a.ld(0, Ext::Zero, 0, SP, S_A);
+        ldv(&mut a, ty, Ext::Zero, 1, S_B);
+        ldv(&mut a, ty, Ext::Zero, 2, S_B | plus);
+        a.cmp_imm0(false, 0);
+        a.csel(sf, 0, 1, 2, NE);
+        stv(&mut a, ty, 0, S_D);
+        g.def(OP_SELECT, ty, 0, a);
+
+        let mut a = Asm::new();
+        a.ld(0, Ext::Zero, 0, SP, S_A);
+        ldv(&mut a, ty, Ext::Zero, 1, S_B);
+        a.cmp_imm0(false, 0);
+        a.csel(sf, 0, 1, ZR, NE);
+        stv(&mut a, ty, 0, S_D);
+        g.def(OP_SELECT, ty, 1, a);
+    }
+
+    // High-half integer multiply (`OP_MULHU` / `OP_MULHS`): `d = ((a * b) >> width) as ty` for `I32`, `I64`.
+    for (code, signed) in [(OP_MULHU, false), (OP_MULHS, true)] {
+        let mut a32 = Asm::new();
+        ldv(&mut a32, TY_I32, Ext::Zero, 0, S_A);
+        ldv(&mut a32, TY_I32, Ext::Zero, 1, S_B);
+        a32.mulx(if signed { "smull" } else { "umull" }, 0, 0, 1);
+        a32.lsr_imm64(0, 0, 32);
+        stv(&mut a32, TY_I32, 0, S_D);
+        g.def(code, TY_I32, 0, a32);
+
+        let mut a64 = Asm::new();
+        ldv(&mut a64, TY_I64, Ext::Zero, 0, S_A);
+        ldv(&mut a64, TY_I64, Ext::Zero, 1, S_B);
+        a64.mulx(if signed { "smulh" } else { "umulh" }, 0, 0, 1);
+        stv(&mut a64, TY_I64, 0, S_D);
+        g.def(code, TY_I64, 0, a64);
+    }
+
+    // Fused integer multiply-add / multiply-sub (`OP_MADD` / `OP_MSUB`):
+    // `d = acc(b) +/- lhs(a) * rhs(a + sizeof(ty))` for `I32`, `I64`.
+    for (code, is_sub) in [(OP_MADD, false), (OP_MSUB, true)] {
+        for &ty in &[TY_I32, TY_I64] {
+            let sf = ty == TY_I64;
+            let plus = if sf { S_PLUS8 } else { S_PLUS4 };
+            let mut a = Asm::new();
+            ldv(&mut a, ty, Ext::Zero, 0, S_A);
+            ldv(&mut a, ty, Ext::Zero, 1, S_A | plus);
+            ldv(&mut a, ty, Ext::Zero, 2, S_B);
+            if is_sub {
+                a.msub(sf, 0, 0, 1, 2);
+            } else {
+                a.madd(sf, 0, 0, 1, 2);
+            }
+            stv(&mut a, ty, 0, S_D);
+            g.def(code, ty, 0, a);
+        }
+    }
+
+    // 1-instruction hardware bit ops (`OP_BITOP`):
+    // sub 0 = clz (I32|I64), sub 1 = rbit (I32|I64), sub 2 = rev (I16|I32|I64), sub 3 = ror (I32|I64).
+    for &ty in &[TY_I32, TY_I64] {
+        let sf = ty == TY_I64;
+        let mut a = Asm::new();
+        ldv(&mut a, ty, Ext::Zero, 0, S_A);
+        a.clz(sf, 0, 0);
+        stv(&mut a, ty, 0, S_D);
+        g.def(OP_BITOP, ty, 0, a);
+
+        let mut a = Asm::new();
+        ldv(&mut a, ty, Ext::Zero, 0, S_A);
+        a.rbit(sf, 0, 0);
+        stv(&mut a, ty, 0, S_D);
+        g.def(OP_BITOP, ty, 1, a);
+
+        let mut a = Asm::new();
+        ldv(&mut a, ty, Ext::Zero, 0, S_A);
+        a.rev(sf, 0, 0);
+        stv(&mut a, ty, 0, S_D);
+        g.def(OP_BITOP, ty, 2, a);
+
+        let mut a = Asm::new();
+        ldv(&mut a, ty, Ext::Zero, 0, S_A);
+        ldv(&mut a, ty, Ext::Zero, 1, S_B);
+        a.alu("rorv", sf, 0, 0, 1);
+        stv(&mut a, ty, 0, S_D);
+        g.def(OP_BITOP, ty, 3, a);
+    }
+    {
+        let mut a = Asm::new();
+        ldv(&mut a, TY_I16, Ext::Zero, 0, S_A);
+        a.rev16(0, 0);
+        stv(&mut a, TY_I16, 0, S_D);
+        g.def(OP_BITOP, TY_I16, 2, a);
+    }
 }

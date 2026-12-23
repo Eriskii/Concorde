@@ -68,6 +68,17 @@ fn try_lower_source_with_kind(
     user_only_roots: bool,
     crate_kind: CrateKind,
 ) -> Result<Lowered, String> {
+    try_lower_source_with_mode(target, src_code, tag, user_only_roots, crate_kind, opt_mode::DEFAULT)
+}
+
+fn try_lower_source_with_mode(
+    target: TargetSpec,
+    src_code: &str,
+    tag: &str,
+    user_only_roots: bool,
+    crate_kind: CrateKind,
+    mode: u8,
+) -> Result<Lowered, String> {
     let (library, strip) = sysroot_library();
     let dir = std::env::temp_dir().join(format!("concorde-lower-cross-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -166,7 +177,7 @@ fn try_lower_source_with_kind(
         threads,
         import_check: None,
         keep: false,
-        opt_mode: opt_mode::DEFAULT,
+        opt_mode: mode,
     };
     let res = lower_all(env, sess, prov, m, &opts);
     let _ = std::fs::remove_dir_all(&dir);
@@ -3174,4 +3185,307 @@ int main(int argc, char **argv) {
     let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(run.status.success(), "wave55a harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn wave56_drop_wrapper_peel_poly_shape_and_repr_i8_discr_execute_exact() {
+    let src = r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DROP_LOG: AtomicU64 = AtomicU64::new(0);
+
+struct TagDrop(u64);
+impl Drop for TagDrop {
+    fn drop(&mut self) {
+        DROP_LOG.fetch_add(self.0, Ordering::SeqCst);
+    }
+}
+
+// Zero-offset single-drop-field wrapper (peeled in `func_id(DROP)` and vtables).
+struct Wrap0(TagDrop, u64, std::marker::PhantomData<u32>);
+// Non-zero-offset single-drop-field wrapper (peeled in `drop_value`).
+#[repr(C)]
+struct WrapOff { hdr: u64, inner: TagDrop }
+// Multi-layer nested wrapper.
+struct WrapNested(WrapOff);
+
+trait Ping { fn id(&self) -> u64; }
+impl Ping for Wrap0 { fn id(&self) -> u64 { self.1 } }
+
+// `!Copy`, `!needs_drop`, `align(16)` POD types exercising widened `ShapeKey` polymorphization.
+#[repr(align(16))]
+struct Mat4Like([f32; 16]);
+struct NonCopyPod { x: u64, y: u64 }
+
+// `#[repr(i8)]` enum with 129 variants where variant 128 has discriminant `-128` (raw `0x80 == 128`).
+#[repr(i8)]
+#[derive(Copy, Clone)]
+#[allow(dead_code)]
+enum Signed129 {
+    V0 = 0, V1, V2, V3, V4, V5, V6, V7, V8, V9,
+    V10, V11, V12, V13, V14, V15, V16, V17, V18, V19,
+    V20, V21, V22, V23, V24, V25, V26, V27, V28, V29,
+    V30, V31, V32, V33, V34, V35, V36, V37, V38, V39,
+    V40, V41, V42, V43, V44, V45, V46, V47, V48, V49,
+    V50, V51, V52, V53, V54, V55, V56, V57, V58, V59,
+    V60, V61, V62, V63, V64, V65, V66, V67, V68, V69,
+    V70, V71, V72, V73, V74, V75, V76, V77, V78, V79,
+    V80, V81, V82, V83, V84, V85, V86, V87, V88, V89,
+    V90, V91, V92, V93, V94, V95, V96, V97, V98, V99,
+    V100, V101, V102, V103, V104, V105, V106, V107, V108, V109,
+    V110, V111, V112, V113, V114, V115, V116, V117, V118, V119,
+    V120, V121, V122, V123, V124, V125, V126, V127,
+    V128 = -128,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_wave56() -> u64 {
+    DROP_LOG.store(0, Ordering::SeqCst);
+    {
+        let _a = Wrap0(TagDrop(10), 1, std::marker::PhantomData);
+        let _b = WrapOff { hdr: 99, inner: TagDrop(20) };
+        let _c = WrapNested(WrapOff { hdr: 77, inner: TagDrop(30) });
+        let bx: Box<dyn Ping> = Box::new(Wrap0(TagDrop(40), 7, std::marker::PhantomData));
+        assert_eq!(bx.id(), 7);
+    }
+    assert_eq!(DROP_LOG.load(Ordering::SeqCst), 100);
+
+    // Widened `ShapeKey` (`POLY_DROP_FREE`, `POLY_NICHE_FREE`, `!Copy`, `align(16)`):
+    let mut vs: Vec<String> = Vec::new();
+    vs.push(String::from("abc"));
+    vs.push(String::from("defg"));
+    assert_eq!(vs.len(), 2);
+    assert_eq!(vs.as_slice()[1].len(), 4);
+
+    let ob: Option<Box<u64>> = Some(Box::new(42));
+    assert!(ob.is_some());
+    assert_eq!(**ob.as_ref().unwrap(), 42);
+    let nb: Option<Box<u64>> = None;
+    assert!(nb.is_none());
+
+    let os: Option<String> = Some(String::from("hi"));
+    assert!(os.is_some());
+    let ns: Option<String> = None;
+    assert!(ns.is_none());
+
+    let vm: Vec<Mat4Like> = vec![Mat4Like([1.0; 16]), Mat4Like([2.0; 16])];
+    assert_eq!(vm.len(), 2);
+    let vp: Vec<NonCopyPod> = vec![NonCopyPod { x: 3, y: 4 }];
+    assert_eq!(vp.as_slice()[0].x + vp.as_slice()[0].y, 7);
+
+    // `#[repr(i8)]` variant 128 == -128 must sign-extend to `-128i32`, NOT `+128i32`.
+    let e0 = std::hint::black_box(Signed129::V0);
+    let e127 = std::hint::black_box(Signed129::V127);
+    let e128 = std::hint::black_box(Signed129::V128);
+    assert_eq!(e0 as i32, 0);
+    assert_eq!(e127 as i32, 127);
+    assert_eq!(e128 as i32, -128);
+    assert_eq!(e128 as i64, -128);
+
+    100
+}
+"#;
+    let res = lower_source_with_kind(TargetSpec::HOST, src, "wave56_semantics", true, CrateKind::Cdylib);
+    assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+
+    let dir = std::env::temp_dir().join(format!("concorde-wave56-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let dylib = dir.join("libwave56.dylib");
+    concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+        .expect("emit wave56 cdylib");
+    let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_wave56");
+    uint64_t got = f();
+    if (got != 100ULL) { fprintf(stderr, "got %llu expected 100\n", got); return 2; }
+    return 0;
+}
+"#;
+    let c_path = dir.join("harness.c");
+    let exe_path = dir.join("harness");
+    std::fs::write(&c_path, c_src).expect("write C");
+    let cc = std::process::Command::new("/usr/bin/cc")
+        .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+        .output()
+        .expect("cc");
+    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "wave56 harness failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn wave57_opt_tiers_execute_bit_exact_across_o0_o1_o2_o3_os_oz() {
+    let src = r#"
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::pin::Pin;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Number(i64),
+    String(String),
+    Array(Vec<JsonVal>),
+    Object(BTreeMap<String, JsonVal>),
+}
+
+enum ValWrap {
+    Owned(JsonVal),
+    StaticRef(&'static JsonVal),
+}
+
+impl AsRef<JsonVal> for ValWrap {
+    fn as_ref(&self) -> &JsonVal {
+        match self {
+            ValWrap::Owned(v) => v,
+            ValWrap::StaticRef(v) => v,
+        }
+    }
+}
+
+struct ValErr<'a> {
+    instance: Cow<'a, JsonVal>,
+    code: u64,
+    path: Arc<String>,
+    schema: Arc<String>,
+}
+
+impl<'a> ValErr<'a> {
+    fn to_owned(self) -> ValErr<'static> {
+        ValErr {
+            instance: Cow::Owned(self.instance.into_owned()),
+            code: self.code,
+            path: self.path,
+            schema: self.schema,
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct BigOk {
+    a: Vec<u64>,
+    b: Vec<u64>,
+    c: Arc<String>,
+    d: Option<String>,
+}
+
+fn compile_like<'a>(v: &'a JsonVal, fail: bool) -> Result<BigOk, ValErr<'a>> {
+    if fail {
+        Err(ValErr {
+            instance: Cow::Borrowed(v),
+            code: 7,
+            path: Arc::new(String::from("/p")),
+            schema: Arc::new(String::from("/s")),
+        })
+    } else {
+        Ok(BigOk { a: vec![1, 2], b: vec![3, 4], c: Arc::new(String::from("ok")), d: None })
+    }
+}
+
+fn div_mod_check(x: u64, y: i64) -> u64 {
+    let q10 = x / 10;
+    let r10 = x % 10;
+    let q7 = (y / 7) as u64;
+    let r7 = (y % 7) as u64;
+    q10.wrapping_add(r10).wrapping_add(q7).wrapping_add(r7)
+}
+
+fn sel_check(cond: bool, a: u64, b: u64) -> u64 {
+    let x = if cond { a } else { 0 };
+    let y = if !cond { a } else { b };
+    x.wrapping_add(y)
+}
+
+fn loop_sum(xs: &[u64]) -> u64 {
+    let mut acc = 0u64;
+    let mut i = 0usize;
+    while i < xs.len() {
+        acc = acc.wrapping_add(xs[i].wrapping_mul(3).wrapping_add(1));
+        i += 1;
+    }
+    acc
+}
+
+fn tco_sum(n: u64, acc: u64) -> u64 {
+    if n == 0 { acc } else { tco_sum(n - 1, acc + n) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_wave57() -> u64 {
+    let mut map = BTreeMap::new();
+    map.insert(String::from("type"), JsonVal::String(String::from("object")));
+    let root: &'static JsonVal = Box::leak(Box::new(JsonVal::Object(map)));
+    let wrapped = Arc::pin(ValWrap::StaticRef(root));
+    let rref: &JsonVal = (*wrapped).as_ref();
+    let ok = compile_like(rref, false).map_err(ValErr::to_owned).is_ok();
+    assert!(ok);
+    let err = compile_like(rref, true).map_err(ValErr::to_owned).err().unwrap();
+    assert_eq!(err.code, 7);
+    assert!(matches!(&*err.instance, JsonVal::Object(_)));
+
+    let dm = div_mod_check(std::hint::black_box(123456), std::hint::black_box(-95));
+    let sc = sel_check(std::hint::black_box(true), 40, 2) + sel_check(std::hint::black_box(false), 40, 2);
+    let ls = loop_sum(std::hint::black_box(&[1, 2, 3, 4, 5, 6, 7, 8]));
+    let ts = tco_sum(std::hint::black_box(20), 0);
+    dm.wrapping_add(sc).wrapping_add(ls).wrapping_add(ts)
+}
+"#;
+    let modes = [
+        ("o0", opt_mode::DEFAULT),
+        ("o1", opt_mode::O1),
+        ("o2", opt_mode::O2),
+        ("o3", opt_mode::O3),
+        ("os", opt_mode::OS),
+        ("oz", opt_mode::OZ),
+    ];
+    let mut baseline: Option<String> = None;
+    for (tag, mode) in modes {
+        let res = try_lower_source_with_mode(TargetSpec::HOST, src, &format!("wave57_{tag}"), true, CrateKind::Cdylib, mode)
+            .unwrap_or_else(|e| panic!("lower wave57_{tag}: {e}"));
+        assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+        let dir = std::env::temp_dir().join(format!("concorde-wave57-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dylib = dir.join(format!("libwave57_{tag}.dylib"));
+        concorde_codegen::libout::compile_macho_arm64_cdylib_collect(&res.m, dylib.to_str().unwrap(), true)
+            .expect("emit wave57 cdylib");
+        let c_src = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    uint64_t (*f)(void) = dlsym(h, "test_wave57");
+    printf("%llu\n", (unsigned long long)f());
+    return 0;
+}
+"#;
+        let c_path = dir.join("harness.c");
+        let exe_path = dir.join("harness");
+        std::fs::write(&c_path, c_src).expect("write C");
+        let cc = std::process::Command::new("/usr/bin/cc")
+            .args([c_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
+            .output()
+            .expect("cc");
+        assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+        let run = std::process::Command::new(&exe_path).arg(&dylib).output().expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(run.status.success(), "wave57_{tag} failed: {}", String::from_utf8_lossy(&run.stderr));
+        let out = String::from_utf8(run.stdout).unwrap().trim().to_string();
+        if let Some(ref base) = baseline {
+            assert_eq!(&out, base, "wave57_{tag} output diverged from -O0 baseline");
+        } else {
+            baseline = Some(out);
+        }
+    }
 }

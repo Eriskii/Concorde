@@ -80,6 +80,7 @@ pub fn fork_into(mut n: ModuleBuf, m: &ModuleBuf) -> ModuleBuf {
     n.tdata_relocs = m.tdata_relocs.clone();
     n.tbss_len = m.tbss_len;
     n.personality = m.personality;
+    n.record_frame_objs = m.record_frame_objs;
     n
 }
 
@@ -421,6 +422,51 @@ fn merge_inner<T: Send>(
     out.n_blocks = b as usize;
     out.measured = measured.map(Box::new);
     out.bound_words = base.bound_words + shards.iter().map(|sh| sh.m.bound_words - base.bound_words).sum::<u64>();
+    if shards.iter().any(|sh| !sh.m.func_frame_objs.is_empty()) {
+        if out.func_frame_objs.len() < n_funcs {
+            out.func_frame_objs.resize(n_funcs, (0, 0, 0));
+        }
+        let extra: usize = shards.iter().map(|sh| sh.m.frame_objs.len()).sum();
+        out.frame_objs.reserve(extra);
+        for (sh, pl) in shards.iter().zip(&place) {
+            if sh.m.func_frame_objs.is_empty() {
+                continue;
+            }
+            for (rec, &(mf, _, _)) in sh.funcs.iter().zip(pl) {
+                if mf == u32::MAX {
+                    continue;
+                }
+                if let Some(&(st, ln, fr)) = sh.m.func_frame_objs.get(rec.fid as usize)
+                    && ln > 0
+                {
+                    let dst_st = out.frame_objs.len() as u32;
+                    let src_st = st as usize;
+                    out.frame_objs.extend_from_slice(&sh.m.frame_objs[src_st..src_st + ln as usize]);
+                    out.func_frame_objs[mf as usize] = (dst_st, ln, fr);
+                }
+            }
+        }
+    }
+    if shards.iter().any(|sh| !sh.m.fn_hints.is_empty()) {
+        if out.fn_hints.len() < n_funcs {
+            out.fn_hints.resize(n_funcs, 0);
+        }
+        for (sh, pl) in shards.iter().zip(&place) {
+            if sh.m.fn_hints.is_empty() {
+                continue;
+            }
+            for (rec, &(mf, _, _)) in sh.funcs.iter().zip(pl) {
+                if mf == u32::MAX {
+                    continue;
+                }
+                if let Some(&h) = sh.m.fn_hints.get(rec.fid as usize)
+                    && h != 0
+                {
+                    out.fn_hints[mf as usize] |= h;
+                }
+            }
+        }
+    }
     Ok((Merged { shifts, slot_mf, statics, missing, ext_calls }, aside))
 }
 
@@ -672,6 +718,28 @@ fn point_data(cols: Cols, base: &Base, mp: &Maps, addrs: &[u32], addr_refs: &[u3
 #[cfg(test)]
 mod tests {
     use super::is_cold_def_path;
+    use concorde_codegen::ir::{
+        Caps, FN_HINT_COLD, FN_HINT_INLINE, FN_HINT_INLINE_ALWAYS, FN_HINT_INLINE_NEVER, ModuleBuf,
+    };
+    use concorde_gpu::MetalContext;
+
+    #[test]
+    fn module_fn_hints_round_trip_and_zero_overhead_when_unset() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 4, blocks: 4 }).unwrap();
+        assert!(m.fn_hints.is_empty());
+        m.set_fn_hint(2, 0);
+        assert!(m.fn_hints.is_empty(), "setting 0 hints must not allocate");
+        assert_eq!(m.fn_hint(2), 0);
+
+        m.set_fn_hint(1, FN_HINT_INLINE_ALWAYS | FN_HINT_INLINE);
+        m.set_fn_hint(3, FN_HINT_INLINE_NEVER | FN_HINT_COLD);
+        assert_eq!(m.fn_hint(0), 0);
+        assert_eq!(m.fn_hint(1), FN_HINT_INLINE_ALWAYS | FN_HINT_INLINE);
+        assert_eq!(m.fn_hint(2), 0);
+        assert_eq!(m.fn_hint(3), FN_HINT_INLINE_NEVER | FN_HINT_COLD);
+        assert_eq!(m.fn_hint(99), 0);
+    }
 
     #[test]
     fn cold_def_path_classifies_panic_oom_and_backtrace_prefixes_only() {

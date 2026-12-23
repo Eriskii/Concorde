@@ -183,7 +183,7 @@ pub fn link_empty_roots(ld: &mut Loaded, map: &CrateMap, ex: &Expander) {
 }
 
 /// `mod name;` node -> root `FILE` node of the loaded file, by the module the declaration sits in.
-fn mod_resolver(ld: &Loaded) -> impl FnMut(&Expander, u32) -> Option<u32> + Send + 'static + use<> {
+pub(crate) fn mod_resolver(ld: &Loaded) -> impl FnMut(&Expander, u32) -> Option<u32> + Send + 'static + use<> {
     // Root `FILE` node of every module file -> its module.
     let mut file_module: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(ld.files.len(), Default::default());
     for (fi, f) in ld.files.iter().enumerate() {

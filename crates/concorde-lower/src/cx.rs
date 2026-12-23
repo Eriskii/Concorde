@@ -121,7 +121,7 @@ pub struct Cx<'a> {
     pub f: &'a Facts,
     pub w: &'a World,
     pub sess: Session<'a>,
-    pub prov: Provider<'a>,
+    pub prov: Option<Provider<'a>>,
     pub lc: LayoutCx<HeaderCx<'a>>,
     pub tls: FxMap<u32, Rc<TL>>,
     pub prim_tls: [Option<Rc<TL>>; concorde_ty::consts::ty::UNIT as usize + 1],
@@ -189,6 +189,17 @@ pub struct Cx<'a> {
     pub inst_cache_n: FxMap<Box<[u32]>, concorde_ty::solve_cpu::Instance>,
     pub fx_scratch: Option<crate::fx::FxScratch>,
     pub prior: Option<&'a crate::prior::OnPrior>,
+    /// Resident `base_mod.rodata` length during incremental `lower_dirty_fns` (`0` on all normal builds).
+    pub dirty_base_rodata: usize,
+    /// Resident `Location<'static>` offsets reconstructed from `base_mod.data` during `lower_dirty_fns` (`None` normally).
+    pub dirty_locs: Option<Box<DirtyLocs>>,
+}
+
+/// Pre-existing `Location<'static>` offsets in `base_mod.data` for zero-data-growth `lower_dirty_fns` patching.
+pub struct DirtyLocs {
+    pub exact: FxMap<(String, u32, u32), u32>,
+    pub by_file: FxMap<String, u32>,
+    pub any: Option<u32>,
 }
 
 /// Dense O(1) lookup table from `def_id` to its index in `opts.roots` (`u32::MAX` for non-roots).
@@ -339,6 +350,41 @@ impl<'a> Cx<'a> {
         hcx: HeaderCx<'a>,
         sh: std::sync::Arc<crate::shared::Shared>,
     ) -> Cx<'a> {
+        Self::new_inner(f, w, sess, Some(prov), hcx, sh)
+    }
+
+    /// Pack-only lowering context with no `Provider`/`Expander`/`Dump`/`Corpus` (used by zero-GPU
+    /// `lower_dirty_fns_pack_only`). Any lowering feature requiring the full frontend returns a clean `Err`.
+    pub(crate) fn new_pack_only(
+        f: &'a Facts,
+        w: &'a World,
+        sess: Session<'a>,
+        hcx: HeaderCx<'a>,
+        sh: std::sync::Arc<crate::shared::Shared>,
+    ) -> Cx<'a> {
+        Self::new_inner(f, w, sess, None, hcx, sh)
+    }
+
+    #[inline]
+    pub(crate) fn need_prov(&self, what: &str) -> R<&Provider<'a>> {
+        self.prov
+            .as_ref()
+            .ok_or_else(|| format!("pack-only dirty lowering requires full Provider ({what})"))
+    }
+
+    #[inline]
+    pub(crate) fn prov_ref(&self) -> &Provider<'a> {
+        self.prov.as_ref().expect("full Provider required")
+    }
+
+    fn new_inner(
+        f: &'a Facts,
+        w: &'a World,
+        sess: Session<'a>,
+        prov: Option<Provider<'a>>,
+        hcx: HeaderCx<'a>,
+        sh: std::sync::Arc<crate::shared::Shared>,
+    ) -> Cx<'a> {
         Cx {
             f,
             w,
@@ -364,6 +410,8 @@ impl<'a> Cx<'a> {
             inst_cache_2: FxMap::default(),
             inst_cache_n: FxMap::default(),
             fx_scratch: None,
+            dirty_base_rodata: 0,
+            dirty_locs: None,
             target: concorde_load::TargetSpec::HOST,
             user_file: String::new(),
             panic_abort: false,
@@ -439,13 +487,15 @@ impl<'a> Cx<'a> {
                 if mask != 0 {
                     self.canonicalize_poly_shape_args(&mut key.args, mask);
                 }
-            } else if key.kind == crate::inst::kind::DROP
-                && key.def != concorde_ty::consts::ty::UNIT
-                && !self.is_unsized(key.def)
-                && !self.needs_drop(key.def)
-            {
-                // Every sized `!needs_drop` `drop_in_place::<T>` is an identical empty `ret` function.
-                key.def = concorde_ty::consts::ty::UNIT;
+            } else if key.kind == crate::inst::kind::DROP && key.def != concorde_ty::consts::ty::UNIT && !self.is_unsized(key.def) {
+                if !self.needs_drop(key.def) {
+                    // Every sized `!needs_drop` `drop_in_place::<T>` is an identical empty `ret` function.
+                    key.def = concorde_ty::consts::ty::UNIT;
+                } else {
+                    // Zero-offset single-drop-field non-`Drop` wrappers (`Pin<Box<T>>`, `Wrapper(Vec<u8>, PhantomData<M>)`,
+                    // `(String, usize)`) share their inner field's exact `drop_in_place` glue, even inside vtables.
+                    key.def = self.peel_single_drop_wrapper(key.def, true).0;
+                }
             }
         }
         if let Some(&f) = self.fids.get(&key) {
@@ -532,7 +582,10 @@ impl<'a> Cx<'a> {
     /// `Tcx`) when `Session::on_demand` is active.
     #[inline]
     pub(crate) fn body_or_check(&mut self, def: u32) -> Option<std::sync::Arc<TypedBody>> {
-        self.sess.body_or_check(&mut self.lc.tcx.solver.tcx, &self.prov, def)
+        match &self.prov {
+            Some(p) => self.sess.body_or_check(&mut self.lc.tcx.solver.tcx, p, def),
+            None => self.sess.body(def),
+        }
     }
 
     /// The checked body of fn `def` (checking it, and parsing it first, on demand).
@@ -540,9 +593,13 @@ impl<'a> Cx<'a> {
         let tb = match self.sess.body(def) {
             Some(tb) => tb,
             None => {
+                if self.prov.is_none() {
+                    return Err(format!("pack-only dirty lowering: body for {} not in Session", self.path(def)));
+                }
+                let p = self.prov.as_mut().unwrap();
                 let t = std::time::Instant::now();
                 let tcx = &mut self.lc.tcx.solver.tcx;
-                self.sess.ensure(tcx, &mut self.prov, &[def])?;
+                self.sess.ensure(tcx, p, &[def])?;
                 self.check_ms += t.elapsed().as_secs_f64() * 1e3;
                 self.bodies += 1;
                 self.sess.body(def).ok_or_else(|| format!("no body for {}", self.path(def)))?
@@ -605,15 +662,16 @@ impl<'a> Cx<'a> {
 
     /// The edition of the crate that defines `def` (2024 when unknown).
     pub fn edition_of(&self, def: u32) -> u16 {
+        let Some(p) = self.prov.as_ref() else { return 2024 };
         let k = self.f.krate.get(def as usize).copied().unwrap_or(u32::MAX);
-        self.prov.refs.corpus.specs.get(k as usize).map_or(2024, |s| s.edition as u16)
+        p.refs.corpus.specs.get(k as usize).map_or(2024, |s| s.edition as u16)
     }
 
     /// The edition of expander token `tok`'s span (rustc's `Span::edition`): the edition of the crate defining the
     /// macro whose expansion wrote it (its syntax context's latest mark), `None` for a token of the source (the root
     /// context: the body's crate) or one a macro copied from its arguments.
     pub fn edition_of_tok(&self, tok: u32) -> Option<u16> {
-        let ex = self.prov.ex;
+        let ex = self.prov.as_ref()?.ex;
         let c = *ex.toks.ctx.get(tok as usize)?;
         if c == 0 {
             return None;
@@ -718,10 +776,11 @@ impl<'a> Cx<'a> {
 
     /// Calls `f` with the name of every attribute of the fn `def` in the expander's arena.
     fn arena_attrs(&self, def: u32, mut f: impl FnMut(&str)) {
+        let Some(p) = self.prov.as_ref() else { return };
         let node = self.w.defs[def as usize].node;
-        let tl = self.prov.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
-        let Some(&fnode) = self.prov.src.fn_by_tok.get(&tl) else { return };
-        let a = &self.prov.ex.arena;
+        let tl = p.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
+        let Some(&fnode) = p.src.fn_by_tok.get(&tl) else { return };
+        let a = &p.ex.arena;
         for c in a.children(fnode as usize) {
             if a.kind(c) == concorde_syntax::ast::ATTR
                 && let Some(s) = self.f.syms.get(a.payload[c] as usize)
@@ -766,7 +825,8 @@ impl<'a> Cx<'a> {
                 // parser makes an expression's outer attributes the leaves right before it in its parent.
                 let Ok(tb) = self.body_of(owner) else { return true };
                 let Some(&old) = tb.body.old.get(node as usize) else { return true };
-                let a = &self.prov.ex.arena;
+                let Some(prov) = self.prov.as_ref() else { return true };
+                let a = &prov.ex.arena;
                 let Some(&p) = a.parent.get(old as usize) else { return true };
                 if p as usize >= a.len() {
                     return true;
@@ -832,10 +892,11 @@ impl<'a> Cx<'a> {
     /// Whether def `d` belongs to `core` or `alloc` (small non-generic helpers like `core::fmt::write` and
     /// `<u64 as Display>::fmt` benefit from Tier-1 inlining without touching ~37k dead `std`/`gimli`/`object` roots).
     pub fn in_core_or_alloc(&self, d: u32) -> bool {
+        let Some(p) = self.prov.as_ref() else { return false };
         self.f
             .krate
             .get(d as usize)
-            .and_then(|&k| self.prov.refs.corpus.specs.get(k as usize))
+            .and_then(|&k| p.refs.corpus.specs.get(k as usize))
             .is_some_and(|s| matches!(s.name.as_str(), "core" | "alloc"))
     }
 
@@ -970,9 +1031,10 @@ impl<'a> Cx<'a> {
 
     /// The tokens of the attribute node `c` of the header AST, each followed by a space.
     fn attr_text(&self, c: usize) -> String {
-        let ast = &self.prov.refs.corpus.parsed.ast;
+        let Some(p) = self.prov.as_ref() else { return String::new() };
+        let ast = &p.refs.corpus.parsed.ast;
         let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
-        let ex = self.prov.ex;
+        let ex = p.ex;
         let mut text = String::new();
         for t in lo..hi {
             let (Some(&a), Some(&b)) = (ex.toks.lo.get(t), ex.toks.hi.get(t)) else { break };
@@ -997,9 +1059,10 @@ impl<'a> Cx<'a> {
     /// called as `vshrn_n_u16(x, 4)`: the argument at each position is the fn's next const generic argument).
     pub fn legacy_const_generics(&self, def: u32) -> Option<Vec<usize>> {
         let c = self.item_attr_node(def, "rustc_legacy_const_generics")?;
-        let ast = &self.prov.refs.corpus.parsed.ast;
+        let p = self.prov.as_ref()?;
+        let ast = &p.refs.corpus.parsed.ast;
         let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
-        let ex = self.prov.ex;
+        let ex = p.ex;
         let mut v = vec![];
         for t in lo..hi {
             let text = String::from_utf8_lossy(ex.src.text(*ex.toks.lo.get(t)?, *ex.toks.hi.get(t)?)).into_owned();
@@ -1020,9 +1083,10 @@ impl<'a> Cx<'a> {
 
     /// Whether the header attribute node `c` contains a token whose source bytes equal `tok` (zero allocations).
     fn attr_has_tok(&self, c: usize, tok: &[u8]) -> bool {
-        let ast = &self.prov.refs.corpus.parsed.ast;
+        let Some(p) = self.prov.as_ref() else { return false };
+        let ast = &p.refs.corpus.parsed.ast;
         let (lo, hi) = (ast.tok_lo.as_slice()[c] as usize, ast.tok_hi.as_slice()[c] as usize);
-        let ex = self.prov.ex;
+        let ex = p.ex;
         for t in lo..hi {
             let (Some(&a), Some(&b)) = (ex.toks.lo.get(t), ex.toks.hi.get(t)) else { break };
             if ex.src.text(a, b) == tok {
@@ -1038,10 +1102,11 @@ impl<'a> Cx<'a> {
         use crate::shared::ab;
         let bit = ab::header(name)?;
         let v = self.sh.attr_bits(def, ab::HEADER, || {
+            let Some(p) = self.prov.as_ref() else { return 0 };
             let mut v = 0;
             let mut inline_never = false;
             for c in self.item_attr_nodes(def, "") {
-                if let Some(s) = self.f.syms.get(self.prov.refs.corpus.parsed.ast.payload.as_slice()[c] as usize) {
+                if let Some(s) = self.f.syms.get(p.refs.corpus.parsed.ast.payload.as_slice()[c] as usize) {
                     if s == "inline" {
                         if self.attr_has_tok(c, b"never") {
                             inline_never = true;
@@ -1076,12 +1141,21 @@ impl<'a> Cx<'a> {
 
     /// Every `ATTR` node `name` of the item `def` (`item_attr_node`; every one for an empty `name`).
     fn item_attr_nodes<'s>(&'s self, def: u32, name: &'s str) -> impl Iterator<Item = usize> + 's {
-        let ast = &self.prov.refs.corpus.parsed.ast;
-        let node = self.w.defs[def as usize].node as usize;
-        let (head, size, payload) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
-        let end = if node < ast.n_nodes { node + size[node] as usize } else { node };
-        // The item's children, one subtree at a time.
-        let mut c = node + 1;
+        let (head, size, payload, mut c, end) = match self.prov.as_ref() {
+            Some(p) => {
+                let ast = &p.refs.corpus.parsed.ast;
+                let (h, sz, pl) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
+                let max_n = ast.n_nodes.min(h.len()).min(sz.len()).min(pl.len());
+                if let Some(d) = self.w.defs.get(def as usize) {
+                    let node = d.node as usize;
+                    let e = if node < max_n { node.saturating_add(sz[node] as usize).min(max_n) } else { 0 };
+                    (h, sz, pl, node.saturating_add(1), e)
+                } else {
+                    (&[][..], &[][..], &[][..], 0usize, 0usize)
+                }
+            }
+            None => (&[][..], &[][..], &[][..], 0usize, 0usize),
+        };
         std::iter::from_fn(move || {
             while c < end {
                 let at = c;
@@ -1113,7 +1187,20 @@ impl<'a> Cx<'a> {
         if let Some(&o) = self.strs.get(bytes) {
             return o;
         }
-        let o = m.add_rodata(if bytes.is_empty() { &[0] } else { bytes }, 1);
+        let needle = if bytes.is_empty() { &[0u8][..] } else { bytes };
+        if self.dirty_base_rodata > 0 {
+            if let Some(pos) = m.rodata.windows(needle.len()).position(|w| w == needle) {
+                let o = pos as u32;
+                if pos < self.dirty_base_rodata {
+                    self.strs.insert(bytes.to_vec(), o);
+                }
+                return o;
+            }
+            let o = m.add_rodata(needle, 1);
+            self.log_item(o, bytes.len().max(1), 1, crate::merge::ik::RO, 0);
+            return o;
+        }
+        let o = m.add_rodata(needle, 1);
         self.log_item(o, bytes.len().max(1), 1, crate::merge::ik::RO, 0);
         self.strs.insert(bytes.to_vec(), o);
         o
@@ -1140,10 +1227,62 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Peels up to 8 layers of sized non-`Drop`, non-`Box`, non-coroutine, non-packed single-variant struct/tuple/closure
+    /// wrappers that have exactly ONE field needing drop, returning `(inner_ty, byte_offset)`.
+    /// When `require_off_zero` is true (used for `func_id(kind::DROP)` / vtables), stops if the drop field's offset != 0.
+    pub(crate) fn peel_single_drop_wrapper(&mut self, mut t: u32, require_off_zero: bool) -> (u32, u32) {
+        use concorde_layout::data::{FieldsShape, Variants};
+        use concorde_layout::tycx::Kind;
+        let mut total_off = 0u32;
+        for _ in 0..8 {
+            if self.is_unsized(t)
+                || self.has_drop_impl(t)
+                || self.box_inner(t).is_some()
+                || self.tcx().coro_of(t).is_some()
+            {
+                break;
+            }
+            let fs = match self.kind_of(t) {
+                Kind::Adt(a) if a.variants.len() == 1 && a.repr.pack.is_none() => a.variants[0].clone(),
+                Kind::Tuple(v) | Kind::Closure(v) => v,
+                _ => break,
+            };
+            let mut single: Option<(usize, u32)> = None;
+            let mut multiple = false;
+            for (fi, ft) in fs.into_iter().enumerate() {
+                if self.needs_drop(ft) {
+                    if single.is_some() {
+                        multiple = true;
+                        break;
+                    }
+                    single = Some((fi, ft));
+                }
+            }
+            let Some((fi, ft)) = single else { break };
+            if multiple || self.is_unsized(ft) {
+                break;
+            }
+            let Ok(tl) = self.tl(t) else { break };
+            if matches!(tl.l.variants, Variants::Multiple { .. }) {
+                break;
+            }
+            let FieldsShape::Arbitrary { offsets, .. } = &tl.l.fields else { break };
+            let Some(&off64) = offsets.get(fi) else { break };
+            let off = off64 as u32;
+            if require_off_zero && off != 0 {
+                break;
+            }
+            total_off = total_off.saturating_add(off);
+            t = ft;
+        }
+        (t, total_off)
+    }
+
     /// Maps a single concrete type argument `t` to a physically identical canonical type (exact same `size`, `align`,
-    /// `BackendRepr::Scalar(prim, valid_range)` / ZST, `is_sized`, `is_copy`, `!needs_drop`, and `freeze`), or returns
-    /// `t` unchanged if it has a non-canonical niche, drop glue, `UnsafeCell`, over-alignment, or aggregate layout.
-    fn canonicalize_shape_ty(&mut self, t: u32, depth: u32) -> u32 {
+    /// `BackendRepr::Scalar(prim, valid_range)` / ZST / POD, `is_sized`, and `freeze`), or returns `t` unchanged.
+    /// When `allow_drop` (`POLY_DROP_FREE`) is true, `needs_drop(t)` types are eligible; when `ignore_niche`
+    /// (`POLY_NICHE_FREE`) is true, `largest_niche` is unobservable and any sized `(size, align)` aggregate maps to `[uN; k]`.
+    fn canonicalize_shape_ty(&mut self, t: u32, depth: u32, allow_drop: bool, ignore_niche: bool) -> u32 {
         use concorde_ty::consts::{CONST_TAG, tk, ty};
         if t == 0 || (t & CONST_TAG) != 0 || depth > 2 {
             return t;
@@ -1159,7 +1298,7 @@ impl<'a> Cx<'a> {
                 }
                 if self.tkind(pt) == tk::SLICE {
                     let elem = self.ent(pt)[1];
-                    let ce = self.canonicalize_shape_ty(elem, depth + 1);
+                    let ce = self.canonicalize_shape_ty(elem, depth + 1, allow_drop, ignore_niche);
                     if ce != elem {
                         let sl = self.tcx().mk(tk::SLICE, ce, 0);
                         return self.tcx().mk(kd, sl, 0);
@@ -1168,13 +1307,13 @@ impl<'a> Cx<'a> {
                 t
             }
             tk::ADT | tk::TUPLE | tk::ARRAY => {
-                if self.needs_drop(t) || !self.freeze(t) || !self.is_copy(t) {
+                if (!allow_drop && self.needs_drop(t)) || !self.freeze(t) {
                     return t;
                 }
                 let Ok(tl) = self.tl(t) else {
                     return t;
                 };
-                canonical_inert_layout_ty(self.tcx(), kd, t, &tl.l, tl.size, tl.align)
+                canonical_inert_layout_ty(self.tcx(), kd, t, &tl.l, tl.size, tl.align, ignore_niche)
             }
             _ => t,
         }
@@ -1183,11 +1322,14 @@ impl<'a> Cx<'a> {
     /// Canonicalizes erasable generic arguments (`mask` bit `i`) to physically identical canonical types (`ShapeKey`
     /// polymorphization) before `fids` lookup & shard claiming.
     fn canonicalize_poly_shape_args(&mut self, args: &mut [u32], mask: u32) {
+        let allow_drop = (mask & crate::inline::POLY_DROP_FREE) != 0;
+        let ignore_niche = (mask & crate::inline::POLY_NICHE_FREE) != 0;
+        let param_mask = mask & crate::inline::POLY_PARAM_BITS;
         for (i, a) in args.iter_mut().enumerate() {
-            if i >= 31 || (mask & (1u32 << i)) == 0 {
+            if i >= 29 || (param_mask & (1u32 << i)) == 0 {
                 continue;
             }
-            *a = self.canonicalize_shape_ty(*a, 0);
+            *a = self.canonicalize_shape_ty(*a, 0, allow_drop, ignore_niche);
         }
     }
     /// Object-file leading symbol prefix (`"_"` on Mach-O, `""` on ELF).
@@ -1485,8 +1627,9 @@ fn parse_attr_value_expr(text: &str, i: &mut usize) -> Option<String> {
     }
 }
 
-/// Pure layout-to-canonical-type mapping for inert (`Copy`, `!needs_drop`, `Freeze`) `ADT | TUPLE | ARRAY` types:
-/// preserves exact `size`, `align`, `is_sized`, `!uninhabited`, `BackendRepr::Scalar(prim, valid_range)`, and niche.
+/// Pure layout-to-canonical-type mapping for `ADT | TUPLE | ARRAY` types: preserves exact `size`, `align`, `is_sized`,
+/// `!uninhabited`, `BackendRepr::Scalar(prim, valid_range)`, and niche (unless `ignore_niche` certifies the caller
+/// never places the param inside a multi-variant enum).
 fn canonical_inert_layout_ty(
     tcx: &mut concorde_ty::solve_cpu::Tcx,
     kd: u32,
@@ -1494,6 +1637,7 @@ fn canonical_inert_layout_ty(
     l: &concorde_layout::Layout,
     size: u32,
     align: u32,
+    ignore_niche: bool,
 ) -> u32 {
     use concorde_layout::abi::{Float, Integer, Primitive, Scalar};
     use concorde_layout::data::BackendRepr;
@@ -1504,15 +1648,14 @@ fn canonical_inert_layout_ty(
     if size == 0 && align == 1 {
         return ty::UNIT;
     }
-    let BackendRepr::Scalar(Scalar::Initialized { value, valid_range }) = l.backend_repr else {
-        // Any inert no-niche POD (`1..=256` B, align `1/2/4/8`, `size % align == 0`) has identical Rust ABI
-        // (`Abi::of` depends strictly on `size`) and layout to `[u8/u16/u32/u64; size / align]`.
-        if l.largest_niche.is_none() && size >= 1 && size <= 256 && matches!(align, 1 | 2 | 4 | 8) && size.is_multiple_of(align) {
+    let mk_pod_array = |tcx: &mut concorde_ty::solve_cpu::Tcx| -> u32 {
+        if size >= 1 && size <= 4096 && matches!(align, 1 | 2 | 4 | 8 | 16) && size.is_multiple_of(align) {
             let (elem, count) = match align {
                 1 => (ty::UINT0, size),
                 2 => (ty::UINT0 + 1, size / 2),
                 4 => (ty::UINT0 + 2, size / 4),
-                _ => (ty::UINT0 + 3, size / 8),
+                8 => (ty::UINT0 + 3, size / 8),
+                _ => (ty::UINT0 + 4, size / 16),
             };
             if kd == tk::ARRAY && tcx.ent(t)[1] == elem {
                 return t;
@@ -1520,36 +1663,48 @@ fn canonical_inert_layout_ty(
             let len = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, count, 0]);
             return tcx.mk(tk::ARRAY, elem, len);
         }
+        t
+    };
+    let BackendRepr::Scalar(Scalar::Initialized { value, valid_range }) = l.backend_repr else {
+        // Any no-niche (or niche-free) POD (`1..=4096` B, align `1/2/4/8/16`, `size % align == 0`) has identical Rust
+        // ABI (`Abi::of` depends strictly on `size`) and layout to `[u8/u16/u32/u64/u128; size / align]`.
+        if ignore_niche || l.largest_niche.is_none() {
+            return mk_pod_array(tcx);
+        }
         return t;
     };
     let psz = value.size() as u32;
     if size != psz || align != psz {
-        return t;
+        return if ignore_niche { mk_pod_array(tcx) } else { t };
     }
     let full_max = match psz {
         1 => u8::MAX as u128,
         2 => u16::MAX as u128,
         4 => u32::MAX as u128,
         8 => u64::MAX as u128,
+        16 => u128::MAX,
         _ => return t,
     };
-    if valid_range.start == 0 && valid_range.end == full_max {
+    let full = valid_range.start == 0 && valid_range.end == full_max;
+    if full || ignore_niche {
         match value {
             Primitive::Int(Integer::I8, false) => ty::UINT0,
             Primitive::Int(Integer::I16, false) => ty::UINT0 + 1,
             Primitive::Int(Integer::I32, false) => ty::UINT0 + 2,
             Primitive::Int(Integer::I64, false) => ty::UINT0 + 3,
+            Primitive::Int(Integer::I128, false) => ty::UINT0 + 4,
             Primitive::Int(Integer::I8, true) => ty::INT0,
             Primitive::Int(Integer::I16, true) => ty::INT0 + 1,
             Primitive::Int(Integer::I32, true) => ty::INT0 + 2,
             Primitive::Int(Integer::I64, true) => ty::INT0 + 3,
+            Primitive::Int(Integer::I128, true) => ty::INT0 + 4,
             Primitive::Float(Float::F32) => ty::FLOAT0 + 1,
             Primitive::Float(Float::F64) => ty::FLOAT0 + 2,
             Primitive::Pointer => tcx.mk(tk::PTR_CONST, ty::UINT0, 0),
             _ => t,
         }
     } else if matches!(value, Primitive::Pointer) && valid_range.start == 1 && valid_range.end == full_max {
-        // Exact match for `NonNull<T>` / `Unique<T>` / `ManuallyDrop<&T>`: 8B aligned non-null Copy ptr.
+        // Exact match for `NonNull<T>` / `Unique<T>` / `Box<T>` / `Arc<T>` / `ManuallyDrop<&T>`: 8B non-null ptr.
         tcx.mk(tk::REF, ty::UINT0, 0)
     } else {
         t
@@ -1690,6 +1845,7 @@ mod tests {
         ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0];
         ents[(ty::UINT0 + 2) as usize] = [tk::UINT, 2, 0, 0]; // u32
         ents[(ty::UINT0 + 3) as usize] = [tk::UINT, 3, 0, 0]; // u64
+        ents[(ty::UINT0 + 4) as usize] = [tk::UINT, 4, 0, 0]; // u128
         ents[(ty::UINT0 + 5) as usize] = [tk::UINT, 5, 0, 0]; // usize
         ents[ty::UNIT as usize] = [tk::TUPLE, 1, 0, 0];
         let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0, 0], n_types: ents.len() }, 1);
@@ -1698,54 +1854,67 @@ mod tests {
 
         // 1. Newtype `struct StateID(u32)` -> `u32`.
         let l_u32 = Layout::scalar(Scalar::unit(Primitive::Int(Integer::I32, false)));
-        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_u32, 4, 4), ty::UINT0 + 2);
-        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_b, &l_u32, 4, 4), ty::UINT0 + 2);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_u32, 4, 4, false), ty::UINT0 + 2);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_b, &l_u32, 4, 4, false), ty::UINT0 + 2);
 
-        // 2. Over-aligned `#[repr(align(16))] struct Aligned(u32)` MUST NOT collapse.
-        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_u32, 16, 16), adt_a);
+        // 2. Over-aligned `#[repr(align(16))] struct Aligned(u32)` MUST NOT collapse when niche-sensitive,
+        //    but collapses to `[u128; 1]` under `ignore_niche` (`size == 16, align == 16`).
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_u32, 16, 16, false), adt_a);
+        let c_al16 = canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_u32, 16, 16, true);
+        assert_eq!(tcx.ent(c_al16)[0], tk::ARRAY);
+        assert_eq!(tcx.ent(c_al16)[1], ty::UINT0 + 4);
 
-        // 3. `NonNull<T>` (non-null pointer scalar `1..=u64::MAX`) -> `&u8`.
+        // 3. `NonNull<T>` / `Box<T>` (non-null pointer scalar `1..=u64::MAX`) -> `&u8`.
         let l_nn = Layout::scalar(Scalar::Initialized {
             value: Primitive::Pointer,
             valid_range: WrappingRange { start: 1, end: u64::MAX as u128 },
         });
         let r_u8 = tcx.mk(tk::REF, ty::UINT0, 0);
-        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_nn, 8, 8), r_u8);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_nn, 8, 8, false), r_u8);
 
-        // 4. Custom niche enum (`0..=3` in 1 byte) MUST NOT collapse.
+        // 4. Custom niche enum (`0..=3` in 1 byte) MUST NOT collapse when niche-sensitive, collapses to `u8` when niche-free.
         let l_enum = Layout::scalar(Scalar::Initialized {
             value: Primitive::Int(Integer::I8, false),
             valid_range: WrappingRange { start: 0, end: 3 },
         });
-        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_enum, 1, 1), adt_a);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_enum, 1, 1, false), adt_a);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_enum, 1, 1, true), ty::UINT0);
 
         // 5. Align-1 inhabited ZST -> `()`, align-8 ZST & uninhabited `Void` preserved!
         let l_zst = Layout::unit(true);
-        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_zst, 0, 1), ty::UNIT);
-        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_zst, 0, 8), adt_a);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_zst, 0, 1, false), ty::UNIT);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_zst, 0, 8, false), adt_a);
         let l_void = Layout::never_type();
-        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_void, 0, 1), adt_a);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_void, 0, 1, false), adt_a);
 
-        // 6. Inert 16B align-8 POD (`Span { start: usize, end: usize }`, no niche) -> `[u64; 2]`.
+        // 6. Inert 16B align-8 POD (`Span`, no niche) -> `[u64; 2]`; 64B align-16 POD (`Mat4`) -> `[u128; 4]`.
         let mut l_pod16 = Layout::unit(true);
         l_pod16.size = 16;
         l_pod16.align = 8;
         l_pod16.backend_repr = BackendRepr::Memory { sized: true };
-        let c1 = canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_pod16, 16, 8);
-        let c2 = canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_b, &l_pod16, 16, 8);
+        let c1 = canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_pod16, 16, 8, false);
+        let c2 = canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_b, &l_pod16, 16, 8, false);
         assert_eq!(c1, c2);
         assert_ne!(c1, adt_a);
         assert_eq!(tcx.ent(c1)[0], tk::ARRAY);
         assert_eq!(tcx.ent(c1)[1], ty::UINT0 + 3);
+        let mut l_mat4 = Layout::unit(true);
+        l_mat4.size = 64;
+        l_mat4.align = 16;
+        l_mat4.backend_repr = BackendRepr::Memory { sized: true };
+        let cm = canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_mat4, 64, 16, false);
+        assert_eq!(tcx.ent(cm)[0], tk::ARRAY);
+        assert_eq!(tcx.ent(cm)[1], ty::UINT0 + 4);
 
-        // 7. 16B aggregate WITH a niche (`Option<NonNull<T>>`-like / struct containing `&T`) MUST NOT collapse to `[u64; 2]`.
+        // 7. 16B aggregate WITH a niche MUST NOT collapse when niche-sensitive, collapses to `[u64; 2]` when niche-free.
         let mut l_pod16_niche = l_pod16;
         l_pod16_niche.largest_niche = Some(Niche {
             offset: 0,
             value: Primitive::Pointer,
             valid_range: WrappingRange { start: 1, end: u64::MAX as u128 },
         });
-        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_pod16_niche, 16, 8), adt_a);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_pod16_niche, 16, 8, false), adt_a);
+        assert_eq!(canonical_inert_layout_ty(&mut tcx, tk::ADT, adt_a, &l_pod16_niche, 16, 8, true), c1);
     }
 
     #[test]

@@ -93,11 +93,12 @@ kernel void cg_emit(
     constant uint4&     counts      [[buffer(8)]],   // x = ops, y = functions, z = blocks, w = flags (bit 0: strip, bit 1: all_far, bit 2: sel_far)
     device const uint*  op_live     [[buffer(9)]],
     device const uint*  block_head  [[buffer(10)]],
-    constant uint&      base_gid    [[buffer(11)]],
+    constant uint2&     extra       [[buffer(11)]],   // x = base_gid, y = raw_a64_len
     device const uint*  far_bits    [[buffer(12)]],
+    device const uint*  raw_a64     [[buffer(13)]],
     uint tid [[thread_position_in_grid]]
 ) {
-    uint gid = base_gid + tid;
+    uint gid = extra.x + tid;
     if (gid >= counts.x) return;
     if ((counts.w & 1u) != 0u && ((op_live[gid >> 5] >> (gid & 31u)) & 1u) == 0u) return;
     Op op = ops[gid];
@@ -110,8 +111,14 @@ kernel void cg_emit(
     op = with_short_branch(op, gid, counts.x, block_first, counts.z);
     bool is_far = ((counts.w & 2u) != 0u)
         || (((counts.w & 4u) != 0u) && (((far_bits[gid >> 5] >> (gid & 31u)) & 1u) != 0u));
-    if (is_far && (op.code == OP_CALL || op.code == OP_TAILCALL) && (op.flags & 7u) == 0u) {
-        op.flags |= 1u;
+    if (is_far) {
+        uint sub = uint(op.flags) & 7u;
+        if (op.code == OP_CALL && sub == 0u) {
+            op.flags |= 1u;
+        } else if (op.code == OP_TAILCALL && op.ty == 3u) {
+            if (sub == 0u || sub == 2u) op.flags |= 1u;
+            else if (sub >= 4u) op.ty = 7u;
+        }
     }
     bool can_next = next_live && ((block_head[(gid + 1u) >> 5] >> ((gid + 1u) & 31u)) & 1u) == 0u;
     uint w0 = op_off[gid];
@@ -170,53 +177,102 @@ kernel void cg_emit(
             }
         }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
-        if (is_copyn_16_fast(op)) {
-            out[0] = 0xA94007E0u | ((op.a >> 3u) << 15u); // ldp x0, x1, [sp, #a]
-            out[1] = 0xA90007E0u | ((op.d >> 3u) << 15u); // stp x0, x1, [sp, #d]
+        uint fk = copyn_fast_kind(op);
+        if (fk == 1u || fk == 2u || fk == 7u || fk == 8u) {
+            uint s = (fk == 7u) ? 0u : (fk == 8u) ? 1u : (fk == 1u) ? 2u : 3u;
+            out[0] = 0x394003E0u | (s << 30u) | ((op.a >> s) << 10u);
+            out[1] = 0x390003E0u | (s << 30u) | ((op.d >> s) << 10u);
+        } else if (fk == 3u) {
+            out[0] = 0x3DC003E0u | ((op.a >> 4u) << 10u);
+            out[1] = 0x3D8003E0u | ((op.d >> 4u) << 10u);
+        } else if (fk == 4u) {
+            out[0] = 0xA94007E0u | ((op.a >> 3u) << 15u);
+            out[1] = 0xA90007E0u | ((op.d >> 3u) << 15u);
+        } else if (fk == 5u) {
+            out[0] = 0xA94007E0u | ((op.a >> 3u) << 15u);
+            out[1] = 0xF94003E2u | (((op.a + 16u) >> 3u) << 10u);
+            out[2] = 0xA90007E0u | ((op.d >> 3u) << 15u);
+            out[3] = 0xF90003E2u | (((op.d + 16u) >> 3u) << 10u);
+        } else if (fk == 6u) {
+            out[0] = 0xAD4007E0u | ((op.a >> 4u) << 15u);
+            out[1] = 0xAD0007E0u | ((op.d >> 4u) << 15u);
+        } else if (fk == 9u) {
+            out[0] = 0x794003E0u | ((op.a >> 1u) << 10u);
+            out[1] = 0x394003E1u | ((op.a + 2u) << 10u);
+            out[2] = 0x790003E0u | ((op.d >> 1u) << 10u);
+            out[3] = 0x390003E1u | ((op.d + 2u) << 10u);
+        } else if (fk == 10u) {
+            out[0] = 0xF94003E0u | ((op.a >> 3u) << 10u);
+            out[1] = 0xB94003E1u | (((op.a + 8u) >> 2u) << 10u);
+            out[2] = 0xF90003E0u | ((op.d >> 3u) << 10u);
+            out[3] = 0xB90003E1u | (((op.d + 8u) >> 2u) << 10u);
+        } else if (fk == 11u) {
+            out[0] = 0xA94007E0u | ((op.a >> 3u) << 15u);
+            out[1] = 0xA9400FE2u | (((op.a + 16u) >> 3u) << 15u);
+            out[2] = 0xA90007E0u | ((op.d >> 3u) << 15u);
+            out[3] = 0xA9000FE2u | (((op.d + 16u) >> 3u) << 15u);
         } else {
             uint n = op.b;
+            uint dst_r = 9u, src_r = 10u, k = 0u;
             if (op.code == OP_COPYN) {
                 if (op.a >= 4096u || op.d >= 4096u) bad = true;
                 out[0] = 0x910003E0u | (op.d << 10) | 9u;   // add x9, sp, #d
                 out[1] = 0x910003E0u | (op.a << 10) | 10u;  // add x10, sp, #a
+                k = 2u;
             } else {
                 if ((op.d & 7u) != 0u || (op.a & 7u) != 0u || op.d >= 32768u || op.a >= 32768u) bad = true;
                 bool can_prev_mc = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
                     && (!strip || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
                 uint mc_mask = can_prev_mc ? can_forward_memcpy_mask(op_prod_kind(blob, ops[gid - 1u]), ops[gid - 1u], op) : 0u;
-                out[0] = ((mc_mask & 1u) != 0u) ? 0xAA0003E9u : (0xF9400000u | ((op.d >> 3) << 10) | (31u << 5) | 9u);
-                out[1] = ((mc_mask & 2u) != 0u) ? 0xAA0003EAu : (0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u);
+                if (mc_mask == 1u) {
+                    dst_r = 0u;
+                } else {
+                    out[k++] = (mc_mask == 3u) ? 0xAA0003E9u : (0xF9400000u | ((op.d >> 3) << 10) | (31u << 5) | 9u);
+                }
+                if (mc_mask == 2u) {
+                    src_r = 0u;
+                } else {
+                    out[k++] = (mc_mask == 3u) ? 0xAA0003EAu : (0xF9400000u | ((op.a >> 3) << 10) | (31u << 5) | 10u);
+                }
             }
-            uint k = 2u, o = 0u;
+            uint o = 0u;
             uint q32 = n >> 5;
             if (q32 >= 4u) {
                 out[k++] = 0xD280000Bu | ((q32 & 0xFFFFu) << 5u);
                 if (q32 >= 65536u) {
                     out[k++] = 0xF2A0000Bu | (((q32 >> 16) & 0xFFFFu) << 5u);
                 }
-                out[k++] = 0xACC10540u; // ldp q0, q1, [x10], #32
-                out[k++] = 0xAC810520u; // stp q0, q1, [x9], #32
+                out[k++] = 0xACC10400u | (src_r << 5u); // ldp q0, q1, [src_r], #32
+                out[k++] = 0xAC810400u | (dst_r << 5u); // stp q0, q1, [dst_r], #32
                 out[k++] = 0xF100056Bu; // subs x11, x11, #1
                 out[k++] = 0x54FFFFA1u; // b.ne -12
             } else {
                 for (uint i = 0; i < q32; i++) {
-                    out[k++] = 0xACC10540u;
-                    out[k++] = 0xAC810520u;
+                    out[k++] = 0xACC10400u | (src_r << 5u);
+                    out[k++] = 0xAC810400u | (dst_r << 5u);
                 }
             }
             if (((n >> 4) & 1u) != 0u) {
-                out[k++] = 0x3DC00140u; // ldr q0, [x10]
-                out[k++] = 0x3D800120u; // str q0, [x9]
+                out[k++] = 0x3DC00000u | (src_r << 5u); // ldr q0, [src_r]
+                out[k++] = 0x3D800000u | (dst_r << 5u); // str q0, [dst_r]
                 o = 16u;
             }
             for (uint s = 3; s != 0xFFFFFFFFu; s--) {
                 if (((n >> s) & 1u) != 0u) {
                     uint imm = (o >> s) & 0xFFFu;
                     if ((o >> s) >= 4096u) bad = true;
-                    out[k++] = (0x39400000u | (s << 30)) | (imm << 10) | (10u << 5);  // ldr{b,h,w,x} x0, [x10, #o]
-                    out[k++] = (0x39000000u | (s << 30)) | (imm << 10) | (9u << 5);   // str  x0, [x9, #o]
+                    out[k++] = (0x39400001u | (s << 30)) | (imm << 10) | (src_r << 5u);  // ldr{b,h,w,x} r1, [src_r, #o]
+                    out[k++] = (0x39000001u | (s << 30)) | (imm << 10) | (dst_r << 5u);  // str r1, [dst_r, #o]
                     o += 1u << s;
                 }
+            }
+        }
+    } else if (op.code == OP_RAW_A64) {
+        if (ulong(op.a) + ulong(op.b) > ulong(extra.y)) {
+            bad_id = true;
+        } else {
+            for (uint k = 0u; k < op.b; k++) {
+                out[k] = raw_a64[op.a + k];
             }
         }
     } else {
@@ -229,7 +285,8 @@ kernel void cg_emit(
         if (drw != NO_DIRECT) {
             bool need_store = cache_reg(unpack_fd(uint(op.flags))) != 0u
                 && (uint(op.flags) & 0x1000u) == 0u
-                && op.code != OP_STORE_IDX;
+                && op.code != OP_STORE_IDX
+                && op.code != OP_CALLIND;
             if (drw == 1u) {
                 if (op.code == OP_JMPNZ || op.code == OP_JMPZ) {
                     ulong v = first_addr(op.b, block_first, counts.z, op_off, counts.x, L[LF_TEXT_VM], bad_id);
@@ -251,6 +308,9 @@ kernel void cg_emit(
                 } else if (op.code >= OP_ICMP_EQ && op.code <= OP_ICMP_SLE) {
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_icmp_cset(op);
+                } else if (op.code == OP_SELECT) {
+                    out[0] = direct_reg_word0(op);
+                    out[1] = direct_reg_select_csel(op);
                 } else {
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_store(op);
@@ -261,6 +321,10 @@ kernel void cg_emit(
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_jmp_bcond(op.code);
                     out[2] = patch_word(0x14000000u, K_B26, v, pc0 + 8ul, bad);
+                } else if (op.code == OP_SELECT) {
+                    out[0] = direct_reg_word0(op);
+                    out[1] = direct_reg_select_csel(op);
+                    out[2] = direct_reg_store(op);
                 } else {
                     out[0] = direct_reg_word0(op);
                     out[1] = direct_reg_icmp_cset(op);
@@ -279,19 +343,25 @@ kernel void cg_emit(
             bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
                 && (!strip || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
             uint prev_prod = can_prev ? op_prod_kind(blob, ops[gid - 1u]) : 0u;
+            bool is_mem_x9 = op.code == OP_LOAD || op.code == OP_LOAD_IDX || op.code == OP_STORE || op.code == OP_STORE_IDX;
             uint x9_reg = skip_x9_base_reg(op);
-            uint ra_p = (x9_reg == 0u) ? patch_ra_reg(op, info1) : 0u;
-            uint rb_p = (x9_reg == 0u) ? patch_rb_reg(op, info1) : 0u;
-            bool fwd_w3 = (x9_reg == 0u) && (ra_p == 0u) && can_prev && can_forward_ovf_w3(ops[gid - 1u], op);
-            uint skip_w0, skip_w1;
-            if (x9_reg != 0u) {
-                skip_w0 = 1u;
-                skip_w1 = (prev_prod != 0u && can_forward_store_val_p(prev_prod, ops[gid - 1u], op)) ? 1u : 0u;
+            uint ra_p = is_mem_x9 ? 0u : patch_ra_reg(op, info1);
+            uint rb_p = is_mem_x9 ? 0u : patch_rb_reg(op, info1);
+            bool fwd_w3 = (!is_mem_x9) && (ra_p == 0u) && can_prev && can_forward_ovf_w3(ops[gid - 1u], op);
+            bool fwd_x9_d = is_mem_x9 && (x9_reg == 0u) && (prev_prod != 0u) && can_fwd_x9_direct(op)
+                && can_forward_x9_p(prev_prod, info1, ops[gid - 1u], op);
+            uint skip_w0, skip_w1, skip_w2;
+            if (is_mem_x9) {
+                skip_w0 = (x9_reg != 0u || fwd_x9_d) ? 1u : 0u;
+                skip_w1 = (store_val_cache_reg(op) != 0u || load_idx_cache_reg(op) != 0u
+                    || (x9_reg != 0u && prev_prod != 0u && can_forward_store_val_p(prev_prod, ops[gid - 1u], op))) ? 1u : 0u;
+                skip_w2 = (store_idx_cache_reg(op) != 0u) ? 1u : 0u;
             } else {
                 skip_w0 = ((ra_p != 0u) || fwd_w3 || (prev_prod != 0u && can_forward_p(prev_prod, info1, ops[gid - 1u], op))) ? 1u : 0u;
                 skip_w1 = (rb_p != 0u) ? 1u : 0u;
+                skip_w2 = 0u;
             }
-            uint n_skip = skip_w0 + skip_w1;
+            uint n_skip = skip_w0 + skip_w1 + skip_w2;
             uint mov_d = fill_d_mov(blob, op);
             uint skip_st = ((mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
                 || (can_next && can_skip_store(blob, op, ops[gid + 1u]))) ? 1u : 0u;
@@ -308,7 +378,9 @@ kernel void cg_emit(
             uint body_len;
             if (mov_b != 0u) {
                 out[0] = mov_b;
-                out[1] = (rep_w0 != 0u) ? rep_w0 : sw[0];
+                if (end_w >= 2u) {
+                    out[1] = (rep_w0 != 0u) ? rep_w0 : sw[0];
+                }
                 if (end_w >= 3u) {
                     out[2] = (rep_w2 != 0u) ? rep_w2 : sw[2];
                 }
@@ -327,7 +399,7 @@ kernel void cg_emit(
             } else {
                 uint out_i = 0u;
                 for (uint wi = 0u; wi < end_w; wi++) {
-                    if ((wi == 0u && skip_w0 != 0u) || (wi == 1u && skip_w1 != 0u)) continue;
+                    if ((wi == 0u && skip_w0 != 0u) || (wi == 1u && skip_w1 != 0u) || (wi == 2u && skip_w2 != 0u)) continue;
                     out[out_i++] = (wi == 0u && rep_w0 != 0u) ? rep_w0
                                  : (wi == 1u && rep_w1 != 0u) ? rep_w1
                                  : (wi == 2u && rep_w2 != 0u) ? rep_w2 : sw[wi];
@@ -341,7 +413,7 @@ kernel void cg_emit(
                 if (wi >= end_w) continue;
                 uint dst_i;
                 if (mov_b != 0u) {
-                    if (wi == 1u || (wi == 0u && rep_w0 != 0u) || (wi == 2u && rep_w2 != 0u)) continue;
+                    if (end_w == 1u || wi == 1u || (wi == 0u && rep_w0 != 0u) || (wi == 2u && rep_w2 != 0u)) continue;
                     dst_i = (wi == 0u) ? 1u : wi;
                 } else if (fwd_x9) {
                     if (wi == 0u || (wi == 1u && rep_w1 != 0u) || (wi == 2u && rep_w2 != 0u)) continue;
@@ -349,36 +421,68 @@ kernel void cg_emit(
                 } else {
                     if ((wi == 0u && (skip_w0 != 0u || rep_w0 != 0u))
                         || (wi == 1u && (skip_w1 != 0u || rep_w1 != 0u))
-                        || (wi == 2u && rep_w2 != 0u)) continue;
-                    dst_i = wi - ((wi > 0u) ? skip_w0 : 0u) - ((wi > 1u) ? skip_w1 : 0u);
+                        || (wi == 2u && (skip_w2 != 0u || rep_w2 != 0u))) continue;
+                    dst_i = wi - ((wi > 0u) ? skip_w0 : 0u) - ((wi > 1u) ? skip_w1 : 0u) - ((wi > 2u) ? skip_w2 : 0u);
                 }
                 uint kind = (h >> 8) & 0xFFu;
                 uint src = (h >> 16) & 0xFFu;
                 ulong v = src_value(src, op, op_off, block_first, func_first, L, counts.xyz, bad_id);
                 out[dst_i] = patch_word(out[dst_i], kind, v, pc0 + 4ul * dst_i, bad);
             }
-            if (x9_reg != 0u) {
+            if (is_mem_x9) {
                 uint rn_mask = ~0x3E0u;
-                uint rn_bits = x9_reg << 5u;
+                uint base_r = (x9_reg != 0u) ? x9_reg : 0u;
+                uint rn_bits = base_r << 5u;
                 if (op.code == OP_LOAD) {
-                    out[0] = (out[0] & rn_mask) | rn_bits;
-                    if (op.ty == 4u) out[1] = (out[1] & rn_mask) | rn_bits;
+                    if (skip_w0 != 0u) {
+                        out[0] = (out[0] & rn_mask) | rn_bits;
+                        if (op.ty == 4u) out[1] = (out[1] & rn_mask) | rn_bits;
+                    }
                 } else if (op.code == OP_LOAD_IDX) {
-                    out[1] = (out[1] & rn_mask) | rn_bits;
+                    uint rb_idx = load_idx_cache_reg(op);
+                    uint dst2 = 2u - skip_w0 - skip_w1;
+                    if (skip_w0 != 0u) out[dst2] = (out[dst2] & rn_mask) | rn_bits;
+                    if (rb_idx != 0u) out[dst2] = (out[dst2] & ~(31u << 16u)) | (rb_idx << 16u);
                 } else if (op.code == OP_STORE) {
                     if (op.ty == 4u) {
-                        out[2] = (out[2] & rn_mask) | rn_bits;
-                        out[3] = (out[3] & rn_mask) | rn_bits;
+                        if (x9_reg != 0u) {
+                            out[2] = (out[2] & rn_mask) | rn_bits;
+                            out[3] = (out[3] & rn_mask) | rn_bits;
+                        }
                     } else {
-                        out[2u - n_skip] = (out[2u - n_skip] & rn_mask) | rn_bits;
+                        uint ra_st = store_val_cache_reg(op);
+                        uint dst2 = 2u - skip_w0 - skip_w1;
+                        if (skip_w0 != 0u) out[dst2] = (out[dst2] & rn_mask) | rn_bits;
+                        if (ra_st != 0u) {
+                            out[dst2] |= ra_st;
+                        } else if (fwd_x9_d) {
+                            out[0] |= 1u;
+                            out[1] |= 1u;
+                        }
                     }
                 } else if (op.code == OP_STORE_IDX) {
-                    out[2] = (out[2] & rn_mask) | rn_bits;
+                    uint ra_st = store_val_cache_reg(op);
+                    uint ri_st = store_idx_cache_reg(op);
+                    uint dst3 = 3u - n_skip;
+                    if (skip_w0 != 0u) out[dst3] = (out[dst3] & rn_mask) | rn_bits;
+                    if (ri_st != 0u) out[dst3] = (out[dst3] & ~(31u << 16u)) | (ri_st << 16u);
+                    if (ra_st != 0u) {
+                        out[body_len - 1u] |= ra_st;
+                    } else if (fwd_x9_d) {
+                        out[0] |= 1u;
+                        out[body_len - 1u] |= 1u;
+                    }
                 }
             } else if (ra_p != 0u || rb_p != 0u) {
                 uint op_wi = (((info1 >> 22u) & 7u) != 0u) ? 2u : 1u;
                 uint op_dst = op_wi - skip_w0 - ((op_wi > 1u) ? skip_w1 : 0u);
-                if (ra_p != 0u) out[op_dst] |= (ra_p << 5u);
+                if (ra_p != 0u) {
+                    if (((out[op_dst] >> 5u) & 31u) == 0u) {
+                        out[op_dst] |= (ra_p << 5u);
+                    } else {
+                        out[op_dst] |= (ra_p << 16u);
+                    }
+                }
                 if (rb_p != 0u) out[op_dst] = (out[op_dst] & ~(31u << 16u)) | (rb_p << 16u);
             } else if (fwd_w3) {
                 out[0] |= 3u;

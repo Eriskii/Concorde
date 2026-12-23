@@ -478,6 +478,7 @@ impl Tcx {
     /// entries/pool/maps. When uniquely owning `layers[0]`, merges all extra layers and `own` in-place so `layers.len()`
     /// collapses to 1 (avoiding multi-layer hash probes on every miss across check, import, and lower).
     pub fn freeze(&mut self) {
+        let grew = !self.own_ents.is_empty() || !self.own_pool.is_empty();
         merge_arc(&mut self.base_ents, &mut self.own_ents);
         merge_arc(&mut self.base_pool, &mut self.own_pool);
         if !self.layers.is_empty() && Arc::strong_count(&self.layers[0]) == 1 {
@@ -499,6 +500,11 @@ impl Tcx {
         } else if !self.own.is_empty() {
             let maps = std::mem::take(&mut self.own);
             self.layers.push(Arc::new(Layer { maps }));
+        }
+        // If `base_ents`/`base_pool` grew while older clones (e.g. `OnDemand::base_tcx`) still hold this
+        // `SharedGoalCache` at the smaller base, isolate a fresh cache so new base IDs never leak into older bases.
+        if grew && Arc::strong_count(&self.shared_goals) > 1 {
+            self.shared_goals = Arc::new(super::shared_cache::SharedGoalCache::new());
         }
         *self.snap.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }

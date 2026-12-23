@@ -104,6 +104,9 @@ impl Fx<'_, '_, '_> {
             let o = (self.far_size + a - 1) & !(a - 1);
             self.far_size = o + size;
             self.far_align = self.far_align.max(a);
+            if self.b.is_recording_frame_objs() {
+                self.far_objs.push((o, size));
+            }
             return Pl { b: Base::Far(o), off: 0, meta: None };
         }
         let sz = size.max(1);

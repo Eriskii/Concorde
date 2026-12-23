@@ -2403,3 +2403,138 @@ fn x86_exec_saturating_fptosi_and_fptoui() {
     let (got, _) = cpu.run_fn(entry_va);
     assert_eq!(got, 0, "x86 saturating OP_FPTOSI/OP_FPTOUI failed at case #{got}");
 }
+
+#[test]
+fn x86_exec_i128_atomics_and_mulovf_aliasing() {
+    let mut ctx = MetalContext::empty().expect("MetalContext");
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 4096, funcs: 4, blocks: 128 }).unwrap();
+    let f = m.declare_func();
+    set_name(&mut m, f, "main");
+    m.entry_func = f.0;
+    {
+        let mut fb = FuncBuilder::new(&mut m, f, 0);
+        let cell = fb.slot_bytes(16, 16);
+        let p_cell = fb.slot(TY_PTR);
+        fb.frame_addr(p_cell, cell);
+        let s_op = fb.slot_bytes(16, 16);
+        let s_old = fb.slot_bytes(16, 16);
+        let s_cur = fb.slot_bytes(16, 16);
+        let s_exp = fb.slot_bytes(16, 16);
+        let s_ok = fb.slot(TY_I8);
+        let s_fail = fb.slot(TY_I64);
+        let mut idx = 1u64;
+
+        let store128 = |fb: &mut FuncBuilder<'_>, slot: u32, v: u128| {
+            let lo = v as u64;
+            let hi = (v >> 64) as u64;
+            push_op(fb, OP_CONST, TY_I64, 0, slot, lo as u32, (lo >> 32) as u32);
+            push_op(fb, OP_CONST, TY_I64, 0, slot + 8, hi as u32, (hi >> 32) as u32);
+        };
+        let assert128 = |fb: &mut FuncBuilder<'_>, got_slot: u32, exp: u128, idx: &mut u64| {
+            let lo = exp as u64;
+            let hi = (exp >> 64) as u64;
+            push_op(fb, OP_CONST, TY_I64, 0, s_exp, lo as u32, (lo >> 32) as u32);
+            push_op(fb, OP_CONST, TY_I64, 0, s_exp + 8, hi as u32, (hi >> 32) as u32);
+            push_op(fb, OP_ICMP_EQ, TY_I128, 0, s_ok, got_slot, s_exp);
+            let next = fb.m.new_block();
+            push_op(fb, OP_JMPNZ, TY_I8, 0, 0, s_ok, next.0);
+            push_op(fb, OP_CONST, TY_I64, 0, s_fail, *idx as u32, (*idx >> 32) as u32);
+            ret_int(fb, TY_I64, s_fail);
+            fb.m.place_block(next);
+            *idx += 1;
+        };
+
+        // 1. All 10 `TY_I128` atomic fetch ops: verify BOTH returned old value AND stored new value!
+        let mut cur: u128 = 0x0000_0001_FFFF_FFFF_FFFF_FFFF_FFFF_FFFE;
+        store128(&mut fb, cell, cur);
+        let ops: &[(u8, u128, u128)] = &[
+            (OP_FETCH_ADD, 5, cur.wrapping_add(5)),
+            (OP_FETCH_SUB, 10, cur.wrapping_add(5).wrapping_sub(10)),
+            (OP_FETCH_AND, 0xFFFF_0000_FFFF_0000_FFFF_0000_FFFF_0000, 0),
+            (OP_FETCH_OR, 0x0000_0000_0000_0001_0000_0000_0000_0003, 0),
+            (OP_FETCH_XOR, 0x8000_0000_0000_0000_0000_0000_0000_0001, 0),
+            (OP_FETCH_NAND, 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFF, 0),
+            (OP_FETCH_SMAX, (-5i128) as u128, 0),
+            (OP_FETCH_SMIN, (-100i128) as u128, 0),
+            (OP_FETCH_UMAX, u128::MAX - 7, 0),
+            (OP_FETCH_UMIN, 42, 0),
+        ];
+        for &(code, arg, _) in ops {
+            let next_v = match code {
+                OP_FETCH_ADD => cur.wrapping_add(arg),
+                OP_FETCH_SUB => cur.wrapping_sub(arg),
+                OP_FETCH_AND => cur & arg,
+                OP_FETCH_OR => cur | arg,
+                OP_FETCH_XOR => cur ^ arg,
+                OP_FETCH_NAND => !(cur & arg),
+                OP_FETCH_SMAX => (cur as i128).max(arg as i128) as u128,
+                OP_FETCH_SMIN => (cur as i128).min(arg as i128) as u128,
+                OP_FETCH_UMAX => cur.max(arg),
+                OP_FETCH_UMIN => cur.min(arg),
+                _ => unreachable!(),
+            };
+            store128(&mut fb, s_op, arg);
+            push_op(&mut fb, code, TY_I128, ORD_ACQREL as u16, s_old, p_cell, s_op);
+            assert128(&mut fb, s_old, cur, &mut idx);
+            push_op(&mut fb, OP_ATOMIC_LOAD, TY_I128, ORD_ACQREL as u16, s_cur, p_cell, 0);
+            assert128(&mut fb, s_cur, next_v, &mut idx);
+            cur = next_v;
+        }
+
+        // 2. `OP_MULOVF_U(TY_I128)` & `OP_MULOVF_S(TY_I128)` with IN-PLACE ALIASING (`d == a` AND `d == b`)!
+        let ali_a = fb.slot_bytes(24, 16);
+        let ali_b = fb.slot_bytes(24, 16);
+        let check_ovf = |fb: &mut FuncBuilder<'_>, slot: u32, exp_flag: u8, idx: &mut u64| {
+            push_op(fb, OP_CONST, TY_I8, 0, s_exp, exp_flag as u32, 0);
+            push_op(fb, OP_ICMP_EQ, TY_I8, 0, s_ok, slot + 16, s_exp);
+            let next = fb.m.new_block();
+            push_op(fb, OP_JMPNZ, TY_I8, 0, 0, s_ok, next.0);
+            push_op(fb, OP_CONST, TY_I64, 0, s_fail, *idx as u32, (*idx >> 32) as u32);
+            ret_int(fb, TY_I64, s_fail);
+            fb.m.place_block(next);
+            *idx += 1;
+        };
+        // Unsigned aliasing `d == a` (non-ovf & ovf) and `d == b` (ovf):
+        for (a_v, b_v, alias_b) in [
+            ((1u128 << 70) + 3, 5u128, false),
+            ((1u128 << 80) + 7, (1u128 << 60) + 9, false),
+            ((1u128 << 64) + 11, (1u128 << 64) + 13, true),
+        ] {
+            let (exp_val, exp_ovf) = a_v.overflowing_mul(b_v);
+            store128(&mut fb, ali_a, a_v);
+            store128(&mut fb, ali_b, b_v);
+            let dst = if alias_b { ali_b } else { ali_a };
+            push_op(&mut fb, OP_MULOVF_U, TY_I128, 0, dst, ali_a, ali_b);
+            assert128(&mut fb, dst, exp_val, &mut idx);
+            check_ovf(&mut fb, dst, u8::from(exp_ovf), &mut idx);
+        }
+        // Signed aliasing `d == a` & `d == b` (negative * positive, overflow, non-overflow):
+        for (a_v, b_v, alias_b) in [
+            (-((1i128 << 70) + 3), 5i128, false),
+            (-((1i128 << 80) + 7), (1i128 << 60) + 9, false),
+            (i128::MIN, -1i128, true),
+            (-((1i128 << 62) + 1), -((1i128 << 62) + 1), true),
+        ] {
+            let (exp_val, exp_ovf) = a_v.overflowing_mul(b_v);
+            store128(&mut fb, ali_a, a_v as u128);
+            store128(&mut fb, ali_b, b_v as u128);
+            let dst = if alias_b { ali_b } else { ali_a };
+            push_op(&mut fb, OP_MULOVF_S, TY_I128, 0, dst, ali_a, ali_b);
+            assert128(&mut fb, dst, exp_val as u128, &mut idx);
+            check_ovf(&mut fb, dst, u8::from(exp_ovf), &mut idx);
+        }
+
+        let zero = c64(&mut fb, 0);
+        ret_int(&mut fb, TY_I64, zero);
+        fb.finish();
+    }
+
+    let cfg = ElfConfig { dead_strip: false, ..ElfConfig::X86_64_LINUX_GNU };
+    let (cpu_elf, _) = compile_bytes(&mut m, cfg).expect("x86 i128 atomics CPU");
+    let (gpu_elf, _) = compile_bytes_gpu(&mut m, cfg, Some(&mut ctx)).expect("x86 i128 atomics GPU");
+    assert_eq!(gpu_elf, cpu_elf, "x86 i128 atomics/mulovf: GPU != CPU!");
+
+    let (mut cpu, entry_va) = X86Cpu::from_elf(&gpu_elf);
+    let (got, _) = cpu.run_fn(entry_va);
+    assert_eq!(got, 0, "x86 i128 atomics/mulovf aliasing failed at case #{got}");
+}

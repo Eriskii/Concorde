@@ -328,13 +328,14 @@ impl Expander {
         }
         let Some(f) = self.file_of_tok(name) else { return none };
         let start = self.files[f].start as usize;
-        let (lo, end) = (self.toks.lo[name] as usize, self.toks.hi[name] as usize);
-        let before = &self.src.base[start..lo];
+        let (raw_lo, raw_hi) = (self.toks.lo[name], self.toks.hi[name]);
+        let site = (self.site_of(raw_lo) as usize).min(self.src.base.len());
+        let before = &self.src.base[start..site.max(start)];
         let line = 1 + super::files::newlines(before);
         // Characters, not bytes (UTF-8 continuation bytes are not counted).
         let chars = |s: &[u8]| s.iter().filter(|&&b| b & 0xC0 != 0x80).count();
         let col = 1 + chars(&before[before.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1)..]);
-        let len = chars(&self.src.base[lo..end]);
+        let len = chars(self.src.text(raw_lo, raw_hi));
         (self.display_path(&self.files[f].path), line, col, line, col + len)
     }
 

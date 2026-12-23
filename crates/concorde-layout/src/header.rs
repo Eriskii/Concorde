@@ -18,7 +18,7 @@ const PAT_BASE: u32 = 0x4000_0000;
 
 pub struct HeaderCx<'a> {
     pub solver: Solver<'a>,
-    pub dump: &'a Dump<'a>,
+    pub dump: Option<&'a Dump<'a>>,
     /// Read only once built: shared by the contexts of parallel lowering shards (`with_table`).
     table: Arc<AdtTable>,
     pub shapes: FxMap<u32, Rc<Adt<u32>>>,
@@ -58,6 +58,21 @@ impl<'a> HeaderCx<'a> {
     /// A context over `tcx` sharing an already built ADT table (`table()` of a context whose interner `tcx` extends):
     /// for parallel lowering shards, which would otherwise each build the table again.
     pub fn with_table(dump: &'a Dump<'a>, world: &'a World, tcx: Tcx, table: Arc<AdtTable>) -> Self {
+        Self::with_opt_dump(Some(dump), world, tcx, table)
+    }
+
+    /// Dump-free context over a deserialized `Arc<AdtTable>` (used by zero-GPU pack-only incremental lowering).
+    pub fn with_table_no_dump(world: &'a World, tcx: Tcx, table: Arc<AdtTable>) -> Self {
+        Self::with_opt_dump(None, world, tcx, table)
+    }
+
+    /// Dump-free context applying `known::apply` to a deserialized `AdtTable`.
+    pub fn with_adts_no_dump(world: &'a World, mut tcx: Tcx, mut table: AdtTable) -> Self {
+        crate::known::apply(&mut table, &mut tcx);
+        Self::with_opt_dump(None, world, tcx, Arc::new(table))
+    }
+
+    fn with_opt_dump(dump: Option<&'a Dump<'a>>, world: &'a World, tcx: Tcx, table: Arc<AdtTable>) -> Self {
         HeaderCx {
             solver: Solver::new(world, tcx),
             dump,
@@ -187,7 +202,13 @@ impl<'a> HeaderCx<'a> {
                             if why.contains(" in field ") {
                                 why
                             } else {
-                                let p = if info.path.is_empty() { self.dump.path(def) } else { info.path.clone() };
+                                let p = if !info.path.is_empty() {
+                                    info.path.clone()
+                                } else if let Some(d) = self.dump {
+                                    d.path(def)
+                                } else {
+                                    format!("def#{def}")
+                                };
                                 if info.kind == AdtKind::Enum {
                                     format!("{why} in field {vi}.{fi} of {p}")
                                 } else {
@@ -252,7 +273,10 @@ impl TyCx for HeaderCx<'_> {
         if t >= PAT_BASE {
             return format!("{{pattern #{}}}", t - PAT_BASE);
         }
-        Printer::new(self.solver.tcx.view(), self.dump).ty(t)
+        match self.dump {
+            Some(d) => Printer::new(self.solver.tcx.view(), d).ty(t),
+            None => format!("ty#{t}"),
+        }
     }
 
     fn kind(&mut self, t: u32) -> Kind<u32> {
@@ -337,7 +361,13 @@ impl HeaderCx<'_> {
                     let Field::Ty(t) = *f else { continue };
                     if t == 0 || self.solver.tcx.flags(t) & (tf::HAS_ERROR | tf::HAS_UNSUPPORTED) != 0 {
                         let text = if t == 0 { "<missing>".to_string() } else { self.text(t) };
-                        let p = if info.path.is_empty() { self.dump.path(def) } else { info.path.clone() };
+                        let p = if !info.path.is_empty() {
+                            info.path.clone()
+                        } else if let Some(d) = self.dump {
+                            d.path(def)
+                        } else {
+                            format!("def#{def}")
+                        };
                         out.push((p, vi, fi, text));
                     }
                 }

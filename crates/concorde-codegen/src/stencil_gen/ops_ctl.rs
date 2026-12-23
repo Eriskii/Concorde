@@ -241,6 +241,44 @@ pub fn define(g: &mut Gen) {
     a.add_hole(true, 16, 16, false, K_PAGEOFF0, S_FUNC_A);
     a.br(16);
     g.def(OP_TAILCALL, TY_I64, 1, a);
+    // Frameless leaf tail call (sub 2 near, sub 3 far; paired with `OP_PROLOGUE` variant 4).
+    let mut a = Asm::new();
+    a.b_hole(S_FUNC_A);
+    g.def(OP_TAILCALL, TY_I64, 2, a);
+    let mut a = Asm::new();
+    a.adrp_hole(16, S_FUNC_A);
+    a.add_hole(true, 16, 16, false, K_PAGEOFF0, S_FUNC_A);
+    a.br(16);
+    g.def(OP_TAILCALL, TY_I64, 3, a);
+    // Callee-saved restore tail calls (`sub 4..=7` restore 1..4 pairs `x19..x26`; `TY_I64` near, `TY_PTR` far).
+    let cs_restores: [(u32, &str); 4] = [
+        (0xA97F_4FB4, "ldp x20, x19, [x29, #-16]"),
+        (0xA97E_57B6, "ldp x22, x21, [x29, #-32]"),
+        (0xA97D_5FB8, "ldp x24, x23, [x29, #-48]"),
+        (0xA97C_67BA, "ldp x26, x25, [x29, #-64]"),
+    ];
+    for pairs in 1..=4usize {
+        let sub = (3 + pairs) as u8;
+        let mut a = Asm::new();
+        for &(w, t) in cs_restores[..pairs].iter().rev() {
+            a.raw(w, t);
+        }
+        a.mov_sp_from(SP, FP);
+        a.pop_frame();
+        a.b_hole(S_FUNC_A);
+        g.def(OP_TAILCALL, TY_I64, sub, a);
+
+        let mut af = Asm::new();
+        for &(w, t) in cs_restores[..pairs].iter().rev() {
+            af.raw(w, t);
+        }
+        af.mov_sp_from(SP, FP);
+        af.pop_frame();
+        af.adrp_hole(16, S_FUNC_A);
+        af.add_hole(true, 16, 16, false, K_PAGEOFF0, S_FUNC_A);
+        af.br(16);
+        g.def(OP_TAILCALL, TY_PTR, sub, af);
+    }
     let mut a = Asm::new();
     a.ld(3, Ext::Zero, 16, SP, S_A);
     a.mov_sp_from(SP, FP);

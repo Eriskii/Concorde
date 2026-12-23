@@ -51,7 +51,7 @@ impl Cx<'_> {
             return Ok(None);
         }
         // (rustc prints the type with full paths, the local crate's without its name.)
-        let krate = self.prov.refs.corpus.specs.get(self.user_krate as usize).map(|s| s.name.clone());
+        let krate = self.prov.as_ref().and_then(|p| p.refs.corpus.specs.get(self.user_krate as usize)).map(|s| s.name.clone());
         let mut name = self.type_name(t);
         if let Some(k) = krate {
             name = strip_crate(&name, &k);

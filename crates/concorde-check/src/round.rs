@@ -1,7 +1,7 @@
 //! The wave driver: setup, constraint generation, rounds of unify + fire until nothing changes, fallback phases.
 
 use crate::ast::Body;
-use crate::cx::{BodyInfo, Chk, ChkScratch, Lang, cf};
+use crate::cx::{BodyInfo, Chk, ChkScratch, Lang, TraitScope, cf};
 use crate::facts::Facts;
 use crate::fire::Fire;
 use crate::stats::WaveStats;
@@ -60,7 +60,7 @@ macro_rules! move_chk_scratch {
         scratch_move!(Chk, $sc, { $($extra: $val,)* scratch_tmp: $sc.tmp }, {
             inf, ty, pexp, bm, pend, alive, by_body, pend_org, callee, adj, target, has_break, const_vars,
             closure_count, closure_path, closure_g, closure_ret, async_ret, closures, tail_coerce, ref_expect,
-            padj, pover, pmut, cl_info, cap_copy, cl_expected, coro, cl_upvars, never_to, diverging, never_scrut,
+            padj, pover, pmut, cl_info, cap_copy, cl_expected, cl_required, coro, cl_upvars, never_to, diverging, never_scrut,
             coerce_to, expect_at, opaque_vars, opaque_opened, oblig_ok, deref_cache, proj_cache, trait_eval_cache, infer_ty0,
             infer_ty1, auto_obligs, errs, err_msgs,
         })
@@ -69,7 +69,7 @@ macro_rules! move_chk_scratch {
         scratch_move!(ChkScratch, $this, { tmp: $this.scratch_tmp, warm_krate: None }, {
             inf, ty, pexp, bm, pend, alive, by_body, pend_org, callee, adj, target, has_break, const_vars,
             closure_count, closure_path, closure_g, closure_ret, async_ret, closures, tail_coerce, ref_expect,
-            padj, pover, pmut, cl_info, cap_copy, cl_expected, coro, cl_upvars, never_to, diverging, never_scrut,
+            padj, pover, pmut, cl_info, cap_copy, cl_expected, cl_required, coro, cl_upvars, never_to, diverging, never_scrut,
             coerce_to, expect_at, opaque_vars, opaque_opened, oblig_ok, deref_cache, proj_cache, trait_eval_cache, infer_ty0,
             infer_ty1, auto_obligs, errs, err_msgs,
         })
@@ -125,8 +125,7 @@ impl<'w> Chk<'w> {
         let mut last_base_scope: &'w [u32] = &[];
         let mut last_has_alias = false;
         let mut last_tr_key: (u32, u32) = (NONE, NONE);
-        let mut last_tr_borrowed = false;
-        let mut last_tr_owned: Option<Vec<u32>> = None;
+        let mut last_tr: Option<TraitScope<'w>> = None;
         let mut last_has_deref_pred = true;
         let has_crate_flags = !lang.crate_flags.is_empty();
         for b in &bodies {
@@ -178,13 +177,8 @@ impl<'w> Chk<'w> {
                 && (!has_body_traits || !f.body_traits.contains_key(&def))
                 && !w.preds_of(def).iter().any(|pr| pr.kind == ppk::TRAIT && pr.a != 0);
             let (traits, has_deref_pred) =
-                if sibling_only && (m, imp) == last_tr_key && (last_tr_borrowed || last_tr_owned.is_some()) {
-                    let tr = if last_tr_borrowed {
-                        std::borrow::Cow::Borrowed(base_scope)
-                    } else {
-                        std::borrow::Cow::Owned(last_tr_owned.as_ref().unwrap().clone())
-                    };
-                    (tr, env != 0 && last_has_deref_pred)
+                if sibling_only && (m, imp) == last_tr_key && let Some(prev) = &last_tr {
+                    (prev.clone(), env != 0 && last_has_deref_pred)
                 } else {
                 sc.tmp.extras.clear();
                 let mut push_extra = |t: u32, check_alias: bool| {
@@ -248,7 +242,7 @@ impl<'w> Chk<'w> {
                     push_extra(t, true);
                 }
                 let out = if !has_alias && sc.tmp.extras.is_empty() {
-                    std::borrow::Cow::Borrowed(base_scope)
+                    TraitScope::Borrowed(base_scope)
                 } else if !has_alias && sc.tmp.extras.len() == 1 {
                     let ex = sc.tmp.extras[0];
                     let pos = base_scope.partition_point(|&x| x < ex);
@@ -256,7 +250,7 @@ impl<'w> Chk<'w> {
                     v.extend_from_slice(&base_scope[..pos]);
                     v.push(ex);
                     v.extend_from_slice(&base_scope[pos..]);
-                    std::borrow::Cow::Owned(v)
+                    TraitScope::Shared(v.into())
                 } else {
                     let mut v = Vec::with_capacity(base_scope.len() + sc.tmp.extras.len());
                     v.extend_from_slice(base_scope);
@@ -279,7 +273,7 @@ impl<'w> Chk<'w> {
                     }
                     v.sort_unstable();
                     v.dedup();
-                    std::borrow::Cow::Owned(v)
+                    TraitScope::Shared(v.into())
                 };
                 let hdp = env != 0
                     && !sc.tmp.bound_traits.is_empty()
@@ -290,16 +284,7 @@ impl<'w> Chk<'w> {
                 if sibling_only && bodies.len() > 1 {
                     last_tr_key = (m, imp);
                     last_has_deref_pred = hdp;
-                    match &out {
-                        std::borrow::Cow::Borrowed(_) => {
-                            last_tr_borrowed = true;
-                            last_tr_owned = None;
-                        }
-                        std::borrow::Cow::Owned(v) => {
-                            last_tr_borrowed = false;
-                            last_tr_owned = Some(v.clone());
-                        }
-                    }
+                    last_tr = Some(out.clone());
                 }
                 (out, hdp)
             };
@@ -338,6 +323,7 @@ impl<'w> Chk<'w> {
         let ents0 = s.tcx.n_ents() as u32;
         lang.coerce_adts.get_or_init(|| Chk::coerce_unsized_adts(w, &s.tcx));
         lang.deref_adts.get_or_init(|| Chk::deref_adts(w, &s.tcx, lang.deref));
+        lang.drop_adts.get_or_init(|| Chk::drop_adts(w, &s.tcx, lang.drop));
         // Reset every pooled buffer in `sc` cleanly while preserving heap capacity.
         sc.inf.reset(nn);
         reset_vec(&mut sc.ty, nn, UNSET);
@@ -356,7 +342,7 @@ impl<'w> Chk<'w> {
         clear_all!(
             sc.pend, sc.alive, sc.pend_org, sc.callee, sc.adj, sc.const_vars, sc.closure_count, sc.closure_path,
             sc.closure_g, sc.closure_ret, sc.async_ret, sc.closures, sc.ref_expect, sc.padj, sc.pover, sc.pmut,
-            sc.cl_info, sc.cap_copy, sc.cl_expected, sc.coro, sc.cl_upvars, sc.never_to, sc.diverging,
+            sc.cl_info, sc.cap_copy, sc.cl_expected, sc.cl_required, sc.coro, sc.cl_upvars, sc.never_to, sc.diverging,
             sc.never_scrut, sc.coerce_to, sc.expect_at, sc.opaque_vars, sc.opaque_opened, sc.auto_obligs, sc.errs, sc.err_msgs,
         );
         if !keep_solver_caches || !single_krate || sc.oblig_ok.len() > 32_768 {
@@ -641,7 +627,7 @@ mod tests {
         chk1.oblig_ok.insert((0, 1, ty::BOOL, super::UNSET), ());
         chk1.deref_cache.insert((0, ty::BOOL), NONE);
         chk1.proj_cache.insert((0, 1, ty::BOOL, super::UNSET), (ty::CHAR, false));
-        chk1.trait_eval_cache.insert((0, 1, ty::BOOL), 2);
+        chk1.trait_eval_cache.insert((0, 1, ty::BOOL, super::UNSET), 2);
         let _ = chk1.typed_with_verdicts(false);
         let (s1, sc) = chk1.into_parts();
 

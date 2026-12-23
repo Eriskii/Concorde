@@ -261,7 +261,8 @@ impl Fx<'_, '_, '_> {
     /// visibility, qualifiers or `fn`).
     fn def_site_byte(&self) -> u32 {
         let start = self.tb.body.span[0][0];
-        let base = &self.cx.prov.ex.src.base;
+        let Some(prov) = self.cx.prov.as_ref() else { return start };
+        let base = &prov.ex.src.base;
         let mut i = start as usize;
         let at = |i: usize, s: &[u8]| base.get(i..i + s.len()) == Some(s);
         while i < base.len() {

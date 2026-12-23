@@ -21,6 +21,7 @@ mod merge;
 mod outs;
 mod round;
 pub(crate) mod scope;
+mod snapshot;
 mod stage;
 
 use crate::arena::{Arena, NONE, k};
@@ -37,6 +38,7 @@ pub use files::FileMeta;
 pub use harness::HarnessCfg;
 pub(crate) use outs::{LastExpand, Out};
 pub use round::RoundStats;
+pub use snapshot::{ExpanderPrivateRef, ExpanderSnapshotParts};
 pub use stage::{DerivedLexed, DerivedTexts, StagePart, StagePlan};
 
 #[derive(Clone)]

@@ -833,10 +833,13 @@ fn diagnostics_polish_codes_no_unsupported_and_cascade_suppression() {
 /// an unproven `+ Send` auto trait during trait upcasting.
 #[test]
 fn unsize_and_upcast_enforce_dyn_auto_traits() {
+    use concorde_ty::consts::pk as ppk;
     use concorde_ty::solve_cpu::consts::dyf;
+    use concorde_ty::solve_cpu::world::Pred;
 
     let mut tcx = base_tcx();
     let empty = tcx.intern_list(&[]);
+    let self_list = tcx.intern_list(&[ty::SELF_PARAM]);
     let s_ty = tcx.mk(tk::ADT, 1, empty);
     let l_sub = tcx.intern_list(&[2, 0, 0, 0]);
     let l_super_send = tcx.intern_list(&[3, 1, 4, 0, 0]);
@@ -851,12 +854,17 @@ fn unsize_and_upcast_enforce_dyn_auto_traits() {
     w.defs = vec![
         def(dk::MOD, NONE, 0),
         def(dk::STRUCT, 0, 0), // 1: S
-        def(dk::TRAIT, 0, 0),  // 2: Sub
+        def(dk::TRAIT, 0, 0),  // 2: Sub: Super
         def(dk::TRAIT, 0, 0),  // 3: Super
         def(dk::TRAIT, 0, 0),  // 4: Send (auto)
         def(dk::FN, 0, 0),     // 5: fn test
     ];
+    w.gen_total[2] = 1;
+    w.gen_total[3] = 1;
     w.dflags[4] = dyf::AUTO;
+    w.preds.push(Pred { kind: ppk::TRAIT, tags: ppk::TAG_PRED | ppk::TAG_SUPER, neg: false, a: self_list, b: 3 });
+    w.pred_first[2] = 0;
+    w.pred_count[2] = 1;
     w.ty_of[5] = sig;
     let f = empty_facts(&w);
     let lang = Lang::new(&f);
@@ -869,6 +877,7 @@ fn unsize_and_upcast_enforce_dyn_auto_traits() {
     assert!(pushed_send, "unsize_hint to `dyn Super + Send` must emit `Send` obligation");
     assert!(chk.is_upcast(dyn_sub_send, dyn_super_send), "dyn Sub + Send -> dyn Super + Send is valid");
     assert!(!chk.is_upcast(dyn_sub, dyn_super_send), "dyn Sub -> dyn Super + Send must be rejected");
+    assert!(!chk.is_upcast(dyn_super_send, dyn_sub_send), "dyn Super + Send -> dyn Sub + Send downcast must be rejected");
 }
 
 /// Wave 51: post-`Completer` auto-trait re-check catches a closure capturing a `!Send` local when passed to

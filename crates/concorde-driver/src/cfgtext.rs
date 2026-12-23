@@ -168,12 +168,29 @@ fn holds_eval(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32, strict:
     }
 }
 
+/// Whether `m` is an emitted `cfg(pred)` (or nested `cfg_attr(p, cfg(pred))`) whose predicate evaluates to `false`.
+fn disables_cfg(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match (m.name.as_str(), m.list.as_deref()) {
+        ("cfg", Some([pred])) => holds_eval(pred, cfgs, target, 0, false) != Some(true),
+        ("cfg_attr", Some([pred, attrs @ ..])) if holds_eval(pred, cfgs, target, 0, false) == Some(true) => {
+            attrs.iter().any(|a| disables_cfg(a, cfgs, target, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// Whether the attribute `meta` enables a language feature: `feature(..)`, or `cfg_attr(pred, attrs..)` with a
-/// predicate that holds and a `feature(..)` among its attributes.
+/// predicate that holds and a `feature(..)` among its attributes (ignoring branches disabled by an emitted false `cfg`).
 fn enables_feature(m: &Meta, cfgs: &[String], target: TargetSpec, depth: u32) -> bool {
     match (m.name.as_str(), m.list.as_deref()) {
         ("feature", Some(_)) => true,
         ("cfg_attr", Some([pred, attrs @ ..])) if depth < 32 && holds_eval(pred, cfgs, target, 0, false) == Some(true) => {
+            if attrs.iter().any(|a| disables_cfg(a, cfgs, target, depth + 1)) {
+                return false;
+            }
             attrs.iter().any(|a| enables_feature(a, cfgs, target, depth + 1))
         }
         _ => false,
@@ -218,6 +235,9 @@ mod tests {
             ("doc = \"⚠️\"", false),
             ("doc = self_test!(/** ## ⚠️ Can lead to explosions */)", false),
             ("cfg_attr(feature = \"std\", doc = \"🚀\", feature(x))", true),
+            ("cfg_attr(all(), cfg(any()), feature(x))", false),
+            ("cfg_attr(all(), cfg_attr(all(), cfg(any())), feature(x))", false),
+            ("cfg_attr(all(), cfg(all()), feature(x))", true),
         ] {
             assert_eq!(attr_enables_feature(attr, &cfgs, TargetSpec::HOST), want, "attr={attr}");
         }

@@ -7,6 +7,7 @@
 //! are borrows and moves at the closure); a construct the walk does not follow gives up on the body (no errors).
 
 use crate::Cx;
+pub use crate::build_closure::ClosureSummary;
 pub use crate::cache::SharedCache;
 pub(crate) use crate::cache::{SmallU32, WellKnown, ty_has_ref};
 use crate::ir::*;
@@ -20,6 +21,9 @@ use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::goal::Clause;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
+/// The field key of every field of a union.
+pub(crate) const UNION_FIELD: u32 = 0x3FFF_FFFF;
+
 /// Inline loan source slots for a place (at most 2 per bucket; zero heap allocation).
 #[derive(Clone, Copy)]
 pub(crate) struct Slots {
@@ -31,38 +35,15 @@ pub(crate) struct Slots {
 
 impl Slots {
     #[inline]
-    fn empty() -> Slots {
-        Slots { top: [0; 2], n_top: 0, inner: [0; 2], n_inner: 0 }
-    }
+    fn empty() -> Slots { Slots { top: [0; 2], n_top: 0, inner: [0; 2], n_inner: 0 } }
     #[inline]
-    fn one(top: u32, inner: u32) -> Slots {
-        Slots { top: [top, 0], n_top: 1, inner: [inner, 0], n_inner: 1 }
-    }
+    fn one(top: u32, inner: u32) -> Slots { Slots { top: [top, 0], n_top: 1, inner: [inner, 0], n_inner: 1 } }
     #[inline]
-    fn both(a: u32, b: u32) -> Slots {
-        Slots { top: [a, b], n_top: 2, inner: [a, b], n_inner: 2 }
-    }
+    fn both(a: u32, b: u32) -> Slots { Slots { top: [a, b], n_top: 2, inner: [a, b], n_inner: 2 } }
     #[inline]
-    pub fn tops(&self) -> &[u32] {
-        &self.top[..self.n_top as usize]
-    }
+    pub fn tops(&self) -> &[u32] { &self.top[..self.n_top as usize] }
     #[inline]
-    pub fn inners(&self) -> &[u32] {
-        &self.inner[..self.n_inner as usize]
-    }
-}
-
-/// Summary of which captures/parameters of a closure body flow into its `ret_val`.
-/// Bits per capture/param: `1` = own borrow, `2` = `TOP`, `4` = `INNER`.
-#[derive(Clone, Default)]
-pub struct ClosureSummary {
-    pub cap_mask: Vec<u8>,
-    pub item_cap_mask: Vec<u8>,
-    pub ret_inner_cap_mask: Vec<u8>,
-    pub param_mask: u8,
-    pub item_param_mask: u8,
-    pub ret_split_future: bool,
-    pub known: bool,
+    pub fn inners(&self) -> &[u32] { &self.inner[..self.n_inner as usize] }
 }
 
 /// An evaluated expression before it is consumed: a place, a value (its value id, or NONE when it carries no loans),
@@ -174,10 +155,7 @@ fn build_with(
     let krate = cx.f.krate.get(tb.def as usize).copied().unwrap_or(0);
     let edition_2024 = cx.f.crate_edition.get(krate as usize).is_some_and(|&e| e >= 2024);
     let is_fn_body = matches!(cx.w.kind(tb.def), dk::FN | dk::ASSOC_FN);
-    // (The `carries` memo holds across bodies: it does not depend on the param env.)
-    if !sc.copy.is_empty() {
-        sc.copy.clear();
-    }
+    sc.copy.clear();
     let mut keep = std::mem::take(&mut sc.keep);
     let body_len = tb.body.len();
     if keep.local_of.len() < body_len {
@@ -194,6 +172,8 @@ fn build_with(
     keep.tuple_inner_only_vals.clear();
     keep.temp_ref_vals.clear();
     keep.split_fut_refs.clear();
+    keep.path_ix.clear();
+    keep.closures.clear();
     if !tb.adj.is_empty() {
         if keep.has_adj.len() < body_len {
             keep.has_adj.resize(body_len, false);
@@ -204,15 +184,7 @@ fn build_with(
             }
         }
     }
-    if !keep.path_ix.is_empty() {
-        keep.path_ix.clear();
-    }
-    if !keep.closures.is_empty() {
-        keep.closures.clear();
-    }
-    if !tb.closures.is_empty() {
-        keep.closures.extend(tb.closures.iter().enumerate().map(|(i, c)| (c.node, i)));
-    }
+    keep.closures.extend(tb.closures.iter().enumerate().map(|(i, c)| (c.node, i)));
     let mut b = B {
         cx,
         tb,
@@ -238,7 +210,7 @@ fn build_with(
         Some(ci) => {
             let res = b.closure_body(ci);
             if res.is_ok() && ci < b.k.closure_summaries.len() {
-                b.k.closure_summaries[ci] = summarize_closure(&b, ci);
+                b.k.closure_summaries[ci] = crate::build_closure::summarize_closure(&b, ci);
             }
             res
         }
@@ -258,145 +230,6 @@ fn build_with(
     }
     sc.keep = b.k;
     r.map(|_| errors)
-}
-
-/// Computes which captures and parameters of closure `ci` can flow into its `ret_val` via reverse-BFS over `ir.edges`.
-fn summarize_closure(b: &B<'_, '_>, ci: usize) -> ClosureSummary {
-    let cl = &b.tb.closures[ci];
-    let n_caps = cl.caps.len();
-    let rv = b.ir.ret_val;
-    let n_slots = (b.ir.n_vals as usize) * 2;
-    if rv == NONE || n_slots == 0 {
-        return ClosureSummary {
-            cap_mask: vec![0; n_caps],
-            item_cap_mask: vec![],
-            ret_inner_cap_mask: vec![],
-            param_mask: 0,
-            item_param_mask: 0,
-            ret_split_future: false,
-            known: true,
-        };
-    }
-    let (mut rev_off, mut rev_data, mut stack) = (vec![], vec![], Vec::with_capacity(16));
-    crate::check::build_csr(n_slots, &mut rev_off, &mut rev_data, &mut stack, |push| {
-        for &(from, to) in &b.ir.edges {
-            if (from as usize) < n_slots && (to as usize) < n_slots {
-                push(to as usize, from);
-            }
-        }
-    });
-    let mut reach = vec![false; n_slots];
-    let mut local_loan_reaches = vec![false; b.ir.locals.len()];
-    let mut run_bfs = |seeds: &[u32], reach: &mut [bool], local_loan: &mut [bool], mut param_own: Option<&mut [bool]>| {
-        reach.fill(false);
-        stack.clear();
-        for &s in seeds {
-            if (s as usize) < n_slots && !reach[s as usize] {
-                reach[s as usize] = true;
-                stack.push(s);
-            }
-        }
-        while let Some(s) = stack.pop() {
-            for &pred in &rev_data[rev_off[s as usize] as usize..rev_off[s as usize + 1] as usize] {
-                if !reach[pred as usize] {
-                    reach[pred as usize] = true;
-                    stack.push(pred);
-                }
-            }
-        }
-        local_loan.fill(false);
-        if let Some(po) = param_own.as_deref_mut() {
-            po.fill(false);
-        }
-        for l in &b.ir.loans {
-            if (l.slot as usize) < n_slots
-                && reach[l.slot as usize]
-                && let place = &b.ir.places[l.place as usize]
-                && let Root::Local(loc) = place.root
-                && (loc as usize) < local_loan.len()
-            {
-                local_loan[loc as usize] = true;
-                if let Some(po) = param_own.as_deref_mut()
-                    && !matches!(place.projs.first(), Some(Proj::Deref(Ptr::Shared)))
-                {
-                    po[loc as usize] = true;
-                }
-            }
-        }
-    };
-    let slot_mask = |reach: &[bool], own: bool, val: u32| -> u8 {
-        let mut m = u8::from(own);
-        if val != NONE {
-            let (t, i) = (Ir::slot(val, TOP) as usize, Ir::slot(val, INNER) as usize);
-            if t < n_slots && reach[t] {
-                m |= 2;
-            }
-            if i < n_slots && reach[i] {
-                m |= 4;
-            }
-        }
-        m
-    };
-    let collect_caps = |reach: &[bool], local_loan: &[bool]| -> Vec<u8> {
-        cl.caps
-            .iter()
-            .map(|cap| {
-                let li = b.k.local_of.get(b.alias_root(cap.var) as usize).copied().unwrap_or(NONE);
-                b.ir.locals.get(li as usize).map_or(0, |loc| slot_mask(reach, local_loan[li as usize], loc.val))
-            })
-            .collect()
-    };
-    let collect_params = |reach: &[bool], param_own: &[bool]| -> u8 {
-        b.ir.locals
-            .iter()
-            .enumerate()
-            .filter(|(_, loc)| loc.param)
-            .fold(0u8, |pm, (li, loc)| pm | slot_mask(reach, param_own[li], loc.val))
-    };
-    // For parameters, reborrows through a leading shared reference (`&*param` / `&**param`) do not borrow
-    // the parameter's own stack slot; their lifetimes are tracked through `param.TOP` / `param.INNER`.
-    let mut param_own_loan_reaches = vec![false; b.ir.locals.len()];
-    run_bfs(
-        &[Ir::slot(rv, TOP), Ir::slot(rv, INNER)],
-        &mut reach,
-        &mut local_loan_reaches,
-        Some(&mut param_own_loan_reaches),
-    );
-    let param_mask = collect_params(&reach, &param_own_loan_reaches);
-    let cap_mask = if n_caps > 0 { collect_caps(&reach, &local_loan_reaches) } else { vec![] };
-    let ret_is_ref = matches!(b.cx.tys.kind(cl.ret), tk::REF | tk::REF_MUT);
-    let ret_split_future = b.ret_split_future_state == 1;
-    let need_top_bfs = ret_split_future
-        || (n_caps > 0
-            && (ret_is_ref || (b.shared.well_known(b.cx).is_split_iter_adapter(b.cx, cl.ret) && !b.ret_has_split_future_iter)));
-    let (item_cap_mask, item_param_mask) = if need_top_bfs {
-        run_bfs(
-            &[Ir::slot(rv, TOP)],
-            &mut reach,
-            &mut local_loan_reaches,
-            ret_split_future.then_some(&mut param_own_loan_reaches),
-        );
-        let icm = if n_caps > 0 { collect_caps(&reach, &local_loan_reaches) } else { vec![] };
-        let ipm = if ret_split_future { collect_params(&reach, &param_own_loan_reaches) } else { param_mask };
-        (icm, ipm)
-    } else {
-        (vec![], param_mask)
-    };
-    let ret_inner_cap_mask = if n_caps > 0 && ret_is_ref {
-        run_bfs(&[Ir::slot(rv, INNER)], &mut reach, &mut local_loan_reaches, None);
-        collect_caps(&reach, &local_loan_reaches)
-    } else {
-        vec![]
-    };
-    ClosureSummary {
-        cap_mask,
-        item_cap_mask,
-        ret_inner_cap_mask,
-        param_mask,
-        item_param_mask,
-        ret_split_future,
-        known: true,
-    }
 }
 
 /// Bitflags for `Keep::val_flags[v]` (O(1) per-value metadata without linear scans).
@@ -683,21 +516,9 @@ impl B<'_, '_> {
     /// `sig::struct_field_buckets` (bit 0 = `TOP`, bit 1 = `INNER`, bit 2 = `outer_ref_top`, bit 4 = `outer_ref_inner`).
     fn field_bucket_mask(&mut self, p: &Place, root_ty: u32) -> Option<u8> {
         let Some(&Proj::Field(idx)) = p.projs.first() else { return None };
-        if idx >= 0x3FFF_FFFF {
-            return None;
-        }
-        let rty = match p.root {
-            Root::Local(l) => self.ir.locals[l as usize].ty,
-            _ => root_ty,
-        };
-        if !self.cx.tys.ok(rty) {
-            return None;
-        }
-        let e = self.cx.tys.ent(rty);
-        if e[0] != tk::ADT {
-            return None;
-        }
-        self.sigs.struct_field_buckets(self.shared, self.cx, e[1]).and_then(|b| b.get(idx as usize).copied())
+        let rty = match p.root { Root::Local(l) => self.ir.locals[l as usize].ty, _ => root_ty };
+        let adt = (idx < UNION_FIELD).then(|| self.adt_def(rty)).flatten()?;
+        self.sigs.struct_field_buckets(self.shared, self.cx, adt).and_then(|b| b.get(idx as usize).copied())
     }
 
     /// The slots the value at place `p` holds its loans in: `(top sources, inner sources)`.
@@ -712,21 +533,14 @@ impl B<'_, '_> {
         {
             return s;
         }
-        let rty = match p.root {
-            Root::Local(l) => self.ir.locals[l as usize].ty,
-            _ => root_ty,
-        };
+        let rty = match p.root { Root::Local(l) => self.ir.locals[l as usize].ty, _ => root_ty };
         if p.projs.len() >= 2
             && matches!(p.projs[0], Proj::Deref(Ptr::Shared | Ptr::Mut))
             && let Proj::Field(idx) = p.projs[1]
-            && idx < 0x3FFF_FFFF
+            && idx < UNION_FIELD
             && let Some(tv) = self.temp_ref_val(v)
-            && let Some(pty) = self.cx.tys.pointee(rty)
-            && self.cx.tys.ok(pty)
-            && let e = self.cx.tys.ent(pty)
-            && e[0] == tk::ADT
-            && let Some(mask) =
-                self.sigs.struct_field_buckets(self.shared, self.cx, e[1]).and_then(|b| b.get(idx as usize).copied())
+            && let Some(adt) = self.cx.tys.pointee(rty).and_then(|pty| self.adt_def(pty))
+            && let Some(mask) = self.sigs.struct_field_buckets(self.shared, self.cx, adt).and_then(|b| b.get(idx as usize).copied())
             && let Some(s) = field_mask_slots(mask, Ir::slot(tv, TOP), Ir::slot(tv, INNER), &p.projs[2..])
         {
             return s;
@@ -818,14 +632,10 @@ impl B<'_, '_> {
     }
 
     pub(crate) fn is_ref_elem_seq_ty(&mut self, t: u32) -> bool {
-        if !self.cx.tys.ok(t) {
-            return false;
-        }
-        let e = self.cx.tys.ent(t);
-        match e[0] {
-            tk::ARRAY | tk::SLICE => self.is_ref_elem_ty(e[1]),
-            tk::ADT if WellKnown::eq(self.shared.well_known(self.cx).vec_adt, e[1]) => {
-                self.cx.tys.list(e[2]).first().copied().is_some_and(|el| self.is_ref_elem_ty(el))
+        match self.cx.tys.ent(t) {
+            [tk::ARRAY | tk::SLICE, elem, ..] => self.is_ref_elem_ty(elem),
+            [tk::ADT, adt, args, _] if WellKnown::eq(self.shared.well_known(self.cx).vec_adt, adt) => {
+                self.cx.tys.list(args).first().copied().is_some_and(|el| self.is_ref_elem_ty(el))
             }
             _ => false,
         }
@@ -836,14 +646,12 @@ impl B<'_, '_> {
         let moves = may_move && ty != 0 && !self.is_copy(ty);
         let v = self.val_for(ty);
         self.def_val(v, node);
-        if let Root::Local(_) = p.root {
+        if let Root::Local(l) = p.root {
             let id = self.place_id(p);
             self.pt(op::ACCESS, id, if moves { acc::MOVE } else { acc::READ }, node);
             if moves && let Some(path) = self.path_of(p) {
                 self.pt(op::MOVE, path, 0, node);
-                if let Root::Local(l) = p.root {
-                    self.ir.locals[l as usize].moved = true;
-                }
+                self.ir.locals[l as usize].moved = true;
             }
         }
         if moves && !p.projs.is_empty() {
@@ -893,28 +701,20 @@ impl B<'_, '_> {
             Root::Local(l) => self.ir.locals[l as usize].node,
             _ => NONE,
         };
-        if matches!(last_ptr, Some(Ptr::Shared | Ptr::Mut)) {
+        let (code, msg) = if matches!(last_ptr, Some(Ptr::Shared | Ptr::Mut)) {
             let elem = p.projs.iter().rev().find(|x| !matches!(x, Proj::Field(_)));
-            let (code, msg) = if matches!(elem, Some(Proj::Index | Proj::Elem { .. } | Proj::Sub { .. })) {
+            if matches!(elem, Some(Proj::Index | Proj::Elem { .. } | Proj::Sub { .. })) {
                 (508, "cannot move out of type, a non-copy array")
             } else {
                 (507, "cannot move out of a value which is behind a reference")
-            };
-            self.errors.push(crate::Error { code, node, msg: msg.into(), subject });
+            }
+        } else if p.projs.iter().any(|x| matches!(x, Proj::Index)) {
+            (508, "cannot move out of type, a non-copy array")
+        } else {
+            self.check_move_out_of_drop(p, root_ty, node, subject);
             return;
-        }
-        // Moving out of an owned array/slice (or `Box<[T]>`) via runtime index `arr[i]`: E0508.
-        if p.projs.iter().any(|x| matches!(x, Proj::Index)) {
-            self.errors.push(crate::Error {
-                code: 508,
-                node,
-                msg: "cannot move out of type, a non-copy array".into(),
-                subject,
-            });
-            return;
-        }
-        // Moving a projected field/element out of an ADT implementing `Drop` (excluding `Box<T>`): E0509.
-        self.check_move_out_of_drop(p, root_ty, node, subject);
+        };
+        self.errors.push(crate::Error { code, node, msg: msg.into(), subject });
     }
 
     fn check_move_out_of_drop(&mut self, p: &Place, root_ty: u32, node: u32, subject: u32) {
@@ -951,17 +751,11 @@ impl B<'_, '_> {
                 return;
             }
             match proj {
-                Proj::Deref(Ptr::Box) => {
-                    t = self.cx.tys.pointee(t).unwrap_or(0);
-                    last_adt_args = 0;
-                }
+                Proj::Deref(Ptr::Box) => (t, last_adt_args) = (self.cx.tys.pointee(t).unwrap_or(0), 0),
                 Proj::Deref(_) => return,
                 Proj::Field(idx) => match e[0] {
-                    tk::TUPLE => {
-                        t = self.cx.tys.list(e[1]).get(idx as usize).copied().unwrap_or(0);
-                        last_adt_args = 0;
-                    }
-                    tk::ADT if self.cx.w.kind(e[1]) == dk::STRUCT && idx < 0x3FFF_FFFF => {
+                    tk::TUPLE => (t, last_adt_args) = (self.cx.tys.list(e[1]).get(idx as usize).copied().unwrap_or(0), 0),
+                    tk::ADT if self.cx.w.kind(e[1]) == dk::STRUCT && idx < UNION_FIELD => {
                         last_adt_args = e[2];
                         t = self
                             .cx
@@ -974,10 +768,7 @@ impl B<'_, '_> {
                     }
                     _ => return,
                 },
-                Proj::Elem { .. } => {
-                    t = if matches!(e[0], tk::ARRAY | tk::SLICE) { e[1] } else { 0 };
-                    last_adt_args = 0;
-                }
+                Proj::Elem { .. } => (t, last_adt_args) = (if matches!(e[0], tk::ARRAY | tk::SLICE) { e[1] } else { 0 }, 0),
                 Proj::Index | Proj::Sub { .. } => return,
             }
         }
@@ -1091,7 +882,11 @@ impl B<'_, '_> {
                 {
                     self.k.split_fut_refs.push((t, fv));
                 }
-                self.reborrow_flows(&p, o.root_ty, t, mutable, read);
+                let cell_wb = !mutable
+                    && rv != NONE
+                    && self.cx.tys.kind(o.ty) == tk::ADT
+                    && self.shared.well_known(self.cx).is_cell_ty(self.cx, o.ty);
+                self.reborrow_flows(&p, o.root_ty, t, mutable, cell_wb, read);
             }
         }
         t
@@ -1129,8 +924,6 @@ impl B<'_, '_> {
             return false;
         }
         let mut cur = borrow_node;
-        // Phase 1: when borrowing inside a place projection (`&*make_deref()`, `&make_vec()[i]`, `&make_deref().f`),
-        // walk up through extending place projections until the enclosing non-raw `&` / `&mut` (`E_REF`).
         if self.kind(cur) != k::E_REF {
             let mut found_ref = false;
             for _ in 0..64 {
@@ -1141,11 +934,7 @@ impl B<'_, '_> {
                 match self.kind(p) {
                     k::E_PAREN => {}
                     k::E_UNARY if self.fl(p) & 3 == k::U_DEREF => {}
-                    k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX => {
-                        if self.kids(p).first() != Some(&cur) {
-                            return false;
-                        }
-                    }
+                    k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX if self.kids(p).first() == Some(&cur) => {}
                     k::E_REF if self.fl(p) & k::F_REF_RAW == 0 && self.kids(p).first() == Some(&cur) => {
                         cur = p;
                         found_ref = true;
@@ -1161,7 +950,6 @@ impl B<'_, '_> {
         } else if self.fl(cur) & k::F_REF_RAW != 0 {
             return false;
         }
-        // Phase 2: walk up from the extending `&` / `&mut` through extending value expressions to `self.let_init`.
         for _ in 0..64 {
             if cur == self.let_init {
                 return true;
@@ -1171,20 +959,12 @@ impl B<'_, '_> {
                 return false;
             }
             match self.kind(p) {
-                k::E_PAREN
-                | k::E_TUPLE
-                | k::E_ARRAY
-                | k::E_REPEAT
-                | k::E_RANGE
-                | k::E_STRUCT
-                | k::E_FIELD_INIT
-                | k::E_CAST
-                | k::STMT_EXPR => {}
+                k::E_PAREN | k::E_TUPLE | k::E_ARRAY | k::E_REPEAT | k::E_RANGE | k::E_STRUCT | k::E_FIELD_INIT
+                | k::E_CAST | k::STMT_EXPR => {}
                 k::E_REF if self.fl(p) & k::F_REF_RAW == 0 => {}
                 k::E_BLOCK
                     if self.fl(p) & (k::F_ASYNC | k::F_GEN) == 0
-                        && self.kids(p).into_iter().rfind(|&c| !matches!(self.kind(c), k::LIFETIME | k::ATTR))
-                            == Some(cur) => {}
+                        && self.kids(p).into_iter().rfind(|&c| !matches!(self.kind(c), k::LIFETIME | k::ATTR)) == Some(cur) => {}
                 k::E_IF => {
                     let kids = self.kids(p);
                     let has_else = self.fl(p) & k::F_HAS_ELSE != 0;
@@ -1232,7 +1012,7 @@ impl B<'_, '_> {
     /// through references holds the regions of its supporting prefixes (NLL): the references dereferenced, from the
     /// last one back, stopping after the first shared one. A mutable borrow writes back into where the data's regions
     /// live (invariance).
-    fn reborrow_flows(&mut self, p: &Place, root_ty: u32, t: u32, mutable: bool, read: BorrowRead) {
+    fn reborrow_flows(&mut self, p: &Place, root_ty: u32, t: u32, mutable: bool, cell_wb: bool, read: BorrowRead) {
         let mut derefs = [0usize; MAX_PROJS];
         let mut n_derefs = 0usize;
         for (i, x) in p.projs.iter().enumerate() {
@@ -1265,6 +1045,8 @@ impl B<'_, '_> {
                     self.flow(v, sb, t, INNER);
                     if mutable {
                         self.flow(t, INNER, v, sb);
+                    } else if cell_wb {
+                        self.flow(t, INNER, v, INNER);
                     }
                 }
             }
@@ -1275,22 +1057,17 @@ impl B<'_, '_> {
         for &s in slots.tops() {
             self.edge(s, Ir::slot(t, TOP));
         }
-        if read == BorrowRead::InnerOnly
-            && n_derefs == 1
-            && p.projs.len() == 1
-            && let Some(tv) = self.temp_ref_val(self.root_val(p))
-        {
-            let ti = Ir::slot(tv, INNER);
-            self.edge(ti, Ir::slot(t, INNER));
-            if mutable {
-                self.edge(Ir::slot(t, INNER), ti);
-            }
+        let write_back = mutable || cell_wb;
+        let single_ti = if read == BorrowRead::InnerOnly && n_derefs == 1 && p.projs.len() == 1 {
+            self.temp_ref_val(self.root_val(p)).map(|tv| Ir::slot(tv, INNER))
         } else {
-            for &s in slots.inners() {
-                self.edge(s, Ir::slot(t, INNER));
-                if mutable {
-                    self.edge(Ir::slot(t, INNER), s);
-                }
+            None
+        };
+        let inners = single_ti.as_ref().map_or_else(|| slots.inners(), std::slice::from_ref);
+        for &s in inners {
+            self.edge(s, Ir::slot(t, INNER));
+            if write_back {
+                self.edge(Ir::slot(t, INNER), s);
             }
         }
         for &d in derefs[..n_derefs].iter().rev() {
@@ -1391,7 +1168,6 @@ impl B<'_, '_> {
                 self.use_val(v, node);
             }
             self.pt(op::DEAD, l, 0, node);
-            let v = self.ir.locals[l as usize].val;
             self.def_val(v, node);
         }
     }
@@ -1425,7 +1201,7 @@ impl B<'_, '_> {
 
     // ---- the body
 
-    fn finish_body(&mut self, v: u32, tail_node: u32, exit_node: u32) {
+    pub(crate) fn finish_body(&mut self, v: u32, tail_node: u32, exit_node: u32) {
         if self.reachable {
             let rv = self.ir.ret_val;
             self.merge_into(v, rv, tail_node);
@@ -1443,7 +1219,7 @@ impl B<'_, '_> {
         }
     }
 
-    fn init_entry(&mut self, ret_ty: u32) {
+    pub(crate) fn init_entry(&mut self, ret_ty: u32) {
         let entry = self.new_block();
         self.ir.exit = self.new_block();
         self.enter(entry);
@@ -1473,93 +1249,34 @@ impl B<'_, '_> {
         Ok(())
     }
 
-    /// Walks the body of closure or `async`/`gen` block `ci` as its own CFG, initializing captured upvars and
-    /// closure parameters at entry so borrowck catches use-after-move, aliasing, and dangling-ref errors inside.
-    fn closure_body(&mut self, ci: usize) -> Result<(), Gave> {
-        let cl = &self.tb.closures[ci];
-        let (node, ret_ty) = (cl.node, cl.ret);
-        if node as usize >= self.tb.body.len() {
-            return Err("bad closure node");
+    /// Whether parameter type `t` can mutate caller-owned memory (`&mut T`, `&Cell`-family, or a tuple/array/struct
+    /// holding one directly), so loans written into `INNER` must flow back into `v_param`.
+    fn has_caller_writeback(&self, t: u32, depth: u32) -> bool {
+        if depth >= 3 || !self.cx.tys.ok(t) {
+            return false;
         }
-        self.is_fn_body = true;
-        self.init_entry(ret_ty);
-        // Initialize every outer variable captured by this closure/coroutine. By-value captures are owned by the
-        // closure (declared in scope 0 so returning a ref to them is `E0515`, except for `async` closures whose
-        // returned lending `CallRefFuture<'_>` is allowed to borrow `self`'s captures); borrow captures
-        // (`IMM`/`MUT`/`UNIQUE`) live in the outer frame (initialized at entry, not killed at closure exit).
-        let is_async_closure = self.kind(node) == k::E_CLOSURE && self.fl(node) & k::F_ASYNC != 0;
-        let is_move_closure = self.kind(node) == k::E_CLOSURE && self.fl(node) & k::F_MOVE != 0;
-        let mut cap_roots: Vec<(u32, bool)> = Vec::new();
-        for cap in &self.tb.closures[ci].caps {
-            let root = self.alias_root(cap.var);
-            if root as usize >= self.tb.body.len() {
-                continue;
+        let e = self.cx.tys.ent(t);
+        match e[0] {
+            tk::REF_MUT => true,
+            tk::REF => self.shared.well_known(self.cx).is_cell_ty(self.cx, e[1]),
+            tk::TUPLE => self.cx.tys.list(e[1]).iter().any(|&a| self.has_caller_writeback(a, depth + 1)),
+            tk::ARRAY => self.has_caller_writeback(e[1], depth + 1),
+            tk::ADT => {
+                self.cx.tys.list(e[2]).iter().any(|&a| {
+                    a & concorde_ty::consts::CONST_TAG == 0 && self.has_caller_writeback(a, depth + 1)
+                }) || (self.cx.w.kind(e[1]) == dk::STRUCT
+                    && self.cx.f.fields.get(&e[1]).is_some_and(|fs| {
+                        fs.iter().any(|&fd| {
+                            self.cx.w.ty_of.get(fd as usize).copied().is_some_and(|ft| self.has_caller_writeback(ft, depth + 1))
+                        })
+                    }))
             }
-            let by_val = cap.kind == concorde_check::capture_place::VALUE;
-            if let Some(entry) = cap_roots.iter_mut().find(|(r, _)| *r == root) {
-                entry.1 &= by_val;
-            } else {
-                cap_roots.push((root, by_val));
-            }
+            _ => false,
         }
-        for (root, all_by_val) in cap_roots {
-            let l = self.local(root);
-            let v = self.ir.locals[l as usize].val;
-            let lty = self.ir.locals[l as usize].ty;
-            if v != NONE {
-                self.ir.param_vals.push(v);
-                // If an outer `let f = async { ... };` binding was already summarized as a split future,
-                // preserve its `TOP`/`INNER` split when awaited inside a later `async` block capturing `f`.
-                let p = self.tb.body.parent[root as usize];
-                if p != concorde_check::ast::NONE
-                    && self.kind(p) == k::STMT_LET
-                    && let Some(&init) = self.kids(p).last()
-                    && init != root
-                    && self.kind(init) == k::E_BLOCK
-                    && self.fl(init) & k::F_ASYNC != 0
-                    && let Some(&ici) = self.k.closures.get(&init)
-                    && self.k.closure_summaries.get(ici).is_some_and(|s| s.known)
-                {
-                    self.set_val_flag(v, VF_SPLIT_FUTURE);
-                }
-            }
-            if all_by_val && !is_async_closure && (is_move_closure || !self.is_copy(lty)) {
-                self.declare(l);
-            }
-            let path = self.ir.locals[l as usize].path;
-            self.pt(op::INIT, path, 0, node);
-        }
-        let (v, tail_node) = match self.kind(node) {
-            k::E_BLOCK => {
-                let o = self.block_body(node, ret_ty)?;
-                (self.consume(o, node), node)
-            }
-            k::E_CLOSURE => {
-                let kids = self.kids(node);
-                let mut pi = 0usize;
-                let mut body_expr = None;
-                for &c in &kids {
-                    match self.kind(c) {
-                        k::PARAM => {
-                            let fallback = self.tb.closures[ci].params.get(pi).copied().unwrap_or(0);
-                            self.param(c, fallback)?;
-                            pi += 1;
-                        }
-                        kd if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) => {}
-                        _ => body_expr = Some(c),
-                    }
-                }
-                let Some(e) = body_expr else { return Err("no closure body") };
-                (self.val_node(e)?, e)
-            }
-            kd => return Err(k::kind_name(kd)),
-        };
-        self.finish_body(v, tail_node, node);
-        Ok(())
     }
 
     /// Parameter `p` (a `PARAM` or `SELF_PARAM` node): its pattern binds the incoming value.
-    fn param(&mut self, p: u32, fallback_ty: u32) -> Result<(), Gave> {
+    pub(crate) fn param(&mut self, p: u32, fallback_ty: u32) -> Result<(), Gave> {
         let kd = self.tb.body.kind[p as usize];
         let pat = match kd {
             k::PARAM => self.tb.body.kid_list(p).into_iter().find(|&c| is_pat(self.tb.body.kind[c as usize])),
@@ -1584,6 +1301,15 @@ impl B<'_, '_> {
         self.pt(op::INIT, path, 0, p);
         let place = Place::local(tmp);
         self.bind_pat(pat, Op::place(place, ty), true)?;
+        if v != NONE {
+            for &b in self.bindings(pat).as_slice() {
+                let l = self.local(b);
+                let (lv, lty) = (self.ir.locals[l as usize].val, self.ir.locals[l as usize].ty);
+                if self.has_caller_writeback(lty, 0) {
+                    self.flow(lv, INNER, v, INNER);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1592,17 +1318,7 @@ impl B<'_, '_> {
 pub(crate) fn is_prim_copy_kind(kind: u32) -> bool {
     matches!(
         kind,
-        tk::BOOL
-            | tk::CHAR
-            | tk::INT
-            | tk::UINT
-            | tk::FLOAT
-            | tk::NEVER
-            | tk::PTR_CONST
-            | tk::PTR_MUT
-            | tk::REF
-            | tk::FN_DEF
-            | tk::FN_PTR
+        tk::BOOL | tk::CHAR | tk::INT | tk::UINT | tk::FLOAT | tk::NEVER | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::FN_DEF | tk::FN_PTR
     )
 }
 
@@ -1673,6 +1389,18 @@ pub(crate) fn local_val_in(tb: &TypedBody, local_of: &[u32], locals: &[Local], n
     }
     let &l = local_of.get(alias_root_in(&tb.body.alias, res::payload(r)) as usize)?;
     (l != NONE).then(|| locals[l as usize].val)
+}
+
+#[inline]
+pub(crate) fn push_flow_same(edges: &mut Vec<(u32, u32)>, src: u32, dst: u32) {
+    push_flow(edges, src, TOP, dst, TOP);
+    push_flow(edges, src, INNER, dst, INNER);
+}
+
+#[inline]
+pub(crate) fn push_flow_swap(edges: &mut Vec<(u32, u32)>, src: u32, dst: u32) {
+    push_flow(edges, src, INNER, dst, TOP);
+    push_flow(edges, src, TOP, dst, INNER);
 }
 
 #[inline]

@@ -28,12 +28,20 @@ kernel void cg_measure(
     op = with_short_branch(op, gid, dims.x, block_first, dims.w);
     bool is_far = ((dims.y & 2u) != 0u)
         || (((dims.y & 4u) != 0u) && (((far_bits[gid >> 5] >> (gid & 31u)) & 1u) != 0u));
-    if (is_far && (op.code == OP_CALL || op.code == OP_TAILCALL) && (op.flags & 7u) == 0u) {
-        op.flags |= 1u;
+    if (is_far) {
+        uint sub = uint(op.flags) & 7u;
+        if (op.code == OP_CALL && sub == 0u) {
+            op.flags |= 1u;
+        } else if (op.code == OP_TAILCALL && op.ty == 3u) {
+            if (sub == 0u || sub == 2u) op.flags |= 1u;
+            else if (sub >= 4u) op.ty = 7u;
+        }
     }
     bool can_next = next_live && ((block_head[(gid + 1u) >> 5] >> ((gid + 1u) & 31u)) & 1u) == 0u;
     uint w;
-    if (op.code == OP_CONST) {
+    if (op.code == OP_RAW_A64) {
+        w = op.b;
+    } else if (op.code == OP_CONST) {
         if (const_zero_store(op)) {
             w = 1u;
         } else {
@@ -56,6 +64,14 @@ kernel void cg_measure(
         }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
         w = op_words(blob, op);
+        if (op.code == OP_MEMCPY) {
+            bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
+                && (!strip || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
+            uint mc_mask = can_prev ? can_forward_memcpy_mask(op_prod_kind(blob, ops[gid - 1u]), ops[gid - 1u], op) : 0u;
+            if (mc_mask == 1u || mc_mask == 2u) {
+                w -= 1u;
+            }
+        }
     } else {
         uint id = stencil_id(blob, op);
         if (id == NO_STENCIL) {
@@ -71,19 +87,25 @@ kernel void cg_measure(
                 bool can_prev = gid > 0u && ((block_head[gid >> 5] >> (gid & 31u)) & 1u) == 0u
                     && (!strip || ((op_live[(gid - 1u) >> 5] >> ((gid - 1u) & 31u)) & 1u) != 0u);
                 uint prev_prod = can_prev ? op_prod_kind(blob, ops[gid - 1u]) : 0u;
+                bool is_mem_x9 = op.code == OP_LOAD || op.code == OP_LOAD_IDX || op.code == OP_STORE || op.code == OP_STORE_IDX;
                 uint x9_reg = skip_x9_base_reg(op);
-                uint skip_mask;
-                if (x9_reg != 0u) {
-                    skip_mask = (prev_prod != 0u && can_forward_store_val_p(prev_prod, ops[gid - 1u], op)) ? 3u : 1u;
+                uint skip_w0, skip_w1, skip_w2;
+                if (is_mem_x9) {
+                    bool fwd_x9_d = (x9_reg == 0u) && (prev_prod != 0u) && can_fwd_x9_direct(op)
+                        && can_forward_x9_p(prev_prod, info1, ops[gid - 1u], op);
+                    skip_w0 = (x9_reg != 0u || fwd_x9_d) ? 1u : 0u;
+                    skip_w1 = (store_val_cache_reg(op) != 0u || load_idx_cache_reg(op) != 0u
+                        || (x9_reg != 0u && prev_prod != 0u && can_forward_store_val_p(prev_prod, ops[gid - 1u], op))) ? 1u : 0u;
+                    skip_w2 = (store_idx_cache_reg(op) != 0u) ? 1u : 0u;
                 } else {
                     uint ra_p = patch_ra_reg(op, info1);
                     uint rb_p = patch_rb_reg(op, info1);
                     bool fwd_w3 = (ra_p == 0u) && can_prev && can_forward_ovf_w3(ops[gid - 1u], op);
-                    bool skip_w0 = (ra_p != 0u) || fwd_w3 || (prev_prod != 0u && can_forward_p(prev_prod, info1, ops[gid - 1u], op));
-                    bool skip_w1 = (rb_p != 0u);
-                    skip_mask = (skip_w0 ? 1u : 0u) | (skip_w1 ? 2u : 0u);
+                    skip_w0 = ((ra_p != 0u) || fwd_w3 || (prev_prod != 0u && can_forward_p(prev_prod, info1, ops[gid - 1u], op))) ? 1u : 0u;
+                    skip_w1 = (rb_p != 0u) ? 1u : 0u;
+                    skip_w2 = 0u;
                 }
-                uint n_skip = (skip_mask & 1u) + ((skip_mask >> 1u) & 1u);
+                uint n_skip = skip_w0 + skip_w1 + skip_w2;
                 uint mov_d = fill_d_mov(blob, op);
                 uint skip_st = ((mov_d != 0u && (uint(op.flags) & 0x1000u) != 0u)
                     || (can_next && can_skip_store(blob, op, ops[gid + 1u]))) ? 1u : 0u;

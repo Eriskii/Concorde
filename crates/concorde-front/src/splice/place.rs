@@ -16,7 +16,6 @@ pub(super) const F_EXP: u8 = 2;
 /// Parallel pass building `dirty` (`F_DIRTY` for subtrees the walk must split, `F_EXP` for nodes present in
 /// `ex.exp_of`), plus whether any glob delegation exists.
 pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
-    use concorde_syntax::ast::CONST_INIT;
     let a = &ex.arena;
     let n = a.len();
     const { assert!(std::mem::size_of::<AtomicU8>() == 1 && std::mem::align_of::<AtomicU8>() == 1) };
@@ -43,7 +42,6 @@ pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
             steps += 1;
         }
     };
-    let has_body_roots = !ex.body_root.is_empty();
     ex.pool.for_each_claimed(n.div_ceil(DIRTY_BLOCK), 0, |b| {
         let lo = b * DIRTY_BLOCK;
         let hi = (lo + DIRTY_BLOCK).min(n);
@@ -52,22 +50,45 @@ pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
         let sizes = &a.size[lo..hi];
         for off in 0..heads.len() {
             let kd = (heads[off] & 0xFFFF) as u16;
-            let j = lo + off;
             let split = deads[off] != 0
                 || sizes[off] == 0
                 || ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE)
                 || kd == k::MACRO_CALL
-                || super::deleg::is_reuse(kd)
-                || (has_body_roots && matches!(kd, k::FN_BODY | CONST_INIT) && ex.body_root.contains_key(&(j as u32)));
+                || super::deleg::is_reuse(kd);
             if !split {
                 continue;
             }
+            let j = lo + off;
             if super::deleg::is_glob(ex, j) {
                 glob.store(true, Ordering::Relaxed);
             }
             mark_ancestors(j);
         }
     });
+    // Scatter parsed body leaves (`ex.body_root`) directly instead of probing the hash map on every `FN_BODY` /
+    // `CONST_INIT` node inside the hot block scan above.
+    if !ex.body_root.is_empty() {
+        if ex.body_root.len() >= 1024 {
+            let keys: Vec<u32> = ex.body_root.keys().copied().collect();
+            ex.pool.for_each_claimed(keys.len().div_ceil(512), 0, |b| {
+                let lo = b * 512;
+                let hi = (lo + 512).min(keys.len());
+                for &k_node in &keys[lo..hi] {
+                    let j = k_node as usize;
+                    if j < n {
+                        mark_ancestors(j);
+                    }
+                }
+            });
+        } else {
+            for &k_node in ex.body_root.keys() {
+                let j = k_node as usize;
+                if j < n {
+                    mark_ancestors(j);
+                }
+            }
+        }
+    }
     // Scatter expanded nodes (`ex.expansions`, ~0.4% of nodes) in parallel, setting `F_EXP | F_DIRTY` and marking
     // ancestors without serial cache misses.
     const EXP_BLOCK: usize = 512;

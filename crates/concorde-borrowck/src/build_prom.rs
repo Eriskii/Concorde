@@ -37,11 +37,11 @@ impl B<'_, '_> {
 
     /// Whether `t` is an ADT that directly implements `Drop` (including `Box`) or is `UnsafeCell`.
     fn adt_blocks_promotion(&self, t: u32) -> bool {
-        let e = self.cx.tys.ent(t);
-        e[0] == tk::ADT
-            && (e[1] == self.cx.tys.boxed
-                || self.shared.all_drop_adts(self.cx).contains_key(&e[1])
-                || self.shared.well_known(self.cx).unsafe_cell == Some(e[1]))
+        self.adt_def(t).is_some_and(|d| {
+            d == self.cx.tys.boxed
+                || self.shared.all_drop_adts(self.cx).contains_key(&d)
+                || self.shared.well_known(self.cx).unsafe_cell == Some(d)
+        })
     }
 
     /// Whether `n` names a place inside a `static` item (whose `&` / `&raw const` address is a `'static` constant).
@@ -73,10 +73,7 @@ impl B<'_, '_> {
         if depth > 32 {
             return true;
         }
-        if !top
-            && self.k.has_adj.get(n as usize).copied().unwrap_or(false)
-            && let Some(a) = self.tb.adj.get(&n)
-        {
+        if !top && self.has_adj(n) && let Some(a) = self.tb.adj.get(&n) {
             let shared = self.cx.tys.kind(self.nty(n)) == tk::REF;
             let mut derefs = 0u32;
             for x in a {
@@ -104,10 +101,8 @@ impl B<'_, '_> {
                     return false;
                 }
                 let mut stmts = SmallU32::default();
-                for c in self.tb.body.kid_list(n) {
-                    if !matches!(self.kind(c), k::LIFETIME | k::ATTR) {
-                        stmts.push(c);
-                    }
+                for c in self.kids(n).into_iter().filter(|&c| !matches!(self.kind(c), k::LIFETIME | k::ATTR)) {
+                    stmts.push(c);
                 }
                 let Some(&last) = stmts.last() else { return false };
                 if stmts[..stmts.len() - 1].iter().any(|&s| {
@@ -117,10 +112,7 @@ impl B<'_, '_> {
                     return false;
                 }
                 let tail = match self.kind(last) {
-                    k::STMT_EXPR => match self.kids(last).last() {
-                        Some(&e) => e,
-                        None => return false,
-                    },
+                    k::STMT_EXPR => match self.kids(last).last() { Some(&e) => e, None => return false },
                     tk_ if (k::E_LIT..=k::E_USE).contains(&tk_) && tk_ != k::ARM => last,
                     _ => return false,
                 };

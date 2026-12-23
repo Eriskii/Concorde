@@ -212,16 +212,7 @@ impl Tys<'_> {
         }
         let e = self.ents[t as usize];
         match e[0] {
-            tk::BOOL
-            | tk::CHAR
-            | tk::INT
-            | tk::UINT
-            | tk::FLOAT
-            | tk::NEVER
-            | tk::PTR_CONST
-            | tk::PTR_MUT
-            | tk::REF => Yes,
-            tk::FN_DEF | tk::FN_PTR => Yes,
+            k if crate::build::is_prim_copy_kind(k) => Yes,
             tk::REF_MUT | tk::STR | tk::SLICE | tk::DYN | tk::FOREIGN => No,
             tk::TUPLE | tk::ARRAY | tk::CLOSURE | tk::ADT | tk::PARAM => {
                 if let Some(&c) = memo.get(&t) {

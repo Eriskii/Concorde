@@ -133,12 +133,22 @@ impl Expander {
                 PmTok { tag: tag::CLOSE, spacing, span, ..Default::default() }
             }
             kind::DOC => {
-                let s = String::from_utf8_lossy(self.src.text(tlo, thi));
+                let bytes = self.src.text(tlo, thi);
                 let block = fl & concorde_lex::TokenFlags::DOC_BLOCK != 0;
-                let body = if block { s.get(3..s.len().saturating_sub(2)) } else { s.get(3..) };
+                let text = match std::str::from_utf8(bytes) {
+                    Ok(s) => {
+                        let body = if block { s.get(3..s.len().saturating_sub(2)) } else { s.get(3..) };
+                        body.unwrap_or("").to_owned()
+                    }
+                    Err(_) => {
+                        let s = String::from_utf8_lossy(bytes);
+                        let body = if block { s.get(3..s.len().saturating_sub(2)) } else { s.get(3..) };
+                        body.unwrap_or("").to_owned()
+                    }
+                };
                 PmTok {
                     tag: tag::DOC,
-                    text: body.unwrap_or("").to_owned(),
+                    text,
                     raw: fl & concorde_lex::TokenFlags::DOC_INNER != 0,
                     block,
                     spacing,
@@ -147,9 +157,13 @@ impl Expander {
                 }
             }
             _ => {
-                let s = String::from_utf8_lossy(self.src.text(tlo, thi));
+                let bytes = self.src.text(tlo, thi);
                 let suffix = (aux != NO_SYM).then(|| self.sym_text(aux));
-                let (lk, hashes, sym) = literal_parts(lit_kind(kd), &s, suffix.as_ref().map_or(0, String::len));
+                let slen = suffix.as_ref().map_or(0, String::len);
+                let (lk, hashes, sym) = match std::str::from_utf8(bytes) {
+                    Ok(s) => literal_parts(lit_kind(kd), s, slen),
+                    Err(_) => literal_parts(lit_kind(kd), &String::from_utf8_lossy(bytes), slen),
+                };
                 PmTok { tag: tag::LIT, kind: lk, hashes, text: sym, suffix, spacing, span, ..Default::default() }
             }
         }

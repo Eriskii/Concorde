@@ -333,8 +333,8 @@ pub mod cap {
     /// 363 on std, 12,020 deep; matches `BODY_COUNT` (`8.19 ms` worst case) so dense proc-macro `const _: () = { impl ... }`
     /// leaves do not trip the per-thread cap and force a full `collect` redo.
     pub const HEAD_COUNT: u32 = 1 << 14;
-    /// 8,823 on std, 12,253 deep; matches `BODY_PATHS` (`32.77 ms` worst case).
-    pub const HEAD_PATHS: u32 = 1 << 16;
+    /// 8,823 on std (3.7x), 12,253 deep (`16.38 ms` worst case, leaving `32.4M` pool steps/CB so `hello_m3` stays 1 CB).
+    pub const HEAD_PATHS: u32 = 1 << 15;
     /// 18 (7x).
     pub const MERGE: u32 = 1 << 7;
     /// `#define` names and values (`RES_CAP_*`, and `RES_WIDE_*` of the kernels that have a wide cap), for

@@ -236,23 +236,22 @@ impl Expander {
         }
     }
 
-    /// What the host made of an invocation of `d` at `node`: the output tokens, or the error (reported as `pm_run`
-    /// says).
-    pub(super) fn pm_received(
+    /// Validates a host output by reference (reporting warnings/errors/panics identically to [`Self::pm_received`])
+    /// without moving or dropping `PmOut::tokens` on the main thread when a pre-staged `StagedPmOut` is already ready.
+    pub(super) fn pm_received_ref(
         &mut self,
         node: u32,
         d: &PmDecl,
-        out: Result<PmOut, String>,
-    ) -> Result<Vec<PmTok>, String> {
+        out: &Result<PmOut, String>,
+    ) -> Result<(), String> {
         let fail = |ex: &mut Expander, msg: String| {
             let token = ex.arena.tok_lo.get(node as usize).copied().unwrap_or(0);
-            // `error: `: the front reports it as it is, not as a parse error.
             ex.syntax_errors.push(SyntaxError { token, call: NO_NODE, message: format!("error: {msg}") });
             msg
         };
         let out = match out {
             Ok(o) => o,
-            Err(e) => return Err(fail(self, e)),
+            Err(e) => return Err(fail(self, e.clone())),
         };
         let mut err = None;
         for (level, msg, spans) in &out.diags {
@@ -264,9 +263,9 @@ impl Expander {
                 _ => eprintln!("help: {msg}{at}"),
             }
         }
-        match out.tokens {
+        match &out.tokens {
             Ok(_) if err.is_some() => Err(fail(self, err.unwrap())),
-            Ok(t) => Ok(t),
+            Ok(_) => Ok(()),
             Err(p) => {
                 let what = match d.kind {
                     BANG => "proc macro",
@@ -279,6 +278,21 @@ impl Expander {
                 };
                 Err(fail(self, msg))
             }
+        }
+    }
+
+    /// What the host made of an invocation of `d` at `node`: the output tokens, or the error (reported as `pm_run`
+    /// says).
+    pub(super) fn pm_received(
+        &mut self,
+        node: u32,
+        d: &PmDecl,
+        out: Result<PmOut, String>,
+    ) -> Result<Vec<PmTok>, String> {
+        self.pm_received_ref(node, d, &out)?;
+        match out {
+            Ok(PmOut { tokens: Ok(t), .. }) => Ok(t),
+            _ => unreachable!("pm_received_ref returned Ok"),
         }
     }
 

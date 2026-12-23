@@ -4,6 +4,7 @@ use super::consts::lk;
 use super::solver::Solver;
 use super::step_cand::Obl;
 use super::tcx::dyn_parts;
+use super::unify::{UState, unify_args};
 use crate::consts::{fnh, tk, ty};
 use concorde_resolve::consts::dk;
 
@@ -433,7 +434,49 @@ impl Solver<'_> {
                 let (se, te) = (e, self.tcx.ent(tgt));
                 match (se[0], te[0]) {
                     (tk::ARRAY, tk::SLICE) => Some(vec![Obl::Eq(se[1], te[1])]),
-                    (tk::DYN, tk::DYN) => yes,
+                    (tk::DYN, tk::DYN) => {
+                        let sl = self.tcx.list(se[1]).to_vec();
+                        let tl = self.tcx.list(te[1]).to_vec();
+                        let (sp, tp) = (dyn_parts(&sl), dyn_parts(&tl));
+                        let mut v = vec![];
+                        if tp.principal != u32::MAX {
+                            if sp.principal == u32::MAX {
+                                return None;
+                            }
+                            let tgt_args = &tl[tp.args.clone()];
+                            let mut matches = self
+                                .object_traits(me)
+                                .into_iter()
+                                .filter(|(tr, sa)| *tr == tp.principal && sa.len() == 1 + tgt_args.len());
+                            let picked = if let Some(first) = matches.next() {
+                                let rest: Vec<_> = matches.collect();
+                                if rest.is_empty() {
+                                    Some(first)
+                                } else {
+                                    std::iter::once(first).chain(rest).find(|(_, sa)| {
+                                        let mut st = UState::new(0);
+                                        unify_args(&self.tcx, &sa[1..], tgt_args, &mut st, false)
+                                    })
+                                }
+                            } else {
+                                None
+                            };
+                            let (_, s_args) = picked?;
+                            for (&a, &b) in s_args[1..].iter().zip(tgt_args) {
+                                v.push(Obl::Eq(a, b));
+                            }
+                            let mut t_args = vec![me];
+                            t_args.extend_from_slice(tgt_args);
+                            for pair in tl[tp.binds.clone()].chunks(2) {
+                                let alias = self.tcx.alias(pair[0], &t_args);
+                                v.push(Obl::Proj { alias, term: pair[1] });
+                            }
+                        }
+                        for &auto_tr in &tl[tp.autos] {
+                            v.push(Obl::Trait { def: auto_tr, args: vec![me] });
+                        }
+                        Some(v)
+                    }
                     (_, tk::DYN) if !matches!(se[0], tk::SLICE | tk::STR) => {
                         let l = self.tcx.list(te[1]).to_vec();
                         let p = dyn_parts(&l);
@@ -448,6 +491,9 @@ impl Solver<'_> {
                         }
                         if p.principal != u32::MAX {
                             v.insert(0, Obl::Trait { def: p.principal, args });
+                        }
+                        for &auto_tr in &l[p.autos] {
+                            v.push(Obl::Trait { def: auto_tr, args: vec![me] });
                         }
                         let sized = self.w.lang_def[lk::SIZED as usize - 1];
                         v.push(Obl::Trait { def: sized, args: vec![me] });
@@ -1008,5 +1054,69 @@ mod tests {
         let sol = s.eval(9, &[my_iter_ty, v0], 0);
         assert_eq!(sol.ans.status, Status::Ok, "MyIter: IterOf<?0> failed: {:?}", sol.ans);
         assert_eq!(s.bindings(&sol), vec![(0, u8_ty)]);
+    }
+
+    /// `dyn A: Unsize<dyn B>` must require `B` to be `A` or a supertrait of `A` and every target auto-trait to hold
+    /// on the source; concrete `T: Unsize<dyn A + Send>` must likewise check auto-traits (`Send`).
+    #[test]
+    fn dyn_unsize_checks_supertrait_and_auto_traits() {
+        use super::super::consts::dyf;
+        use super::super::test_util::imp;
+        use crate::consts::pk;
+        use crate::index::iflag;
+
+        let mut tcx = tcx();
+        let self_list = tcx.intern_list(&[ty::SELF_PARAM]);
+        let not_send_ty = tcx.adt(7, &[]);
+        let tref_ns = tcx.intern_list(&[not_send_ty]);
+        // dyn encodings: `[principal, n_autos, autos..., n_args, args..., n_binds, binds...]`
+        let mut mk_dyn = |elems: &[u32]| {
+            let l = tcx.intern_list(elems);
+            tcx.mk(tk::DYN, l, 0)
+        };
+        let dyn_super = mk_dyn(&[4, 0, 0, 0]);
+        let dyn_sub = mk_dyn(&[5, 0, 0, 0]);
+        let dyn_sub_send = mk_dyn(&[5, 1, 3, 0, 0]);
+        let dyn_super_send = mk_dyn(&[4, 1, 3, 0, 0]);
+        let dyn_other = mk_dyn(&[6, 0, 0, 0]);
+        let dyn_send = mk_dyn(&[u32::MAX, 1, 3, 0, 0]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),  // 1: Sized
+                (dk::TRAIT, 0, 2),  // 2: Unsize
+                (dk::TRAIT, 0, 3),  // 3: Send (auto)
+                (dk::TRAIT, 0, 4),  // 4: Super
+                (dk::TRAIT, 0, 5),  // 5: Sub: Super
+                (dk::TRAIT, 0, 6),  // 6: Other
+                (dk::STRUCT, 0, 7), // 7: NotSend
+                (dk::IMPL, 0, 8),   // 8: impl Super for NotSend
+                (dk::IMPL, 0, 9),   // 9: impl !Send for NotSend
+            ],
+            &[0, 1, 2, 1, 1, 1, 1, 0, 0, 0],
+        );
+        wb.lang(1, lk::SIZED);
+        wb.lang(2, lk::UNSIZE);
+        wb.w.dflags[3] |= dyf::AUTO;
+        wb.pred(5, pk::TRAIT, pk::TAG_PRED | pk::TAG_SUPER, self_list, 4);
+        wb.imp(imp(&tcx, 8, 4, not_send_ty, tref_ns, 0));
+        wb.imp(imp(&tcx, 9, 3, not_send_ty, tref_ns, iflag::NEG));
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        // Valid upcasts & auto-trait drops:
+        assert_eq!(s.eval(2, &[dyn_sub, dyn_super], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(2, &[dyn_sub_send, dyn_super_send], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(2, &[dyn_sub_send, dyn_super], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(2, &[dyn_sub_send, dyn_send], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(2, &[not_send_ty, dyn_super], 0).ans.status, Status::Ok);
+        // Invalid upcasts / unrelated traits / invented auto-traits:
+        assert_eq!(s.eval(2, &[dyn_sub, dyn_other], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[dyn_super, dyn_sub], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[dyn_sub, dyn_super_send], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[dyn_sub, dyn_send], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[dyn_send, dyn_super], 0).ans.status, Status::No);
+        assert_eq!(s.eval(2, &[not_send_ty, dyn_super_send], 0).ans.status, Status::No);
     }
 }

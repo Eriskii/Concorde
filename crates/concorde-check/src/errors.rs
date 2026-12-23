@@ -45,11 +45,13 @@ pub mod ek {
     pub const NO_FIELD: u8 = 15;
     /// Struct literal names a field that does not exist (rustc: E0560).
     pub const NO_STRUCT_FIELD: u8 = 16;
+    /// Closure capture usage violates required `Fn`/`FnMut` bound (rustc: E0525).
+    pub const CLOSURE_KIND: u8 = 17;
     /// Bit on a kind: an error of a group whose strict check is off by default (`Chk::lenient`, rules 253-254 and
     /// 500-519): listed by `CONCORDE_TYPE_ERRORS` (and only recorded then), never failing a build or making a body
     /// unclean; `CONCORDE_STRICT_ALL=1` makes them errors.
     pub const LENIENT: u8 = 0x80;
-    pub const N: usize = 17;
+    pub const N: usize = 18;
     pub const NAMES: [&str; N] = [
         "?",
         "mismatched types",
@@ -68,6 +70,7 @@ pub mod ek {
         "unresolved path",
         "no field",
         "unknown struct field",
+        "closure kind mismatch",
     ];
 
     /// Rustc diagnostic error code for an `ek::*` kind (`None` for internal/unsupported kinds).
@@ -83,6 +86,7 @@ pub mod ek {
             UNRESOLVED => Some("E0425"),
             NO_FIELD => Some("E0609"),
             NO_STRUCT_FIELD => Some("E0560"),
+            CLOSURE_KIND => Some("E0525"),
             _ => None,
         }
     }
@@ -417,7 +421,7 @@ impl Chk<'_> {
                     "type annotations needed".to_string()
                 }
             }
-            ek::NO_METHOD | ek::UNRESOLVED | ek::NO_FIELD | ek::NO_STRUCT_FIELD => {
+            ek::NO_METHOD | ek::UNRESOLVED | ek::NO_FIELD | ek::NO_STRUCT_FIELD | ek::CLOSURE_KIND => {
                 self.err_msgs.get(e.a as usize).cloned().unwrap_or_else(|| {
                     ek::NAMES.get((e.kind & !ek::LENIENT) as usize).copied().unwrap_or("?").to_string()
                 })

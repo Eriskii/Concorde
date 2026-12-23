@@ -45,11 +45,17 @@ impl<'w> Chk<'w> {
             }
             let def = self.ent(s)[1];
             if let Some(&g) = self.closure_g.get(&def) {
+                let kd = kd as u8;
+                let node = self.pend_node(i);
+                let req = self.cl_required.entry(g).or_insert((2, node));
+                if kd < req.0 {
+                    *req = (kd, node);
+                }
                 if !self.expected_kind_applies(g) {
                     continue;
                 }
                 let e = self.cl_expected.entry(g).or_insert(2);
-                *e = (*e).min(kd as u8);
+                *e = (*e).min(kd);
             }
         }
     }
@@ -150,6 +156,28 @@ impl<'w> Chk<'w> {
         // the first deref); lowering clones the `UseCloned` captures instead of moving them.
         let mut info = self.finish_closure(bi, b.fl(n) & (k::F_MOVE | k::F_CL_USE) != 0, evs, owned);
         let g = self.bi[bi].base + n;
+        if b.kind[n as usize] == k::E_CLOSURE
+            && b.fl(n) & k::F_ASYNC == 0
+            && let Some(&(req_kind, err_node)) = self.cl_required.get(&g)
+            && info.kind > req_kind
+            && !self.errs.iter().any(|e| e.body == bi as u32)
+            && info.caps.iter().all(|c| {
+                let t = c.place.ty();
+                t != 0
+                    && t != UNSET
+                    && self.s.tcx.arg_flags(t) & (concorde_ty::consts::tf::HAS_ERROR | concorde_ty::consts::tf::HAS_INFER)
+                        == 0
+            })
+        {
+            const KIND_NAME: [&str; 3] = ["Fn", "FnMut", "FnOnce"];
+            let msg = format!(
+                "expected a closure that implements the `{}` trait, but this closure only implements `{}`",
+                KIND_NAME[req_kind as usize],
+                KIND_NAME[info.kind as usize],
+            );
+            let at = if err_node != NONE && err_node != UNSET { err_node } else { g };
+            self.user_err(bi, crate::errors::ek::CLOSURE_KIND, at, msg);
+        }
         if let Some(&e) = self.cl_expected.get(&g) {
             info.kind = e;
         }

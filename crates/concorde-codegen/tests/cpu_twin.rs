@@ -1054,7 +1054,12 @@ fn pointer_x9_forwarding_and_short_prologue_match_cpu_twin() {
 
     let bin = t.exec_both(&m, "fwd_x9", "ok\n");
     let mov_x9_count = bin.chunks_exact(4).filter(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == 0xAA00_03E9).count();
-    assert!(mov_x9_count >= 4, "expected >= 4 `mov x9, x0`, got {mov_x9_count}");
+    assert_eq!(mov_x9_count, 0, "scalar OP_LOAD/OP_STORE must address [x0] directly with 0 `mov x9, x0`");
+    let direct_x0_mem = bin
+        .chunks_exact(4)
+        .filter(|c| matches!(u32::from_le_bytes([c[0], c[1], c[2], c[3]]), 0xF940_0000 | 0xF900_0001))
+        .count();
+    assert!(direct_x0_mem >= 5, "expected >= 5 direct [x0] ldr/str words, got {direct_x0_mem}");
 }
 
 #[test]
@@ -3334,9 +3339,9 @@ fn wave55a_patch_ra_rb_ovf_w3_and_memcpy_fwd_match_cpu_twin() {
     //      (`2w`, was `4w`), both-cached + `CAN_PATCH_RD + RO` `OP_UDIV` (`1w`, was `3w`), half-cached `OP_ICMP_EQ`
     //      (`4w`, was `5w`), half-cached `OP_ADDOVF_U(sub=0)` (`5w`, was `6w`),
     //    - `can_forward_ovf_w3`: `OP_ADDOVF_U(sub=0) -> OP_JMPNZ` short (`1w`: `cbnz w3`, was `2w`),
-    //    - `can_forward_memcpy_mask` + `FLAG_DEAD_D`: `OP_FRAMEADDR` (`1w`, was `2w`) -> `OP_MEMCPY(16)` (`4w`, `mov x9, x0`),
-    //    - + `OP_PARAM(1w)` + `OP_CONST(1w)` + `OP_RET(1w)` = `29w` total (was `43w`, -33%!).
-    exact_leaf(&t, "w55a_density_bundle", 29, (None, 4, 0), |b| {
+    //    - `can_forward_memcpy_mask` + `FLAG_DEAD_D`: `OP_FRAMEADDR` (`1w`, was `2w`) -> `OP_MEMCPY(16)` (`3w`, direct `[x0]`),
+    //    - + `OP_PARAM(1w)` + `OP_CONST(1w)` + `OP_RET(1w)` = `28w` total (was `43w`, -35%!).
+    exact_leaf(&t, "w55a_density_bundle", 28, (None, 4, 0), |b| {
         let (a, b_s, d1, d2, d3, q, cmp_s, ovf, buf, dst_p, src_p) = (
             b.slot(TY_I64),
             b.slot(TY_I64),
@@ -3483,4 +3488,170 @@ fn wave55a_patch_ra_rb_ovf_w3_and_memcpy_fwd_match_cpu_twin() {
     write_ret(b, write, msg, 3, 3, Some(trap));
     set_pro(&mut m, start, None, 6, 48);
     t.exec_both(&m, "w55a_all_wins", "ok\n");
+}
+
+#[test]
+fn wave56_x9_direct_memcpy_neg_copyn_and_imm_direct_match_cpu_twin() {
+    let t = Twin::new();
+    // 1. Exact word-count verification for all 4 Wave 56 Round-5 ARM64 wins:
+    //    - `OP_PARAM(1w)` + `OP_CONST(1w)` = `2w`
+    //    - `OP_FRAMEADDR(FLAG_DEAD_D)` (`1w`) -> `OP_STORE` cached `ra` (`1w`: `str x12, [x0]`, was `3w`!)
+    //    - `OP_FRAMEADDR(FLAG_DEAD_D)` (`1w`) -> `OP_STORE` uncached (`2w`: `ldr x1; str x1, [x0]`, was `3w`!)
+    //    - stack-base `OP_STORE` cached `ra` (`2w`: `ldr x9; str x12, [x9]`, was `3w`!)
+    //    - `OP_FRAMEADDR(FLAG_DEAD_D)` (`1w`) -> `OP_LOAD` + `CAN_PATCH_RD|RO` (`1w`: `ldr x14, [x0]`, was `3w`!)
+    //    - `OP_FRAMEADDR(FLAG_DEAD_D)` (`1w`) -> `OP_LOAD_IDX` cached `rb` (`2w`: `ldr x0, [x0, x13, lsl #3]; str x0`, was `4w`!)
+    //    - `OP_FRAMEADDR(FLAG_DEAD_D)` (`1w`) -> `OP_STORE_IDX` cached `ra` + `ri` (`1w`: `str x12, [x0, x13, lsl #3]`, was `4w`!)
+    //    - `OP_NEG` (`CAN_PATCH_RA` via `Rm`) (`2w`: `neg x0, x12; str x0`, was `3w`!)
+    //    - `OP_SHLI` (`direct_reg` stack-dest `rd == 0`) (`2w`: `lsl x0, x12, #5; str x0`, was `4w`!)
+    //    - `OP_COPYN` direct `[sp, #imm]`: `4B` (`2w`), `8B` (`2w`), `16B` (`2w`), `24B` (`4w`), `32B` (`2w`) = `12w` (was `22w`!)
+    //    - `OP_FRAMEADDR(FLAG_DEAD_D)` (`1w`) -> `OP_MEMCPY(24)` direct `[x0]` (`5w`, was `6w`!)
+    //    - `OP_RET` (`1w`)
+    //    Total = `2 + 2 + 3 + 2 + 2 + 3 + 2 + 2 + 2 + 12 + 6 + 1 = 39w` (was `67w`, -42%!).
+    exact_leaf(&t, "w56_density_bundle", 39, (None, 4, 0), |b| {
+        let (a, idx, stk, out_s, neg_s, sh_s, p_stk) = (
+            b.slot(TY_I64),
+            b.slot(TY_I64),
+            b.slot(TY_I64),
+            b.slot(TY_I64),
+            b.slot(TY_I64),
+            b.slot(TY_I64),
+            b.slot(TY_PTR),
+        );
+        let (buf32_a, buf32_b, p_tmp) = (b.slot_bytes(32, 16), b.slot_bytes(32, 16), b.slot(TY_PTR));
+        b.op(OP_PARAM, TY_I64, ro(1), a, 0, 0);                                       // 1w
+        b.op(OP_CONST, TY_I64, ro(2), idx, 1, 0);                                     // 1w
+        b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf32_a, 0);                   // 1w
+        b.op(OP_STORE, TY_I64, pack_ca(1), p_tmp, a, 0);                              // 1w: str x12, [x0]
+        b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf32_a, 0);                   // 1w
+        b.op(OP_STORE, TY_I64, 0, p_tmp, stk, 8);                                     // 2w: ldr x1; str x1, [x0, #8]
+        b.op(OP_STORE, TY_I64, pack_ca(1), p_stk, a, 0);                              // 2w: ldr x9; str x12, [x9]
+        b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf32_a, 0);                   // 1w
+        b.op(OP_LOAD, TY_I64, ro(3), out_s, p_tmp, 0);                                // 1w: ldr x14, [x0]
+        b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf32_a, 0);                   // 1w
+        b.op(OP_LOAD_IDX, TY_I64, 3 | pack_cb(2), out_s, p_tmp, idx);                 // 2w: ldr x0, [x0, x13, lsl #3]; str x0
+        b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf32_a, 0);                   // 1w
+        b.op(OP_STORE_IDX, TY_I64, 3 | pack_ca(1) | pack_fd(2), p_tmp, a, idx);       // 1w: str x12, [x0, x13, lsl #3]
+        b.op(OP_NEG, TY_I64, pack_ca(1), neg_s, a, 0);                                // 2w: neg x0, x12; str x0
+        b.op(OP_SHLI, TY_I64, pack_ca(1), sh_s, a, 5);                                // 2w: lsl x0, x12, #5; str x0
+        b.op(OP_COPYN, TY_I8, 0, buf32_b, buf32_a, 4);                                // 2w
+        b.op(OP_COPYN, TY_I8, 0, buf32_b, buf32_a, 8);                                // 2w
+        b.op(OP_COPYN, TY_I8, 0, buf32_b, buf32_a, 16);                               // 2w
+        b.op(OP_COPYN, TY_I8, 0, buf32_b, buf32_a, 24);                               // 4w
+        b.op(OP_COPYN, TY_I8, 0, buf32_b, buf32_a, 32);                               // 2w
+        b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf32_b, 0);                   // 1w
+        b.op(OP_MEMCPY, TY_I8, 0, p_tmp, p_stk, 24);                                  // 5w: ldr x10; ldr q0; str q0, [x0]; ldr x1; str x1, [x0, #16]
+        b.op(OP_RET, TY_I8, 1, 0, 0, 0);                                              // 1w
+    });
+
+    // 2. End-to-end native execution with poisoned stack slots verifying every Round-5 transform (GPU==CPU bit-exact).
+    let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 2048, funcs: 4, blocks: 64 }).unwrap();
+    let (write, msg) = (m.import("_write"), m.add_rodata(b"ok\n", 1));
+    let f = m.declare_func();
+    m.entry_func = f.0;
+    let start = m.n_ops;
+    let mut b = FuncBuilder::new(&mut m, f, 0);
+    let trap = b.new_block();
+
+    let (buf_a, buf_b, buf_c) = (b.slot_bytes(32, 16), b.slot_bytes(32, 16), b.slot_bytes(32, 16));
+    let (p_a, p_b, p_c, p_tmp) = (b.slot(TY_PTR), b.slot(TY_PTR), b.slot(TY_PTR), b.slot(TY_PTR));
+    b.frame_addr(p_a, buf_a);
+    b.frame_addr(p_b, buf_b);
+    b.frame_addr(p_c, buf_c);
+
+    // Poison stack slots while putting real values in cache regs x19(4), x20(5), x21(6).
+    let (s_val, s_idx, s_stk) = (b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64));
+    b.op(OP_CONST, TY_I64, 0, s_val, 0xBAD1, 0);
+    b.op(OP_CONST, TY_I64, 0, s_idx, 0xBAD2, 0);
+    b.op(OP_CONST, TY_I64, ro(4), s_val, 0x1122_3344, 0x5566_7788); // x19 = 0x5566_7788_1122_3344
+    b.op(OP_CONST, TY_I64, ro(5), s_idx, 2, 0);                     // x20 = 2
+    b.op(OP_CONST, TY_I64, 0, s_stk, 0xCAFE_BABE, 0xDEAD_BEEF);     // stack = 0xDEAD_BEEF_CAFE_BABE
+
+    // Win 1a: `fwd_x9_direct` + `OP_STORE` cached `ra` (`str x19, [x0]`) & uncached (`ldr x1; str x1, [x0, #8]`)
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_a, 0);
+    b.op(OP_STORE, TY_I64, pack_ca(4), p_tmp, s_val, 0);
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_a, 0);
+    b.op(OP_STORE, TY_I64, 0, p_tmp, s_stk, 8);
+    // Win 1b: `fwd_x9_direct` + `OP_STORE_IDX` cached `ra` + cached `ri` (matched scale=3 AND mismatched scale=4!)
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_a, 0);
+    b.op(OP_STORE_IDX, TY_I64, 3 | pack_ca(4) | pack_fd(5), p_tmp, s_val, s_idx); // buf_a[16] = x19
+    b.op(OP_CONST, TY_I64, ro(6), s_idx, 1, 0);                                   // x21 = 1
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_a, 0);
+    b.op(OP_STORE_IDX, TY_I64, 4 | pack_fd(6), p_tmp, s_stk, s_idx);              // buf_a[16] overwritten? wait: offset 1<<4=16 -> use +8 at buf_a[24]!
+    let s_idx3 = b.slot(TY_I64);
+    b.op(OP_CONST, TY_I64, ro(6), s_idx3, 3, 0);
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_a, 0);
+    b.op(OP_STORE_IDX, TY_I64, 3 | pack_fd(6), p_tmp, s_stk, s_idx3);             // buf_a[24] = s_stk
+    // Restore buf_a[16] via stack-base `OP_STORE` cached `ra`
+    b.op(OP_STORE, TY_I64, pack_ca(4), p_a, s_val, 16);                           // buf_a[16] = x19
+
+    // Win 1c: `fwd_x9_direct` + `OP_LOAD` + `CAN_PATCH_RD` AND `OP_LOAD_IDX` cached `rb`!
+    let (ld0, ld1, ld2, ld3) = (b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64));
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_a, 0);
+    b.op(OP_LOAD, TY_I64, pack_fd(1), ld0, p_tmp, 0);
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_a, 0);
+    b.op(OP_LOAD, TY_I64, 0, ld1, p_tmp, 8);
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_a, 0);
+    b.op(OP_LOAD_IDX, TY_I64, 3 | pack_cb(5), ld2, p_tmp, s_idx);
+    b.op(OP_LOAD_IDX, TY_I64, 3 | pack_cb(6), ld3, p_a, s_idx3);
+    eq_const(&mut b, TY_I64, ld0, 0x5566_7788_1122_3344, trap);
+    eq_const(&mut b, TY_I64, ld1, 0xDEAD_BEEF_CAFE_BABE, trap);
+    eq_const(&mut b, TY_I64, ld2, 0x5566_7788_1122_3344, trap);
+    eq_const(&mut b, TY_I64, ld3, 0xDEAD_BEEF_CAFE_BABE, trap);
+
+    // Win 2: `OP_MEMCPY` direct `[x0]` for BOTH `dst` (`mc_mask == 1`, `n = 24` with scalar tail using `x1`!)
+    // and `src` (`mc_mask == 2`, `n = 24`), verifying `x0` is never clobbered by scalar tail!
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_b, 0);
+    b.op(OP_MEMCPY, TY_I8, 0, p_tmp, p_a, 24);
+    b.op(OP_FRAMEADDR, TY_PTR, FLAG_DEAD_D, p_tmp, buf_b, 0);
+    b.op(OP_MEMCPY, TY_I8, 0, p_c, p_tmp, 24);
+    for (off, exp) in [(0u32, 0x5566_7788_1122_3344u64), (8, 0xDEAD_BEEF_CAFE_BABE), (16, 0x5566_7788_1122_3344)] {
+        let g = b.slot(TY_I64);
+        b.load(TY_I64, g, p_c, off);
+        eq_const(&mut b, TY_I64, g, exp, trap);
+    }
+
+    // Win 3: `OP_NEG`/`OP_NOT` `CAN_PATCH_RA` (`Rm`) + stack-dest `direct_reg` `OP_SHLI`/`OP_LSHRI`/`OP_ANDI`/`OP_ORI`/`OP_XORI`
+    let (r_neg, r_not, r_shl, r_lsr, r_and, r_or, r_xor) = (
+        b.slot(TY_I64),
+        b.slot(TY_I64),
+        b.slot(TY_I64),
+        b.slot(TY_I64),
+        b.slot(TY_I64),
+        b.slot(TY_I64),
+        b.slot(TY_I64),
+    );
+    let s_42 = b.slot(TY_I64);
+    b.op(OP_CONST, TY_I64, 0, s_42, 0xBAD3, 0);
+    b.op(OP_CONST, TY_I64, ro(2), s_42, 42, 0); // x13 = 42
+    b.op(OP_NEG, TY_I64, pack_ca(2), r_neg, s_42, 0);
+    b.op(OP_NOT, TY_I64, pack_ca(2), r_not, s_42, 0);
+    b.op(OP_SHLI, TY_I64, pack_ca(2), r_shl, s_42, 3);
+    b.op(OP_LSHRI, TY_I64, pack_ca(2), r_lsr, s_42, 1);
+    b.op(OP_ANDI, TY_I64, pack_ca(2), r_and, s_42, 15);
+    b.op(OP_ORI, TY_I64, pack_ca(2), r_or, s_42, 64);
+    b.op(OP_XORI, TY_I64, pack_ca(2), r_xor, s_42, 3);
+    eq_const(&mut b, TY_I64, r_neg, (-42i64) as u64, trap);
+    eq_const(&mut b, TY_I64, r_not, !42u64, trap);
+    eq_const(&mut b, TY_I64, r_shl, 42 << 3, trap);
+    eq_const(&mut b, TY_I64, r_lsr, 42 >> 1, trap);
+    eq_const(&mut b, TY_I64, r_and, 42 & 15, trap);
+    eq_const(&mut b, TY_I64, r_or, 42 | 64, trap);
+    eq_const(&mut b, TY_I64, r_xor, 42 ^ 3, trap);
+
+    // Win 4: `OP_COPYN` direct `[sp, #imm]` for `32B`, `24B`, `16B` (16B-aligned), `8B`, `4B`!
+    let (cp_dst32, cp_dst24, cp_dst8, cp_dst4) =
+        (b.slot_bytes(32, 16), b.slot_bytes(24, 8), b.slot(TY_I64), b.slot(TY_I32));
+    b.op(OP_COPYN, TY_I8, 0, cp_dst32, buf_a, 32);
+    b.op(OP_COPYN, TY_I8, 0, cp_dst24, buf_a, 24);
+    b.op(OP_COPYN, TY_I8, 0, cp_dst8, buf_a, 8);
+    b.op(OP_COPYN, TY_I8, 0, cp_dst4, buf_a, 4);
+    eq_const(&mut b, TY_I64, cp_dst32, 0x5566_7788_1122_3344, trap);
+    eq_const(&mut b, TY_I64, cp_dst32 + 24, 0xDEAD_BEEF_CAFE_BABE, trap);
+    eq_const(&mut b, TY_I64, cp_dst24 + 16, 0x5566_7788_1122_3344, trap);
+    eq_const(&mut b, TY_I64, cp_dst8, 0x5566_7788_1122_3344, trap);
+    eq_const(&mut b, TY_I32, cp_dst4, 0x1122_3344, trap);
+
+    write_ret(b, write, msg, 3, 3, Some(trap));
+    set_pro(&mut m, start, None, 6, 48);
+    t.exec_both(&m, "w56_all_wins", "ok\n");
 }

@@ -125,7 +125,7 @@ impl Chk<'_> {
                 if self.kind(sb) == tk::DYN && self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa)) {
                     self.unsize_hint(bi, sa, sb);
                     self.record_adj(p.node, Adj::Unsize);
-                } else if self.is_upcast(sa, sb) {
+                } else if self.upcast_unify(bi, sa, sb) {
                     self.record_adj(p.node, Adj::Unsize);
                 } else if self.kind(sa) == tk::ARRAY && self.kind(sb) == tk::SLICE {
                     self.unify_array_slice(sa, sb);
@@ -160,13 +160,17 @@ impl Chk<'_> {
                 }
                 Fire::Done
             }
-            // `Pin<Box<?T>>` to `Pin<Box<dyn Future>>` / `Pin<Box<[T]>>` (`Pin`'s `CoerceUnsized`).
+            // `Pin<Box<?T>>` to `Pin<Box<dyn Future>>` / `Pin<Box<[T]>>` / `Pin<Box<dyn Super>>` (`Pin`'s `CoerceUnsized`).
             (tk::ADT, tk::ADT) if let Some((sx, sy)) = self.pin_unsize(from, to) => {
                 if self.is_infer(sx) {
                     return if self.phase == 0 { Fire::Wait } else { self.unify_coerce(from, to) };
                 }
                 if self.kind(sy) == tk::SLICE {
                     self.unify_array_slice(sx, sy);
+                } else if self.kind(sx) == tk::DYN {
+                    if !self.upcast_unify(bi, sx, sy) {
+                        let _ = self.drops_autos(sx, sy);
+                    }
                 } else {
                     self.unsize_hint(bi, sx, sy);
                 }
@@ -204,7 +208,7 @@ impl Chk<'_> {
                     return self.unify_coerce(from, to);
                 }
                 if self.kind(sy) == tk::DYN {
-                    if !self.is_upcast(sx, sy) && !self.drops_autos(sx, sy) {
+                    if !self.upcast_unify(bi, sx, sy) && !self.drops_autos(sx, sy) {
                         self.unsize_hint(bi, sx, sy);
                     }
                 } else {
@@ -567,7 +571,7 @@ impl Chk<'_> {
                 return Fire::Wait;
             }
         }
-        if self.is_upcast(sa, sb) {
+        if self.upcast_unify(bi, sa, sb) {
             self.record_reborrow_unsize(p.node, m);
             return Fire::Done;
         }
@@ -678,7 +682,7 @@ impl Chk<'_> {
             self.unify_array_slice(sa, sb);
             self.record_reborrow_unsize(p.node, fk == tk::REF_MUT);
         } else if self.kind(sb) == tk::DYN
-            && ((self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa))) || self.is_upcast(sa, sb))
+            && ((self.kind(sa) != tk::DYN && (!self.is_infer(sa) || self.is_lit_var(sa))) || self.upcast_unify(bi, sa, sb))
         {
             if self.kind(sa) != tk::DYN {
                 self.unsize_hint(bi, sa, sb);
@@ -737,9 +741,13 @@ impl Chk<'_> {
         let (px, py) = (*self.list_ref(ex[2]).first()?, *self.list_ref(ey[2]).first()?);
         let (px, py) = (self.shallow(px), self.shallow(py));
         let to_dyn = self.kind(py) == tk::DYN && self.kind(px) != tk::DYN;
+        let upcast_dyn = self.kind(px) == tk::DYN
+            && self.kind(py) == tk::DYN
+            && px != py
+            && (self.is_upcast(px, py) || self.drops_autos(px, py));
         // `Pin<Box<[T; N]>>` to `Pin<Box<[T]>>` (futures' `Box::pin([])` into a pinned boxed slice).
         let to_slice = self.kind(py) == tk::SLICE && (self.kind(px) == tk::ARRAY || self.is_infer(px));
-        (to_dyn || to_slice).then_some((px, py))
+        (to_dyn || upcast_dyn || to_slice).then_some((px, py))
     }
 
     fn eval_trait(&mut self, bi: usize, tr: u32, args: &[u32]) -> bool {
@@ -761,6 +769,30 @@ impl Chk<'_> {
         let infer = concorde_ty::consts::tf::HAS_INFER;
         if rf == rt || (self.s.tcx.arg_flags(rf) | self.s.tcx.arg_flags(rt)) & infer != 0 {
             return false;
+        }
+        // Guard against unsound `dyn A -> dyn B` inside nested smart pointers (e.g. `Pin<Box<dyn A>> -> Pin<Box<dyn B>>`).
+        let (mut tx, mut ty_) = (rf, rt);
+        for _ in 0..8 {
+            let (ex, ey) = (self.ent(tx), self.ent(ty_));
+            if ex[0] != ey[0] {
+                break;
+            }
+            match ex[0] {
+                tk::ADT if ex[1] == ey[1] && self.adt_coerces(ex[1]) => {
+                    let (Some(&nx), Some(&ny)) = (self.list_ref(ex[2]).first(), self.list_ref(ey[2]).first()) else {
+                        break;
+                    };
+                    (tx, ty_) = (nx, ny);
+                }
+                tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => (tx, ty_) = (ex[1], ey[1]),
+                tk::DYN => {
+                    if tx != ty_ && !self.upcast_unify(bi, tx, ty_) && !self.drops_autos(tx, ty_) {
+                        return false;
+                    }
+                    break;
+                }
+                _ => break,
+            }
         }
         let tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COERCE_UNSIZED as usize - 1];
         tr != 0 && tr != concorde_ty::consts::NONE && self.eval_trait(bi, tr, &[rf, rt])

@@ -227,7 +227,7 @@ impl Fx<'_, '_, '_> {
 
     pub fn format_args(&mut self, n: u32) -> R<V> {
         let rec_i = self.tb.body.payload[n as usize] as usize;
-        let rec = self.cx.prov.ex.formats.get(rec_i).cloned().ok_or("format_args record missing")?;
+        let rec = self.cx.need_prov("format_args")?.ex.formats.get(rec_i).cloned().ok_or("format_args record missing")?;
         let t = self.nty(n)?;
         let tl = self.tl(t)?;
         let out = self.obj(tl.size, tl.align);
@@ -436,7 +436,7 @@ impl Fx<'_, '_, '_> {
         };
 
         let rec_i = self.tb.body.payload[fmt_node as usize] as usize;
-        let Some(rec) = self.cx.prov.ex.formats.get(rec_i).filter(|r| r.pieces.len() <= FAST_FMT_MAX_PIECES).cloned() else {
+        let Some(rec) = self.cx.prov.as_ref().and_then(|p| p.ex.formats.get(rec_i)).filter(|r| r.pieces.len() <= FAST_FMT_MAX_PIECES).cloned() else {
             return Ok(None);
         };
         let kids = self.kids(fmt_node);

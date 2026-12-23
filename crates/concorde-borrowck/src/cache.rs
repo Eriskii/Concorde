@@ -72,6 +72,12 @@ pub(crate) struct WellKnown {
     pub future_poll: u32,
     /// ADTs whose drop never drops their generic `T` (`ManuallyDrop`, `MaybeUninit`, `PhantomData`).
     pub no_drop_wrappers: [u32; 3],
+    /// Interior-mutability cell ADTs (`UnsafeCell`, `Cell`, `RefCell`, `OnceCell`).
+    pub cell_adts: [u32; 4],
+    /// `&self` interior-mutability write methods (`Cell::{set, replace}`, `RefCell::replace`, `OnceCell::set`).
+    pub cell_set_methods: [u32; 4],
+    /// `&self` interior-mutability swap methods (`Cell::swap`, `RefCell::swap`).
+    pub cell_swap_methods: [u32; 2],
     pub unsafe_cell: Option<u32>,
     pub sym_promotable: Option<u32>,
     pub pin_adt: Option<u32>,
@@ -79,6 +85,8 @@ pub(crate) struct WellKnown {
     pub deref_trait: Option<(u32, u32)>,
     pub iter_trait: Option<(u32, u32)>,
     pub future_trait: Option<(u32, u32, [u32; 3])>,
+    /// Symbols `["Output", "Future", "IntoFuture"]` (`u32::MAX` if not interned) for RPIT `impl Future<Output = T>` splits.
+    pub sym_future_output: [u32; 3],
 }
 
 impl WellKnown {
@@ -93,19 +101,28 @@ impl WellKnown {
     }
 
     #[inline]
+    fn adt_of(cx: &Cx<'_>, t: u32) -> Option<u32> {
+        cx.tys.ok(t).then(|| cx.tys.ent(t)).filter(|e| e[0] == tk::ADT).map(|e| e[1])
+    }
+
+    #[inline]
+    pub fn is_cell_ty(&self, cx: &Cx<'_>, t: u32) -> bool {
+        Self::adt_of(cx, t).is_some_and(|d| Self::has(&self.cell_adts, d))
+    }
+
+    #[inline]
+    pub fn is_cell_write(&self, d: u32) -> bool {
+        Self::has(&self.cell_set_methods, d) || Self::has(&self.cell_swap_methods, d)
+    }
+
+    #[inline]
     pub fn is_flat_map_ty(&self, cx: &Cx<'_>, t: u32) -> bool {
-        cx.tys.ok(t) && {
-            let e = cx.tys.ent(t);
-            e[0] == tk::ADT && Self::eq(self.flat_map_adt, e[1])
-        }
+        Self::adt_of(cx, t).is_some_and(|d| Self::eq(self.flat_map_adt, d))
     }
 
     #[inline]
     pub fn is_deref_item_iter(&self, cx: &Cx<'_>, t: u32) -> bool {
-        cx.tys.ok(t) && {
-            let e = cx.tys.ent(t);
-            e[0] == tk::ADT && Self::has(&self.deref_item, e[1])
-        }
+        Self::adt_of(cx, t).is_some_and(|d| Self::has(&self.deref_item, d))
     }
 
     /// `Some((I, false))` for predicate/observer adapters, `Some((I, true))` for mapping adapters.
@@ -131,18 +148,12 @@ impl WellKnown {
     /// Whether `t` is a split-bucket iterator adapter (possibly wrapped in transparent adapters like `Take`/`Peekable`).
     pub fn is_split_iter_adapter(&self, cx: &Cx<'_>, mut t: u32) -> bool {
         for _ in 0..8 {
-            if !cx.tys.ok(t) {
-                return false;
-            }
-            let e = cx.tys.ent(t);
-            if e[0] != tk::ADT {
-                return false;
-            }
-            if Self::has(&self.pred, e[1]) || Self::has(&self.map, e[1]) || Self::has(&self.deref_item, e[1]) {
+            let Some(adt) = Self::adt_of(cx, t) else { return false };
+            if Self::has(&self.pred, adt) || Self::has(&self.map, adt) || Self::has(&self.deref_item, adt) {
                 return true;
             }
-            if Self::has(&self.wrap, e[1]) {
-                t = cx.tys.list(e[2]).first().copied().unwrap_or(0);
+            if Self::has(&self.wrap, adt) {
+                t = cx.tys.list(cx.tys.ent(t)[2]).first().copied().unwrap_or(0);
                 continue;
             }
             return false;
@@ -180,6 +191,11 @@ fn zeroed_atomics(len: usize) -> Box<[AtomicU8]> {
     // SAFETY: `AtomicU8` has identical size (1), alignment (1), and bit representation (`#[repr(transparent)]`) to `u8`,
     // and `0u8` is `AtomicU8::new(0)`. Using `vec![0u8; len]` allocates via `calloc` so untouched pages never fault.
     unsafe { Box::from_raw(raw as *mut [AtomicU8]) }
+}
+
+#[inline]
+fn def_node(cx: &Cx<'_>, d: u32) -> u32 {
+    cx.w.defs.get(d as usize).map_or(u32::MAX, |x| x.node)
 }
 
 /// Visits every `impl Trait for Adt<...>` def in `cx.w` for `(trait_def, adt)`, stopping early if `f` returns `false`.
@@ -304,26 +320,10 @@ impl SharedCache {
         }
         match cx.tys.ents[t as usize][0] {
             tk::REF | tk::REF_MUT => true,
-            tk::BOOL
-            | tk::CHAR
-            | tk::INT
-            | tk::UINT
-            | tk::FLOAT
-            | tk::NEVER
-            | tk::PTR_CONST
-            | tk::PTR_MUT
-            | tk::STR
-            | tk::FN_DEF
-            | tk::FN_PTR
-            | tk::DYN
-            | tk::FOREIGN
-            | tk::PARAM
-            | tk::ALIAS_PROJ
-            | tk::ALIAS_INHERENT
-            | tk::ALIAS_FREE
-            | tk::INFER
-            | tk::ERROR => false,
-            _ => self.carries_cached(cx, t, memo),
+            tk::TUPLE | tk::ADT | tk::ARRAY | tk::SLICE | tk::CLOSURE | tk::ALIAS_OPAQUE => {
+                self.carries_cached(cx, t, memo)
+            }
+            _ => false,
         }
     }
 
@@ -339,14 +339,11 @@ impl SharedCache {
 
     #[inline]
     pub fn is_multi_region_adt_cached(&self, cx: &Cx<'_>, t: u32, memo: &mut FxMap<u32, bool>) -> bool {
-        if !cx.tys.ok(t) {
+        if !cx.tys.ok(t) || cx.tys.ents[t as usize][0] != tk::ADT {
             return false;
         }
         self.type_flag(t, 4, || {
             let e = cx.tys.ent(t);
-            if e[0] != tk::ADT {
-                return false;
-            }
             let n_lt = cx.tys.lifetimes.get(&e[1]).copied().unwrap_or(0);
             n_lt >= 2
                 || (n_lt >= 1
@@ -376,7 +373,7 @@ impl SharedCache {
     pub fn is_promotable_fn(&self, cx: &Cx<'_>, d: u32) -> bool {
         self.def_flag_cached(d, 2, || {
             self.well_known(cx).sym_promotable.is_some_and(|sym| {
-                let node = cx.w.defs.get(d as usize).map_or(u32::MAX, |x| x.node);
+                let node = def_node(cx, d);
                 node != u32::MAX && cx.ar.has_attr(node, sym)
             })
         })
@@ -388,7 +385,13 @@ impl SharedCache {
         if let Some(s) = stripe.lock().unwrap_or_else(|e| e.into_inner()).get(&d) {
             return s.clone();
         }
-        let parsed = Arc::new(crate::sig::read(cx.ar, cx.w, d, edition_2024));
+        let parsed = Arc::new(crate::sig::read_with_future_syms(
+            cx.ar,
+            cx.w,
+            d,
+            edition_2024,
+            self.well_known(cx).sym_future_output,
+        ));
         let mut g = stripe.lock().unwrap_or_else(|e| e.into_inner());
         g.entry(d).or_insert(parsed).clone()
     }
@@ -403,16 +406,11 @@ impl SharedCache {
         self.use_cloned_adts.get_or_init(|| {
             let mut m = FxMap::default();
             let Some(tr) = self.well_known(cx).use_cloned_trait else { return m };
-            if let Some(&seg) = cx.w.tseg.get(tr as usize)
-                && seg[0] < seg[2]
-                && (seg[2] as usize) <= cx.w.tent.len()
-            {
+            let Some(&seg) = cx.w.tseg.get(tr as usize) else { return m };
+            if seg[0] < seg[2] && (seg[2] as usize) <= cx.w.tent.len() {
                 for entry in &cx.w.tent[seg[0] as usize..seg[2] as usize] {
-                    let st = cx.w.impls[entry[2] as usize].self_ty;
-                    if let Some(&e) = cx.tys.ents.get(st as usize)
-                        && e[0] == tk::ADT
-                    {
-                        m.insert(e[1], ());
+                    if let Some(adt) = WellKnown::adt_of(cx, cx.w.impls[entry[2] as usize].self_ty) {
+                        m.insert(adt, ());
                     }
                 }
             }
@@ -424,24 +422,51 @@ impl SharedCache {
     pub(crate) fn well_known(&self, cx: &Cx<'_>) -> &WellKnown {
         self.well_known.get_or_init(|| {
             let def = |p: &str| cx.f.def(p).unwrap_or(u32::MAX);
+            let adp = |s: &str| def(&format!("core::iter::adapters::{s}"));
+            let iter_m = |s: &str| def(&format!("core::iter::traits::iterator::Iterator::{s}"));
             let vec_adt = def("alloc::vec::Vec");
-            let peekable_adt = def("core::iter::adapters::peekable::Peekable");
+            let peekable_adt = adp("peekable::Peekable");
             let option_adt = def("core::option::Option");
             let pin_opt = cx.f.def("core::pin::Pin");
             let pin_adt = pin_opt.unwrap_or(u32::MAX);
-            // Single pass over `cx.f.syms` for all 12 inherent method names + 4 attribute/assoc names.
-            const NAMES: [&str; 16] = [
-                "peek", "peek_mut", "next_if", "next_if_eq",
-                "push", "as_slice", "as_mut_slice",
-                "map", "concat", "join", "as_ref", "as_mut",
-                "rustc_promotable", "Output", "Ok", "Error",
-            ];
-            let mut syms = [u32::MAX; 16];
-            let mut left = NAMES.len();
+            let unsafe_cell = cx.f.def("core::cell::UnsafeCell");
+            let cell_adt = def("core::cell::Cell");
+            let refcell_adt = def("core::cell::RefCell");
+            let once_cell_adt =
+                cx.f.def("core::cell::once::OnceCell").or_else(|| cx.f.def("core::cell::OnceCell")).unwrap_or(u32::MAX);
+            // Single fast `(len, first_byte)`-dispatched pass over `cx.f.syms` for all 21 well-known names.
+            let mut syms = [u32::MAX; 21];
+            let mut left = syms.len();
             for (i, s) in cx.f.syms.iter().enumerate() {
-                if let Some(pos) = NAMES.iter().position(|&n| n == s)
-                    && syms[pos] == u32::MAX
-                {
+                let bytes = s.as_bytes();
+                if bytes.is_empty() {
+                    continue;
+                }
+                let pos = match (bytes.len(), bytes[0]) {
+                    (2, b'O') if s == "Ok" => 17,
+                    (3, b'm') if s == "map" => 7,
+                    (3, b's') if s == "set" => 12,
+                    (4, b'p') if s == "peek" => 0,
+                    (4, b'p') if s == "push" => 4,
+                    (4, b'j') if s == "join" => 9,
+                    (4, b's') if s == "swap" => 14,
+                    (5, b'E') if s == "Error" => 18,
+                    (6, b'c') if s == "concat" => 8,
+                    (6, b'a') if s == "as_ref" => 10,
+                    (6, b'a') if s == "as_mut" => 11,
+                    (6, b'O') if s == "Output" => 16,
+                    (6, b'F') if s == "Future" => 19,
+                    (7, b'n') if s == "next_if" => 2,
+                    (7, b'r') if s == "replace" => 13,
+                    (8, b'p') if s == "peek_mut" => 1,
+                    (8, b'a') if s == "as_slice" => 5,
+                    (10, b'n') if s == "next_if_eq" => 3,
+                    (10, b'I') if s == "IntoFuture" => 20,
+                    (12, b'a') if s == "as_mut_slice" => 6,
+                    (16, b'r') if s == "rustc_promotable" => 15,
+                    _ => continue,
+                };
+                if syms[pos] == u32::MAX {
                     syms[pos] = i as u32;
                     left -= 1;
                     if left == 0 {
@@ -449,113 +474,78 @@ impl SharedCache {
                     }
                 }
             }
-            let mut found = [u32::MAX; 12];
-            let mut fill = |imp_def: u32, idxs: &[usize]| {
-                for &idx in idxs {
-                    if found[idx] == u32::MAX
-                        && syms[idx] != u32::MAX
-                        && let Some(&m) =
-                            cx.w.assoc.get(&(imp_def, concorde_ty::solve_cpu::world::NS_VALUE | (syms[idx] & 0x7FFF_FFFF)))
-                    {
-                        found[idx] = m;
+            let simp_adt = |d: u32| if d == u32::MAX { u32::MAX } else { (14 << 24) | (d & 0xFF_FFFF) };
+            let inh = |simp: u32, sym: u32| -> u32 {
+                if simp == u32::MAX || sym == u32::MAX {
+                    return u32::MAX;
+                }
+                if let Some(v) = cx.f.inherent_methods.get(&(simp, sym))
+                    && let Some(&(_, m)) = v.first()
+                {
+                    return m;
+                }
+                if let Some(imps) = cx.f.inherent.get(&simp) {
+                    let key = concorde_ty::solve_cpu::world::NS_VALUE | (sym & 0x7FFF_FFFF);
+                    for &imp_idx in imps {
+                        if let Some(imp) = cx.w.impls.get(imp_idx as usize)
+                            && let Some(&m) = cx.w.assoc.get(&(imp.def, key))
+                        {
+                            return m;
+                        }
                     }
                 }
+                u32::MAX
             };
-            for imp in &cx.w.impls {
-                if imp.trait_def != concorde_ty::consts::NONE {
-                    continue;
-                }
-                let Some(&e) = cx.tys.ents.get(imp.self_ty as usize) else { continue };
-                if e[0] == tk::SLICE {
-                    fill(imp.def, &[8, 9]);
-                } else if e[0] == tk::ADT {
-                    match e[1] {
-                        a if a == peekable_adt => fill(imp.def, &[0, 1, 2, 3]),
-                        a if a == vec_adt => fill(imp.def, &[4, 5, 6]),
-                        a if a == option_adt => fill(imp.def, &[7]),
-                        a if a == pin_adt => fill(imp.def, &[10, 11]),
-                        _ => {}
-                    }
-                }
-            }
+            let s_slice = 10 << 24;
+            let (s_peek, s_vec, s_opt, s_pin) = (simp_adt(peekable_adt), simp_adt(vec_adt), simp_adt(option_adt), simp_adt(pin_adt));
+            let (s_cell, s_refcell, s_once) = (simp_adt(cell_adt), simp_adt(refcell_adt), simp_adt(once_cell_adt));
             let pair = |a: &str, b: &str| Some((cx.f.def(a)?, cx.f.def(b)?));
+            let flat_map_adt = adp("flatten::FlatMap");
             WellKnown {
-                pred: [
-                    def("core::iter::adapters::filter::Filter"),
-                    def("core::iter::adapters::take_while::TakeWhile"),
-                    def("core::iter::adapters::skip_while::SkipWhile"),
-                    def("core::iter::adapters::inspect::Inspect"),
-                ],
-                map: [
-                    def("core::iter::adapters::map::Map"),
-                    def("core::iter::adapters::filter_map::FilterMap"),
-                    def("core::iter::adapters::flatten::FlatMap"),
-                    def("core::iter::adapters::map_while::MapWhile"),
-                ],
+                pred: ["filter::Filter", "take_while::TakeWhile", "skip_while::SkipWhile", "inspect::Inspect"].map(adp),
+                map: [adp("map::Map"), adp("filter_map::FilterMap"), flat_map_adt, adp("map_while::MapWhile")],
                 wrap: [
-                    def("core::iter::adapters::take::Take"),
-                    def("core::iter::adapters::skip::Skip"),
-                    def("core::iter::adapters::step_by::StepBy"),
-                    def("core::iter::adapters::enumerate::Enumerate"),
-                    def("core::iter::adapters::rev::Rev"),
-                    def("core::iter::adapters::fuse::Fuse"),
-                    peekable_adt,
-                    def("core::iter::adapters::cycle::Cycle"),
+                    adp("take::Take"), adp("skip::Skip"), adp("step_by::StepBy"), adp("enumerate::Enumerate"),
+                    adp("rev::Rev"), adp("fuse::Fuse"), peekable_adt, adp("cycle::Cycle"),
                 ],
-                deref_item: [
-                    def("core::iter::adapters::cloned::Cloned"),
-                    def("core::iter::adapters::copied::Copied"),
-                ],
+                deref_item: ["cloned::Cloned", "copied::Copied"].map(adp),
                 mut_item_consumers: [
-                    def("core::iter::traits::iterator::Iterator::next"),
-                    def("core::iter::traits::iterator::Iterator::try_collect"),
-                    def("core::iter::traits::iterator::Iterator::find"),
-                    def("core::iter::traits::iterator::Iterator::find_map"),
-                    def("core::iter::traits::iterator::Iterator::try_find"),
-                    def("core::iter::traits::iterator::Iterator::nth"),
-                    def("core::iter::traits::iterator::Iterator::try_fold"),
-                    def("core::iter::traits::iterator::Iterator::try_for_each"),
-                    found[0], found[1], found[2], found[3],
+                    iter_m("next"), iter_m("try_collect"), iter_m("find"), iter_m("find_map"),
+                    iter_m("try_find"), iter_m("nth"), iter_m("try_fold"), iter_m("try_for_each"),
+                    inh(s_peek, syms[0]), inh(s_peek, syms[1]), inh(s_peek, syms[2]), inh(s_peek, syms[3]),
                 ],
                 val_item_consumers: [
-                    def("core::iter::traits::iterator::Iterator::collect"),
-                    def("core::iter::traits::iterator::Iterator::last"),
-                    def("core::iter::traits::iterator::Iterator::min"),
-                    def("core::iter::traits::iterator::Iterator::max"),
-                    def("core::iter::traits::iterator::Iterator::min_by"),
-                    def("core::iter::traits::iterator::Iterator::max_by"),
-                    def("core::iter::traits::iterator::Iterator::min_by_key"),
-                    def("core::iter::traits::iterator::Iterator::max_by_key"),
-                    def("core::iter::traits::iterator::Iterator::fold"),
-                    def("core::iter::traits::iterator::Iterator::reduce"),
-                    def("core::iter::traits::iterator::Iterator::try_reduce"),
-                    def("core::iter::traits::iterator::Iterator::partition"),
-                ],
-                zip_fns: [
-                    def("core::iter::adapters::zip::zip"),
-                    def("core::iter::traits::iterator::Iterator::zip"),
-                ],
-                vec_push: found[4],
-                vec_as_slice: [found[5], found[6]],
+                    "collect", "last", "min", "max", "min_by", "max_by",
+                    "min_by_key", "max_by_key", "fold", "reduce", "try_reduce", "partition",
+                ]
+                .map(iter_m),
+                zip_fns: [adp("zip::zip"), iter_m("zip")],
+                vec_push: inh(s_vec, syms[4]),
+                vec_as_slice: [inh(s_vec, syms[5]), inh(s_vec, syms[6])],
                 vec_adt,
-                flat_map_adt: def("core::iter::adapters::flatten::FlatMap"),
-                option_map: found[7],
-                slice_concat: [found[8], found[9]],
-                pin_as_ref: [found[10], found[11]],
+                flat_map_adt,
+                option_map: inh(s_opt, syms[7]),
+                slice_concat: [inh(s_slice, syms[8]), inh(s_slice, syms[9])],
+                pin_as_ref: [inh(s_pin, syms[10]), inh(s_pin, syms[11])],
                 future_poll: def("core::future::future::Future::poll"),
                 no_drop_wrappers: [
-                    def("core::mem::manually_drop::ManuallyDrop"),
-                    def("core::mem::maybe_uninit::MaybeUninit"),
-                    def("core::marker::PhantomData"),
-                ],
-                unsafe_cell: cx.f.def("core::cell::UnsafeCell"),
-                sym_promotable: (syms[12] != u32::MAX).then_some(syms[12]),
+                    "core::mem::manually_drop::ManuallyDrop",
+                    "core::mem::maybe_uninit::MaybeUninit",
+                    "core::marker::PhantomData",
+                ]
+                .map(def),
+                cell_adts: [unsafe_cell.unwrap_or(u32::MAX), cell_adt, refcell_adt, once_cell_adt],
+                cell_set_methods: [inh(s_cell, syms[12]), inh(s_cell, syms[13]), inh(s_refcell, syms[13]), inh(s_once, syms[12])],
+                cell_swap_methods: [inh(s_cell, syms[14]), inh(s_refcell, syms[14])],
+                unsafe_cell,
+                sym_promotable: (syms[15] != u32::MAX).then_some(syms[15]),
                 pin_adt: pin_opt,
                 use_cloned_trait: cx.f.def("core::clone::UseCloned"),
                 deref_trait: pair("core::ops::deref::Deref", "core::ops::deref::Deref::Target"),
                 iter_trait: pair("core::iter::traits::iterator::Iterator", "core::iter::traits::iterator::Iterator::Item"),
                 future_trait: pair("core::future::future::Future", "core::future::future::Future::Output")
-                    .map(|(f, o)| (f, o, [syms[13], syms[14], syms[15]])),
+                    .map(|(f, o)| (f, o, [syms[16], syms[17], syms[18]])),
+                sym_future_output: [syms[16], syms[19], syms[20]],
             }
         })
     }
@@ -566,6 +556,9 @@ impl SharedCache {
     #[inline]
     pub fn drop_uses(&self, cx: &Cx<'_>, t: u32) -> bool {
         if !cx.tys.ok(t) {
+            return false;
+        }
+        if !matches!(cx.tys.ents[t as usize][0], tk::ADT | tk::TUPLE | tk::ARRAY | tk::CLOSURE) {
             return false;
         }
         self.type_flag(t, 6, || {
@@ -673,17 +666,19 @@ impl SharedCache {
             } else {
                 let key = concorde_ty::solve_cpu::world::NS_TYPE | (assoc_sym & 0x7FFF_FFFF);
                 let mut found = None;
-                for imp in &cx.w.impls {
-                    if imp.trait_def != concorde_ty::consts::NONE
-                        && let Some(&se) = cx.tys.ents.get(imp.self_ty as usize)
-                        && se[0] == tk::ADT
-                        && se[1] == inner_adt
-                        && let Some(&assoc_def) = cx.w.assoc.get(&(imp.def, key))
-                    {
-                        let impl_node = cx.w.defs.get(imp.def as usize).map_or(u32::MAX, |d| d.node);
-                        let assoc_node = cx.w.defs.get(assoc_def as usize).map_or(u32::MAX, |d| d.node);
-                        if let Some(pos) = crate::sig::assoc_ty_param_index(cx.ar, impl_node, assoc_node) {
-                            found = Some(pos);
+                for (&tr, tys) in &cx.w.trait_tys {
+                    if tys.iter().any(|&td| cx.w.defs.get(td as usize).is_some_and(|d| d.name == assoc_sym)) {
+                        for_trait_adt_impls(cx, tr, inner_adt, |imp_def| {
+                            if let Some(&assoc_def) = cx.w.assoc.get(&(imp_def, key))
+                                && let Some(pos) =
+                                    crate::sig::assoc_ty_param_index(cx.ar, def_node(cx, imp_def), def_node(cx, assoc_def))
+                            {
+                                found = Some(pos);
+                                return false;
+                            }
+                            true
+                        });
+                        if found.is_some() {
                             break;
                         }
                     }
@@ -713,10 +708,9 @@ impl SharedCache {
         }
         let res = self.well_known(cx).future_trait.is_some_and(|(fut_tr, out_item, allowed)| {
             for_trait_adt_impls(cx, fut_tr, adt, |imp_def| {
-                let Some(assoc_def) = cx.w.assoc_like(imp_def, out_item) else { return false };
-                let impl_node = cx.w.defs.get(imp_def as usize).map_or(u32::MAX, |d| d.node);
-                let assoc_node = cx.w.defs.get(assoc_def as usize).map_or(u32::MAX, |d| d.node);
-                crate::sig::future_adt_output_only_assoc(cx.ar, impl_node, assoc_node, &allowed)
+                cx.w.assoc_like(imp_def, out_item).is_some_and(|assoc_def| {
+                    crate::sig::future_adt_output_only_assoc(cx.ar, def_node(cx, imp_def), def_node(cx, assoc_def), &allowed)
+                })
             })
         });
         self.future_out_only_assoc.lock().unwrap_or_else(|e| e.into_inner()).insert(adt, res);
@@ -727,13 +721,11 @@ impl SharedCache {
         let Some((tr, assoc_item)) = trait_and_assoc else { return false };
         let mut hit = false;
         for_trait_adt_impls(cx, tr, adt, |imp_def| {
-            if let Some(assoc_def) = cx.w.assoc_like(imp_def, assoc_item) {
-                let impl_node = cx.w.defs.get(imp_def as usize).map_or(u32::MAX, |d| d.node);
-                let assoc_node = cx.w.defs.get(assoc_def as usize).map_or(u32::MAX, |d| d.node);
-                if crate::sig::assoc_ty_impl_inner_only(cx.ar, impl_node, assoc_node) {
-                    hit = true;
-                    return false;
-                }
+            if let Some(assoc_def) = cx.w.assoc_like(imp_def, assoc_item)
+                && crate::sig::assoc_ty_impl_inner_only(cx.ar, def_node(cx, imp_def), def_node(cx, assoc_def))
+            {
+                hit = true;
+                return false;
             }
             true
         });

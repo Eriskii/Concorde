@@ -180,7 +180,7 @@ impl<'a, 'w> Vis<'a, 'w> {
                     continue;
                 }
                 if cap.kind == VALUE {
-                    self.evs.push((cap.place, VALUE));
+                    self.consume_place(&cap.place);
                 } else {
                     self.borrow(&cap.place, cap.kind);
                 }
@@ -409,6 +409,117 @@ pub fn from_ref_string<'t>(text: &'t String) -> Match<'t> {
                 "body {} closure must capture `text` (got {:?})",
                 prep.body_paths[i],
                 tb.closures[0].caps
+            );
+        }
+    }
+
+    /// Regression for `#1764`/`#1765` (`rustc_middle::ty::remap_generic_params_to_declaration_params` ICE):
+    /// destructuring a captured upvar via a type alias (`let Alias { a, b } = upvar`), `Self { a, b }`,
+    /// `Self(a, b)`, or type-relative variant alias (`Alias::Var { a }`) inside a closure must record the
+    /// upvar captures in `ClosureInfo::caps` by consulting `Chk::callee` in `Vis::pat_def`.
+    #[test]
+    fn closure_destructuring_upvar_via_type_alias_self_and_rel_variant_captures_upvar() {
+        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+        let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+        let path = std::env::temp_dir().join(format!("concorde_capture_pat_alias_{}.rs", std::process::id()));
+        let src = r#"#[derive(Copy, Clone)]
+pub struct GenericKey<T> {
+    pub def_id: u32,
+    pub args: T,
+}
+pub type OpaqueTypeKey = GenericKey<u64>;
+
+pub enum InnerEnum<T> {
+    Var { x: T, y: u32 },
+}
+pub type EnumAlias = InnerEnum<u64>;
+
+#[derive(Copy, Clone)]
+pub struct TuplePair(pub u32, pub u64);
+
+impl GenericKey<u64> {
+    pub fn destruct_self_struct(self) -> u64 {
+        let f = || {
+            let Self { def_id, args } = self;
+            def_id as u64 + args
+        };
+        f()
+    }
+}
+
+impl TuplePair {
+    pub fn destruct_self_tuple(self) -> u64 {
+        let f = || {
+            let Self(a, b) = self;
+            a as u64 + b
+        };
+        f()
+    }
+}
+
+pub fn destruct_type_alias(opaque_type_key: OpaqueTypeKey) -> u64 {
+    let f = || {
+        let OpaqueTypeKey { def_id, args } = opaque_type_key;
+        def_id as u64 + args
+    };
+    f()
+}
+
+pub fn destruct_rel_variant_alias(e: EnumAlias) -> u64 {
+    let f = || {
+        let EnumAlias::Var { x, y } = e;
+        x + y as u64
+    };
+    f()
+}
+"#;
+        std::fs::write(&path, src).expect("write temp crate");
+        let mut opts = concorde_front::Options::new(library);
+        opts.lazy = true;
+        opts.bodies = true;
+        opts.lazy_std_bodies = true;
+        opts.user = Some(concorde_load::UserCrate {
+            name: "capture_pat_alias_test".into(),
+            root: path.clone(),
+            edition: 2021,
+            debug: true,
+            features: vec![],
+            cfgs: vec![],
+        });
+        let mut world = concorde_front::run(&opts, std::time::Instant::now())
+            .expect("front")
+            .into_world()
+            .expect("world");
+        let want = vec![
+            "capture_pat_alias_test::destruct_type_alias".to_string(),
+            "capture_pat_alias_test::destruct_rel_variant_alias".to_string(),
+            "capture_pat_alias_test::{impl#0}::destruct_self_struct".to_string(),
+            "capture_pat_alias_test::{impl#1}::destruct_self_tuple".to_string(),
+        ];
+        let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+        let _ = std::fs::remove_file(&path);
+        drop(world);
+
+        let lang = crate::cx::Lang::new(&prep.facts);
+        let body_refs: Vec<&crate::ast::Body> = prep.bodies.iter().collect();
+        let mut chk = crate::cx::Chk::new(
+            &prep.facts,
+            &prep.sworld,
+            concorde_ty::solve_cpu::Solver::new(&prep.sworld, prep.tcx),
+            &lang,
+            body_refs,
+        );
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        assert_eq!(verdicts.len(), 4, "expected 4 bodies, got {:?}", prep.body_paths);
+        for (i, (v, tb)) in verdicts.iter().zip(typed.iter()).enumerate() {
+            assert_eq!(v, &crate::exec::Verdict::Clean, "body {} must be Clean: {v:?}", prep.body_paths[i]);
+            assert_eq!(tb.closures.len(), 1, "body {} must have 1 closure", prep.body_paths[i]);
+            assert!(
+                !tb.closures[0].caps.is_empty(),
+                "body {} closure MUST capture its destructured upvar (got empty caps!)",
+                prep.body_paths[i]
             );
         }
     }

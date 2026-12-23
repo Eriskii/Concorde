@@ -510,7 +510,7 @@ impl Fx<'_, '_, '_> {
 
     /// `(negated, literal_token_text)` for a `PAT_LIT` node (`-0x80` has `-` at `body.tok[pat]` and `0x80` at `tok + 1`).
     fn pat_lit_token(&self, pat: u32) -> Option<(bool, String)> {
-        let ex = self.cx.prov.ex;
+        let ex = self.cx.prov.as_ref()?.ex;
         let mut tok = *self.tb.body.tok.get(pat as usize)? as usize;
         let first = ex.src.text(*ex.toks.lo.get(tok)?, *ex.toks.hi.get(tok)?);
         let neg = first == b"-";

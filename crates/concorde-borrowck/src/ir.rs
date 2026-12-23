@@ -60,11 +60,13 @@ pub enum Proj {
     /// Any element (indexing).
     Index,
     /// A slice pattern's element: `i` from the start and `j` from the end (0 the last), either `ELEM_NONE` when
-    /// unknown (an array's length gives both).
-    Elem { i: u16, j: u16 },
+    /// unknown (an array's length gives both), plus `min_len` (minimum slice length guaranteed by the pattern).
+    Elem { i: u16, j: u16, min_len: u16 },
     /// A slice pattern's rest: all but `from` elements at the start and `to` at the end.
     Sub { from: u16, to: u16 },
 }
+
+const _: () = assert!(std::mem::size_of::<Proj>() == 8);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Ptr {
@@ -155,7 +157,7 @@ impl Proj {
     pub fn in_move_path(&self) -> bool {
         match *self {
             Proj::Field(_) | Proj::Deref(Ptr::Box) => true,
-            Proj::Elem { i, j } => i != ELEM_NONE && j != ELEM_NONE,
+            Proj::Elem { i, j, .. } => i != ELEM_NONE && j != ELEM_NONE,
             _ => false,
         }
     }

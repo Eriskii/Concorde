@@ -31,6 +31,7 @@ mod genr_ctl;
 pub mod gpu;
 pub use gpu::env;
 pub mod gpu2;
+pub mod inc_pack;
 mod infer;
 mod lower_dyn;
 mod lower_ty;

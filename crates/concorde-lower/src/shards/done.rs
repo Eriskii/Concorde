@@ -200,7 +200,14 @@ pub(super) fn merged(
             Ok(claim_order.positions())
         });
         let ro = merge::rodata(m, &apps);
-        let claim = h.join().unwrap_or_else(|_| Err("lowering: claim order panicked".into()));
+        let claim = h.join().unwrap_or_else(|p| {
+            let msg = super::panic_payload_str(&*p);
+            if msg.is_empty() {
+                Err("lowering: claim order panicked".into())
+            } else {
+                Err(format!("lowering: claim order panicked: {msg}"))
+            }
+        });
         (claim, ro)
     });
     let claim_pos = claim_res?;
@@ -408,7 +415,7 @@ pub(crate) struct SymShared<'a> {
     panic_handler: Option<u32>,
     user_krate: u32,
     sym_prefix: &'static str,
-    libs: Arc<[crate::inst::LibKrate]>,
+    crate_dis: Arc<[u64]>,
     sh: Arc<crate::shared::Shared>,
 }
 
@@ -421,7 +428,7 @@ impl<'a> SymShared<'a> {
         SymShared {
             f: cx.f,
             w: cx.w,
-            prov: cx.prov,
+            prov: *cx.prov_ref(),
             closures: cx.sess.closures.clone(),
             typed: cx.sess.typed.clone(),
             lazy: cx.sess.lazy.clone(),
@@ -430,7 +437,7 @@ impl<'a> SymShared<'a> {
             panic_handler: cx.panic_handler,
             user_krate: cx.user_krate,
             sym_prefix: cx.sym_prefix(),
-            libs: cx.libs.clone(),
+            crate_dis: crate::mangle::build_crate_dis(&cx.libs, cx.prov_ref().refs.corpus.specs.len()).into(),
             sh: cx.sh.clone(),
         }
     }
@@ -450,7 +457,7 @@ impl<'a> SymShared<'a> {
             panic_handler: self.panic_handler,
             user_krate: self.user_krate,
             sym_prefix: self.sym_prefix,
-            libs: &self.libs,
+            crate_dis: &self.crate_dis,
             sh: &self.sh,
         }
     }

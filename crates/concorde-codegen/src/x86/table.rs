@@ -852,65 +852,68 @@ fn build_tables() -> X86Tables {
             a.st_rsp(RAX, sz, S_D).st_rsp(RDX, 1, S_D | plus);
             b.def(code, ty, 0, a);
         }
-        // TY_I128 MULOVF_U/S
+        // TY_I128 MULOVF_U/S — capture `&a`/`&b` and compute fully in registers before writing `S_D` so `d == a` or `d == b` never aliases!
         let mut a = XAsm::new();
-        a.ld_rsp(RAX, 8, S_A); // a_lo
-        a.ld_rsp(RCX, 8, S_B); // b_lo
-        a.ld_rsp(RSI, 8, S_A | S_PLUS8); // a_hi
-        a.ld_rsp(RDI, 8, S_B | S_PLUS8); // b_hi
+        a.lea_rsp(RDI, S_A).lea_rsp(RSI, S_B);
         if !signed {
             // Unsigned 128-bit overflow iff:
             // (a_hi != 0 && b_hi != 0) || mul_ovf(a_lo, b_hi) || mul_ovf(a_hi, b_lo) || add_ovf(hi_parts)
-            a.rex(true, 0, 0, RCX, false).b(0xF7).modrm_rr(4, RCX); // rdx:rax = a_lo * b_lo
-            a.st_rsp(RAX, 8, S_D); // save res_lo early
-            // r8 = 0 (use rcx/r11? No, never touch cache regs! Push/pop or use [rsp+d+8]!)
-            // Check (a_hi != 0 && b_hi != 0):
-            a.mov_rr64(RAX, RSI);
-            a.rex(true, RAX, 0, RAX, false).b(0x85).modrm_rr(RAX, RAX); // test a_hi, a_hi
-            a.setcc(CC_NE, RAX);
-            a.rex(true, RDI, 0, RDI, false).b(0x85).modrm_rr(RDI, RDI); // test b_hi, b_hi
-            a.setcc(CC_NE, RCX);
-            a.b(0x20).modrm_rr(RCX, RAX); // and al, cl (al = (a_hi!=0 && b_hi!=0))
-            // Save al at [rsp+d+16] temporarily via lea
-            a.lea_rsp(RCX, S_D);
-            a.b(0x88).b(0x41).b(16); // mov [rcx + 16], al
-            // Save rdx (prod_hi) at [rcx + 8]
-            a.rex(true, RDX, 0, RCX, false).b(0x89).b(0x51).b(8);
-            // mul_ovf(a_lo, b_hi):
-            a.ld_rsp(RAX, 8, S_A);
-            a.rex(true, 0, 0, RDI, false).b(0xF7).modrm_rr(4, RDI); // rdx:rax = a_lo * b_hi
-            a.setcc(CC_O, RDX);
-            a.b(0x08).b(0x51).b(16); // or [rcx + 16], dl
-            // add [rcx + 8], rax; setc dl; or [rcx + 16], dl
-            a.rex(true, RAX, 0, RCX, false).b(0x01).b(0x41).b(8);
-            a.setcc(CC_B, RDX);
-            a.b(0x08).b(0x51).b(16);
-            // mul_ovf(a_hi, b_lo):
-            a.ld_rsp(RAX, 8, S_B);
-            a.rex(true, 0, 0, RSI, false).b(0xF7).modrm_rr(4, RSI); // rdx:rax = b_lo * a_hi
-            a.setcc(CC_O, RDX);
-            a.b(0x08).b(0x51).b(16);
-            // add [rcx + 8], rax; setc dl; or [rcx + 16], dl
-            a.rex(true, RAX, 0, RCX, false).b(0x01).b(0x41).b(8);
-            a.setcc(CC_B, RDX);
-            a.b(0x08).b(0x51).b(16);
-        } else {
-            // Signed 128-bit mulovf: compute low 128 bits, then exact 256-bit signed upper half `(u2, u3)`.
-            a.rex(true, RDI, 0, RAX, false).slice(&[0x0F, 0xAF]).modrm_rr(RDI, RAX);
-            a.rex(true, RSI, 0, RCX, false).slice(&[0x0F, 0xAF]).modrm_rr(RSI, RCX);
-            alu_rr(&mut a, 0x01, 8, RDI, RSI);
-            a.rex(true, 0, 0, RCX, false).b(0xF7).modrm_rr(4, RCX);
-            alu_rr(&mut a, 0x01, 8, RDX, RDI);
-            a.st_rsp(RAX, 8, S_D).st_rsp(RDX, 8, S_D | S_PLUS8);
-            // Capture `&a` and `&b` BEFORE pushing scratch callee-saved regs so `rsp` never skews slot offsets.
-            a.lea_rsp(RDI, S_A).lea_rsp(RSI, S_B);
             a.push(RBX).push(R12).push(R13);
-            // rbx = u2 = 0, r12 = u3 = 0, r13 = w1_acc
+            // r12 = res_lo, rbx = res_hi, r13d = ovf (0/1)
+            a.rex(true, RAX, 0, RDI, false).b(0x8B).mem_base0(RAX, RDI); // mov rax, [rdi] (a_lo)
+            a.rex(true, RCX, 0, RSI, false).b(0x8B).mem_base0(RCX, RSI); // mov rcx, [rsi] (b_lo)
+            a.rex(true, 0, 0, RCX, false).b(0xF7).modrm_rr(4, RCX);      // rdx:rax = a_lo * b_lo
+            a.mov_rr64(R12, RAX);
+            a.mov_rr64(RBX, RDX);
+            // Check (a_hi != 0 && b_hi != 0):
+            a.rex(true, RAX, 0, RDI, false).b(0x8B).b(0x47).b(8);        // mov rax, [rdi + 8] (a_hi)
+            a.rex(true, RAX, 0, RAX, false).b(0x85).modrm_rr(RAX, RAX);
+            a.setcc(CC_NE, RAX);
+            a.rex(true, RCX, 0, RSI, false).b(0x8B).b(0x4E).b(8);        // mov rcx, [rsi + 8] (b_hi)
+            a.rex(true, RCX, 0, RCX, false).b(0x85).modrm_rr(RCX, RCX);
+            a.setcc(CC_NE, RCX);
+            a.b(0x20).modrm_rr(RCX, RAX);                                // and al, cl
+            a.b(0x83).modrm_rr(4, RAX).b(1);                             // and eax, 1
+            a.mov_rr64(R13, RAX);
+            // mul_ovf(a_lo, b_hi):
+            a.rex(true, RAX, 0, RDI, false).b(0x8B).mem_base0(RAX, RDI); // a_lo
+            a.rex(true, RCX, 0, RSI, false).b(0x8B).b(0x4E).b(8);        // b_hi
+            a.rex(true, 0, 0, RCX, false).b(0xF7).modrm_rr(4, RCX);
+            a.setcc(CC_O, RDX);
+            a.b(0x83).modrm_rr(4, RDX).b(1);
+            alu_rr(&mut a, 0x09, 4, R13, RDX);
+            alu_rr(&mut a, 0x01, 8, RBX, RAX);
+            a.setcc(CC_B, RDX);
+            a.b(0x83).modrm_rr(4, RDX).b(1);
+            alu_rr(&mut a, 0x09, 4, R13, RDX);
+            // mul_ovf(b_lo, a_hi):
+            a.rex(true, RAX, 0, RSI, false).b(0x8B).mem_base0(RAX, RSI); // b_lo
+            a.rex(true, RCX, 0, RDI, false).b(0x8B).b(0x4F).b(8);        // a_hi
+            a.rex(true, 0, 0, RCX, false).b(0xF7).modrm_rr(4, RCX);
+            a.setcc(CC_O, RDX);
+            a.b(0x83).modrm_rr(4, RDX).b(1);
+            alu_rr(&mut a, 0x09, 4, R13, RDX);
+            alu_rr(&mut a, 0x01, 8, RBX, RAX);
+            a.setcc(CC_B, RDX);
+            a.b(0x83).modrm_rr(4, RDX).b(1);
+            alu_rr(&mut a, 0x09, 4, R13, RDX);
+            a.mov_rr64(RAX, R12);
+            a.mov_rr64(RDX, RBX);
+            a.mov_rr64(RCX, R13);
+            a.pop(R13).pop(R12).pop(RBX);
+            a.st_rsp(RAX, 8, S_D).st_rsp(RDX, 8, S_D | S_PLUS8);
+            a.lea_rsp(RSI, S_D);
+            a.b(0x88).b(0x4E).b(16); // mov [rsi + 16], cl
+        } else {
+            // Signed 128-bit mulovf: compute full 256-bit signed product `(r14=w0, r13=w1, rbx=u2, r12=u3)`.
+            a.push(RBX).push(R12).push(R13).push(R14);
+            // rbx = u2 = 0, r12 = u3 = 0, r13 = w1_acc, r14 = res_lo
             a.slice(&[0x31, 0xDB, 0x45, 0x31, 0xE4]); // xor ebx, ebx; xor r12d, r12d
-            // 1. a_lo *u b_lo -> r13 = r1
+            // 1. a_lo *u b_lo -> r14 = w0, r13 = w1
             a.rex(true, RAX, 0, RDI, false).b(0x8B).mem_base0(RAX, RDI); // mov rax, [rdi]
             a.rex(true, RCX, 0, RSI, false).b(0x8B).mem_base0(RCX, RSI); // mov rcx, [rsi]
             a.rex(true, 0, 0, RCX, false).b(0xF7).modrm_rr(4, RCX);
+            a.mov_rr64(R14, RAX);
             a.mov_rr64(R13, RDX);
             // 2. a_lo *u b_hi -> rdx:rax; adjust if b_hi < 0
             a.rex(true, RAX, 0, RDI, false).b(0x8B).mem_base0(RAX, RDI);
@@ -944,15 +947,18 @@ fn build_tables() -> X86Tables {
             a.rex(true, 0, 0, RCX, false).b(0xF7).modrm_rr(5, RCX);
             alu_rr(&mut a, 0x01, 8, RBX, RAX);
             alu_rr(&mut a, 0x11, 8, R12, RDX);
-            // Overflow iff (rbx != sign_ext(r13)) || (r12 != sign_ext(r13))
+            // Save `res_hi = r13` into `rdx`, then test overflow: `(rbx != sign_ext(r13)) || (r12 != sign_ext(r13))`
+            a.mov_rr64(RDX, R13);
             a.rex(true, 0, 0, R13, false).b(0xC1).modrm_rr(7, R13).b(63);
             alu_rr(&mut a, 0x31, 8, RBX, R13);
             alu_rr(&mut a, 0x31, 8, R12, R13);
             alu_rr(&mut a, 0x09, 8, RBX, R12);
-            a.setcc(CC_NE, RAX);
-            a.pop(R13).pop(R12).pop(RBX);
-            a.lea_rsp(RCX, S_D);
-            a.b(0x88).b(0x41).b(16); // mov [rcx + 16], al
+            a.setcc(CC_NE, RCX);
+            a.mov_rr64(RAX, R14);
+            a.pop(R14).pop(R13).pop(R12).pop(RBX);
+            a.st_rsp(RAX, 8, S_D).st_rsp(RDX, 8, S_D | S_PLUS8);
+            a.lea_rsp(RSI, S_D);
+            a.b(0x88).b(0x4E).b(16); // mov [rsi + 16], cl
         }
         b.def(code, TY_I128, 0, a);
     }
@@ -1505,6 +1511,24 @@ fn build_tables() -> X86Tables {
         let mut a = XAsm::new();
         a.mov_rr64(RSP, RBP).pop(RBP).jmp_rel32(S_FUNC_A);
         b.def_subs(OP_TAILCALL, TY_I64, &[0, 1], a);
+
+        // Frameless leaf tail calls (`sub 2, 3`).
+        let mut af = XAsm::new();
+        af.jmp_rel32(S_FUNC_A);
+        b.def_subs(OP_TAILCALL, TY_I64, &[2, 3], af);
+
+        // Callee-saved restore tail calls (`sub 4..=7` matching `OP_RET` sub `2..=5`: 2, 4, 5, 5 saved regs).
+        const SAVED: [u8; 5] = [RBX, R12, R13, R14, R15];
+        for &(sub, n_saved) in &[(4u8, 2usize), (5, 4), (6, 5), (7, 5)] {
+            let mut ac = XAsm::new();
+            for (i, &r) in SAVED[..n_saved].iter().enumerate() {
+                let disp = -((i as i8 + 1) * 8);
+                ac.rex(true, r, 0, RBP, false).b(0x8B).mem_rbp_i8(r, disp);
+            }
+            ac.mov_rr64(RSP, RBP).pop(RBP).jmp_rel32(S_FUNC_A);
+            let id = b.def(OP_TAILCALL, TY_I64, sub, ac);
+            b.alias(OP_TAILCALL, TY_PTR, sub, id);
+        }
     }
     {
         let mut a = XAsm::new();
@@ -1663,6 +1687,72 @@ fn build_tables() -> X86Tables {
         a.lea_rsp(RSI, S_D);
         a.b(0x88).b(0x4E).b(16); // mov [rsi + 16], cl
         b.def_subs(OP_ATOMIC_CAS, TY_I128, &[0, 1, 2, 3], a);
+
+        // FETCH_ADD/SUB/AND/OR/XOR/NAND/SMAX/SMIN/UMAX/UMIN TY_I128 via `lock cmpxchg16b` loop!
+        for &code in &[
+            OP_FETCH_ADD,
+            OP_FETCH_SUB,
+            OP_FETCH_AND,
+            OP_FETCH_OR,
+            OP_FETCH_XOR,
+            OP_FETCH_NAND,
+            OP_FETCH_SMAX,
+            OP_FETCH_SMIN,
+            OP_FETCH_UMAX,
+            OP_FETCH_UMIN,
+        ] {
+            let mut a = XAsm::new();
+            a.ld_rsp(RSI, 8, S_A); // ptr
+            a.lea_rsp(RDI, S_B);   // &operand (captured before `push rbx`!)
+            a.push(RBX);
+            a.rex(true, RAX, 0, RSI, false).b(0x8B).mem_base0(RAX, RSI); // mov rax, [rsi]
+            a.rex(true, RDX, 0, RSI, false).b(0x8B).b(0x56).b(8);        // mov rdx, [rsi + 8]
+            let lp = a.bytes.len();
+            a.mov_rr64(RBX, RAX);
+            a.mov_rr64(RCX, RDX);
+            match code {
+                OP_FETCH_ADD | OP_FETCH_SUB | OP_FETCH_AND | OP_FETCH_OR | OP_FETCH_XOR | OP_FETCH_NAND => {
+                    let (op_lo, op_hi) = match code {
+                        OP_FETCH_ADD => (0x03u8, 0x13u8), // add r64, [rdi]; adc r64, [rdi+8]
+                        OP_FETCH_SUB => (0x2B, 0x1B),     // sub; sbb
+                        OP_FETCH_AND | OP_FETCH_NAND => (0x23, 0x23),
+                        OP_FETCH_OR => (0x0B, 0x0B),
+                        _ => (0x33, 0x33),
+                    };
+                    a.rex(true, RBX, 0, RDI, false).b(op_lo).mem_base0(RBX, RDI);
+                    a.rex(true, RCX, 0, RDI, false).b(op_hi).b(0x4F).b(8);
+                    if code == OP_FETCH_NAND {
+                        a.rex(true, 0, 0, RBX, false).b(0xF7).modrm_rr(2, RBX); // not rbx
+                        a.rex(true, 0, 0, RCX, false).b(0xF7).modrm_rr(2, RCX); // not rcx
+                    }
+                }
+                _ => {
+                    // Take operand `[rdi+8]:[rdi]` when `old` should be replaced (e.g. SMAX: old <s val).
+                    let (hi_take, hi_keep, lo_keep) = match code {
+                        OP_FETCH_SMAX => (CC_L, CC_G, CC_AE),
+                        OP_FETCH_SMIN => (CC_G, CC_L, CC_BE),
+                        OP_FETCH_UMAX => (CC_B, CC_A, CC_AE),
+                        _ => (CC_A, CC_B, CC_BE),
+                    };
+                    a.rex(true, RCX, 0, RDI, false).b(0x3B).b(0x4F).b(8); // cmp rcx, [rdi + 8]
+                    let j_take = a.jcc_short(hi_take);
+                    let j_keep1 = a.jcc_short(hi_keep);
+                    a.rex(true, RBX, 0, RDI, false).b(0x3B).mem_base0(RBX, RDI); // cmp rbx, [rdi]
+                    let j_keep2 = a.jcc_short(lo_keep);
+                    a.patch_short(j_take);
+                    a.rex(true, RBX, 0, RDI, false).b(0x8B).mem_base0(RBX, RDI);
+                    a.rex(true, RCX, 0, RDI, false).b(0x8B).b(0x4F).b(8);
+                    a.patch_short(j_keep1);
+                    a.patch_short(j_keep2);
+                }
+            }
+            a.slice(&[0xF0, 0x48, 0x0F, 0xC7, 0x0E]); // lock cmpxchg16b [rsi]
+            let rel = (lp as isize) - (a.bytes.len() as isize + 2);
+            a.b(0x75).b(rel as i8 as u8);
+            a.pop(RBX);
+            a.st_rsp(RAX, 8, S_D).st_rsp(RDX, 8, S_D | S_PLUS8);
+            b.def_subs(code, TY_I128, &[0, 1, 2, 3], a);
+        }
     }
 
     // OP_FENCE: Relaxed/Acquire/Release = 0 B (TSO); AcqRel/SeqCst = `mfence` (0F AE F0)
@@ -1671,6 +1761,128 @@ fn build_tables() -> X86Tables {
         let mut a = XAsm::new();
         a.slice(&[0x0F, 0xAE, 0xF0]); // mfence
         b.def(OP_FENCE, TY_I8, ORD_ACQREL, a);
+    }
+
+    // --- Branchless Select (`OP_SELECT`) ---
+    for &ty in &[TY_I8, TY_I16, TY_I32, TY_I64, TY_PTR, TY_F32, TY_F64] {
+        let sz = ty_bytes(ty);
+        let wide = sz == 8;
+        let plus = plus_of(sz);
+        // sub 0: `d = (cond_byte(a) != 0) ? *(ty*)(b) : *(ty*)(b + sz)` (bitwise exact for int & FP).
+        let mut a = XAsm::new();
+        a.ld_rsp(RCX, sz, S_B).ld_rsp(RAX, sz, S_B | plus).ld_rsp(RDX, 1, S_A);
+        a.b(0x84).modrm_rr(RDX, RDX); // test dl, dl
+        a.rex(wide, RAX, 0, RCX, false).slice(&[0x0F, 0x45]).modrm_rr(RAX, RCX); // cmovnz rax/eax, rcx/ecx
+        a.st_rsp(RAX, sz, S_D);
+        b.def(OP_SELECT, ty, 0, a);
+
+        if !matches!(ty, TY_F32 | TY_F64) {
+            // sub 1: `d = (cond_byte(a) != 0) ? slot(b) : 0`.
+            let mut a1 = XAsm::new();
+            a1.ld_rsp(RCX, sz, S_B).slice(&[0x31, 0xC0]).ld_rsp(RDX, 1, S_A); // xor eax, eax
+            a1.b(0x84).modrm_rr(RDX, RDX);
+            a1.rex(wide, RAX, 0, RCX, false).slice(&[0x0F, 0x45]).modrm_rr(RAX, RCX);
+            a1.st_rsp(RAX, sz, S_D);
+            b.def(OP_SELECT, ty, 1, a1);
+        }
+    }
+
+    // --- High-Half Multiply (`OP_MULHU`, `OP_MULHS`) ---
+    for &(code, signed) in &[(OP_MULHU, false), (OP_MULHS, true)] {
+        for &ty in &[TY_I32, TY_I64] {
+            let sz = ty_bytes(ty);
+            let wide = sz == 8;
+            let mut a = XAsm::new();
+            a.ld_rsp(RAX, sz, S_A).ld_rsp(RCX, sz, S_B);
+            a.rex(wide, 0, 0, RCX, false).b(0xF7).modrm_rr(if signed { 5 } else { 4 }, RCX);
+            a.rex(wide, RDX, 0, RAX, false).b(0x89).modrm_rr(RDX, RAX); // mov rax/eax, rdx/edx
+            a.st_rsp(RAX, sz, S_D);
+            b.def(code, ty, 0, a);
+        }
+    }
+
+    // --- Fused Multiply-Add / Multiply-Sub (`OP_MADD`, `OP_MSUB`) ---
+    for &(code, is_sub) in &[(OP_MADD, false), (OP_MSUB, true)] {
+        for &ty in &[TY_I32, TY_I64] {
+            let sz = ty_bytes(ty);
+            let wide = sz == 8;
+            let plus = plus_of(sz);
+            let mut a = XAsm::new();
+            a.ld_rsp(RCX, sz, S_A).ld_rsp(RDX, sz, S_A | plus);
+            a.rex(wide, RCX, 0, RDX, false).slice(&[0x0F, 0xAF]).modrm_rr(RCX, RDX); // imul rcx, rdx
+            a.ld_rsp(RAX, sz, S_B);
+            alu_rr(&mut a, if is_sub { 0x29 } else { 0x01 }, sz, RAX, RCX); // add/sub rax, rcx
+            a.st_rsp(RAX, sz, S_D);
+            b.def(code, ty, 0, a);
+        }
+        for &(ty, is_f64) in &[(TY_F32, false), (TY_F64, true)] {
+            let pfx = if is_f64 { 0xF2 } else { 0xF3 };
+            let plus = if is_f64 { S_PLUS8 } else { S_PLUS4 };
+            let mut a = XAsm::new();
+            a.ldf_rsp(0, is_f64, S_A).ldf_rsp(1, is_f64, S_A | plus);
+            a.slice(&[pfx, 0x0F, 0x59, 0xC1]); // mulss/sd xmm0, xmm1
+            a.ldf_rsp(1, is_f64, S_B);
+            a.slice(&[pfx, 0x0F, if is_sub { 0x5C } else { 0x58 }, 0xC8]); // add/subss/sd xmm1, xmm0
+            a.stf_rsp(1, is_f64, S_D);
+            b.def(code, ty, 0, a);
+        }
+    }
+
+    // --- Hardware Bit Ops (`OP_BITOP`: sub 0 clz, sub 1 rbit, sub 2 rev, sub 3 ror) ---
+    for &ty in &[TY_I32, TY_I64] {
+        let sz = ty_bytes(ty);
+        let wide = sz == 8;
+        let bits = sz as u32 * 8;
+        // sub 0: clz via baseline `bsr` (`0` -> `bits`, else `(bits - 1) ^ bsr(x)`).
+        let mut clz = XAsm::new();
+        clz.ld_rsp(RCX, sz, S_A);
+        clz.b(0xB8 | RAX).u32(bits); // mov eax, bits
+        clz.rex(wide, RCX, 0, RCX, false).b(0x85).modrm_rr(RCX, RCX); // test rcx/ecx, rcx/ecx
+        let j_zero = clz.jcc_short(CC_E);
+        clz.rex(wide, RAX, 0, RCX, false).slice(&[0x0F, 0xBD]).modrm_rr(RAX, RCX); // bsr rax/eax, rcx/ecx
+        clz.b(0x83).modrm_rr(6, RAX).b((bits - 1) as u8); // xor eax, bits-1
+        clz.patch_short(j_zero);
+        clz.st_rsp(RAX, sz, S_D);
+        b.def(OP_BITOP, ty, 0, clz);
+
+        // sub 1: rbit (`shr rcx, 1; adc rax, rax; dec edx; jnz loop`).
+        let mut rbit = XAsm::new();
+        rbit.ld_rsp(RCX, sz, S_A);
+        rbit.slice(&[0x31, 0xC0]); // xor eax, eax
+        rbit.b(0xB8 | RDX).u32(bits); // mov edx, bits
+        let loop_top = rbit.bytes.len();
+        rbit.rex(wide, 0, 0, RCX, false).b(0xD1).modrm_rr(5, RCX); // shr rcx/ecx, 1
+        rbit.rex(wide, RAX, 0, RAX, false).b(0x11).modrm_rr(RAX, RAX); // adc rax/eax, rax/eax
+        rbit.b(0xFF).modrm_rr(1, RDX); // dec edx
+        let back = (loop_top as isize - (rbit.bytes.len() as isize + 2)) as i8;
+        rbit.slice(&[0x75, back as u8]); // jnz loop_top
+        rbit.st_rsp(RAX, sz, S_D);
+        b.def(OP_BITOP, ty, 1, rbit);
+
+        // sub 2: rev (`bswap eax/rax`).
+        let mut rev = XAsm::new();
+        rev.ld_rsp(RAX, sz, S_A);
+        rev.rex(wide, 0, 0, RAX, false).slice(&[0x0F, 0xC8 | RAX]); // bswap eax/rax
+        rev.st_rsp(RAX, sz, S_D);
+        b.def(OP_BITOP, ty, 2, rev);
+
+        // sub 3: ror (`ror eax/rax, cl`).
+        let mut ror = XAsm::new();
+        ror.ld_rsp(RAX, sz, S_A).ld_rsp(RCX, sz, S_B);
+        ror.rex(wide, 0, 0, RAX, false).b(0xD3).modrm_rr(1, RAX); // ror eax/rax, cl
+        ror.st_rsp(RAX, sz, S_D);
+        b.def(OP_BITOP, ty, 3, ror);
+    }
+    // sub 2 (`rev` for `TY_I16`): swap low two bytes (`mov ecx, eax; shr eax, 8; shl ecx, 8; or eax, ecx`).
+    {
+        let mut rev16 = XAsm::new();
+        rev16.ld_rsp(RAX, 2, S_A);
+        rev16.b(0x89).modrm_rr(RAX, RCX); // mov ecx, eax
+        rev16.b(0xC1).modrm_rr(5, RAX).b(8); // shr eax, 8
+        rev16.b(0xC1).modrm_rr(4, RCX).b(8); // shl ecx, 8
+        rev16.b(0x09).modrm_rr(RCX, RAX); // or eax, ecx
+        rev16.st_rsp(RAX, 2, S_D);
+        b.def(OP_BITOP, TY_I16, 2, rev16);
     }
 
     let lut_u32 = b.lut.chunks_exact(2).map(|c| (c[0] as u32) | ((c[1] as u32) << 16)).collect();

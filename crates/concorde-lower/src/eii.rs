@@ -120,11 +120,12 @@ impl Cx<'_> {
     /// The words of each outer attribute of the item `def` in the header AST (identifiers, `::` and the other
     /// punctuation as written, without `#[` and `]`).
     fn attr_words(&self, def: u32) -> Vec<Vec<String>> {
-        let ast = &self.prov.refs.corpus.parsed.ast;
+        let Some(prov) = self.prov.as_ref() else { return vec![] };
+        let ast = &prov.refs.corpus.parsed.ast;
         let node = self.w.defs[def as usize].node as usize;
         let (head, size) = (ast.head.as_slice(), ast.size.as_slice());
         let (tl, th) = (ast.tok_lo.as_slice(), ast.tok_hi.as_slice());
-        let ex = self.prov.ex;
+        let ex = prov.ex;
         let mut out = vec![];
         if node >= ast.n_nodes {
             return out;
@@ -159,7 +160,8 @@ impl Cx<'_> {
     /// `(alias, path)` of every renaming `use` leaf of the header AST (`use a::b as c;`, in groups too).
     fn use_renames(&self) -> Vec<(String, Vec<String>)> {
         use concorde_syntax::ast as k;
-        let ast = &self.prov.refs.corpus.parsed.ast;
+        let Some(prov) = self.prov.as_ref() else { return vec![] };
+        let ast = &prov.refs.corpus.parsed.ast;
         let (head, parent, payload) = (ast.head.as_slice(), ast.parent.as_slice(), ast.payload.as_slice());
         let (size, n) = (ast.size.as_slice(), ast.n_nodes.min(head.len()));
         let sym = |s: u32| self.f.syms.get(s as usize).cloned().unwrap_or_default();

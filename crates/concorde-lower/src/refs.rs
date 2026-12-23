@@ -34,6 +34,12 @@ pub struct Refs {
     making: Option<Vec<u32>>,
 }
 
+impl Refs {
+    pub(crate) fn from_parts(log: Vec<Ev>, vt: FxMap<u32, Vec<u32>>) -> Self {
+        Self { log, vt, making: None }
+    }
+}
+
 impl Cx<'_> {
     /// Logs a `func_id` result (into the vtable being made, if any).
     #[inline]

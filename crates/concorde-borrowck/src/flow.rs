@@ -17,8 +17,10 @@ pub struct Problem<'a> {
     pub adj: &'a [u32],
     pub gen_: &'a [u64],
     pub kill: &'a [u64],
-    /// Blocks reachable from the entry (the others take no part).
-    pub reach: &'a [bool],
+    /// Reachable blocks in reverse postorder (`rpo[0] == 0`); iterated forward or reversed for backward flow.
+    pub rpo: &'a [u32],
+    /// Whether the reachable CFG has any back edge (false => DAG, 1 pass in RPO / reverse-RPO is exact).
+    pub has_back_edge: bool,
     pub backward: bool,
 }
 
@@ -33,6 +35,7 @@ pub fn solve(p: &Problem<'_>, inb: &mut Vec<u64>, outb: &mut Vec<u64>) -> Option
     outb.resize(nb * words, 0);
     let fuel = fuel(nb);
     let mut passes = 0;
+    let nr = p.rpo.len();
     if words == 1 {
         loop {
             if passes >= fuel {
@@ -40,11 +43,8 @@ pub fn solve(p: &Problem<'_>, inb: &mut Vec<u64>, outb: &mut Vec<u64>) -> Option
             }
             passes += 1;
             let mut changed = false;
-            for i in 0..nb {
-                let b = if p.backward { nb - 1 - i } else { i };
-                if !p.reach[b] {
-                    continue;
-                }
+            for i in 0..nr {
+                let b = p.rpo[if p.backward { nr - 1 - i } else { i }] as usize;
                 let (lo, hi) = (p.off[b] as usize, p.off[b + 1] as usize);
                 let mut x = 0u64;
                 for &n in &p.adj[lo..hi] {
@@ -57,7 +57,7 @@ pub fn solve(p: &Problem<'_>, inb: &mut Vec<u64>, outb: &mut Vec<u64>) -> Option
                     changed = true;
                 }
             }
-            if !changed {
+            if !changed || !p.has_back_edge {
                 return Some(passes);
             }
         }
@@ -68,11 +68,8 @@ pub fn solve(p: &Problem<'_>, inb: &mut Vec<u64>, outb: &mut Vec<u64>) -> Option
         }
         passes += 1;
         let mut changed = false;
-        for i in 0..nb {
-            let b = if p.backward { nb - 1 - i } else { i };
-            if !p.reach[b] {
-                continue;
-            }
+        for i in 0..nr {
+            let b = p.rpo[if p.backward { nr - 1 - i } else { i }] as usize;
             let (lo, hi) = (p.off[b] as usize, p.off[b + 1] as usize);
             let base = b * words;
             let in_b = &mut inb[base..base + words];
@@ -95,7 +92,7 @@ pub fn solve(p: &Problem<'_>, inb: &mut Vec<u64>, outb: &mut Vec<u64>) -> Option
                 }
             }
         }
-        if !changed {
+        if !changed || !p.has_back_edge {
             return Some(passes);
         }
     }
@@ -105,6 +102,11 @@ pub fn solve(p: &Problem<'_>, inb: &mut Vec<u64>, outb: &mut Vec<u64>) -> Option
 #[derive(Default)]
 pub struct Scratch {
     pub reach: Vec<bool>,
+    pub(crate) rpo: Vec<u32>,
+    pub(crate) dfs_state: Vec<u8>,
+    pub(crate) has_back_edge: bool,
+    pub(crate) dfs_stack: Vec<(u32, u32)>,
+    pub(crate) alive: Vec<u64>,
     pub pred_off: Vec<u32>,
     pub pred: Vec<u32>,
     pub succ_off: Vec<u32>,

@@ -78,7 +78,9 @@ dependencies = [
  "concorde-lex",
  "concorde-load",
  "concorde-lower",
+ "concorde-opt",
  "concorde-resolve",
+ "concorde-superopt",
  "concorde-syntax",
  "concorde-ty",
  "libc",
@@ -174,6 +176,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "concorde-opt"
+version = "1.0.0"
+dependencies = [
+ "concorde-codegen",
+ "concorde-cpu",
+ "concorde-gpu",
+ "concorde-load",
+]
+
+[[package]]
 name = "concorde-oracle"
 version = "1.0.0"
 
@@ -185,6 +197,15 @@ dependencies = [
  "concorde-gpu",
  "concorde-lex",
  "concorde-syntax",
+]
+
+[[package]]
+name = "concorde-superopt"
+version = "1.0.0"
+dependencies = [
+ "concorde-codegen",
+ "concorde-cpu",
+ "concorde-gpu",
 ]
 
 [[package]]

@@ -35,7 +35,7 @@ pub struct AdtInfo {
     pub path: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AdtTable {
     pub adts: FxMap<u32, AdtInfo>,
     pub(crate) non_null_defs: Vec<u32>,
@@ -493,4 +493,294 @@ fn enum_discrs_at(d: &Dump, e: u32, vars: &[u32], repr: &Repr, depth: u32) -> Re
         next = next.and_then(|x| x.checked_add(1));
     }
     Ok(out)
+}
+
+const ADT_TABLE_MAGIC: [u8; 8] = *b"CCAT\x00\x01\x00\x00";
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn encode_int_type(it: Option<IntegerType>) -> u8 {
+    match it {
+        None => 0,
+        Some(IntegerType::Pointer(false)) => 1,
+        Some(IntegerType::Pointer(true)) => 2,
+        Some(IntegerType::Fixed(Integer::I8, false)) => 3,
+        Some(IntegerType::Fixed(Integer::I8, true)) => 4,
+        Some(IntegerType::Fixed(Integer::I16, false)) => 5,
+        Some(IntegerType::Fixed(Integer::I16, true)) => 6,
+        Some(IntegerType::Fixed(Integer::I32, false)) => 7,
+        Some(IntegerType::Fixed(Integer::I32, true)) => 8,
+        Some(IntegerType::Fixed(Integer::I64, false)) => 9,
+        Some(IntegerType::Fixed(Integer::I64, true)) => 10,
+        Some(IntegerType::Fixed(Integer::I128, false)) => 11,
+        Some(IntegerType::Fixed(Integer::I128, true)) => 12,
+    }
+}
+
+fn decode_int_type(tag: u8) -> Result<Option<IntegerType>, String> {
+    Ok(match tag {
+        0 => None,
+        1 => Some(IntegerType::Pointer(false)),
+        2 => Some(IntegerType::Pointer(true)),
+        3 => Some(IntegerType::Fixed(Integer::I8, false)),
+        4 => Some(IntegerType::Fixed(Integer::I8, true)),
+        5 => Some(IntegerType::Fixed(Integer::I16, false)),
+        6 => Some(IntegerType::Fixed(Integer::I16, true)),
+        7 => Some(IntegerType::Fixed(Integer::I32, false)),
+        8 => Some(IntegerType::Fixed(Integer::I32, true)),
+        9 => Some(IntegerType::Fixed(Integer::I64, false)),
+        10 => Some(IntegerType::Fixed(Integer::I64, true)),
+        11 => Some(IntegerType::Fixed(Integer::I128, false)),
+        12 => Some(IntegerType::Fixed(Integer::I128, true)),
+        t => return Err(format!("AdtTable: invalid IntegerType tag {t}")),
+    })
+}
+
+impl AdtTable {
+    /// Deterministic, checksummed zero-dependency binary serialization of this `AdtTable`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(64 + self.adts.len() * 48 + self.non_null_defs.len() * 4);
+        buf.extend_from_slice(&ADT_TABLE_MAGIC);
+        let mut keys: Vec<u32> = self.adts.keys().copied().collect();
+        keys.sort_unstable();
+        buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        for def in keys {
+            let info = &self.adts[&def];
+            buf.extend_from_slice(&def.to_le_bytes());
+            buf.push(match info.kind {
+                AdtKind::Struct => 0,
+                AdtKind::Enum => 1,
+                AdtKind::Union => 2,
+            });
+            buf.push(encode_int_type(info.repr.int));
+            buf.extend_from_slice(&info.repr.align.unwrap_or(0).to_le_bytes());
+            buf.extend_from_slice(&info.repr.pack.unwrap_or(0).to_le_bytes());
+            let flags: u8 = (info.repr.c as u8)
+                | ((info.repr.transparent as u8) << 1)
+                | ((info.repr.simd as u8) << 2)
+                | ((info.repr.linear as u8) << 3)
+                | ((info.repr.scalable as u8) << 4)
+                | ((info.repr.invalid as u8) << 5);
+            buf.push(flags);
+            buf.push(info.repr.scalable_lanes);
+            buf.extend_from_slice(&(info.variants.len() as u32).to_le_bytes());
+            for v in &info.variants {
+                buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                for f in v {
+                    match *f {
+                        Field::Ty(t) => {
+                            buf.push(0);
+                            buf.extend_from_slice(&t.to_le_bytes());
+                        }
+                        Field::Pat { base, start, end } => {
+                            buf.push(if end.is_some() { 2 } else { 1 });
+                            buf.extend_from_slice(&base.to_le_bytes());
+                            buf.extend_from_slice(&start.to_le_bytes());
+                            if let Some(e) = end {
+                                buf.extend_from_slice(&e.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            match &info.discrs {
+                Ok(ds) => {
+                    buf.push(0);
+                    buf.extend_from_slice(&(ds.len() as u32).to_le_bytes());
+                    for &d in ds {
+                        buf.extend_from_slice(&d.to_le_bytes());
+                    }
+                }
+                Err(msg) => {
+                    buf.push(1);
+                    let mb = msg.as_bytes();
+                    buf.extend_from_slice(&(mb.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(mb);
+                }
+            }
+            let pb = info.path.as_bytes();
+            buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+            buf.extend_from_slice(pb);
+        }
+        buf.extend_from_slice(&(self.non_null_defs.len() as u32).to_le_bytes());
+        for &d in &self.non_null_defs {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        let csum = fnv1a64(&buf);
+        buf.extend_from_slice(&csum.to_le_bytes());
+        buf
+    }
+
+    /// Deserializes an [`AdtTable`] produced by [`Self::to_bytes`], verifying magic and checksum.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 16 {
+            return Err("AdtTable: truncated header".into());
+        }
+        if bytes[..8] != ADT_TABLE_MAGIC {
+            return Err("AdtTable: invalid magic or version".into());
+        }
+        let (body, tail) = bytes.split_at(bytes.len() - 8);
+        let want = u64::from_le_bytes(tail.try_into().unwrap());
+        if fnv1a64(body) != want {
+            return Err("AdtTable: checksum mismatch".into());
+        }
+        let mut pos = 8usize;
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
+            let end = pos.checked_add(n).ok_or("AdtTable: overflow")?;
+            if end > body.len() {
+                return Err("AdtTable: unexpected EOF".into());
+            }
+            let s = &body[*pos..end];
+            *pos = end;
+            Ok(s)
+        };
+        let r_u8 = |pos: &mut usize| -> Result<u8, String> { Ok(take(pos, 1)?[0]) };
+        let r_u32 = |pos: &mut usize| -> Result<u32, String> {
+            Ok(u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()))
+        };
+        let r_u64 = |pos: &mut usize| -> Result<u64, String> {
+            Ok(u64::from_le_bytes(take(pos, 8)?.try_into().unwrap()))
+        };
+        let r_u128 = |pos: &mut usize| -> Result<u128, String> {
+            Ok(u128::from_le_bytes(take(pos, 16)?.try_into().unwrap()))
+        };
+        let r_str = |pos: &mut usize| -> Result<String, String> {
+            let n = r_u32(pos)? as usize;
+            std::str::from_utf8(take(pos, n)?)
+                .map(str::to_string)
+                .map_err(|e| format!("AdtTable: invalid UTF-8: {e}"))
+        };
+
+        let n_adts = r_u32(&mut pos)? as usize;
+        let mut adts = FxMap::default();
+        adts.reserve(n_adts);
+        for _ in 0..n_adts {
+            let def = r_u32(&mut pos)?;
+            let kind = match r_u8(&mut pos)? {
+                0 => AdtKind::Struct,
+                1 => AdtKind::Enum,
+                2 => AdtKind::Union,
+                k => return Err(format!("AdtTable: invalid AdtKind {k}")),
+            };
+            let int = decode_int_type(r_u8(&mut pos)?)?;
+            let align_raw = r_u64(&mut pos)?;
+            let pack_raw = r_u64(&mut pos)?;
+            let flags = r_u8(&mut pos)?;
+            let scalable_lanes = r_u8(&mut pos)?;
+            let repr = Repr {
+                int,
+                align: (align_raw != 0).then_some(align_raw),
+                pack: (pack_raw != 0).then_some(pack_raw),
+                c: flags & 1 != 0,
+                transparent: flags & 2 != 0,
+                simd: flags & 4 != 0,
+                linear: flags & 8 != 0,
+                scalable: flags & 16 != 0,
+                scalable_lanes,
+                invalid: flags & 32 != 0,
+            };
+            let n_vars = r_u32(&mut pos)? as usize;
+            let mut variants = Vec::with_capacity(n_vars);
+            for _ in 0..n_vars {
+                let n_fs = r_u32(&mut pos)? as usize;
+                let mut fs = Vec::with_capacity(n_fs);
+                for _ in 0..n_fs {
+                    match r_u8(&mut pos)? {
+                        0 => fs.push(Field::Ty(r_u32(&mut pos)?)),
+                        1 => fs.push(Field::Pat { base: r_u32(&mut pos)?, start: r_u128(&mut pos)?, end: None }),
+                        2 => fs.push(Field::Pat {
+                            base: r_u32(&mut pos)?,
+                            start: r_u128(&mut pos)?,
+                            end: Some(r_u128(&mut pos)?),
+                        }),
+                        t => return Err(format!("AdtTable: invalid Field tag {t}")),
+                    }
+                }
+                variants.push(fs);
+            }
+            let discrs = match r_u8(&mut pos)? {
+                0 => {
+                    let nd = r_u32(&mut pos)? as usize;
+                    let mut ds = Vec::with_capacity(nd);
+                    for _ in 0..nd {
+                        ds.push(r_u128(&mut pos)?);
+                    }
+                    Ok(ds)
+                }
+                1 => Err(r_str(&mut pos)?),
+                t => return Err(format!("AdtTable: invalid discrs tag {t}")),
+            };
+            let path = r_str(&mut pos)?;
+            adts.insert(def, AdtInfo { kind, repr, variants, discrs, path });
+        }
+        let n_nn = r_u32(&mut pos)? as usize;
+        let mut non_null_defs = Vec::with_capacity(n_nn);
+        for _ in 0..n_nn {
+            non_null_defs.push(r_u32(&mut pos)?);
+        }
+        if pos != body.len() {
+            return Err(format!("AdtTable: trailing {} bytes", body.len() - pos));
+        }
+        Ok(AdtTable { adts, non_null_defs })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adt_table_round_trips_bit_exact() {
+        let mut adts = FxMap::default();
+        adts.insert(
+            7,
+            AdtInfo {
+                kind: AdtKind::Struct,
+                repr: Repr {
+                    int: None,
+                    align: Some(16),
+                    pack: None,
+                    c: true,
+                    transparent: false,
+                    simd: false,
+                    linear: true,
+                    scalable: false,
+                    scalable_lanes: 0,
+                    invalid: false,
+                },
+                variants: vec![vec![Field::Ty(3), Field::Pat { base: 5, start: 1, end: Some(255) }]],
+                discrs: Ok(vec![0]),
+                path: "demo::Pair".into(),
+            },
+        );
+        adts.insert(
+            11,
+            AdtInfo {
+                kind: AdtKind::Enum,
+                repr: Repr { int: Some(IntegerType::Fixed(Integer::I8, false)), ..Repr::default() },
+                variants: vec![vec![], vec![Field::Pat { base: 9, start: 1, end: None }]],
+                discrs: Ok(vec![0, 1]),
+                path: "demo::Opt".into(),
+            },
+        );
+        let tab = AdtTable { adts, non_null_defs: vec![42, 99] };
+        let b1 = tab.to_bytes();
+        assert_eq!(b1, tab.to_bytes());
+        let tab2 = AdtTable::from_bytes(&b1).unwrap();
+        assert_eq!(tab2.non_null_defs, vec![42, 99]);
+        assert_eq!(tab2.adts.len(), 2);
+        assert_eq!(tab2.adts[&7].repr, tab.adts[&7].repr);
+        assert_eq!(tab2.adts[&7].path, "demo::Pair");
+        assert_eq!(tab2.adts[&11].discrs, Ok(vec![0, 1]));
+        let mut bad = b1;
+        bad[10] ^= 0xFF;
+        assert!(AdtTable::from_bytes(&bad).is_err());
+    }
 }

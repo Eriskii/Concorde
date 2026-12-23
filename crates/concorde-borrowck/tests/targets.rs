@@ -1648,6 +1648,204 @@ pub fn invalid_owned_drop_guard_folder_blocks_move() -> String {
     (f.normalize)(1);
     s
 }
+
+// 86. Valid: interior mutability via multiple shared `&Cell<i32>` references mutating via `set`.
+pub fn valid_cell_shared_refs_mutate() -> i32 {
+    let cell = core::cell::Cell::new(1i32);
+    let r1 = &cell;
+    let r2 = &cell;
+    r1.set(r2.get() + 10);
+    r2.get()
+}
+
+// 87. Unsound: shared `&Cell<i32>` + exclusive `&mut Cell<i32>` still conflicts -> E0502.
+pub fn invalid_cell_shared_and_mut_conflict() -> i32 {
+    let mut cell = core::cell::Cell::new(1i32);
+    let r = &cell;
+    let m = cell.get_mut();
+    *m += r.get();
+    *m
+}
+
+// 88. Unsound: `Cell::set` writing `&local` into `&Cell<&'a i32>` parameter -> E0597.
+pub fn invalid_cell_set_local_param<'a>(cell: &core::cell::Cell<&'a i32>) {
+    let local = 42i32;
+    cell.set(&local);
+}
+
+// 89. Unsound: `Cell::set` writing `&local` into outer local `Cell<&i32>` read after block -> E0597.
+pub fn invalid_cell_set_local_escapes_block() -> i32 {
+    let outer = 1i32;
+    let cell = core::cell::Cell::new(&outer);
+    {
+        let local = 42i32;
+        cell.set(&local);
+    }
+    *cell.get()
+}
+
+// 90. Unsound: `RefCell::replace` writing `&local` into outer `RefCell<&i32>` read after block -> E0597.
+pub fn invalid_refcell_replace_local_escapes() -> i32 {
+    let outer = 1i32;
+    let cell = RefCell::new(&outer);
+    {
+        let local = 42i32;
+        let _ = cell.replace(&local);
+    }
+    **cell.borrow()
+}
+
+// 91. Unsound: `OnceCell::set` writing `&local` into outer `OnceCell<&i32>` read after block -> E0597.
+pub fn invalid_once_cell_set_local_escapes() -> i32 {
+    let cell = core::cell::OnceCell::new();
+    {
+        let local = 42i32;
+        let _ = cell.set(&local);
+    }
+    **cell.get().unwrap()
+}
+
+// 92. Valid: slice-pattern split mutable borrow `if let [a, b @ .., c] = slice`.
+pub fn valid_slice_pat_split_mut_head_mid_tail(s: &mut [i32]) -> usize {
+    if let [a, b @ .., c] = s {
+        *a += 1;
+        *c += 2;
+        b.len() + (*a + *c) as usize
+    } else {
+        0
+    }
+}
+
+// 93. Valid: array-pattern split mutable borrow `let [a, b @ .., c] = &mut arr`.
+pub fn valid_array_pat_split_mut_head_mid_tail() -> i32 {
+    let mut arr = [1, 2, 3, 4];
+    let [a, b @ .., c] = &mut arr;
+    *a += 10;
+    *c += 20;
+    b[0] += *a + *c;
+    arr[1]
+}
+
+// 94. Unsound: two separate slice patterns `[a, ..]` and `[.., c]` can overlap when `s.len() == 1` -> E0499.
+pub fn invalid_two_slice_pats_overlap_head_tail(s: &mut [i32]) -> i32 {
+    if let [a, ..] = &mut *s {
+        if let [.., c] = &mut *s {
+            *a += *c;
+            return *a;
+        }
+    }
+    0
+}
+
+// 95. Valid: two-phase borrow on overloaded `IndexMut` (`v[v.len() - 1] = 42`).
+pub fn valid_vec_index_mut_two_phase_len() -> i32 {
+    let mut v = vec![1, 2, 3];
+    v[v.len() - 1] = 42;
+    v[2]
+}
+
+// 96. Unsound: nested `&mut v` inside `IndexMut` index expression `v[{ v.push(4); 0 }] = 42` -> E0499.
+pub fn invalid_vec_index_mut_nested_push() -> i32 {
+    let mut v = vec![1, 2, 3];
+    v[{
+        v.push(4);
+        0
+    }] = 42;
+    v[0]
+}
+
+// 97. Valid: closure reborrowing `&mut i32` arg and two-phase method chain.
+pub fn valid_closure_reborrow_mut_arg() -> i32 {
+    let mut v = vec![10i32, 20];
+    let mut add = |x: &mut i32, d: i32| *x += d;
+    let n = v.len() as i32;
+    add(&mut v[0], n);
+    v[0]
+}
+
+// 98. Valid: `BorrowGuard` declared after `s` drops before `s` (reverse declaration order).
+pub fn valid_drop_guard_declaration_order() {
+    let s = String::from("ok");
+    let _g = BorrowGuard(&s);
+}
+
+// 99. Unsound: `BorrowGuard` declared BEFORE `s` drops after `s` -> E0597.
+pub fn invalid_drop_guard_reverse_declaration_order() {
+    let _g;
+    let s = String::from("bad");
+    _g = BorrowGuard(&s);
+}
+
+// 100. Unsound: `Pin<Box<BorrowGuard<'_>>>` declared BEFORE `s` drops `BorrowGuard` after `s` -> E0597.
+pub fn invalid_pin_box_drop_guard_reverse_order() {
+    let _p;
+    let s = String::from("bad");
+    _p = Pin::new(Box::new(BorrowGuard(&s)));
+}
+
+// 101. Valid: `Pin<&String>` declared BEFORE `s` has no borrowing `Drop`, so NLL allows it.
+pub fn valid_pin_ref_reverse_order() {
+    let _p;
+    let s = String::from("ok");
+    _p = Pin::new(&s);
+}
+
+// 102. Valid: writing through `*mut i32` behind a shared `&*mut i32` inside `unsafe`.
+pub fn valid_raw_mut_write_through_shared_ref() -> i32 {
+    let mut x = 1i32;
+    let p: *mut i32 = &mut x;
+    let r: &*mut i32 = &p;
+    unsafe {
+        **r = 2;
+    }
+    x
+}
+
+// 103. Unsound: writing through `*const i32` inside `unsafe` -> E0594.
+pub fn invalid_raw_const_write() -> i32 {
+    let x = 1i32;
+    let p: *const i32 = &x;
+    unsafe {
+        *p = 2;
+    }
+    x
+}
+
+// 104. Unsound: `&raw mut x` while shared borrow `&x` is still live -> E0502.
+pub fn invalid_raw_mut_while_shared_borrow_live() -> i32 {
+    let mut x = 1i32;
+    let r = &x;
+    let _p = &raw mut x;
+    *r
+}
+
+// 105. Unsound: storing `&local` through `&mut &'a i32` parameter -> E0597.
+pub fn invalid_mut_ref_param_store_local<'a>(out: &mut &'a i32) {
+    let local = 42i32;
+    *out = &local;
+}
+
+// 106. Valid (`rustc_hir_typeck::expr_use_visitor::cat_pattern` pattern): reassigning covariant by-value
+//      `mut` parameters (`mut r: &'a i32`, `mut body: Body<'tcx>`) with a shorter local borrow that ends
+//      before the local is dropped does NOT escape back to the caller.
+pub fn valid_covariant_mut_param_reassign_shorter_ref<'tcx>(mut r: &'tcx i32, mut body: Body<'tcx>) -> i32 {
+    let local = 99i32;
+    r = &local;
+    body = Body { tcx: &local, count: body.count };
+    let out = *r + *body.tcx;
+    drop(local);
+    out
+}
+
+pub struct MutRefHolder<'a, 'b> {
+    pub out: &'a mut &'b i32,
+}
+
+// 107. Unsound: storing `&local` through struct-wrapped `&mut &'b i32` parameter -> E0597.
+pub fn invalid_struct_wrapped_mut_ref_param_store_local<'a, 'b>(h: MutRefHolder<'a, 'b>) {
+    let local = 42i32;
+    *h.out = &local;
+}
 "#;
 
     let tmp_dir = std::env::temp_dir().join(format!("concorde_bck_52o_{}", std::process::id()));
@@ -1830,6 +2028,28 @@ pub fn invalid_owned_drop_guard_folder_blocks_move() -> String {
         ("wave52o_bck_reg::invalid_loop_held_future_mutates_across_iter", &[502]),
         ("wave52o_bck_reg::valid_ref_drop_adt_folder_releases_closure_capture", &[]),
         ("wave52o_bck_reg::invalid_owned_drop_guard_folder_blocks_move", &[505]),
+        ("wave52o_bck_reg::valid_cell_shared_refs_mutate", &[]),
+        ("wave52o_bck_reg::invalid_cell_shared_and_mut_conflict", &[502]),
+        ("wave52o_bck_reg::invalid_cell_set_local_param", &[597]),
+        ("wave52o_bck_reg::invalid_cell_set_local_escapes_block", &[597]),
+        ("wave52o_bck_reg::invalid_refcell_replace_local_escapes", &[597]),
+        ("wave52o_bck_reg::invalid_once_cell_set_local_escapes", &[597]),
+        ("wave52o_bck_reg::valid_slice_pat_split_mut_head_mid_tail", &[]),
+        ("wave52o_bck_reg::valid_array_pat_split_mut_head_mid_tail", &[]),
+        ("wave52o_bck_reg::invalid_two_slice_pats_overlap_head_tail", &[499]),
+        ("wave52o_bck_reg::valid_vec_index_mut_two_phase_len", &[]),
+        ("wave52o_bck_reg::invalid_vec_index_mut_nested_push", &[499, 499]),
+        ("wave52o_bck_reg::valid_closure_reborrow_mut_arg", &[]),
+        ("wave52o_bck_reg::valid_drop_guard_declaration_order", &[]),
+        ("wave52o_bck_reg::invalid_drop_guard_reverse_declaration_order", &[597]),
+        ("wave52o_bck_reg::invalid_pin_box_drop_guard_reverse_order", &[597]),
+        ("wave52o_bck_reg::valid_pin_ref_reverse_order", &[]),
+        ("wave52o_bck_reg::valid_raw_mut_write_through_shared_ref", &[]),
+        ("wave52o_bck_reg::invalid_raw_const_write", &[594]),
+        ("wave52o_bck_reg::invalid_raw_mut_while_shared_borrow_live", &[502]),
+        ("wave52o_bck_reg::invalid_mut_ref_param_store_local", &[597]),
+        ("wave52o_bck_reg::valid_covariant_mut_param_reassign_shorter_ref", &[]),
+        ("wave52o_bck_reg::invalid_struct_wrapped_mut_ref_param_store_local", &[597]),
     ];
     for &(name, want) in expected {
         let actual = got.get(name).map_or(&[][..], Vec::as_slice);

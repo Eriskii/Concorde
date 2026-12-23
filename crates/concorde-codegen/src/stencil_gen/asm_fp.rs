@@ -34,6 +34,24 @@ impl Asm {
         self.raw(b | (rm << 16) | (rnn << 5), format!("fcmp {}, {}", fr(dbl, rnn), fr(dbl, rm)))
     }
 
+    pub fn fcsel(&mut self, dbl: bool, rd: u32, rnn: u32, rm: u32, cond: u32) -> &mut Self {
+        let b = 0x1E20_0C00 | if dbl { 0x0040_0000 } else { 0 };
+        self.raw(
+            b | (rm << 16) | (cond << 12) | (rnn << 5) | rd,
+            format!("fcsel {}, {}, {}, {}", fr(dbl, rd), fr(dbl, rnn), fr(dbl, rm), cond_name(cond)),
+        )
+    }
+
+    /// `fmadd`/`fmsub`: `rd = ra +/- (rn * rm)`.
+    pub fn fmadd_sub(&mut self, sub: bool, dbl: bool, rd: u32, rnn: u32, rm: u32, ra: u32) -> &mut Self {
+        let b = (if sub { 0x1F00_8000 } else { 0x1F00_0000 }) | if dbl { 0x0040_0000 } else { 0 };
+        let mn = if sub { "fmsub" } else { "fmadd" };
+        self.raw(
+            b | (rm << 16) | (ra << 10) | (rnn << 5) | rd,
+            format!("{mn} {}, {}, {}, {}", fr(dbl, rd), fr(dbl, rnn), fr(dbl, rm), fr(dbl, ra)),
+        )
+    }
+
     /// int -> float. `src64`: source is x. `signed`.
     pub fn cvtf(&mut self, signed: bool, dbl: bool, src64: bool, rd: u32, rs: u32) -> &mut Self {
         let b = 0x1E22_0000

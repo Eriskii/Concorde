@@ -296,9 +296,12 @@ kernel void cg_mark_far(
         if (((live_w >> bit) & 1u) == 0u) continue;
         uint4 raw = ops[gid];
         uint code = raw.x & 0xFFu;
+        uint ty = (raw.x >> 8u) & 0xFFu;
         uint sub = (raw.x >> 16u) & 7u;
         uint callee = raw.z;
-        if ((code == OP_CALL || code == OP_TAILCALL) && sub == 0u && callee < dims.y) {
+        bool near_call = (code == OP_CALL && sub == 0u)
+            || (code == OP_TAILCALL && ty == 3u && (sub == 0u || sub == 2u || sub >= 4u));
+        if (near_call && callee < dims.y) {
             uint callee_op = func_first[callee];
             if (callee_op < dims.x) {
                 uint a = op_off[gid];

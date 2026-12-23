@@ -18,6 +18,23 @@ pub enum OutputKind {
     Staticlib,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StripMode {
+    #[default]
+    Auto,
+    Symbols,
+    Debuginfo,
+    None,
+}
+
+/// Single-owner `Send` transfer wrapper for moving a freshly loaded [`concorde_codegen::jit::JitImage`] from the
+/// 64 MiB compilation thread back to the caller after `JoinHandle::join`.
+pub struct SendJit(pub concorde_codegen::jit::JitImage);
+
+// SAFETY: `JitImage` owns disjoint `MAP_JIT` and RW `mmap` allocations with no thread-local affinity; it is moved
+// whole across a `JoinHandle::join` boundary and never accessed concurrently from multiple threads.
+unsafe impl Send for SendJit {}
+
 #[derive(Default)]
 pub struct Cfg {
     pub file: String,
@@ -40,6 +57,22 @@ pub struct Cfg {
     pub optimize: bool,
     pub opt_mode: u8,
     pub no_borrowck: bool,
+    /// Wave 57 & Wave 65 optimization, storage, precompiled-pack, incremental & in-memory execution settings.
+    pub superopt: bool,
+    pub superopt_budget_ms: Option<u64>,
+    pub superopt_budget: Option<concorde_superopt::BudgetSpec>,
+    pub superopt_cache: Option<std::path::PathBuf>,
+    pub no_superopt_cache: bool,
+    pub superopt_oracle: bool,
+    pub superopt_progress: bool,
+    pub superopt_stats: bool,
+    pub merge_rodata: bool,
+    pub compact_eh: bool,
+    pub strip_mode: StripMode,
+    pub std_pack: Option<String>,
+    pub precompiled_std: bool,
+    pub incremental: Option<std::path::PathBuf>,
+    pub in_memory: bool,
     /// Stub user-crate failures too and always print the scoreboard (`concorde scoreboard`).
     pub keep_going: bool,
     pub edition: u16,
@@ -63,6 +96,12 @@ pub struct Cfg {
     pub build_script: bool,
     pub pm_host: bool,
     pub pm_decls: Option<std::sync::mpsc::Sender<Vec<(u32, concorde_expand::procmacro::PmDecl)>>>,
+    /// Output sink for `--in-memory` (`concorde run --in-memory` / `concorde watch --in-memory`, 0 disk writes).
+    pub jit_out: Option<std::sync::Arc<std::sync::Mutex<Option<SendJit>>>>,
+    /// Output sink for `--incremental` cold builds (`compile_with_patch_map` sidecar).
+    pub patch_map_out: Option<std::sync::Arc<std::sync::Mutex<Option<concorde_codegen::patch::PatchMap>>>>,
+    /// Resident incremental capture sink (`watch --in-memory` & `--incremental` cold builds; `None` on cold defaults).
+    pub inc_capture_out: Option<std::sync::Arc<std::sync::Mutex<Option<crate::inc_patch::SendIncCapture>>>>,
 }
 
 impl Cfg {
@@ -100,7 +139,7 @@ pub(crate) const LOWER_SHARDS: usize = 16;
 /// `host_graph`, when pre-sliced from the parent build's graph, avoids redundant manifest disk I/O.
 pub fn build_host(cfg: &Cfg, host_graph: Option<crate::libs::Graph>, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
-    let r = stages(cfg, host_graph, t0, &mut sc);
+    let r = stages(cfg, host_graph, t0, &mut sc).map(|(files, _)| files);
     crate::codegen::join_unlinks();
     sc.total_ms = ms(t0);
     host_report(cfg, &sc, r.as_ref().err());
@@ -129,7 +168,22 @@ fn should_fail_on_reach_stubs(reach_stubs: usize, keep_going: bool, pm_host: boo
 /// Builds the program `cfg` names; returns the source files its own crate read (its dep-info).
 pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> {
     let mut sc = Score { threads: cfg.threads, ..Default::default() };
-    let mut r = stages(cfg, None, t0, &mut sc);
+    // Incremental No-Op & BodyOnly fast-fail path (`< 3 ms`): strictly skipped on cold compiles (`incremental: None`).
+    if cfg.incremental.is_some()
+        && let Some((files, label)) = crate::inc::try_incremental_fast_path(cfg)?
+    {
+        sc.stage(label, ms(t0));
+        sc.total_ms = ms(t0);
+        if cfg.timings {
+            sc.print(&cfg.file, None);
+        }
+        return Ok(files);
+    }
+    let mut tracked_inputs = Vec::new();
+    let mut r = stages(cfg, None, t0, &mut sc).map(|(files, tracked)| {
+        tracked_inputs = tracked;
+        files
+    });
     crate::codegen::join_unlinks();
     if r.is_ok() && should_fail_on_reach_stubs(sc.reach_user_stubs, cfg.keep_going, cfg.pm_host, allow_stubs_env()) {
         if !cfg.out.is_empty() && !cfg.check_only {
@@ -137,7 +191,32 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
         }
         r = Err(sc.reach_stub_error().unwrap_or_else(|| "reachable user functions failed to compile".into()));
     }
+    if let Ok(files) = &r
+        && cfg.incremental.is_some()
+        && !cfg.check_only
+        && !cfg.pm_host
+        && !cfg.in_memory
+        && !cfg.out.is_empty()
+    {
+        if tracked_inputs.is_empty() {
+            tracked_inputs = files.clone();
+        }
+        let cap = cfg
+            .inc_capture_out
+            .as_ref()
+            .and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take())
+            .map(|s| s.0);
+        let pm = cfg.patch_map_out.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Err(e) = crate::inc::record_success_with_capture(cfg, &tracked_inputs, files, cap.as_ref(), pm.as_ref())
+            && cfg.timings
+        {
+            eprintln!("[incremental] record_success skipped: {e}");
+        }
+    }
     sc.total_ms = ms(t0);
+    if cfg.superopt_stats && !cfg.superopt {
+        sc.notes.push("note: --superopt-stats has no effect without --superopt or -O4/-Omax".into());
+    }
     let lock = concorde_gpu::lock_wait_ms();
     if lock > 0.0 {
         sc.notes.push(format!("GPU lock: waited {lock:.1} ms for another process's GPU work (in the total)"));
@@ -249,7 +328,7 @@ fn stages(
     host_graph: Option<crate::libs::Graph>,
     t0: Instant,
     sc: &mut Score,
-) -> Result<Vec<std::path::PathBuf>, String> {
+) -> Result<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>), String> {
     let (_, strip) = crate::sysroot::library_paths(cfg.sysroot.as_deref())?;
     let abs = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     // rustc's default crate name: the file stem with `-` as `_` (`type_name`, `module_path!` show it), unless
@@ -315,9 +394,19 @@ fn stages(
     let span = trace::span("front");
     let skip_preflat = crate::back::eager_own_only(cfg, false, false);
     let sj = side_job(cfg.threads, !skip_preflat);
-    let (mut front, side) = run_with(&opts, t0, |ex| sj(ex, None))?;
-    drop(span);
-    sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
+    let (mut front, side) = if let Some((snap, _pack_path)) = crate::inc::load_front_snapshot_for(cfg, &opts) {
+        let p = snap.header.prefix_lib_count as usize;
+        let extra = opts.libs.get(p..).unwrap_or(&[]);
+        let res = concorde_front::run_from_snapshot_with(&snap, extra, &opts, t0, |ex| sj(ex, None))?;
+        drop(span);
+        sc.stage("front (from .cpack snapshot + user) [cpu+gpu]", ms(t));
+        res
+    } else {
+        let res = run_with(&opts, t0, |ex| sj(ex, None))?;
+        drop(span);
+        sc.stage("front (load..collect, full graph) [cpu+gpu]", ms(t));
+        res
+    };
     // Proc-macro expansion is complete once `front` finishes: check the host build's status, drop the expander's
     // `PmSetup` handle, and reap all host child processes + remove `/tmp/concorde-pm-*` concurrently beside `back()`.
     let pm_cleanup = if let Some(p) = pm.take() {
@@ -332,7 +421,7 @@ fn stages(
     } else {
         None
     };
-    let res = back(cfg, sc, &cr, front, side, None, None).map(|b| b.user_files);
+    let res = back(cfg, sc, &cr, front, side, None, None).map(|b| (b.user_files, b.tracked_inputs));
     if let Some(h) = pm_cleanup {
         let _ = h.join();
     }
@@ -470,6 +559,109 @@ pub(crate) fn user_files(ld: &concorde_load::Loaded) -> Vec<std::path::PathBuf> 
     let data =
         ld.data.iter().filter(|d| ld.files.get(d.includer as usize).is_some_and(|f| f.crate_id as usize == last));
     files.chain(data.map(|d| d.path.clone())).collect()
+}
+
+/// Whether `p` lives inside an ephemeral `concorde-pm-*` proc-macro scratch directory deleted before `build()` ends.
+pub(crate) fn is_ephemeral_pm_path(p: &std::path::Path) -> bool {
+    p.components().any(|c| c.as_os_str().to_str().is_some_and(|s| s.starts_with("concorde-pm-")))
+}
+
+/// Derives a crate-relative Rust module path (`""` for crate root, `"foo::bar"` for `src/foo/bar.rs` or
+/// `src/foo/bar/mod.rs`) for `IncDiff` fingerprinting.
+pub(crate) fn mod_path_of_file(root: &std::path::Path, file: &std::path::Path) -> String {
+    if file == root {
+        return String::new();
+    }
+    let Some(base) = root.parent() else {
+        return String::new();
+    };
+    let Ok(rel) = file.strip_prefix(base) else {
+        return String::new();
+    };
+    let mut parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+        .collect();
+    if let Some(last) = parts.last_mut()
+        && let Some(stem) = last.strip_suffix(".rs")
+    {
+        *last = stem.to_string();
+    }
+    if parts.last().is_some_and(|s| s == "mod") {
+        parts.pop();
+    }
+    parts.join("::")
+}
+
+/// Every non-sysroot persistent source/data file loaded in this build plus explicit `--extern` paths (for
+/// `--incremental`), excluding ephemeral `concorde-pm-*` scratch files (`host.rs`, `stub_*.rs`) deleted on exit.
+pub(crate) fn tracked_inputs(ld: &concorde_load::Loaded, cfg: &Cfg) -> Vec<std::path::PathBuf> {
+    let n_std = concorde_load::graph::STD_GRAPH.len();
+    let is_ephemeral_crate = |cid: usize| {
+        ld.crates.get(cid).is_some_and(|c| {
+            c.name == "concorde_pm_host"
+                || (c.root_file != u32::MAX
+                    && ld.files.get(c.root_file as usize).is_some_and(|rf| is_ephemeral_pm_path(&rf.path)))
+        })
+    };
+    let mut out: Vec<std::path::PathBuf> = ld
+        .files
+        .iter()
+        .filter(|f| {
+            let cid = f.crate_id as usize;
+            cid >= n_std && !is_ephemeral_crate(cid) && !is_ephemeral_pm_path(&f.path)
+        })
+        .map(|f| f.path.clone())
+        .collect();
+    for d in &ld.data {
+        if ld.files.get(d.includer as usize).is_some_and(|f| {
+            let cid = f.crate_id as usize;
+            cid >= n_std && !is_ephemeral_crate(cid) && !is_ephemeral_pm_path(&f.path)
+        }) && !is_ephemeral_pm_path(&d.path)
+        {
+            out.push(d.path.clone());
+        }
+    }
+    for (_, p) in &cfg.externs {
+        if let Some(path) = p {
+            out.push(std::path::PathBuf::from(path));
+        }
+    }
+    if let Some(pack) = crate::inc::resolve_std_pack(cfg) {
+        out.push(pack);
+    }
+    out
+}
+
+/// Returns `(abs_path, crate_name, mod_path)` for every `.rs` source file belonging to `own` crates (user crate +
+/// non-registry local path library crates), skipping registry crates and ephemeral `concorde-pm-*` scratch files.
+pub(crate) fn own_rs_files(ld: &concorde_load::Loaded, cr: &Crates<'_>) -> Vec<(std::path::PathBuf, String, String)> {
+    let n_std = concorde_load::graph::STD_GRAPH.len();
+    let last = ld.crates.len().saturating_sub(1);
+    let mut own_cids: Vec<(usize, String, std::path::PathBuf)> = Vec::new();
+    own_cids.push((last, cr.name.clone(), cr.abs.clone()));
+    for &(i, m) in &cr.libs {
+        let cid = n_std + i;
+        if cid < ld.crates.len()
+            && !crate::libs::in_registry(&m.root)
+            && !is_ephemeral_pm_path(&m.root)
+            && m.name != "concorde_pm_host"
+        {
+            own_cids.push((cid, m.name.clone(), m.root.clone()));
+        }
+    }
+    let mut out = Vec::new();
+    for f in &ld.files {
+        if !f.path.extension().is_some_and(|e| e == "rs") || is_ephemeral_pm_path(&f.path) {
+            continue;
+        }
+        let cid = f.crate_id as usize;
+        if let Some((_, cname, root)) = own_cids.iter().find(|(c, _, _)| *c == cid) {
+            let mp = mod_path_of_file(root, &f.path);
+            out.push((f.path.clone(), cname.clone(), mp));
+        }
+    }
+    out
 }
 
 /// Crates lowering counts as user crates (`concorde_lower::Env::libs`): user crate first, then loaded libraries.

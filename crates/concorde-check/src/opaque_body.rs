@@ -61,6 +61,15 @@ impl Chk<'_> {
                 return existing;
             }
             let opaque_def = e[1];
+            let opaque_args = if e[2] != 0 && e[2] != concorde_ty::consts::UNSET {
+                let l = self.list(e[2]);
+                let is_identity = l.iter().enumerate().all(|(idx, &a)| {
+                    a & CONST_TAG == 0 && self.s.tcx.kind(a) == tk::PARAM && self.s.tcx.ent(a)[1] == idx as u32
+                });
+                (!is_identity).then_some(l)
+            } else {
+                None
+            };
             let v = self.fresh();
             self.opaque_opened.insert((bi as u32, t), v);
             if let Some((id, _)) = self.s.tcx.as_infer(v) {
@@ -75,7 +84,15 @@ impl Chk<'_> {
                         let es: Vec<u32> = self
                             .list(pr.a)
                             .into_iter()
-                            .map(|x| self.replace_opaque(x, opaque_def, v))
+                            .map(|x| {
+                                let x = self.replace_opaque(x, opaque_def, v);
+                                match &opaque_args {
+                                    Some(args) if self.s.tcx.arg_flags(x) & tf::HAS_PARAM != 0 => {
+                                        self.s.tcx.subst(x, args)
+                                    }
+                                    _ => x,
+                                }
+                            })
                             .collect();
                         let l = self.s.tcx.intern_list(&es);
                         self.push(pk::OBLIG, bi, NONE, pr.b, l, 0);
@@ -86,12 +103,26 @@ impl Chk<'_> {
                         let es: Vec<u32> = self
                             .list(list_id)
                             .into_iter()
-                            .map(|x| self.replace_opaque(x, opaque_def, v))
+                            .map(|x| {
+                                let x = self.replace_opaque(x, opaque_def, v);
+                                match &opaque_args {
+                                    Some(args) if self.s.tcx.arg_flags(x) & tf::HAS_PARAM != 0 => {
+                                        self.s.tcx.subst(x, args)
+                                    }
+                                    _ => x,
+                                }
+                            })
                             .collect();
                         let alias = self.s.tcx.alias(item, &es);
                         // The term may hold another opaque type of the body (`async fn f() -> impl Trait`: the
                         // future's `Output`).
-                        let term = self.open_opaques(bi, pr.b, own);
+                        let rhs = match &opaque_args {
+                            Some(args) if self.s.tcx.arg_flags(pr.b) & tf::HAS_PARAM != 0 => {
+                                self.s.tcx.subst(pr.b, args)
+                            }
+                            _ => pr.b,
+                        };
+                        let term = self.open_opaques(bi, rhs, own);
                         self.push_proj(bi, alias, term);
                     }
                     _ => {}

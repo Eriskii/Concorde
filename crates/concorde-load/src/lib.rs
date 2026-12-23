@@ -24,6 +24,7 @@ pub mod symbols;
 mod target;
 pub mod toks;
 mod walk;
+pub use columns::MappedFile;
 pub use driver::Loader;
 pub use output::{Capacity, LibCrate, LoadOptions, Loaded, UserCrate};
 pub use stream::{StreamStats, gpu_lex_files_count, prewarm_gpu_lexer, warm_gpu_lexer};

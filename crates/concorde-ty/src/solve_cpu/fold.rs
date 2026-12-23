@@ -308,8 +308,61 @@ impl Tcx {
         self.fold(t, &mut Subst { args })
     }
 
+    /// Like [`Self::subst`], returning `None` if any `tk::PARAM` or `ck::PARAM` referenced by `t` maps to `UNSET`
+    /// (or is out of bounds in `args`).
+    pub fn subst_checked(&mut self, t: u32, args: &[u32]) -> Option<u32> {
+        if t == UNSET || t == 0 {
+            return None;
+        }
+        if t & CONST_TAG == 0 && self.ent(t)[3] & tf::HAS_PARAM == 0 {
+            return Some(t);
+        }
+        let mut f = CheckedSubst { args, missing: false };
+        let out = self.fold(t, &mut f);
+        if f.missing { None } else { Some(out) }
+    }
+
     pub fn subst_all(&mut self, elems: &[u32], args: &[u32]) -> Vec<u32> {
         elems.iter().map(|&e| self.subst(e, args)).collect()
+    }
+}
+
+struct CheckedSubst<'a> {
+    args: &'a [u32],
+    missing: bool,
+}
+
+impl Folder for CheckedSubst<'_> {
+    fn mask(&self) -> u32 {
+        tf::HAS_PARAM
+    }
+
+    fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+        if t & CONST_TAG != 0 {
+            let l = tcx.list(t & !CONST_TAG);
+            return match l[0] {
+                ck::PARAM => match self.args.get(l[1] as usize).copied().unwrap_or(UNSET) {
+                    UNSET => {
+                        self.missing = true;
+                        Fold::Keep
+                    }
+                    a if a & CONST_TAG != 0 => Fold::Replace(a),
+                    _ => Fold::Replace(tcx.error_const()),
+                },
+                _ => Fold::Keep,
+            };
+        }
+        let e = tcx.ent(t);
+        if e[0] == tk::PARAM {
+            return match self.args.get(e[1] as usize).copied().unwrap_or(UNSET) {
+                UNSET => {
+                    self.missing = true;
+                    Fold::Keep
+                }
+                a => Fold::Replace(a),
+            };
+        }
+        Fold::Keep
     }
 }
 

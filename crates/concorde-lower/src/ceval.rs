@@ -333,10 +333,10 @@ impl Cx<'_> {
             let mut m = if scale == 1 {
                 match self.ceval.modules.pop() {
                     Some(m) => m,
-                    None => ModuleBuf::new(self.prov.refs.ctx, SCRATCH_CAPS)?,
+                    None => ModuleBuf::new(self.need_prov("ceval")?.refs.ctx, SCRATCH_CAPS)?,
                 }
             } else {
-                ModuleBuf::new(self.prov.refs.ctx, scratch_caps_scaled(scale))?
+                ModuleBuf::new(self.need_prov("ceval")?.refs.ctx, scratch_caps_scaled(scale))?
             };
             let mut st = ModState::default();
             self.swap_state(&mut st);
@@ -1046,7 +1046,7 @@ impl Cx<'_> {
         let mut arrays = vec![];
         array_types(self.tcx(), decl, &mut arrays);
         let mut lens = vec![];
-        let dump = self.prov.dump;
+        let dump = self.need_prov("field_ty_evaluated")?.dump;
         let mut stack = vec![self.w.defs[fd as usize].node];
         while let Some(n) = stack.pop() {
             let kids = dump.children(n);

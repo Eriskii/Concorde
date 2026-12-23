@@ -186,10 +186,10 @@ pub(crate) fn ms(t: Instant) -> f64 {
 const RECYCLE_CAP: usize = 256 << 20;
 
 /// `PageBuf` recycling while it lives (also when a stage fails in between).
-struct Recycling;
+pub(crate) struct Recycling;
 
 impl Recycling {
-    fn start() -> Recycling {
+    pub(crate) fn start() -> Recycling {
         concorde_cpu::recycle_start(RECYCLE_CAP);
         Recycling
     }
@@ -238,7 +238,7 @@ pub fn run_shared<R: Send>(
 }
 
 /// Loads the crates `opts` names, reusing the process-wide `Loader` pool when `opts.threads == 0`.
-fn load(opts: &Options) -> Result<Loaded, String> {
+pub(crate) fn load(opts: &Options) -> Result<Loaded, String> {
     let mut lo = LoadOptions::new(&opts.library);
     lo.user = opts.user.clone();
     lo.libs = opts.libs.clone();
@@ -257,7 +257,7 @@ fn load(opts: &Options) -> Result<Loaded, String> {
 /// What the expander takes from `opts` besides the loaded crates: the names the user's and the libraries' roots were
 /// given, the libraries' sealed environments and the proc macros; beside a macro host's build (`beside`), a pool of its
 /// own.
-fn configure(opts: &Options, map: &CrateMap, ex: &mut Expander, beside: bool) {
+pub(crate) fn configure(opts: &Options, map: &CrateMap, ex: &mut Expander, beside: bool) {
     if beside {
         // Not the shared pool, which the host's build uses (one job at a time). Cached per process (no leak).
         static BESIDE_POOL: std::sync::OnceLock<concorde_cpu::Pool> = std::sync::OnceLock::new();
@@ -280,7 +280,7 @@ fn configure(opts: &Options, map: &CrateMap, ex: &mut Expander, beside: bool) {
 }
 
 /// The macro lists of the proc-macro crates of a host build (`Options::pm_host_crates`).
-fn host_decls(
+pub(crate) fn host_decls(
     opts: &Options,
     map: &CrateMap,
     ex: &mut Expander,
@@ -328,7 +328,7 @@ fn fill_stubs(
 
 /// `--test`: the harness of the crate under test, the user crate (the last one loaded; the libraries before it are user
 /// crates too, and an empty root file has a `FILE` node of its own, `adapt::empty_user_root`). Returns its expander id.
-fn test_harness(ld: &Loaded, map: &CrateMap, ex: &mut Expander, syn: &mut Syn, abort: bool) -> Result<u16, String> {
+pub(crate) fn test_harness(ld: &Loaded, map: &CrateMap, ex: &mut Expander, syn: &mut Syn, abort: bool) -> Result<u16, String> {
     let _span = trace::span("front: test harness");
     let user =
         ld.crates.iter().rposition(|c| c.user).map(|c| map.to_ex[c]).filter(|&c| c != concorde_expand::arena::NONE);
@@ -481,16 +481,33 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // Generous virtual capacities prevent `world_of` from discarding pre-faulted resident buffers on macro-heavy
     // graphs while only faulting `touch` pages (zero extra RSS on small targets).
     let (nt, ns) = (ld.n_tokens, ld.src_len);
-    let cols_cap = if opts.bodies { est.max(ld.n_nodes * 45 / 10 + (1 << 16)) } else { est };
-    let tok_cap = if opts.bodies {
+    let has_pm = opts.pm.is_some();
+    let cols_cap = if opts.bodies && has_pm {
+        est.max(ld.n_nodes * 7 + (1 << 17))
+    } else if opts.bodies {
+        est.max(ld.n_nodes * 45 / 10 + (1 << 16))
+    } else {
+        est
+    };
+    let tok_cap = if opts.bodies && has_pm {
+        (nt * 7 + (1 << 17)).max(nt * g.toks.0 / 10 + (1 << 16))
+    } else if opts.bodies {
         (nt * 4 + (1 << 16)).max(nt * g.toks.0 / 10 + (1 << 16))
     } else {
         nt * g.toks.0 / 10 + (1 << 16)
     };
-    let src_cap = if opts.bodies { ns * 2 + (2 << 20) } else { ns + ns / 4 + (1 << 20) };
-    let prefault = splice::Cols::alloc(&ctx, cols_cap)?.prefault_async(ld.n_nodes * g.nodes.1 / 10);
-    let prefault_toks = upload::TokBufs::alloc_cap(&ctx, tok_cap, src_cap)?
-        .prefault_async(nt * g.toks.1 / 10, ns + ns / 8);
+    let src_cap = if opts.bodies && has_pm {
+        ns * 5 + (8 << 20)
+    } else if opts.bodies {
+        ns * 2 + (2 << 20)
+    } else {
+        ns + ns / 4 + (1 << 20)
+    };
+    let cols_touch = if opts.bodies && has_pm { (ld.n_nodes * 4).min(cols_cap) } else { ld.n_nodes * g.nodes.1 / 10 };
+    let tok_touch = if opts.bodies && has_pm { (nt * 3).min(tok_cap) } else { nt * g.toks.1 / 10 };
+    let src_touch = if opts.bodies && has_pm { (ns * 2).min(src_cap) } else { ns + ns / 8 };
+    let prefault = splice::Cols::alloc(&ctx, cols_cap)?.prefault_async(cols_touch);
+    let prefault_toks = upload::TokBufs::alloc_cap(&ctx, tok_cap, src_cap)?.prefault_async(tok_touch, src_touch);
 
     // The type stage's tables, allocated now for an upper bound of the node count (expansion adds about 0.55x the
     // nodes) and handed to the GPU driver, which makes them resident (wires and maps them; several ms of kernel
@@ -691,7 +708,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
 
 /// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): only std-graph
 /// crates (`0..STD_GRAPH.len()` in the loader), never user or library crates.
-fn lazy_std_crates(opts: &Options, map: &CrateMap, n_crates: usize) -> Vec<bool> {
+pub(crate) fn lazy_std_crates(opts: &Options, map: &CrateMap, n_crates: usize) -> Vec<bool> {
     if !opts.lazy_std_bodies {
         return vec![];
     }

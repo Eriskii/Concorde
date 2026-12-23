@@ -78,15 +78,30 @@ impl Fx<'_, '_, '_> {
                 let (ty, _) = self.cx.tint(vals[0].1).ok_or("int")?;
                 let (bty, _) = self.cx.tint(vals[1].1).ok_or("int")?;
                 let amt = self.int_conv(b, bty, ty, false);
-                let bitsn = self.konst(ty, crate::expr_ops::bits(ty) as u64 - 1);
-                let amt = self.b.bin_new(OP_AND, ty, amt, bitsn);
-                let (l, r) = if name == "rotate_left" { (OP_SHL, OP_LSHR) } else { (OP_LSHR, OP_SHL) };
-                let full = self.konst(ty, crate::expr_ops::bits(ty) as u64);
-                let inv = self.b.bin_new(OP_SUB, ty, full, amt);
-                let inv = self.b.bin_new(OP_AND, ty, inv, bitsn);
-                let x = self.b.bin_new(l, ty, a, amt);
-                let y = self.b.bin_new(r, ty, a, inv);
-                Ok(V::Sc(self.b.bin_new(OP_OR, ty, x, y), ty))
+                if matches!(ty, TY_I32 | TY_I64) {
+                    // 1-cycle hardware `ror` (`OP_BITOP sub=3`); `rol(a, k) == ror(a, -k)` because hardware masks
+                    // the shift count mod 32/64 (`(-k) & (W-1) == (W - k) & (W-1)` for all `k` including `0`).
+                    let sh = if name == "rotate_left" {
+                        let neg = self.tmp(ty);
+                        self.b.op(OP_NEG, ty, 0, neg, amt, 0);
+                        neg
+                    } else {
+                        amt
+                    };
+                    let d = self.tmp(ty);
+                    self.b.op(OP_BITOP, ty, 3, d, a, sh);
+                    Ok(V::Sc(d, ty))
+                } else {
+                    let bitsn = self.konst(ty, crate::expr_ops::bits(ty) as u64 - 1);
+                    let amt = self.b.bin_new(OP_AND, ty, amt, bitsn);
+                    let (l, r) = if name == "rotate_left" { (OP_SHL, OP_LSHR) } else { (OP_LSHR, OP_SHL) };
+                    let full = self.konst(ty, crate::expr_ops::bits(ty) as u64);
+                    let inv = self.b.bin_new(OP_SUB, ty, full, amt);
+                    let inv = self.b.bin_new(OP_AND, ty, inv, bitsn);
+                    let x = self.b.bin_new(l, ty, a, amt);
+                    let y = self.b.bin_new(r, ty, a, inv);
+                    Ok(V::Sc(self.b.bin_new(OP_OR, ty, x, y), ty))
+                }
             }
             "bswap" => {
                 let a = sc(self, 0)?;
@@ -95,13 +110,77 @@ impl Fx<'_, '_, '_> {
                 let (rty, _) = self.cx.tint(ret).unwrap_or((ty, false));
                 Ok(V::Sc(self.int_conv(swapped, ty, rty, false), rty))
             }
-            "ctpop" | "ctlz" | "cttz" | "ctlz_nonzero" | "cttz_nonzero" | "bitreverse" => {
+            "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "bitreverse" => {
                 let a = sc(self, 0)?;
                 let (ty, _) = self.cx.tint(vals[0].1).ok_or("int")?;
                 if ty == TY_I128 {
                     return Err(format!("128-bit `{name}` is not supported yet"));
                 }
-                let bitsn = crate::expr_ops::bits(ty);
+                let (rty, _) = self.cx.tint(ret).unwrap_or((ty, false));
+                // Hardware `OP_BITOP`: sub 0 = clz (I32|I64), sub 1 = rbit (I32|I64). Narrow widths (`I8`/`I16`)
+                // widen to `TY_I32` cleanly without loops.
+                let (res, res_ty) = match name {
+                    "ctlz" | "ctlz_nonzero" => match ty {
+                        TY_I32 | TY_I64 => {
+                            let d = self.tmp(ty);
+                            self.b.op(OP_BITOP, ty, 0, d, a, 0);
+                            (d, ty)
+                        }
+                        TY_I8 | TY_I16 => {
+                            let w = self.int_conv(a, ty, TY_I32, false);
+                            let lz = self.tmp(TY_I32);
+                            self.b.op(OP_BITOP, TY_I32, 0, lz, w, 0);
+                            let bias = self.konst(TY_I32, if ty == TY_I8 { 24 } else { 16 });
+                            (self.b.bin_new(OP_SUB, TY_I32, lz, bias), TY_I32)
+                        }
+                        _ => unreachable!(),
+                    },
+                    "cttz" | "cttz_nonzero" => match ty {
+                        TY_I32 | TY_I64 => {
+                            let rev = self.tmp(ty);
+                            self.b.op(OP_BITOP, ty, 1, rev, a, 0);
+                            let d = self.tmp(ty);
+                            self.b.op(OP_BITOP, ty, 0, d, rev, 0);
+                            (d, ty)
+                        }
+                        TY_I8 | TY_I16 => {
+                            let w = self.int_conv(a, ty, TY_I32, false);
+                            // Set the sentinel bit at `width` so `a == 0` yields `8`/`16` instead of `32`.
+                            let sentinel = self.konst(TY_I32, if ty == TY_I8 { 1 << 8 } else { 1 << 16 });
+                            let w = self.b.bin_new(OP_OR, TY_I32, w, sentinel);
+                            let rev = self.tmp(TY_I32);
+                            self.b.op(OP_BITOP, TY_I32, 1, rev, w, 0);
+                            let d = self.tmp(TY_I32);
+                            self.b.op(OP_BITOP, TY_I32, 0, d, rev, 0);
+                            (d, TY_I32)
+                        }
+                        _ => unreachable!(),
+                    },
+                    _ => match ty {
+                        // `bitreverse`
+                        TY_I32 | TY_I64 => {
+                            let d = self.tmp(ty);
+                            self.b.op(OP_BITOP, ty, 1, d, a, 0);
+                            (d, ty)
+                        }
+                        TY_I8 | TY_I16 => {
+                            let w = self.int_conv(a, ty, TY_I32, false);
+                            let rev = self.tmp(TY_I32);
+                            self.b.op(OP_BITOP, TY_I32, 1, rev, w, 0);
+                            let sh = self.konst(TY_I32, if ty == TY_I8 { 24 } else { 16 });
+                            (self.b.bin_new(OP_LSHR, TY_I32, rev, sh), TY_I32)
+                        }
+                        _ => unreachable!(),
+                    },
+                };
+                Ok(V::Sc(self.int_conv(res, res_ty, rty, false), rty))
+            }
+            "ctpop" => {
+                let a = sc(self, 0)?;
+                let (ty, _) = self.cx.tint(vals[0].1).ok_or("int")?;
+                if ty == TY_I128 {
+                    return Err(format!("128-bit `{name}` is not supported yet"));
+                }
                 let x = self.b.slot(ty);
                 self.b.copy(ty, x, a);
                 let res = self.b.slot(ty);
@@ -109,53 +188,14 @@ impl Fx<'_, '_, '_> {
                 let one = self.konst(ty, 1);
                 self.b.copy(ty, res, zero);
                 let (head, body, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
-                match name {
-                    "ctpop" => {
-                        self.enter(head);
-                        self.b.jmp_cmp(OP_JMP_NE, ty, x, zero, body);
-                        self.goto(done);
-                        self.b.place(body);
-                        let m = self.b.bin_new(OP_SUB, ty, x, one);
-                        self.b.bin(OP_AND, ty, x, x, m);
-                        self.b.bin(OP_ADD, ty, res, res, one);
-                        self.goto(head);
-                    }
-                    "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" => {
-                        // Shift until the wanted end bit is set, at most `bits` times.
-                        let top = self.konst(ty, 1u64 << (bitsn - 1));
-                        let lz = name.starts_with("ctlz");
-                        let limit = self.konst(ty, bitsn as u64);
-                        self.enter(head);
-                        self.b.jmp_cmp(OP_JMP_EQ, ty, res, limit, done);
-                        let probe = self.b.bin_new(OP_AND, ty, x, if lz { top } else { one });
-                        self.b.jmp_cmp(OP_JMP_EQ, ty, probe, zero, body);
-                        self.goto(done);
-                        self.b.place(body);
-                        if lz {
-                            self.b.bin(OP_SHL, ty, x, x, one);
-                        } else {
-                            self.b.bin(OP_LSHR, ty, x, x, one);
-                        }
-                        self.b.bin(OP_ADD, ty, res, res, one);
-                        self.goto(head);
-                    }
-                    _ => {
-                        // bitreverse: bits one at a time.
-                        let i = self.b.slot(ty);
-                        self.b.copy(ty, i, zero);
-                        let cn = self.konst(ty, bitsn as u64);
-                        self.enter(head);
-                        self.b.jmp_cmp(OP_JMP_ULT, ty, i, cn, body);
-                        self.goto(done);
-                        self.b.place(body);
-                        self.b.bin(OP_SHL, ty, res, res, one);
-                        let low = self.b.bin_new(OP_AND, ty, x, one);
-                        self.b.bin(OP_OR, ty, res, res, low);
-                        self.b.bin(OP_LSHR, ty, x, x, one);
-                        self.b.bin(OP_ADD, ty, i, i, one);
-                        self.goto(head);
-                    }
-                }
+                self.enter(head);
+                self.b.jmp_cmp(OP_JMP_NE, ty, x, zero, body);
+                self.goto(done);
+                self.b.place(body);
+                let m = self.b.bin_new(OP_SUB, ty, x, one);
+                self.b.bin(OP_AND, ty, x, x, m);
+                self.b.bin(OP_ADD, ty, res, res, one);
+                self.goto(head);
                 self.b.place(done);
                 let (rty, _) = self.cx.tint(ret).unwrap_or((ty, false));
                 Ok(V::Sc(self.int_conv(res, ty, rty, false), rty))

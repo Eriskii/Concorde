@@ -1006,4 +1006,249 @@ mod tests {
         assert_eq!(s.child_env(env_opq, &[global_ok]), 0);
         assert_eq!(s.child_env(env_opq, &[opq_copy]), env_opq);
     }
+
+    #[test]
+    fn tower_map_future_projects_bound_assoc_ty_while_other_impl_params_wait_on_infer() {
+        // Reproduces `tower::util::BoxCloneSyncService::new` (`let inner = inner.map_future(|f| Box::pin(f) as _);
+        // BoxCloneSyncService(Box::new(inner))`) -> `boxed_clone_sync::{impl#3}::clone_box`:
+        // `impl<R, S, F, T, E, Fut> Service<R> for MapFuture<S, F>` binds `Fut = ?0` from `F: FnMut(S::Future) -> Fut`
+        // while `T` and `E` wait on `?0: Future<Output = Result<T, E>>`. Projecting `<MapFuture<S, F> as Service<R>>::Future`
+        // must succeed with `?0` so `Unsize` unifies `?0 = Pin<Box<dyn Future<Output = Result<Resp, Err>>>>` and breaks
+        // the cycle, while `<MapFuture<S, F> as Service<R>>::Response` (which depends on unbound `T`) stays `Ambig`.
+        use super::super::consts::lk;
+        use super::super::world::NS_TYPE;
+
+        let mut tcx = tcx();
+        // Def IDs:
+        // 0: mod
+        // 1: FnOnce<Args>, 2: FnOnce::Output
+        // 3: FnMut<Args>
+        // 4: Future, 5: Future::Output
+        // 6: Deref, 7: Deref::Target
+        // 8: DerefMut
+        // 9: From<T>
+        // 10: Service<R>, 11: Service::Response, 12: Service::Error, 13: Service::Future
+        // 14: CloneService<R>: Service<R>
+        // 15: Result<T, E>, 16: Box<T>, 17: Pin<P>, 18: MapFuture<S, F>
+        // 19: MySvc, 20: ReadyFut, 21: Req, 22: Resp, 23: ErrTy
+        // 24: impl<T> From<T> for T
+        // 25: impl<T> Deref for Box<T>, 26: assoc Target = T
+        // 27: impl<T> DerefMut for Box<T>
+        // 28: impl<P> Future for Pin<P>, 29: assoc Output = <<P as Deref>::Target as Future>::Output
+        // 30: impl Service<Req> for MySvc, 31: Response = Resp, 32: Error = ErrTy, 33: Future = ReadyFut
+        // 34: impl<R, S, F, T, E, Fut> Service<R> for MapFuture<S, F>, 35: Response = T, 36: Error = E, 37: Future = Fut
+        // 38: closure def
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let p1 = tcx.mk(tk::PARAM, 1, 2);
+        let p2 = tcx.mk(tk::PARAM, 2, 3);
+        let p3 = tcx.mk(tk::PARAM, 3, 4);
+        let p4 = tcx.mk(tk::PARAM, 4, 5);
+        let p5 = tcx.mk(tk::PARAM, 5, 6);
+
+        let my_svc = tcx.adt(19, &[]);
+        let ready_fut = tcx.adt(20, &[]);
+        let req_ty = tcx.adt(21, &[]);
+        let resp_ty = tcx.adt(22, &[]);
+        let err_ty = tcx.adt(23, &[]);
+
+        let box_p0 = tcx.adt(16, &[p0]);
+        let pin_p0 = tcx.adt(17, &[p0]);
+        let map_fut_s_f = tcx.adt(18, &[p1, p2]);
+        let res_t_e = tcx.adt(15, &[p3, p4]);
+        let res_resp_err = tcx.adt(15, &[resp_ty, err_ty]);
+
+        let p0_deref_target = tcx.alias(7, &[p0]);
+        let pin_fut_out = tcx.alias(5, &[p0_deref_target]);
+        let s_svc_fut = tcx.alias(13, &[p1, p0]);
+        let s_svc_err = tcx.alias(12, &[p1, p0]);
+        let s_svc_fut_tup = tcx.tuple(&[s_svc_fut]);
+        let f_fn_out = tcx.alias(2, &[p2, s_svc_fut_tup]);
+        let fut_out = tcx.alias(5, &[p5]);
+
+        let tref_from = tcx.intern_list(&[p0, p0]);
+        let tref_deref_box = tcx.intern_list(&[box_p0]);
+        let tref_deref_mut_box = tcx.intern_list(&[box_p0]);
+        let tref_fut_pin = tcx.intern_list(&[pin_p0]);
+        let pred_pin_deref_mut = tcx.intern_list(&[p0]);
+        let pred_pin_target_fut = tcx.intern_list(&[p0_deref_target]);
+        let tref_svc_mysvc = tcx.intern_list(&[my_svc, req_ty]);
+        let tref_svc_map = tcx.intern_list(&[map_fut_s_f, p0]);
+        let pred_s_svc = tcx.intern_list(&[p1, p0]);
+        let pred_f_fnmut = tcx.intern_list(&[p2, s_svc_fut_tup]);
+        let pred_e_from = tcx.intern_list(&[p4, s_svc_err]);
+        let pred_fut_fut = tcx.intern_list(&[p5]);
+        let super_clone_svc = tcx.intern_list(&[p0, p1]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),       // 0
+                (dk::TRAIT, 0, 1),        // 1: FnOnce
+                (dk::ASSOC_TY, 1, 2),     // 2: FnOnce::Output
+                (dk::TRAIT, 0, 3),        // 3: FnMut
+                (dk::TRAIT, 0, 4),        // 4: Future
+                (dk::ASSOC_TY, 4, 5),     // 5: Future::Output
+                (dk::TRAIT, 0, 6),        // 6: Deref
+                (dk::ASSOC_TY, 6, 7),     // 7: Deref::Target
+                (dk::TRAIT, 0, 8),        // 8: DerefMut
+                (dk::TRAIT, 0, 9),        // 9: From
+                (dk::TRAIT, 0, 10),       // 10: Service
+                (dk::ASSOC_TY, 10, 11),   // 11: Service::Response
+                (dk::ASSOC_TY, 10, 12),   // 12: Service::Error
+                (dk::ASSOC_TY, 10, 13),   // 13: Service::Future
+                (dk::TRAIT, 0, 14),       // 14: CloneService
+                (dk::ENUM, 0, 15),        // 15: Result
+                (dk::STRUCT, 0, 16),      // 16: Box
+                (dk::STRUCT, 0, 17),      // 17: Pin
+                (dk::STRUCT, 0, 18),      // 18: MapFuture
+                (dk::STRUCT, 0, 19),      // 19: MySvc
+                (dk::STRUCT, 0, 20),      // 20: ReadyFut
+                (dk::STRUCT, 0, 21),      // 21: Req
+                (dk::STRUCT, 0, 22),      // 22: Resp
+                (dk::STRUCT, 0, 23),      // 23: ErrTy
+                (dk::IMPL, 0, 24),        // 24: impl From<T> for T
+                (dk::IMPL, 0, 25),        // 25: impl Deref for Box<T>
+                (dk::ASSOC_TY, 25, 7),    // 26: Box::Target
+                (dk::IMPL, 0, 27),        // 27: impl DerefMut for Box<T>
+                (dk::IMPL, 0, 28),        // 28: impl Future for Pin<P>
+                (dk::ASSOC_TY, 28, 5),    // 29: Pin::Output
+                (dk::IMPL, 0, 30),        // 30: impl Service<Req> for MySvc
+                (dk::ASSOC_TY, 30, 11),   // 31: MySvc::Response
+                (dk::ASSOC_TY, 30, 12),   // 32: MySvc::Error
+                (dk::ASSOC_TY, 30, 13),   // 33: MySvc::Future
+                (dk::IMPL, 0, 34),        // 34: impl Service<R> for MapFuture<S, F>
+                (dk::ASSOC_TY, 34, 11),   // 35: MapFuture::Response
+                (dk::ASSOC_TY, 34, 12),   // 36: MapFuture::Error
+                (dk::ASSOC_TY, 34, 13),   // 37: MapFuture::Future
+                (dk::STRUCT, 0, 38),      // 38: closure def
+            ],
+            &[
+                0, 2, 2, 2, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 1, 1, 2, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0,
+                6, 6, 6, 6, 0,
+            ],
+        );
+        wb.lang(1, lk::FN_ONCE);
+        wb.lang(2, lk::FN_ONCE_OUTPUT);
+        wb.lang(3, lk::FN_MUT);
+        wb.lang(4, lk::FUTURE);
+        wb.lang(5, lk::FUTURE_OUTPUT);
+        wb.pred(14, pk::TRAIT, pk::TAG_SUPER, super_clone_svc, 10);
+
+        wb.imp(imp(&tcx, 24, 9, p0, tref_from, 0));
+        wb.imp(imp(&tcx, 25, 6, box_p0, tref_deref_box, 0));
+        wb.w.assoc.insert((25, NS_TYPE | 7), 26);
+        wb.w.ty_of[26] = p0;
+        wb.imp(imp(&tcx, 27, 8, box_p0, tref_deref_mut_box, 0));
+        wb.imp(imp(&tcx, 28, 4, pin_p0, tref_fut_pin, 0));
+        wb.pred(28, pk::TRAIT, pk::TAG_PRED, pred_pin_deref_mut, 8);
+        wb.pred(28, pk::TRAIT, pk::TAG_PRED, pred_pin_target_fut, 4);
+        wb.w.assoc.insert((28, NS_TYPE | 5), 29);
+        wb.w.ty_of[29] = pin_fut_out;
+        wb.imp(imp(&tcx, 30, 10, my_svc, tref_svc_mysvc, 0));
+        wb.w.assoc.insert((30, NS_TYPE | 11), 31);
+        wb.w.assoc.insert((30, NS_TYPE | 12), 32);
+        wb.w.assoc.insert((30, NS_TYPE | 13), 33);
+        wb.w.ty_of[31] = resp_ty;
+        wb.w.ty_of[32] = err_ty;
+        wb.w.ty_of[33] = ready_fut;
+        wb.imp(imp(&tcx, 34, 10, map_fut_s_f, tref_svc_map, 0));
+        wb.pred(34, pk::TRAIT, pk::TAG_PRED, pred_s_svc, 10);
+        wb.pred(34, pk::TRAIT, pk::TAG_PRED, pred_f_fnmut, 3);
+        wb.pred(34, pk::PROJ, pk::TAG_PRED, f_fn_out, p5);
+        wb.pred(34, pk::TRAIT, pk::TAG_PRED, pred_e_from, 9);
+        wb.pred(34, pk::TRAIT, pk::TAG_PRED, pred_fut_fut, 4);
+        wb.pred(34, pk::PROJ, pk::TAG_PRED, fut_out, res_t_e);
+        wb.w.assoc.insert((34, NS_TYPE | 11), 35);
+        wb.w.assoc.insert((34, NS_TYPE | 12), 36);
+        wb.w.assoc.insert((34, NS_TYPE | 13), 37);
+        wb.w.ty_of[35] = p3;
+        wb.w.ty_of[36] = p4;
+        wb.w.ty_of[37] = p5;
+
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        // Closure `|f| Box::pin(f) as _`: open return infer var `?7`!
+        let cast_v = s.tcx.infer(7, 0);
+        let mysvc_fut_alias = s.tcx.alias(13, &[my_svc, req_ty]);
+        let open_fnptr_l = s.tcx.intern_list(&[0, mysvc_fut_alias, cast_v]);
+        let open_fnptr = s.tcx.mk(tk::FN_PTR, open_fnptr_l, 0);
+        let open_closure = s.tcx.mk_list_ty(tk::CLOSURE, 38, &[ty::INT0, open_fnptr, ty::UNIT]);
+        let mf_open = s.tcx.adt(18, &[my_svc, open_closure]);
+
+        // 1. `<MapFuture<MySvc, Closure(-> ?7)> as Service<Req>>::Future` MUST project to `?7` (`Status::Ok`),
+        //    breaking the `BoxCloneSyncService::new` cycle!
+        let sol_fut = s.project(13, &[mf_open, req_ty], 0);
+        assert_eq!(sol_fut.ans.status, Status::Ok, "bound assoc Future must project even when T/E are UNSET");
+        assert_eq!(s.term(&sol_fut), cast_v, "Future projection must resolve to the closure return var ?7");
+
+        // 2. `<MapFuture<MySvc, Closure(-> ?7)> as Service<Req>>::Response` depends on unbound `T` -> must stay `Ambig`.
+        let sol_resp = s.project(11, &[mf_open, req_ty], 0);
+        assert_eq!(sol_resp.ans.status, Status::Ambig, "unbound assoc Response must stay Ambig");
+
+        // 3. Once `?7` unifies with `Pin<Box<dyn Future<Output = Result<Resp, ErrTy>>>>`, normalizing
+        //    `Box<dyn CloneService<Req, Response = T::Response, Error = T::Error, Future = T::Future>>` succeeds!
+        let dyn_fut_l = s.tcx.intern_list(&[4, 0, 0, 1, 5, res_resp_err]);
+        let dyn_fut = s.tcx.mk(tk::DYN, dyn_fut_l, 0);
+        let box_dyn_fut = s.tcx.adt(16, &[dyn_fut]);
+        let box_fut = s.tcx.adt(17, &[box_dyn_fut]);
+        let closed_fnptr_l = s.tcx.intern_list(&[0, mysvc_fut_alias, box_fut]);
+        let closed_fnptr = s.tcx.mk(tk::FN_PTR, closed_fnptr_l, 0);
+        let closed_closure = s.tcx.mk_list_ty(tk::CLOSURE, 38, &[ty::INT0, closed_fnptr, ty::UNIT]);
+        let mf_closed = s.tcx.adt(18, &[my_svc, closed_closure]);
+
+        let p_resp = s.tcx.alias(11, &[mf_closed, req_ty]);
+        let p_err = s.tcx.alias(12, &[mf_closed, req_ty]);
+        let p_fut = s.tcx.alias(13, &[mf_closed, req_ty]);
+        let raw_dyn_l = s.tcx.intern_list(&[14, 0, 1, req_ty, 3, 11, p_resp, 12, p_err, 13, p_fut]);
+        let raw_dyn = s.tcx.mk(tk::DYN, raw_dyn_l, 0);
+        let raw_box_dyn = s.tcx.adt(16, &[raw_dyn]);
+        let want_dyn_l = s.tcx.intern_list(&[14, 0, 1, req_ty, 3, 11, resp_ty, 12, err_ty, 13, box_fut]);
+        let want_dyn = s.tcx.mk(tk::DYN, want_dyn_l, 0);
+        let want_box_dyn = s.tcx.adt(16, &[want_dyn]);
+
+        let sol_norm = s.normalize(raw_box_dyn, 0);
+        assert_eq!(sol_norm.ans.status, Status::Ok);
+        assert_eq!(s.term(&sol_norm), want_box_dyn);
+
+        // 4. Generic `BoxCloneSyncService::new<S>` param-env check (`S: Service<T, Response = U, Error = E>`,
+        //    `S::Future` rigid): `<MapFuture<S, Closure(-> ?9)> as Service<T>>::Future` must STILL project to `?9`,
+        //    and once `?9` binds to `Pin<Box<dyn Future<Output = Result<U, E>>>>`, `Response` & `Error` resolve to `U`/`E`!
+        let gp_t = s.tcx.mk(tk::PARAM, 0, 100);
+        let gp_u = s.tcx.mk(tk::PARAM, 1, 101);
+        let gp_e = s.tcx.mk(tk::PARAM, 2, 102);
+        let gp_s = s.tcx.mk(tk::PARAM, 3, 103);
+        let s_t_args = s.tcx.intern_list(&[gp_s, gp_t]);
+        let env_clauses = vec![
+            super::super::goal::Clause::Trait { trait_def: 10, args: s_t_args },
+            super::super::goal::Clause::Proj { item: 11, args: s_t_args, term: gp_u },
+            super::super::goal::Clause::Proj { item: 12, args: s_t_args, term: gp_e },
+        ];
+        let env_new = s.add_env(env_clauses);
+
+        let cast_gen = s.tcx.infer(9, 0);
+        let gs_fut_alias = s.tcx.alias(13, &[gp_s, gp_t]);
+        let gen_open_fnptr_l = s.tcx.intern_list(&[0, gs_fut_alias, cast_gen]);
+        let gen_open_fnptr = s.tcx.mk(tk::FN_PTR, gen_open_fnptr_l, 0);
+        let gen_open_cl = s.tcx.mk_list_ty(tk::CLOSURE, 38, &[ty::INT0, gen_open_fnptr, ty::UNIT]);
+        let gen_mf_open = s.tcx.adt(18, &[gp_s, gen_open_cl]);
+        let sol_gen_fut = s.project(13, &[gen_mf_open, gp_t], env_new);
+        assert_eq!(sol_gen_fut.ans.status, Status::Ok);
+        assert_eq!(s.term(&sol_gen_fut), cast_gen);
+
+        let res_u_e = s.tcx.adt(15, &[gp_u, gp_e]);
+        let dyn_fut_ue_l = s.tcx.intern_list(&[4, 0, 0, 1, 5, res_u_e]);
+        let dyn_fut_ue = s.tcx.mk(tk::DYN, dyn_fut_ue_l, 0);
+        let box_dyn_ue = s.tcx.adt(16, &[dyn_fut_ue]);
+        let box_fut_ue = s.tcx.adt(17, &[box_dyn_ue]);
+        let gen_cl_fnptr_l = s.tcx.intern_list(&[0, gs_fut_alias, box_fut_ue]);
+        let gen_cl_fnptr = s.tcx.mk(tk::FN_PTR, gen_cl_fnptr_l, 0);
+        let gen_cl = s.tcx.mk_list_ty(tk::CLOSURE, 38, &[ty::INT0, gen_cl_fnptr, ty::UNIT]);
+        let gen_mf_closed = s.tcx.adt(18, &[gp_s, gen_cl]);
+        let sol_gen_resp = s.project(11, &[gen_mf_closed, gp_t], env_new);
+        assert_eq!(sol_gen_resp.ans.status, Status::Ok);
+        assert_eq!(s.term(&sol_gen_resp), gp_u);
+        let sol_gen_err = s.project(12, &[gen_mf_closed, gp_t], env_new);
+        assert_eq!(sol_gen_err.ans.status, Status::Ok);
+        assert_eq!(s.term(&sol_gen_err), gp_e);
+    }
 }

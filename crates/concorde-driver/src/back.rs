@@ -1,7 +1,7 @@
 //! Everything after the front: tables, body preparation, co-processed type checking (`sched.rs`), session setup,
 //! lowering, and code generation (`generate.rs`).
 
-use crate::bodies::{body_defs, is_const, linked_crates};
+use crate::bodies::{is_const, linked_crates, pick_body_defs};
 use crate::devaids::*;
 use crate::generate::{Lowered, Teardown, generate};
 use crate::pipeline::*;
@@ -92,23 +92,22 @@ pub(crate) fn back(
     let span = trace::span("world");
     let mut world = front.into_world()?;
     let cpu_body_parse = std::env::var_os("CONCORDE_BODY_PARSE").as_deref() == Some(std::ffi::OsStr::new("cpu"));
+    let backend_gpu = backend_uses_gpu(sched.caps, cfg);
     if sched.caps.has_gpu() && !cpu_body_parse {
         concorde_syntax::register(&mut world.ctx)?;
     }
-    // For concurrent Cargo `build_script_build` processes with CPU body parse + CPU check + CPU codegen, release the
-    // cross-process GPU lock immediately once `front` finishes (when CPU `body_paths` is active, 0 GPU flights remain
-    // so the lock releases before `tables`/`bodies` instead of holding it another ~15 ms).
-    if cfg.build_script
-        && sched.caps.has_gpu()
+    // Release the cross-process GPU lock immediately after `front` whenever body parsing, type checking, and the
+    // backend all run on CPU (e.g. concurrent Cargo `build_script_build`s and `-O1..-Oz` CPU-body-parse builds).
+    if sched.caps.has_gpu()
         && cpu_body_parse
-        && !backend_uses_gpu(sched.caps, cfg.build_script)
-        && std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1")
+        && !backend_gpu
+        && (cfg.build_script || check_only || std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1"))
     {
         concorde_gpu::release_lock_when_idle();
     }
     // Keep the GPU awake across `co_check -> lower gpu_merge -> gpu codegen`; skipped for concurrent Cargo build
-    // scripts and `check_only` runs so they release the cross-process GPU lock right after `front`.
-    let mut awake = (!cfg.build_script && !check_only && backend_uses_gpu(sched.caps, cfg.build_script))
+    // scripts, `check_only`, and native SSA builds (`-O1..-Oz` without `--superopt`) that never invoke GPU codegen.
+    let mut awake = (!cfg.build_script && !check_only && backend_gpu)
         .then(|| concorde_gpu::awake::Awake::start(&mut world.ctx).ok())
         .flatten();
     sc.stage("world", ms(t));
@@ -161,8 +160,8 @@ pub(crate) fn back(
     let ast_size = &world.corpus.parsed.ast.size.as_slice()[..ast_n];
     let pick = |f: &concorde_check::facts::Facts, sw: &concorde_ty::solve_cpu::World| {
         let linked = linked_crates(specs, f, sw, user, &lib_ids, cfg.test.is_some());
-        let all = body_defs(f, sw, ast_head, ast_size, &linked);
-        let total_body_defs = all.len();
+        let (all, total_body_defs) =
+            pick_body_defs(f, sw, ast_head, ast_size, &linked, own_ref, eager_own, host_typed.is_some());
         let defs = match host_typed {
             Some(h) => {
                 let mut defs = Vec::with_capacity(all.len() / 8 + 64);
@@ -177,25 +176,30 @@ pub(crate) fn back(
                 let _ = host_defs_cell.set(hdefs);
                 defs
             }
-            None if eager_own => {
-                all.into_iter().filter(|&d| f.krate.get(d as usize).is_some_and(|k| own_ref.contains(k))).collect()
-            }
             None => all,
         };
         (linked, defs, total_body_defs)
     };
-    let tables_r = tables_and_sources(cfg, sc, &world, &dump, &strips, env_phase.early(), pick, side);
+    let release_after_body_paths = sched.caps.has_gpu() && (cfg.build_script || (cpu_body_parse && !backend_gpu));
+    let tables_r = tables_and_sources(
+        cfg,
+        sc,
+        &world,
+        &dump,
+        &strips,
+        env_phase.early(),
+        pick,
+        side,
+        release_after_body_paths,
+    );
     env_phase.mark_tables_done();
     let (mut tables, mut src, mut flat_ahead, bodies) = tables_r?;
     if let Some(b) = bodies {
         world.bodies = Some(b);
     }
-    // For concurrent Cargo `build_script_build` processes (burst-locked GPU front + GPU codegen, CPU check + lower),
-    // release the cross-process GPU lock immediately once `body_paths` + `prepare_flat_ahead` finish.
+    // Release the cross-process GPU lock immediately once `body_paths` + `tables` finish when no GPU work remains.
     if world.bodies.is_some()
-        && cfg.build_script
-        && sched.caps.has_gpu()
-        && flat_ahead.is_some()
+        && release_after_body_paths
         && std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1")
     {
         concorde_gpu::release_lock_when_idle();
@@ -280,7 +284,7 @@ pub(crate) fn back(
         // cross-process GPU lock immediately now that `front` + `body_paths` + body parse are done (GPU codegen will
         // burst-acquire it for `< 1 ms` later).
         if sched.caps.has_gpu()
-            && (cfg.build_script || !backend_uses_gpu(sched.caps, cfg.build_script))
+            && (cfg.build_script || !backend_gpu)
             && std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1")
         {
             concorde_gpu::release_lock_when_idle();
@@ -306,6 +310,7 @@ pub(crate) fn back(
                 host.is_some_and(|h| h.lowering),
                 run_host_pass2,
                 check_only,
+                backend_gpu,
                 main_only_lower || (keep && !run_host_pass2),
                 want_score,
                 cfg.target.is_macho().then_some(lib_krates.as_ref()),
@@ -480,6 +485,11 @@ pub(crate) fn back(
     let inc_own_krates = (capture_inc || capture_check_inc).then(|| own.clone());
     let inc_own_files = (capture_inc || capture_check_inc).then(|| crate::pipeline::own_rs_files(&world.ld, cr));
     maybe_defer!(batch);
+    // Freeze `p.tcx` once before borrowck/session/lower so `borrowck::tyq::Snapshot::from_tcx(&p.tcx)` shares
+    // `base_ents`/`base_pool` via O(1) `Arc::clone` instead of copying unfrozen tables twice.
+    if !check_only || !cfg.no_borrowck {
+        p.tcx.freeze();
+    }
     let (bck, mut keep_alive) = if host.is_none() && !cfg.pm_host && !cfg.no_borrowck {
         crate::borrowck::start(cfg, sched, ordered, &tr.verdicts, &p.facts, &p.sworld, &p.tcx, &dump, own)
     } else {

@@ -142,9 +142,11 @@ impl Chk<'_> {
         let sol = if self.use_eval { self.s.eval(trait_def, r, env) } else { self.s.select(trait_def, r, env) };
         // An ambiguous evaluation still reports what its one selected candidate determined (the header, and nested
         // obligations that held): rustc's fulfillment makes that progress too.
-        if matches!(sol.ans.status, Status::Ok | Status::Ambig)
-            && apply
-            && r.iter().any(|&a| a != UNSET && a != NONE && self.s.tcx.arg_flags(a) & tf::HAS_INFER != 0)
+        let status_ok_or_ambig = matches!(sol.ans.status, Status::Ok | Status::Ambig);
+        let has_infer = apply
+            && status_ok_or_ambig
+            && r.iter().any(|&a| a != UNSET && a != NONE && self.s.tcx.arg_flags(a) & tf::HAS_INFER != 0);
+        if has_infer
             && let Some((imp_def, tref_l)) = self.impl_missing_const_arg(&sol)
         {
             let ia = self.fresh_args(imp_def);
@@ -161,7 +163,7 @@ impl Chk<'_> {
             }
             return sol.ans;
         }
-        if matches!(sol.ans.status, Status::Ok | Status::Ambig)
+        if status_ok_or_ambig
             && apply
             && !sol.vars.is_empty()
             && sol.ans.binds != 0
@@ -174,18 +176,16 @@ impl Chk<'_> {
                 self.unify(vt, t);
             }
         }
-        if sol.ans.status == Status::Ok
-            && apply
-            && sol.ans.cand == concorde_ty::solve_cpu::CandKind::Env
-            && r.iter().any(|&a| a != UNSET && a != NONE && self.s.tcx.arg_flags(a) & tf::HAS_INFER != 0)
-        {
-            self.bind_env_proj_args(bi, trait_def, sol.ans.rec, r, env);
-        }
-        if sol.ans.status == Status::Ok && apply && r.iter().any(|&a| self.open_const(a)) {
-            self.bind_consts(&sol, trait_def, r, env);
-        }
-        if sol.ans.status == Status::Ok && apply && self.register_nested {
-            self.nested_obligations(bi, &sol);
+        if sol.ans.status == Status::Ok && apply {
+            if has_infer && sol.ans.cand == concorde_ty::solve_cpu::CandKind::Env {
+                self.bind_env_proj_args(bi, trait_def, sol.ans.rec, r, env);
+            }
+            if has_infer && r.iter().any(|&a| self.open_const(a)) {
+                self.bind_consts(&sol, trait_def, r, env);
+            }
+            if self.register_nested {
+                self.nested_obligations(bi, &sol);
+            }
         }
         sol.ans
     }
@@ -287,11 +287,22 @@ impl Chk<'_> {
         if !any_infer {
             return;
         }
-        let mut ia = self.s.tcx.list(sol.ans.args).to_vec();
-        for a in &mut ia {
-            *a = self.s.tcx.uncanon(*a, &sol.vars);
+        let src = self.s.tcx.list(sol.ans.args);
+        if src.len() <= 8 {
+            let mut ia = [0u32; 8];
+            let n = src.len();
+            ia[..n].copy_from_slice(src);
+            for a in &mut ia[..n] {
+                *a = self.s.tcx.uncanon(*a, &sol.vars);
+            }
+            self.nested_obligations_with(bi, def, &ia[..n]);
+        } else {
+            let mut ia = src.to_vec();
+            for a in &mut ia {
+                *a = self.s.tcx.uncanon(*a, &sol.vars);
+            }
+            self.nested_obligations_with(bi, def, &ia);
         }
-        self.nested_obligations_with(bi, def, &ia);
     }
 
     fn nested_obligations_with(&mut self, bi: usize, def: u32, ia: &[u32]) {

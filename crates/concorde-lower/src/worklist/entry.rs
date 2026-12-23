@@ -3,49 +3,29 @@
 use crate::cx::Cx;
 use concorde_resolve::consts::dk;
 
-/// The fn `name` declared at the user crate's root (rustc's entry point is the root module's `main`, not one of a
-/// nested module or an impl that happens to come first).
-pub(super) fn user_fn(cx: &Cx, name: &str) -> Option<u32> {
-    let at_root = |d: u32| {
-        let p = cx.w.parent(d);
-        cx.w.kind(p) == dk::MOD && cx.w.parent(p) == u32::MAX
-    };
-    (0..cx.w.defs.len() as u32).find(|&d| {
-        cx.w.kind(d) == dk::FN
-            && cx.f.krate.get(d as usize) == Some(&cx.user_krate)
-            && cx.name_str(d) == name
-            && at_root(d)
-    })
-}
-
-/// The user crate's fn with a live `#[rustc_main]`, rustc's entry point before any `main` (`rustc_passes::entry`): the
-/// test harness's (`concorde_expand`'s `expand_test_harness`, which also removes the crate's own under `--test`).
-pub(super) fn rustc_main(cx: &Cx) -> Option<u32> {
+/// Whether user-crate fn `d` carries a live `#[rustc_main]` attribute (rustc's entry point before any `main`,
+/// `rustc_passes::entry`: the test harness's `concorde_expand::expand_test_harness`).
+#[inline]
+pub(super) fn is_rustc_main_fn(cx: &Cx, d: u32) -> bool {
     let prov = cx.prov_ref();
     let a = &prov.ex.arena;
-    (0..cx.w.defs.len() as u32).find(|&d| {
-        cx.w.kind(d) == dk::FN && cx.f.krate.get(d as usize) == Some(&cx.user_krate) && {
-            let node = cx.w.defs[d as usize].node;
-            let tl = prov.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
-            prov.src.fn_by_tok.get(&tl).is_some_and(|&f| {
-                a.children(f as usize).any(|c| {
-                    a.kind(c) == concorde_syntax::ast::ATTR
-                        && cx.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == "rustc_main")
-                        && !prov.ex.is_dead(c)
-                })
-            })
-        }
+    let node = cx.w.defs[d as usize].node;
+    let tl = prov.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
+    prov.src.fn_by_tok.get(&tl).is_some_and(|&f| {
+        a.children(f as usize).any(|c| {
+            a.kind(c) == concorde_syntax::ast::ATTR
+                && cx.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == "rustc_main")
+                && !prov.ex.is_dead(c)
+        })
     })
 }
 
-/// The fn a `use` at the user crate's root brings in as `main` (`use foo::bar as main;`): a path from the crate root
-/// (`crate::`, `self::` or, at the root, none), found by its def path. Globs and re-exports are not followed.
-pub(super) fn imported_main(cx: &Cx) -> Option<u32> {
+/// The fn a `use` at the user crate's root module `root` brings in as `main` (`use foo::bar as main;`): a path from
+/// the crate root (`crate::`, `self::` or, at the root, none), found by its def path. Globs and re-exports are not
+/// followed.
+pub(super) fn imported_main(cx: &Cx, root: u32) -> Option<u32> {
     use concorde_syntax::ast as k;
     let prov = cx.prov_ref();
-    let user = |d: u32| cx.f.krate.get(d as usize) == Some(&cx.user_krate);
-    let root =
-        (0..cx.w.defs.len() as u32).find(|&d| cx.w.kind(d) == dk::MOD && cx.w.parent(d) == u32::MAX && user(d))?;
     let krate = cx.path(root);
     let ast = &prov.refs.corpus.parsed.ast;
     let (head, size, payload) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());

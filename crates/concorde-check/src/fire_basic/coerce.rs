@@ -253,9 +253,9 @@ impl Chk<'_> {
         // A live `pk::CALL` / `pk::METHOD` on this node (`exit_rustc(code) -> !` coerced to a tuple in Phase 0, or
         // `let bar: Box<dyn Bar> = v.clone()` in Phase 1, or expected-call rule 782/1048): let the call fire before
         // unifying `?ret` directly with `to0`, preserving both `Adj::NeverToAny` and `Adj::Unsize` (rule 94).
-        let g = self.unparen_g(p.node);
-        let is_call_node = matches!(self.node_kind(g), k::E_CALL | k::E_METHOD);
         if !self.is_infer(to0) {
+            let g = self.unparen_g(p.node);
+            let is_call_node = matches!(self.node_kind(g), k::E_CALL | k::E_METHOD);
             let expected = self.expected_node(p.node);
             if is_call_node
                 && (self.phase < 2 || expected)

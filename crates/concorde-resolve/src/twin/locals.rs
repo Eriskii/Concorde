@@ -63,16 +63,17 @@ pub const LOCAL_MARKS: usize = 8;
 /// most `LOCAL_MARKS`) for a binding visible where that macro is declared (`Arena::ctx_def`): its body sees the locals
 /// around its declaration, not the ones declared after it (rustc's `MacroDefinition` rib). The binding's name token
 /// follows `ref` and `mut`. Without hygiene every token is in the root context.
+#[inline]
 pub(super) fn same_local_ctx(a: &Arena<'_>, bind: u32, vis: u32, u: u32) -> bool {
     if a.tok_ctx.is_empty() {
         return true;
     }
     let b = name_ctx(a, bind);
     let mut c = a.tok_ctx[a.tok_lo[u as usize] as usize];
+    if c == b {
+        return true;
+    }
     for _ in 0..LOCAL_MARKS {
-        if c == b {
-            return true;
-        }
         let p = a.ctx_strip.get(c as usize).copied().unwrap_or(NONE);
         if p == NONE {
             return false;
@@ -82,11 +83,15 @@ pub(super) fn same_local_ctx(a: &Arena<'_>, bind: u32, vis: u32, u: u32) -> bool
             return false;
         }
         c = p;
+        if c == b {
+            return true;
+        }
     }
-    c == b
+    false
 }
 
 /// The syntax context of binding `bind`'s name (its token follows `ref` and `mut`); 0 without hygiene.
+#[inline]
 pub(super) fn name_ctx(a: &Arena<'_>, bind: u32) -> u32 {
     if a.tok_ctx.is_empty() {
         return 0;
@@ -96,6 +101,7 @@ pub(super) fn name_ctx(a: &Arena<'_>, bind: u32) -> u32 {
     a.tok_ctx[name_tok as usize]
 }
 
+#[inline]
 pub(super) fn status_of(o: u32) -> u32 {
     (if o & ovf::DEPTH != 0 { bst::DEPTH } else { 0 }) | (if o & ovf::FUEL != 0 { bst::FUEL } else { 0 })
 }

@@ -89,6 +89,13 @@ impl<'m> FuncBuilder<'m> {
         }
     }
 
+    /// Returns the slice of all recorded stack-frame objects `(off, size)` (`slot`, `slot_bytes`, `pair_slot`,
+    /// and `push_frame_obj`) accumulated so far for this function.
+    #[inline]
+    pub fn recorded_frame_objs(&self) -> &[(u32, u32)] {
+        &self.frame_objs
+    }
+
     /// Reserves `size` bytes aligned to `align` above every slot taken so far (none may be taken after it): the
     /// offset of the area, which may make the frame larger than 4 GiB. Its addresses are `FrameAddr`s of offsets
     /// below 4 GiB.

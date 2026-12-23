@@ -16,6 +16,56 @@ use super::{
     BbDefInfo, BbUseSlot, MAX_SLOT_TABLE, NOP, NORMAL_MAX_OPS, PIN_TAGS, PinSlot, SCRATCH_TAGS, Scratch, is_scratch_tag,
 };
 
+#[inline]
+fn branch_target_block(op: &Op) -> Option<u32> {
+    match op.code {
+        OP_BR => Some(op.a),
+        OP_JMPNZ | OP_JMPZ | OP_BR_OVF => Some(op.b),
+        OP_JMP_EQ..=OP_JMP_SLE => Some(op.d),
+        _ => None,
+    }
+}
+
+/// Computes O(L) back-edge loop nesting depths (`0..=3`) into `sc.loop_depth[..new_len]` when `mid_opt` did not
+/// supply loop depths (e.g. `-O0` / `DEFAULT`). Returns `true` iff at least one backward branch exists.
+fn compute_backedge_loop_depth(
+    sc: &mut Scratch,
+    ops: &[Op],
+    block_first_ops: &[u32],
+    fn_start: usize,
+    new_len: usize,
+) -> bool {
+    let mut any_back = false;
+    for (idx, op) in ops.iter().enumerate().take(new_len).skip(1) {
+        if let Some(bid) = branch_target_block(op)
+            && let Some(raw) = sc.resolve_block_op(bid, block_first_ops)
+        {
+            let raw = raw as usize;
+            if raw > fn_start && raw <= fn_start + idx {
+                let t = raw - fn_start;
+                if !any_back {
+                    sc.loop_diff.clear();
+                    sc.loop_diff.resize(new_len + 1, 0);
+                    any_back = true;
+                }
+                sc.loop_diff[t] = sc.loop_diff[t].saturating_add(1);
+                sc.loop_diff[idx + 1] = sc.loop_diff[idx + 1].saturating_sub(1);
+            }
+        }
+    }
+    if !any_back {
+        return false;
+    }
+    sc.loop_depth.clear();
+    sc.loop_depth.resize(new_len, 0);
+    let mut depth = 0i16;
+    for i in 1..new_len {
+        depth = depth.saturating_add(sc.loop_diff[i]);
+        sc.loop_depth[i] = depth.clamp(0, 3) as u8;
+    }
+    true
+}
+
 /// Pass D2: Whole-function callee-saved `x19..x26` (`k in PIN_TAGS`) scalar slot pinning for multi-BB / call-crossing
 /// functions. Allocates the minimal callee-saved pair tier (`1..=2` -> 1 pair `+16B`, `3..=4` -> 2 pairs `+32B`,
 /// `5..=6` -> 3 pairs `+48B`, `7..=8` -> 4 pairs `+64B`). Sets `FLAG_REG_ONLY_D` whenever 100% of reads are cached
@@ -24,6 +74,8 @@ use super::{
 pub(super) fn pin_callee_saved_slots(
     sc: &mut Scratch,
     ops: &mut [Op],
+    block_first_ops: &[u32],
+    fn_start: usize,
     new_len: usize,
     max_off: usize,
     unlimited: bool,
@@ -31,7 +83,7 @@ pub(super) fn pin_callee_saved_slots(
     is_x86: bool,
     loop_depth: Option<&[u8]>,
 ) {
-    if !after_b_finish || (!unlimited && new_len > 1024) || new_len < 4 {
+    if !after_b_finish || (!unlimited && new_len > NORMAL_MAX_OPS) || new_len < 4 {
         return;
     }
     let old_a = ops[0].a;
@@ -44,6 +96,8 @@ pub(super) fn pin_callee_saved_slots(
     {
         return;
     }
+    let has_sc_depth =
+        loop_depth.is_none() && compute_backedge_loop_depth(sc, ops, block_first_ops, fn_start, new_len);
     if sc.pin.len() < max_off {
         let cap = max_off.next_multiple_of(1024).min(16384);
         sc.pin.resize(cap, PinSlot::default());
@@ -102,11 +156,15 @@ pub(super) fn pin_callee_saved_slots(
                     continue;
                 }
                 let p = &mut sc.pin[si];
-                if let Some(ld) = loop_depth {
-                    let d = ld.get(idx).copied().unwrap_or(0);
-                    if d > p.max_depth {
-                        p.max_depth = d;
-                    }
+                let d = if let Some(ld) = loop_depth {
+                    ld.get(idx).copied().unwrap_or(0)
+                } else if has_sc_depth {
+                    sc.loop_depth[idx]
+                } else {
+                    0
+                };
+                if d > p.max_depth {
+                    p.max_depth = d;
                 }
                 if p.seg == 0 {
                     p.seg = seg_id;
@@ -377,7 +435,19 @@ pub(crate) fn optimize_ops(
     is_x86: bool,
     compact_cfg: Option<(u32, u32)>,
 ) -> usize {
-    optimize_ops_inner(sc, ops, block_first_ops, fn_start, unlimited, after_b_finish, is_x86, compact_cfg, None, None)
+    optimize_ops_inner(
+        sc,
+        ops,
+        block_first_ops,
+        fn_start,
+        unlimited,
+        after_b_finish,
+        is_x86,
+        compact_cfg,
+        None,
+        None,
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -404,6 +474,7 @@ pub(crate) fn optimize_ops_with_depth(
         compact_cfg,
         None,
         loop_depth,
+        false,
     )
 }
 
@@ -419,6 +490,7 @@ pub(super) fn optimize_ops_inner(
     compact_cfg: Option<(u32, u32)>,
     known_ovf_cand: Option<bool>,
     loop_depth: Option<&[u8]>,
+    skip_stencil_regalloc: bool,
 ) -> usize {
     let len = ops.len();
     if len <= 2 || (!unlimited && len > NORMAL_MAX_OPS) {
@@ -542,12 +614,14 @@ pub(super) fn optimize_ops_inner(
                 *b = (fn_start + sc.remap[raw - fn_start] as usize) as u32;
             }
         }
-        sc.is_head[..w].fill(false);
-        sc.is_target[..w].fill(false);
-        mark_block_targets(sc, block_first_ops, fn_start, w);
-        for i in 0..w.saturating_sub(1) {
-            if ends_bb(ops[i].code) {
-                sc.is_head[i + 1] = true;
+        if !skip_stencil_regalloc {
+            sc.is_head[..w].fill(false);
+            sc.is_target[..w].fill(false);
+            mark_block_targets(sc, block_first_ops, fn_start, w);
+            for i in 0..w.saturating_sub(1) {
+                if ends_bb(ops[i].code) {
+                    sc.is_head[i + 1] = true;
+                }
             }
         }
         w
@@ -559,9 +633,18 @@ pub(super) fn optimize_ops_inner(
         return new_len;
     }
 
+    if skip_stencil_regalloc {
+        // Under `-O1+` SSA compilation (`concorde-opt`), skip Pass D1.5 (`compact_clean_scalar_slots`) AND stencil
+        // regalloc Passes D2–G: `concorde-opt` lifts exact per-local `m.func_frame_objs` (which Pass D1.5's frame
+        // shrink/remapping would invalidate on `>= 4 KiB` frames!) and builds its own minimal stack frame + RA.
+        return new_len;
+    }
+
     // --- Pass D1.5: Oversized (`>= 4 KiB`) clean scalar frame compaction (zero cost on `< 4 KiB` frames) ---
+    // Cap O(BB × slots) bitset liveness at `<= 4096` ops on normal `-O0` builds to avoid single-fn tail stragglers.
     if let Some((far_base, far_align)) = compact_cfg
         && after_b_finish
+        && (unlimited || new_len <= 4096)
         && ops[0].code == OP_PROLOGUE
         && ops[0].ty == TY_I64
         && matches!(ops[0].flags & 7, 0 | 1)
@@ -588,7 +671,18 @@ pub(super) fn optimize_ops_inner(
     // --- Pass D2: Whole-function callee-saved (`x19..x26` on ARM64, `rbx, r12..r15` on x86_64) pinning ---
     // Single-BB frameless-eligible leaves have `worth_frame == false` and skip Pass D2 directly.
     if !(pa.can_be_frameless && !pa.has_multi_bb) {
-        pin_callee_saved_slots(sc, ops, new_len, max_off, unlimited, after_b_finish, is_x86, eff_loop_depth);
+        pin_callee_saved_slots(
+            sc,
+            ops,
+            block_first_ops,
+            fn_start,
+            new_len,
+            max_off,
+            unlimited,
+            after_b_finish,
+            is_x86,
+            eff_loop_depth,
+        );
     }
 
     // --- Pass E: Adjacent single-use `FLAG_DEAD_D` (`0x8000` with `fd_lo == 0`) stamping ---
@@ -628,9 +722,9 @@ pub(super) fn optimize_ops_inner(
     }
 
     // --- Pass F: Intra-BB 4-register (`x12..x15` / `w12..w15`, `k in SCRATCH_TAGS`) caching + pinned `FLAG_REG_ONLY_D` ---
-    // Cap Pass F on normal builds to `<= 1024` ops and basic blocks `<= 128` ops to avoid quadratic scans on huge cold
-    // `std` tables while keeping 100% of hot loops & user/generic functions cached.
-    if !unlimited && new_len > 1024 {
+    // Pass F uses an O(BB_LEN) backward summary (`sc.bb_use`), so normal builds cover the full `NORMAL_MAX_OPS`
+    // (`<= 4096`) function budget and basic blocks up to `<= 512` ops in linear time.
+    if !unlimited && new_len > NORMAL_MAX_OPS {
         return new_len;
     }
     cache_bb_scratch_regs(sc, ops, new_len, max_off, unlimited, is_x86);
@@ -709,7 +803,7 @@ fn cache_bb_scratch_regs(
             cur_bb_start = i;
             cur_bb_end = e.max(i + 1);
             let bb_len = cur_bb_end - cur_bb_start;
-            skip_bb = !unlimited && bb_len > 128;
+            skip_bb = !unlimited && bb_len > 512;
             if !skip_bb {
                 sc.bb_def_info.clear();
                 sc.bb_def_info.resize(bb_len, BbDefInfo::default());
@@ -936,8 +1030,8 @@ fn cache_bb_scratch_regs(
                     reg_first_use[k]
                 } else {
                     let s = reg_slot[k];
-                    let mut nu = usize::MAX;
-                    let lim = (reg_last_use[k] + 1).min(cur_bb_end);
+                    let lim = (reg_last_use[k] + 1).min(cur_bb_end).min(i + 65);
+                    let mut nu = if lim <= reg_last_use[k] { lim } else { usize::MAX };
                     for j in (i + 1)..lim {
                         let (r, w) = op_slot_rw(&ops[j], s);
                         if r > 0 {
@@ -945,6 +1039,7 @@ fn cache_bb_scratch_regs(
                             break;
                         }
                         if w {
+                            nu = usize::MAX;
                             break;
                         }
                     }

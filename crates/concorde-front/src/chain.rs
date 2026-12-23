@@ -36,7 +36,14 @@ use std::time::Instant;
 /// Whether to resolve all body paths on the CPU twin immediately after `resolve` finishes (overlapping both
 /// `body_heads` and `collect` on the GPU, avoiding GPU `body_count`/`body_paths` dispatches and `BodySplit::merge`
 /// so `World::body_paths()` returns in `0.0 ms`).
-fn cpu_only_body_paths() -> bool {
+///
+/// Always enabled under burst-locked `CONCORDE_DEFER_GPU_LOCK=1` (concurrent Cargo `build_script_build` processes,
+/// whose thread count is capped to 2–4 so GPU `body_paths` behind `collect` would otherwise hold `concorde-gpu.lock`
+/// across `front -> into_world -> tables`) and for small crates (`n_bodies <= 256`, `< 1 ms` on CPU).
+fn cpu_only_body_paths(defer_gpu_lock: bool, n_bodies: usize) -> bool {
+    if defer_gpu_lock || n_bodies <= 256 {
+        return true;
+    }
     !concorde_cpu::is_beside() && concorde_cpu::Capabilities::global().cpu_threads >= 8
 }
 
@@ -113,7 +120,8 @@ pub fn resolve_and_collect(
     let (rin, arena, flags, leaves, head_leaves) =
         (staged.resolve_input(), staged.arena(), &staged.node_flags, &merged.body_leaves, &merged.head_leaves);
     let paths = path_leaves.unwrap_or(leaves);
-    let cpu_all = cpu_only_body_paths();
+    let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
+    let cpu_all = cpu_only_body_paths(defer_gpu_lock, paths.len());
     let mut f = InFlight::default();
     // The resolver first: the chain's GPU work starts with it, and every later part of the chain waits for it.
     let span = trace::span("front: chain: commit resolve");
@@ -219,6 +227,9 @@ pub fn resolve_and_collect(
             let span = trace::span("front: collect");
             let lowered = f.lowering.take().unwrap().finish(ctx, &staged.ty_input(&resolved))?;
             drop(span);
+            if defer_gpu_lock && f.bodies.as_ref().is_none_or(|b| b.ready_ref().is_some()) {
+                concorde_gpu::release_lock_when_idle();
+            }
             tm.collect = ms(t);
             Ok(lowered)
         })();

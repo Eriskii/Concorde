@@ -98,20 +98,29 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn note_temp_move(&mut self, p: Pl, size: u32) {
-        let cands: Vec<DropEnt> = self
-            .temps
-            .iter()
-            .chain(self.scopes.iter().flatten())
-            .rev()
-            .filter(|e| e.pl.b == p.b && e.pl.off <= p.off && e.pl.meta.is_none())
-            .copied()
-            .collect();
+        // Scan `scopes` (innermost first) then `temps` (newest first) — matching `.temps.chain(.scopes.flatten()).rev()`
+        // without allocating a temporary `Vec<DropEnt>`.
         let mut hit = None;
-        for e in cands {
-            let Ok(tl) = self.tl(e.ty) else { continue };
-            if p.off + size <= e.pl.off + tl.size {
-                hit = Some((e, tl.size));
-                break;
+        'search: {
+            for scope in self.scopes.iter().rev() {
+                for &e in scope.iter().rev() {
+                    if e.pl.b == p.b && e.pl.off <= p.off && e.pl.meta.is_none()
+                        && let Ok(tl) = self.cx.tl(e.ty)
+                        && p.off + size <= e.pl.off + tl.size
+                    {
+                        hit = Some((e, tl.size));
+                        break 'search;
+                    }
+                }
+            }
+            for &e in self.temps.iter().rev() {
+                if e.pl.b == p.b && e.pl.off <= p.off && e.pl.meta.is_none()
+                    && let Ok(tl) = self.cx.tl(e.ty)
+                    && p.off + size <= e.pl.off + tl.size
+                {
+                    hit = Some((e, tl.size));
+                    break 'search;
+                }
             }
         }
         if let Some((e, esize)) = hit {
@@ -211,12 +220,13 @@ impl Fx<'_, '_, '_> {
         {
             return self.drop_ent(DropEnt { pl, ty, flag, seq: 0, depth: 0 });
         }
-        if let Some((v, mut path)) = self.move_path(lhs)
+        if !self.part_flags.is_empty()
+            && let Some((v, mut path)) = self.move_path(lhs)
             && !path.is_empty()
             && let Some(&whole) = self.lflag.get(&v)
-            && let Some(parts) = self.part_flags.get(&whole).cloned()
-            && parts.iter().any(|(p, _)| p.starts_with(&path))
+            && self.part_flags.get(&whole).is_some_and(|parts| parts.iter().any(|(p, _)| p.starts_with(&path)))
         {
+            let parts = self.part_flags.get(&whole).unwrap().clone();
             self.drop_parts(pl, ty, &mut path, &parts)?;
             self.clear_parts(whole, &path);
             return Ok(());
@@ -266,19 +276,23 @@ impl Fx<'_, '_, '_> {
         let z = self.konst(TY_I8, 0);
         self.b.copy(TY_I8, e.flag, z);
         self.dropping.push(e.seq);
-        let r = if let Some(parts) = self.part_flags.get(&e.flag).cloned() {
+        let r = if !self.part_flags.is_empty()
+            && let Some(parts) = self.part_flags.get(&e.flag).cloned()
+        {
             let open = std::mem::replace(&mut self.open_drop, self.open_temps.contains(&e.flag));
             let r = self.drop_parts(e.pl, e.ty, &mut vec![], &parts).map(|_| self.clear_parts(e.flag, &[]));
             self.open_drop = open;
             r
-        } else if self.fields_only.contains(&e.flag) {
+        } else if !self.fields_only.is_empty() && self.fields_only.contains(&e.flag) {
             self.drop_field_values(e.pl, e.ty)
+        } else if !self.temp_moved.is_empty()
+            && let Some(moved) = self.temp_moved.get(&e.flag).cloned()
+        {
+            self.drop_unmoved(e.pl, e.ty, 0, &moved)
+        } else if self.async_drops() && self.cx.needs_async_drop(e.ty) {
+            self.async_drop_value(e.pl, e.ty)
         } else {
-            match self.temp_moved.get(&e.flag).cloned() {
-                Some(moved) => self.drop_unmoved(e.pl, e.ty, 0, &moved),
-                None if self.async_drops() && self.cx.needs_async_drop(e.ty) => self.async_drop_value(e.pl, e.ty),
-                None => self.drop_value(e.pl, e.ty),
-            }
+            self.drop_value(e.pl, e.ty)
         };
         self.dropping.pop();
         r?;

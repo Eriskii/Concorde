@@ -200,7 +200,7 @@ pub(crate) fn start(
             let (ents, pool) = (snap.ents(), snap.pool());
             let copy_impls = tyq::copy_impls(refs.sw, ents);
             let drop_adts = tyq::drop_adts(refs.sw, ents, &refs.facts.lifetimes);
-            let boxed = refs.facts.def("alloc::boxed::Box").unwrap_or(u32::MAX);
+            let (fn_calls, boxed) = Cx::fn_calls_and_boxed(refs.facts);
             let tys = tyq::Tys {
                 ents,
                 pool,
@@ -221,7 +221,7 @@ pub(crate) fn start(
             };
             let show = std::env::var("CONCORDE_BORROWCK_SHOW").ok();
             let timing = timings || std::env::var_os("CONCORDE_BORROWCK_REPEAT").is_some();
-            let cx = Cx { tys, f: refs.facts, w: refs.sw, ar, show, fn_calls: Cx::fn_calls(refs.facts), timing };
+            let cx = Cx { tys, f: refs.facts, w: refs.sw, ar, show, fn_calls, timing };
             if let Some(n) = std::env::var("CONCORDE_BORROWCK_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()) {
                 for i in 0..n {
                     let t = Instant::now();

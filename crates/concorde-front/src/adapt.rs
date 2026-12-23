@@ -91,10 +91,10 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
     let mut crates = Vec::new();
     let mut files = Vec::new();
     let mut resolver = None;
-    // Run symbol indexing, crate/file metadata, and mod-resolver construction on `shared_pool()` alongside the column
-    // copies (zero OS thread spawns, and `mod_resolver` overlaps with `crates + files` on 422-crate Bevy graphs).
-    let mut all_tasks: Vec<upload::Task<'_>> = Vec::with_capacity(tasks.len() + 3);
-    all_tasks.push(Box::new(|| syms.prepare_over(text)));
+    // Run crate/file metadata and mod-resolver construction on `shared_pool()` alongside the column copies (zero OS
+    // thread spawns), then build the symbol text index in parallel across all cores (`prepare_over_par`) so 400K-symbol
+    // graphs never tail-straggle on one thread.
+    let mut all_tasks: Vec<upload::Task<'_>> = Vec::with_capacity(tasks.len() + 2);
     all_tasks.push(Box::new(|| {
         crates = map
             .to_load
@@ -128,6 +128,7 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
     }));
     all_tasks.extend(tasks);
     upload::par(all_tasks);
+    syms.prepare_over_par(text, concorde_cpu::shared_pool());
     let resolver = resolver.expect("adapt mod resolver");
     let toks = Toks {
         kind: kind.finish(),
@@ -279,6 +280,15 @@ pub fn room(ex: &mut Expander, toks: usize, nodes: usize) -> Room {
         spare(&mut a.tok_hi, nodes),
         spare(&mut a.payload, nodes),
     ];
+    if toks == 0 && nodes == 0 {
+        return Room(None);
+    }
+    let caps = concorde_cpu::Capabilities::global();
+    // On pinned <= 2-thread concurrent builds (e.g. parallel Cargo `build.rs`), reserve capacity without spawning
+    // extra background page-fault threads that oversubscribe cores and contend on XNU's `vm_map` lock.
+    if caps.pinned && caps.cpu_threads <= 2 {
+        return Room(None);
+    }
     Room(Some(std::thread::spawn(move || {
         let page = concorde_cpu::page_size();
         for (addr, bytes) in regions {

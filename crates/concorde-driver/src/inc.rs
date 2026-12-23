@@ -1413,6 +1413,24 @@ impl PackFile {
         Self::from_bytes(&bytes)
     }
 
+    /// Reads only `(kind, target, compiler_id)` from the leading header of a `.cpack` file (<= 256 B) without
+    /// loading or deserializing thousands of `FileStamp`s.
+    pub fn read_header_only(path: &Path) -> Result<(PackKind, String, u64), String> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut buf = [0u8; 256];
+        let n = f.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = &buf[..n];
+        if bytes.len() < CPACK_MAGIC.len() || &bytes[..CPACK_MAGIC.len()] != CPACK_MAGIC {
+            return Err("invalid .cpack magic header".into());
+        }
+        let mut r = BinR(bytes, CPACK_MAGIC.len());
+        let kind = PackKind::from_u8(r.u8()?)?;
+        let target = r.string()?;
+        let compiler_id = r.u64()?;
+        Ok((kind, target, compiler_id))
+    }
+
     #[allow(dead_code)]
     pub fn verify_files(&self) -> bool {
         diff_stamps_parallel(&self.files).is_empty()
@@ -1469,6 +1487,22 @@ pub fn no_std_pack_env() -> bool {
     std::env::var_os("CONCORDE_NO_STD_PACK").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
+/// True iff `lib_dir` points to an installed immutable rustup/sysroot `rust-src` library tree (never matching
+/// workspace or temporary test directories).
+fn is_installed_sysroot_library(lib_dir: &Path) -> bool {
+    let s = lib_dir.to_string_lossy();
+    s.contains("rustlib/src/rust/library") || s.contains(".rustup/toolchains/")
+}
+
+/// True iff `path` was modified within the last `max_age_secs` seconds (same active Cargo build session).
+fn is_fresh_within_secs(path: &Path, max_age_secs: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    let Ok(mtime) = meta.modified() else { return false };
+    std::time::SystemTime::now()
+        .duration_since(mtime)
+        .is_ok_and(|d| d.as_secs() <= max_age_secs)
+}
+
 /// Loads and verifies a `.cpack` `std` prefix snapshot at `pack_path` using zero-copy `mmap` (`<pack>.front`,
 /// `0.11 ms`) + parallel `stat()` stamp validation (`< 0.5 ms`). Returns `None` if absent, corrupt, or stale.
 fn try_load_verified_std_pack(
@@ -1480,6 +1514,25 @@ fn try_load_verified_std_pack(
     if !pack_path.is_file() {
         return None;
     }
+    let sidecar = front_sidecar_path(pack_path);
+    // Fast path for concurrent Cargo `build_script_build` waves sharing an auto-generated `.concorde-std-<fp>.cpack`
+    // against an installed rustup sysroot: `<fp>` already hashes `compiler_exe_id` + `std_sysroot_source_hash` + flags,
+    // so skip deserializing & calling `stat()` on ~2,000 sysroot files per process when freshly verified within 5 min.
+    if require_exact_lazy
+        && sidecar.is_file()
+        && is_installed_sysroot_library(&opts.library)
+        && is_fresh_within_secs(pack_path, 300)
+        && let Ok((kind, pack_target, cid)) = PackFile::read_header_only(pack_path)
+    {
+        if kind != PackKind::Std || pack_target != target.triple || cid != compiler_exe_id() {
+            return None;
+        }
+        let snap = concorde_front::FrontSnapshot::load_trusted(&sidecar).ok()?;
+        if !snap.verify_prefix_header(opts) || snap.header.lazy_std_bodies != opts.lazy_std_bodies {
+            return None;
+        }
+        return Some(snap);
+    }
     let pack = PackFile::read(pack_path).ok()?;
     if pack.kind != PackKind::Std || pack.target != target.triple || pack.compiler_id != compiler_exe_id() {
         return None;
@@ -1487,7 +1540,6 @@ fn try_load_verified_std_pack(
     if !pack.verify_files() {
         return None;
     }
-    let sidecar = front_sidecar_path(pack_path);
     let snap = if sidecar.is_file() {
         concorde_front::FrontSnapshot::load_trusted(&sidecar).ok()?
     } else {
@@ -1735,8 +1787,8 @@ pub fn run_precompile_lib_ext(
     let root = std::fs::canonicalize(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file))?;
     let src = std::fs::read_to_string(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let ty = crate::libs::crate_type(&src, cfg.crate_type.as_deref());
-    let manifest = crate::libs::manifest_of_src(cfg, &ty, &root, &src)?;
-    let (mut src_files, data_files) = crate::modwalk::crate_files_with_data(&root, Some(&src), cfg.test.is_some());
+    let (manifest, mut src_files, data_files) =
+        crate::libs::manifest_of_src_with_files(cfg, &ty, &root, &src, cfg.test.is_some())?;
     src_files.extend(data_files);
     src_files.sort();
     src_files.dedup();
@@ -2105,6 +2157,8 @@ mod tests {
         assert_eq!(max_concurrent.load(Ordering::SeqCst), 1, "flock must guarantee mutual exclusion");
         let loaded = PackFile::read(&pack_path).expect("read published pack");
         assert_eq!(loaded.kind, PackKind::Std);
+        let (hk, ht, hc) = PackFile::read_header_only(&pack_path).expect("read header only");
+        assert_eq!((hk, ht, hc), (PackKind::Std, TargetSpec::HOST.triple.to_string(), compiler_exe_id()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -208,11 +208,7 @@ impl<'w> Chk<'w> {
         }
         let has_infer = self.s.tcx.arg_flags(adj) & tf::HAS_INFER != 0;
         let mut st = std::mem::take(&mut self.scratch_tmp.probe_ustate);
-        st.pbind.clear();
-        st.pbind.resize(ng, UNSET);
-        st.ivar.clear();
-        st.ipat.clear();
-        st.deferred.clear();
+        st.reset(ng);
         // Also reject rigid `ALIAS_PROJ` receivers nested inside arbitrary wrappers (`Pin<&P>`, `Box<P>`, `Arc<P>`)
         // that `unify_args` deferred against a concrete non-`PARAM` type (`TypeckResults`, etc.).
         let rigid_proj_mismatch = |st: &concorde_ty::solve_cpu::unify::UState, tcx: &Tcx| {
@@ -234,8 +230,8 @@ impl<'w> Chk<'w> {
             }
             matched
         } else {
-            let (canon, vars) = self.s.tcx.canonicalize(&[adj]);
-            let matched = unify_args(&self.s.tcx, &[input0], &canon, &mut st, false)
+            let (canon, vars) = self.s.tcx.canonicalize_one(adj);
+            let matched = unify_args(&self.s.tcx, &[input0], &[canon], &mut st, false)
                 && !rigid_proj_mismatch(&st, &self.s.tcx);
             if matched && let Some(out) = out_pbind {
                 out.clear();

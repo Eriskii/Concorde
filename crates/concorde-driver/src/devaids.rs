@@ -173,6 +173,7 @@ pub(crate) fn check_repeat_beside(
                 let tab = concorde_check::gpu::env::EnvTable {
                     envs: table.envs.clone(),
                     env_of: table.env_of.clone(),
+                    tag: table.tag,
                     stats: table.stats.clone(),
                 };
                 let _ = l2.set(Some((etcx.clone(), tab)));

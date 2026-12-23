@@ -122,13 +122,31 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
     let items = &m.data_items;
     let item_live = funcs.map_or(&[][..], |f| &f.item_live[..]);
     let prune_items = !items.is_empty() && item_live.len() == items.len();
-    let item_dead = |o: u32| -> bool {
+    let item_dead_hint = |o: u32, hint: &mut usize| -> bool {
         if !prune_items {
             return false;
+        }
+        let h = *hint;
+        if let Some(&(lo, len)) = items.get(h) {
+            if o >= lo {
+                if o < lo + len {
+                    return !item_live[h];
+                }
+                if let Some(&(lo2, len2)) = items.get(h + 1)
+                    && o < lo2 + len2
+                {
+                    if o >= lo2 {
+                        *hint = h + 1;
+                        return !item_live[h + 1];
+                    }
+                    return false;
+                }
+            }
         }
         let Some(i) = items.partition_point(|x| x.0 <= o).checked_sub(1) else {
             return false;
         };
+        *hint = i;
         o < items[i].0 + items[i].1 && !item_live[i]
     };
     let tlv_live = funcs.map_or(&[][..], |f| &f.tlv_live[..]);
@@ -152,11 +170,23 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
         o < tlv_spans[k].1 && !tlv_live[tlv_spans[k].2]
     };
     let vfe_dead = funcs.map_or(&[][..], |f| &f.vfe_dead[..]);
-    let vfe_pruned = |r: &Reloc| {
-        !vfe_dead.is_empty() && matches!(r.target, RelocTarget::Func(_)) && vfe_dead.binary_search(&r.at).is_ok()
+    let vfe_pruned_hint = |r: &Reloc, hint: &mut usize| -> bool {
+        if vfe_dead.is_empty() || !matches!(r.target, RelocTarget::Func(_)) {
+            return false;
+        }
+        let mut h = *hint;
+        if h < vfe_dead.len() && vfe_dead[h] <= r.at {
+            while h < vfe_dead.len() && vfe_dead[h] < r.at {
+                h += 1;
+            }
+            *hint = h;
+            return h < vfe_dead.len() && vfe_dead[h] == r.at;
+        }
+        let p = vfe_dead.partition_point(|&x| x < r.at);
+        *hint = p;
+        p < vfe_dead.len() && vfe_dead[p] == r.at
     };
-    // (offset, is_rebase, index)
-    // The template's pointers are rebases like the data image's (index past `m.relocs`).
+    // The template's pointers are rebases like the data image's (index past `n_data_relocs`).
     let m_relocs = m.relocs.as_slice();
     let mut all: Vec<Reloc> = if m_relocs.len() >= 16_384 && (prune_items || !vfe_dead.is_empty()) {
         const RELOC_CHUNK: usize = 4096;
@@ -164,12 +194,13 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
         let mut chunks: Vec<Vec<Reloc>> = (0..n_chunks).map(|_| Vec::new()).collect();
         let chunks_base = chunks.as_mut_ptr() as usize;
         par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+            let (mut item_hint, mut vfe_hint) = (0usize, 0usize);
             for c in lo_c..hi_c {
                 let lo = c * RELOC_CHUNK;
                 let hi = (lo + RELOC_CHUNK).min(m_relocs.len());
                 let mut local = Vec::with_capacity(hi - lo);
                 for &r in &m_relocs[lo..hi] {
-                    if !item_dead(r.at) && !vfe_pruned(&r) {
+                    if !item_dead_hint(r.at, &mut item_hint) && !vfe_pruned_hint(&r, &mut vfe_hint) {
                         local.push(r);
                     }
                 }
@@ -183,18 +214,37 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
             v.extend(ch);
         }
         v
+    } else if prune_items || !vfe_dead.is_empty() {
+        let (mut item_hint, mut vfe_hint) = (0usize, 0usize);
+        let mut v = Vec::with_capacity(m_relocs.len() + m.tdata_relocs.len());
+        for &r in m_relocs {
+            if !item_dead_hint(r.at, &mut item_hint) && !vfe_pruned_hint(&r, &mut vfe_hint) {
+                v.push(r);
+            }
+        }
+        v
     } else {
-        m_relocs.iter().copied().filter(|r| !item_dead(r.at) && !vfe_pruned(r)).collect()
+        let mut v = Vec::with_capacity(m_relocs.len() + m.tdata_relocs.len());
+        v.extend_from_slice(m_relocs);
+        v
     };
+    let n_data_relocs = all.len();
     for r in &m.tdata_relocs {
         if !tlv_dead(r.at) {
             all.push(Reloc { at: tdata_off + r.at, ..*r });
         }
     }
-    let mut fx: Vec<(u32, bool, usize)> = Vec::with_capacity(all.len() + m.tlvs.len());
-    fx.extend(all.iter().enumerate().map(|(i, r)| (r.at, true, i)));
-    fx.extend((0..m.tlvs.len()).map(|i| (tvars_off + TLV_DESC * i as u32, false, i)));
-    fx.sort_unstable();
+    // Pack `(at, idx | (is_tlv << 31))` in natural segment order (`__data`, `__thread_vars`, `__thread_data`) so
+    // already-sorted relocation streams skip the O(N log N) sort completely and halve sort memory bandwidth.
+    const FX_TLV_BIT: u32 = 1 << 31;
+    assert!(all.len() < FX_TLV_BIT as usize && m.tlvs.len() < FX_TLV_BIT as usize);
+    let mut fx: Vec<(u32, u32)> = Vec::with_capacity(all.len() + m.tlvs.len());
+    fx.extend(all[..n_data_relocs].iter().enumerate().map(|(i, r)| (r.at, i as u32)));
+    fx.extend((0..m.tlvs.len()).map(|i| (tvars_off + TLV_DESC * i as u32, (i as u32) | FX_TLV_BIT)));
+    fx.extend(all[n_data_relocs..].iter().enumerate().map(|(i, r)| (r.at, (n_data_relocs + i) as u32)));
+    if !fx.is_sorted_by_key(|x| x.0) {
+        fx.sort_unstable_by_key(|x| x.0);
+    }
     assert!(fx.windows(2).all(|w| w[1].0 >= w[0].0 + 8), "overlapping fixups in the data image");
     let tlv_import = if m.tlvs.is_empty() {
         0
@@ -206,16 +256,17 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
     let mut page_start = vec![0xFFFFu16; pages];
     let mut relocs = Vec::with_capacity(all.len());
     let mut tlv_descs = Vec::with_capacity(m.tlvs.len());
-    for (k, &(at, is_rebase, idx)) in fx.iter().enumerate() {
+    for (k, &(at, tag)) in fx.iter().enumerate() {
         let page = (at / PAGE) as usize;
         if page_start[page] == 0xFFFF {
             page_start[page] = (at % PAGE) as u16;
         }
         let next = match fx.get(k + 1) {
-            Some(&(nat, ..)) if nat / PAGE == at / PAGE => (nat - at) / 4,
+            Some(&(nat, _)) if nat / PAGE == at / PAGE => (nat - at) / 4,
             _ => 0,
         };
-        if is_rebase {
+        let idx = (tag & !FX_TLV_BIT) as usize;
+        if (tag & FX_TLV_BIT) == 0 {
             let r = all[idx];
             let (kind, arg) = match r.target {
                 RelocTarget::Func(f) => (0, f.0),
@@ -243,5 +294,57 @@ pub fn plan_data(m: &ModuleBuf, it: &ImportTable<'_>, funcs: Option<&Funcs>) -> 
         relocs,
         page_start,
         n_fixups: fx.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Caps, FuncId, Tlv};
+
+    #[test]
+    fn plan_data_sorted_and_unsorted_relocs_with_pruning_match_exactly() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let make_mod = |reverse_relocs: bool| {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 4, blocks: 4 }).unwrap();
+            m.data = vec![0u8; 256];
+            m.data_items = vec![(0, 64), (64, 64), (128, 128)];
+            let mut relocs = vec![
+                Reloc { at: 0, target: RelocTarget::Func(FuncId(0)), addend: 0 },
+                Reloc { at: 16, target: RelocTarget::Data(128), addend: 4 },
+                Reloc { at: 72, target: RelocTarget::Func(FuncId(1)), addend: 0 },   // dead item
+                Reloc { at: 128, target: RelocTarget::Func(FuncId(2)), addend: 0 },  // vfe_dead
+                Reloc { at: 144, target: RelocTarget::Rodata(8), addend: 0 },
+            ];
+            if reverse_relocs {
+                relocs.reverse();
+            }
+            m.relocs = relocs;
+            m.tdata = vec![0u8; 32];
+            m.tlvs = vec![Tlv { off: 0, zero: false }, Tlv { off: 0, zero: true }];
+            m.tbss_len = 16;
+            m.tdata_relocs = vec![Reloc { at: 8, target: RelocTarget::Data(0), addend: 0 }];
+            m.imports.push("__tlv_bootstrap".into());
+            m
+        };
+        let mut fs = Funcs::default();
+        fs.item_live = vec![true, false, true];
+        fs.tlv_live = vec![true, true];
+        fs.vfe_dead = vec![128];
+
+        let m_sorted = make_mod(false);
+        let m_rev = make_mod(true);
+        let it_s = import_table(&m_sorted);
+        let it_r = import_table(&m_rev);
+        let p_s = plan_data(&m_sorted, &it_s, Some(&fs));
+        let p_r = plan_data(&m_rev, &it_r, Some(&fs));
+        assert_eq!(p_s.relocs, p_r.relocs);
+        assert_eq!(p_s.tlv_descs, p_r.tlv_descs);
+        assert_eq!(p_s.page_start, p_r.page_start);
+        assert_eq!(p_s.n_fixups, p_r.n_fixups);
+        // Kept: data relocs at 0, 16, 144 + 1 tdata_reloc + 2 TLVs = 6 fixups (72 dead item, 128 vfe_dead pruned).
+        assert_eq!(p_s.relocs.len(), 4);
+        assert_eq!(p_s.tlv_descs.len(), 2);
+        assert_eq!(p_s.n_fixups, 6);
     }
 }

@@ -54,6 +54,12 @@ impl Fx<'_, '_, '_> {
                             return Ok(Some(V::Sc(self.konst(TY_I64, v), TY_I64)));
                         }
                     }
+                } else if name == "needs_drop"
+                    && self.cx.path_str(def) == "core::mem::needs_drop"
+                    && self.tl(ret)?.sc == Some(TY_I8)
+                {
+                    let nd = self.cx.needs_drop(args[0]);
+                    return Ok(Some(V::Sc(self.konst(TY_I8, nd as u64), TY_I8)));
                 }
             }
             return Ok(None);

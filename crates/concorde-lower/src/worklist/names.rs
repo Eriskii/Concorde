@@ -33,7 +33,9 @@ pub(super) fn symbols(
         let do_peephole = policy.peephole;
         if policy.nounwind_lsda || do_peephole {
             let _s = concorde_cpu::trace::span("lower: prune LSDAs + peephole (reachable)");
-            crate::peephole::optimize_and_prune_reachable(
+            let skip_stencil_regalloc =
+                policy.mid_opt.any() && std::env::var_os("CONCORDE_NO_SSA_OPT").is_none();
+            crate::peephole::optimize_and_prune_reachable_ex(
                 m,
                 &mut plan,
                 policy.nounwind_lsda,
@@ -41,6 +43,7 @@ pub(super) fn symbols(
                 policy.peephole_unlimited,
                 cx.target.arch == concorde_load::Arch::X86_64,
                 policy.mid_opt,
+                skip_stencil_regalloc,
             );
         }
         if policy.icf {

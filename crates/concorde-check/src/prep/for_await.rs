@@ -141,16 +141,24 @@ impl Flattener<'_> {
 
 /// The defs of the placeholders (`NONE` where missing), found once per batch that has a `for await` or `do yeet`.
 pub fn defs(f: &Facts, w: &World) -> [u32; N_WK] {
-    let by_path = |p: &str| f.def(p).unwrap_or(NONE);
+    let d = f.lookups_many(&[
+        "core::async_iter::async_iter::IntoAsyncIterator::into_async_iter",
+        "core::future::poll_fn::poll_fn",
+        "core::async_iter::async_iter::AsyncIterator::poll_next",
+        "core::option::Option::None",
+        "core::option::Option::Some",
+        "core::ops::try_trait::from_yeet",
+        "core::pin::Pin",
+    ]);
     let mut out = [NONE; N_WK];
-    out[WK_INTO_ASYNC_ITER as usize] = by_path("core::async_iter::async_iter::IntoAsyncIterator::into_async_iter");
-    out[WK_POLL_FN as usize] = by_path("core::future::poll_fn::poll_fn");
-    out[WK_POLL_NEXT as usize] = by_path("core::async_iter::async_iter::AsyncIterator::poll_next");
-    out[WK_NONE as usize] = by_path("core::option::Option::None");
-    out[WK_SOME as usize] = by_path("core::option::Option::Some");
-    out[WK_FROM_YEET as usize] = by_path("core::ops::try_trait::from_yeet");
+    out[WK_INTO_ASYNC_ITER as usize] = d[0];
+    out[WK_POLL_FN as usize] = d[1];
+    out[WK_POLL_NEXT as usize] = d[2];
+    out[WK_NONE as usize] = d[3];
+    out[WK_SOME as usize] = d[4];
+    out[WK_FROM_YEET as usize] = d[5];
     // `Pin::new_unchecked`, an inherent method: the item of that name of an inherent impl of `Pin`.
-    let pin = by_path("core::pin::Pin");
+    let pin = d[6];
     let name = f.syms.iter().position(|s| s == "new_unchecked").map_or(NONE, |s| s as u32);
     if pin != NONE && name != NONE {
         let pin_simp = (14 << 24) | (pin & 0xFF_FFFF);

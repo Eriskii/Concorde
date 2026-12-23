@@ -165,7 +165,11 @@ impl<'w> Chk<'w> {
                 (last_base_scope, last_has_alias)
             } else {
                 let bs: &'w [u32] = f.scope_traits.get(&m).map_or(&[], Vec::as_slice);
-                let ha = bs.iter().any(|&t| w.kind(t) == dk::TRAIT_ALIAS);
+                let ha = if keep_solver_caches {
+                    *sc.tmp.mod_has_alias.entry(m).or_insert_with(|| bs.iter().any(|&t| w.kind(t) == dk::TRAIT_ALIAS))
+                } else {
+                    bs.iter().any(|&t| w.kind(t) == dk::TRAIT_ALIAS)
+                };
                 (last_mod, last_base_scope, last_has_alias) = (m, bs, ha);
                 (bs, ha)
             };
@@ -179,6 +183,15 @@ impl<'w> Chk<'w> {
             let (traits, has_deref_pred) =
                 if sibling_only && (m, imp) == last_tr_key && let Some(prev) = &last_tr {
                     (prev.clone(), env != 0 && last_has_deref_pred)
+                } else if sibling_only
+                    && keep_solver_caches
+                    && let Some((cached, hdp_base)) = sc.tmp.sibling_scopes.get(&(m, imp))
+                {
+                    let scope = match cached {
+                        Some(arc) => TraitScope::Shared(arc.clone()),
+                        None => TraitScope::Borrowed(base_scope),
+                    };
+                    (scope, env != 0 && *hdp_base)
                 } else {
                 sc.tmp.extras.clear();
                 let mut push_extra = |t: u32, check_alias: bool| {
@@ -275,16 +288,24 @@ impl<'w> Chk<'w> {
                     v.dedup();
                     TraitScope::Shared(v.into())
                 };
-                let hdp = env != 0
-                    && !sc.tmp.bound_traits.is_empty()
+                let hdp_base = !sc.tmp.bound_traits.is_empty()
                     && (sc.tmp.bound_traits.len() >= 64
                         || lang.deref == NONE
                         || sc.tmp.bound_traits.contains(&lang.deref)
                         || sc.tmp.bound_traits.iter().any(|&t| w.kind(t) == dk::TRAIT_ALIAS));
-                if sibling_only && bodies.len() > 1 {
-                    last_tr_key = (m, imp);
-                    last_has_deref_pred = hdp;
-                    last_tr = Some(out.clone());
+                let hdp = env != 0 && hdp_base;
+                if sibling_only {
+                    if bodies.len() > 1 {
+                        last_tr_key = (m, imp);
+                        last_has_deref_pred = hdp_base;
+                        last_tr = Some(out.clone());
+                    } else if keep_solver_caches && sc.tmp.sibling_scopes.len() < 2048 {
+                        let cached = match &out {
+                            TraitScope::Borrowed(_) => None,
+                            TraitScope::Shared(arc) => Some(arc.clone()),
+                        };
+                        sc.tmp.sibling_scopes.insert((m, imp), (cached, hdp_base));
+                    }
                 }
                 (out, hdp)
             };
@@ -347,6 +368,10 @@ impl<'w> Chk<'w> {
         );
         if !keep_solver_caches || !single_krate || sc.oblig_ok.len() > 32_768 {
             clear_all!(sc.oblig_ok, sc.deref_cache, sc.proj_cache, sc.trait_eval_cache);
+            if !keep_solver_caches {
+                sc.tmp.mod_has_alias.clear();
+                sc.tmp.sibling_scopes.clear();
+            }
         }
         move_chk_scratch!(to_chk sc, {
             f: f, w: w, s: s, lang: lang, bodies: bodies, bi: bi, n_nodes: nn, stats: stats,
@@ -736,5 +761,43 @@ mod tests {
         assert_eq!(&*chk.bi[0].traits, &[1u32, 3, 7][..]);
         assert_eq!(&*chk.bi[1].traits, &[3u32, 5, 7][..]);
         assert_eq!(&*chk.bi[2].traits, &[3u32, 7, 9][..]);
+    }
+
+    #[test]
+    fn warm_single_body_reuses_sibling_scope_and_lang_clone_shares_oncelock() {
+        let mut tcx = base_tcx();
+        let sig_u32 = fn_sig(&mut tcx, &[], ty::UINT0 + 2);
+        tcx.freeze();
+
+        let mut w = empty_world(12);
+        w.defs[0] = def(dk::MOD, NONE, 0);
+        w.defs[1] = def(dk::TRAIT, 0, 1);
+        w.defs[2] = def(dk::TRAIT, 0, 2);
+        w.defs[3] = def(dk::IMPL, 0, 3);
+        w.impl_trait[3] = 1;
+        w.defs[4] = def(dk::ASSOC_FN, 3, 4);
+        w.defs[5] = def(dk::ASSOC_FN, 3, 5);
+        w.ty_of[4] = sig_u32;
+        w.ty_of[5] = sig_u32;
+
+        let mut f = empty_facts(&w);
+        f.scope_traits.insert(0, vec![2]);
+        let lang = Lang::new(&f);
+        let lang_clone = lang.clone();
+        let ((b4, _), (b5, _)) = (Ast::fn_lit(4, 1, false), Ast::fn_lit(5, 2, false));
+
+        let chk1 = Chk::new_with_scratch_warm(&f, &w, Solver::new(&w, tcx), &lang, vec![&b4], ChkScratch::default());
+        assert_eq!(&*chk1.bi[0].traits, &[1u32, 2][..]);
+        // `Lang::clone()` must share `Arc<OnceLock<...>>` so ADT impl tables initialize once across all shards.
+        assert!(lang_clone.coerce_adts.get().is_some());
+        assert!(lang_clone.deref_adts.get().is_some());
+        assert!(lang_clone.drop_adts.get().is_some());
+        let ptr1 = chk1.bi[0].traits.as_ptr();
+        let (s, sc) = chk1.into_parts();
+        assert!(sc.tmp.sibling_scopes.contains_key(&(0, 3)));
+
+        let chk2 = Chk::new_with_scratch_warm(&f, &w, s, &lang_clone, vec![&b5], sc);
+        assert_eq!(&*chk2.bi[0].traits, &[1u32, 2][..]);
+        assert_eq!(chk2.bi[0].traits.as_ptr(), ptr1, "warm sibling body must reuse cached Arc<[u32]> trait scope");
     }
 }

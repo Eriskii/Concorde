@@ -25,6 +25,45 @@ pub enum CTarget {
     Indirect(Slot),
 }
 
+/// Stack-backed small argument list (`<= 8` entries inline, spilling to `Vec` only on >8-arg calls) avoiding a heap
+/// allocation per call site across `concorde-lower`.
+enum SmallArgs {
+    Inline { buf: [(u8, Slot); 8], len: usize },
+    Heap(Vec<(u8, Slot)>),
+}
+
+impl SmallArgs {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline { buf: [(0, 0); 8], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (u8, Slot)) {
+        match self {
+            Self::Inline { buf, len } if *len < 8 => {
+                buf[*len] = item;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(16);
+                v.extend_from_slice(&buf[..*len]);
+                v.push(item);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(item),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u8, Slot)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 fn fr_pl(s: Slot) -> Pl {
     Pl { b: Base::Fr(s), off: 0, meta: None }
 }
@@ -140,7 +179,7 @@ impl Fx<'_, '_, '_> {
         if tail {
             self.become_call = None;
         }
-        let mut args: Vec<(u8, Slot)> = vec![];
+        let mut args = SmallArgs::new();
         let mut arg_objs: Vec<u32> = vec![];
         let rpl = if tail && rabi == Abi::Ind && let Some(sret) = self.sret {
             args.push((TY_PTR, sret));
@@ -187,6 +226,7 @@ impl Fx<'_, '_, '_> {
                 }
             }
         }
+        let args = args.as_slice();
         for (i, a) in args.iter().enumerate() {
             if a.0 != TY_I8 && a.1 % tsize(a.0).min(8) != 0 {
                 return Err(format!(
@@ -196,7 +236,7 @@ impl Fx<'_, '_, '_> {
             }
         }
         if tail {
-            return self.tail_call(target, &args, vals, ret, rpl, &arg_objs);
+            return self.tail_call(target, args, vals, ret, rpl, &arg_objs);
         }
         let rty = match rabi {
             Abi::W8 => Some(match rtl.sc {
@@ -206,7 +246,9 @@ impl Fx<'_, '_, '_> {
             Abi::W16 => Some(TY_I128),
             _ => None,
         };
-        // Forward GPR scalar call results directly into an alias-free `Base::Fr` destination slot.
+        // Forward GPR scalar call results directly into an alias-free `Base::Fr` destination slot, and forward exact
+        // 8B (`Abi::W8` non-scalar) / 16B (`Abi::W16`, e.g. `&[T]`, `&str`, `Option<usize>`, `Result<u64, u64>`)
+        // aggregate returns directly into an 8B-aligned `Base::Fr` `sret_dst` to avoid temp slot + 1–2 `OP_COPY`s.
         let direct_sc = if rabi == Abi::W8
             && let Some(ty) = rtl.sc
             && matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR)
@@ -220,18 +262,50 @@ impl Fx<'_, '_, '_> {
         } else {
             None
         };
+        let direct_agg = if direct_sc.is_none()
+            && matches!(rabi, Abi::W8 | Abi::W16)
+            && rtl.sc.is_none()
+            && let Some((t, d)) = self.sret_dst
+            && t == ret
+            && d.meta.is_none()
+            && let Base::Fr(o) = d.b
+        {
+            let slot = o + d.off;
+            let exact_sz = if rabi == Abi::W16 { 16 } else { 8 };
+            if rtl.size == exact_sz
+                && slot.is_multiple_of(8)
+                && slot + exact_sz <= crate::place::reach(TY_I64)
+            {
+                self.sret_dst = None;
+                Some((d, slot, rabi == Abi::W16))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let r = if let Some((ds, ty)) = direct_sc {
-            self.call_target(target, &args, None, true);
+            self.call_target(target, args, None, true);
             self.b.op(OP_RETVAL, ty, 0, ds, 0, 0);
             Some(ds)
+        } else if let Some((_, slot, is_w16)) = direct_agg {
+            self.call_target(target, args, None, true);
+            self.b.op(OP_RETVAL, TY_I64, 0, slot, 0, 0);
+            if is_w16 {
+                self.b.op(OP_RETVAL, TY_I64, 1, slot + 8, 0, 0);
+            }
+            Some(slot)
         } else {
-            self.call_target(target, &args, rty, true)
+            self.call_target(target, args, rty, true)
         };
         self.note_arg_objs(&arg_objs);
         if self.cx.tkind(ret) == tk::NEVER {
             self.b.trap();
             self.b.block();
             return Ok(V::Zst);
+        }
+        if let Some((d, _, _)) = direct_agg {
+            return Ok(V::Mem(d));
         }
         Ok(match (rabi, r) {
             (Abi::Zst, _) => V::Zst,
@@ -312,17 +386,35 @@ impl Fx<'_, '_, '_> {
             _ => None,
         };
         if self.nk(n) == k::E_METHOD {
-            let (def, args) = self.tb.callee.get(&n).cloned().ok_or("method call without a callee")?;
-            let args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
-            let argn: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::PATH_SEG).collect();
-            if let Some(v) = self.trait_info_of(def, &args, &argn, ret)? {
+            let (def, args) = self.mono_callee(n)?.ok_or("method call without a callee")?;
+            let mut seg = None;
+            let mut arg_arr = [0u32; 8];
+            let mut arg_len = 0usize;
+            let mut arg_vec = Vec::new();
+            for &c in kids.iter() {
+                if self.nk(c) == k::PATH_SEG {
+                    if seg.is_none() {
+                        seg = Some(c);
+                    }
+                } else if arg_vec.is_empty() && arg_len < arg_arr.len() {
+                    arg_arr[arg_len] = c;
+                    arg_len += 1;
+                } else {
+                    if arg_vec.is_empty() {
+                        arg_vec.reserve(kids.len());
+                        arg_vec.extend_from_slice(&arg_arr[..arg_len]);
+                    }
+                    arg_vec.push(c);
+                }
+            }
+            let argn: &[u32] = if arg_vec.is_empty() { &arg_arr[..arg_len] } else { &arg_vec };
+            if let Some(v) = self.trait_info_of(def, &args, argn, ret)? {
                 return Ok(v);
             }
-            let seg = kids.iter().find(|&&c| self.nk(c) == k::PATH_SEG).copied();
-            if let Some(v) = self.try_fast_string_fmt(def, &args, &argn, ret, seg, rdst)? {
+            if let Some(v) = self.try_fast_string_fmt(def, &args, argn, ret, seg, rdst)? {
                 return Ok(v);
             }
-            let mut vals = self.eval_args(&argn)?;
+            let mut vals = self.eval_args(argn)?;
             self.maybe_splat(def, &args, &mut vals, true)?;
             // rustc's `fn_span` of a method call starts at the method name.
             if let Some(seg) = seg {
@@ -340,32 +432,39 @@ impl Fx<'_, '_, '_> {
                     return Ok(v);
                 }
                 let mut args = self.cx.list(e[2]);
-                let mut legacy = self.cx.legacy_const_generics(e[1]).unwrap_or_default();
                 let open = args.iter().any(|&c| {
                     c & concorde_ty::consts::CONST_TAG != 0
                         && self.cx.list(c & !concorde_ty::consts::CONST_TAG).first()
                             != Some(&concorde_ty::consts::ck::VALUE)
                 });
-                if legacy.iter().any(|&p| p >= argn.len()) || !open {
-                    legacy.clear();
-                }
-                if !legacy.is_empty() {
-                    self.legacy_const_args(&legacy, argn, &mut args)?;
-                }
-                let rest: Vec<u32> =
-                    argn.iter().enumerate().filter(|(i, _)| !legacy.contains(i)).map(|(_, &a)| a).collect();
+                let mut rest_vec = Vec::new();
+                let rest: &[u32] = if open {
+                    let mut legacy = self.cx.legacy_const_generics(e[1]).unwrap_or_default();
+                    if legacy.iter().any(|&p| p >= argn.len()) {
+                        legacy.clear();
+                    }
+                    if !legacy.is_empty() {
+                        self.legacy_const_args(&legacy, argn, &mut args)?;
+                        rest_vec.extend(argn.iter().enumerate().filter(|(i, _)| !legacy.contains(i)).map(|(_, &a)| a));
+                        &rest_vec
+                    } else {
+                        argn
+                    }
+                } else {
+                    argn
+                };
                 if let Some(d) = rdst && matches!(self.cx.w.kind(e[1]), dk::STRUCT | dk::VARIANT) {
-                    return self.ctor_into(e[1], ret, &rest, d);
+                    return self.ctor_into(e[1], ret, rest, d);
                 }
                 if rest.len() == 2
                     && self.cx.f.paths.get(e[1] as usize).is_some_and(|p| p.ends_with("intrinsics::write_box_via_move"))
                 {
-                    return self.write_box_via_move(&rest);
+                    return self.write_box_via_move(rest);
                 }
-                if let Some(v) = self.try_fast_string_fmt(e[1], &args, &rest, ret, None, rdst)? {
+                if let Some(v) = self.try_fast_string_fmt(e[1], &args, rest, ret, None, rdst)? {
                     return Ok(v);
                 }
-                let mut vals = self.eval_args(&rest)?;
+                let mut vals = self.eval_args(rest)?;
                 self.maybe_splat(e[1], &args, &mut vals, false)?;
                 self.final_call(e[1], args, vals, ret, rdst)
             }
@@ -377,11 +476,12 @@ impl Fx<'_, '_, '_> {
                 // `F: Fn*` with `F = fn(..)`: rustc's `FnPtrShim` (`lower_once_shim`).
                 let raw = self.tb.ty[callee as usize];
                 if self.cx.tkind(raw) != tk::FN_PTR
-                    && let Some((def, a)) = self.tb.callee.get(&n).cloned()
+                    && let Some(&(def, ref a)) = self.tb.callee.get(&n)
                     && a.len() == 2
                     && matches!(self.cx.name_str(def), "call" | "call_mut" | "call_once")
                 {
-                    let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
+                    let (a0, a1) = (a[0], a[1]);
+                    let args = vec![self.mono(a0)?, self.mono(a1)?];
                     if args[0] == ct {
                         let f = self.cx.func_id(self.b.m, Key::new(kind::ONCE, def, args));
                         let pl = self.obj(8, 8);
@@ -505,6 +605,32 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
+    /// Monomorphizes `self.tb.callee[n]` without cloning the raw `Vec<u32>` before mapping `self.mono`.
+    pub(crate) fn mono_callee(&mut self, n: u32) -> R<Option<(u32, Vec<u32>)>> {
+        let Some(&(def, ref raw)) = self.tb.callee.get(&n) else {
+            return Ok(None);
+        };
+        let len = raw.len();
+        if len == 0 {
+            return Ok(Some((def, Vec::new())));
+        }
+        if len <= 8 {
+            let mut buf = [0u32; 8];
+            buf[..len].copy_from_slice(raw);
+            let mut out = Vec::with_capacity(len);
+            for &a in &buf[..len] {
+                out.push(self.mono(a)?);
+            }
+            return Ok(Some((def, out)));
+        }
+        let raw = raw.clone();
+        let mut out = Vec::with_capacity(len);
+        for a in raw {
+            out.push(self.mono(a)?);
+        }
+        Ok(Some((def, out)))
+    }
+
     /// `f(args)` where `f` is a closure, a reference to one, or a `dyn Fn*` object.
     fn call_callable(&mut self, n: u32, callee: u32, argn: &[u32], ret: u32) -> R<V> {
         let (mut pl, mut t) = match self.callee_capture(callee)? {
@@ -517,13 +643,7 @@ impl Fx<'_, '_, '_> {
         // An owned box callee (`Box<dyn FnOnce()>`): a `call_once` moves its contents out.
         let owned_box = self.cx.box_inner(t).is_some().then_some(pl);
         let (pl0, t0) = (pl, t);
-        let callee_info = match self.tb.callee.get(&n).cloned() {
-            Some((def, a)) => {
-                let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
-                Some((def, args))
-            }
-            None => None,
-        };
+        let callee_info = self.mono_callee(n)?;
         // A reference whose own `Fn*` impl the checker named (`impl FnMut<(usize,)> for &mut Drain<'_, '_, T, F>`, the
         // callee of `generator(i)` in `try_from_fn_erased` once `F` is `&mut Drain`): the call goes to that impl, on
         // the reference itself (peeled, it would reach `Drain`, which has none: `[T; N]::map`).
@@ -561,10 +681,10 @@ impl Fx<'_, '_, '_> {
                 if has_own_fn {
                     break;
                 }
-                let lang = self.cx.sess.lang.clone();
+                let (deref_mut, deref) = (self.cx.sess.lang.deref_mut, self.cx.sess.lang.deref);
                 let want_mut = callee_info.as_ref().is_some_and(|(def, _)| self.cx.name_str(*def) == "call_mut");
                 let can_deref = |fx: &mut Self, mutable: bool| {
-                    let (tr, name) = if mutable { (lang.deref_mut, "deref_mut") } else { (lang.deref, "deref") };
+                    let (tr, name) = if mutable { (deref_mut, "deref_mut") } else { (deref, "deref") };
                     fx.cx
                         .trait_fn(tr, name)
                         .ok()
@@ -636,8 +756,7 @@ impl Fx<'_, '_, '_> {
                 self.emit_call(Target::Indirect(p), &vals, ret)
             }
             tk::DYN => {
-                let (def, args) = self.tb.callee.get(&n).cloned().ok_or("dyn call without a callee")?;
-                let mut args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
+                let (def, mut args) = callee_info.ok_or("dyn call without a callee")?;
                 // A call named on a box/ref of the object forwards directly to the object's method.
                 if let Some(a0) = args.first_mut() {
                     *a0 = t;
@@ -665,8 +784,7 @@ impl Fx<'_, '_, '_> {
             }
             // A type with its own `Fn*` impls: `extern "rust-call"` method with arguments packed as one tuple.
             tk::ADT | tk::REF | tk::REF_MUT if own_ref_impl || self.cx.tkind(t) == tk::ADT => {
-                let (def, args) = self.tb.callee.get(&n).cloned().ok_or("call of a struct without a callee")?;
-                let mut args = args.iter().map(|&a| self.mono(a)).collect::<R<Vec<_>>>()?;
+                let (def, mut args) = callee_info.ok_or("call of a struct without a callee")?;
                 if let Some(a0) = args.first_mut() {
                     *a0 = t;
                 }

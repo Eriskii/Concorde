@@ -140,7 +140,13 @@ pub struct Cx<'a> {
     pub static_vals: Option<BaseMap<u32, ()>>,
     pub user_krate: u32,
     pub libs: std::sync::Arc<[crate::inst::LibKrate]>,
+    /// Precomputed O(1) per-crate flags (`is_user_crate`, `user_crate_ovf`, `optimize`), avoiding O(libs) linear scans
+    /// across `worklist::scan_range`, `eii_build`, `opt_policy()`, `func_id`, and `lower_key_kind`.
+    pub krate_table: Option<std::sync::Arc<KrateTable>>,
     pub small_reserve: u32,
+    /// Stashed exact `(fid, fn_start, objs)` from `Fx::finish` when `b.needs_far() == true` so `with_far_retry`
+    /// installs `func_frame_objs` on `ModuleBuf` right after `b.finish()` runs `far::legalize`.
+    pub did_far_frame_objs: Option<(u32, usize, Vec<(u32, u32)>)>,
     pub target: concorde_load::TargetSpec,
     pub user_file: String,
     pub panic_abort: bool,
@@ -193,6 +199,59 @@ pub struct Cx<'a> {
     pub dirty_base_rodata: usize,
     /// Resident `Location<'static>` offsets reconstructed from `base_mod.data` during `lower_dirty_fns` (`None` normally).
     pub dirty_locs: Option<Box<DirtyLocs>>,
+}
+
+/// Precomputed O(1) per-crate table built once per build from `(user_krate, user_ovf, libs)`.
+pub struct KrateTable {
+    /// `0` = external/std crate; `1` = user/lib crate with `overflow_checks = false`;
+    /// `2` = user/lib crate with `overflow_checks = true`.
+    flags: Box<[u8]>,
+    user_optimize: bool,
+}
+
+impl KrateTable {
+    pub fn build(user_krate: u32, user_ovf: bool, libs: &[crate::inst::LibKrate]) -> Self {
+        let mut max_k = if user_krate == u32::MAX { 0 } else { user_krate as usize + 1 };
+        for l in libs {
+            if l.krate != u32::MAX {
+                max_k = max_k.max(l.krate as usize + 1);
+            }
+        }
+        let mut flags = vec![0u8; max_k];
+        // Fill first-matching lib entry per crate (matching `libs.iter().find(|l| l.krate == k)`).
+        for l in libs {
+            if let Some(slot) = flags.get_mut(l.krate as usize)
+                && *slot == 0
+            {
+                *slot = 1 + u8::from(l.overflow_checks);
+            }
+        }
+        // `user_krate` always uses `user_ovf` (matching `user_crate_ovf`'s leading `k == self.user_krate` check).
+        if let Some(slot) = flags.get_mut(user_krate as usize) {
+            *slot = 1 + u8::from(user_ovf);
+        }
+        let user_optimize = libs.iter().find(|l| l.krate == user_krate).is_some_and(|l| l.optimize);
+        Self { flags: flags.into_boxed_slice(), user_optimize }
+    }
+
+    #[inline(always)]
+    pub fn is_user(&self, k: u32) -> bool {
+        self.flags.get(k as usize).copied().unwrap_or(0) != 0
+    }
+
+    #[inline(always)]
+    pub fn ovf(&self, k: u32) -> Option<bool> {
+        match self.flags.get(k as usize).copied().unwrap_or(0) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn user_optimize(&self) -> bool {
+        self.user_optimize
+    }
 }
 
 /// Pre-existing `Location<'static>` offsets in `base_mod.data` for zero-data-growth `lower_dirty_fns` patching.
@@ -280,6 +339,9 @@ impl<'a> Cx<'a> {
     /// Extracts all heavy owned `'static` fields right before `self` is dropped so their deallocation can run on a
     /// `Qos::Utility` background thread without stalling the critical path.
     pub(crate) fn take_garbage(&mut self) -> CxGarbage {
+        // Release `ceval.installed`'s secondary `Rc<CVal>` clones before asserting unique ownership of `const_vals`
+        // (and before moving `const_vals` into `CxGarbage: Send`).
+        self.ceval.clear_installed();
         debug_assert!(self.tls.values().all(|r| Rc::strong_count(r) == 1));
         debug_assert!(self.prim_tls.iter().flatten().all(|r| Rc::strong_count(r) == 1));
         debug_assert!(self.const_vals.values().all(|r| Rc::strong_count(r) == 1));
@@ -403,7 +465,9 @@ impl<'a> Cx<'a> {
             static_list: vec![],
             user_krate: 0,
             libs: Default::default(),
+            krate_table: None,
             small_reserve: 0,
+            did_far_frame_objs: None,
             coro: Default::default(),
             mangle: Default::default(),
             inst_cache_1: FxMap::default(),
@@ -879,12 +943,22 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Builds the O(1) `KrateTable` from `(user_krate, user_ovf, libs)` (shared across all shards via `Arc`).
+    pub fn init_krate_table(&mut self) {
+        self.krate_table = Some(std::sync::Arc::new(KrateTable::build(self.user_krate, self.user_ovf, &self.libs)));
+    }
+
     /// Whether crate `k` is the user crate or a library compiled from source with it (`Env::libs`).
+    #[inline]
     pub fn is_user_crate(&self, k: u32) -> bool {
+        if let Some(kt) = self.krate_table.as_deref() {
+            return kt.is_user(k);
+        }
         k == self.user_krate || self.libs.iter().any(|l| l.krate == k)
     }
 
     /// Whether def `d` is in the user crate or such a library.
+    #[inline]
     pub fn in_user_crates(&self, d: u32) -> bool {
         self.f.krate.get(d as usize).is_some_and(|&k| self.is_user_crate(k))
     }
@@ -901,7 +975,11 @@ impl<'a> Cx<'a> {
     }
 
     /// The `-C overflow-checks` of crate `k` when it is the user crate or a library compiled with it.
+    #[inline]
     pub fn user_crate_ovf(&self, k: u32) -> Option<bool> {
+        if let Some(kt) = self.krate_table.as_deref() {
+            return kt.ovf(k);
+        }
         if k == self.user_krate {
             return Some(self.user_ovf);
         }
@@ -909,7 +987,11 @@ impl<'a> Cx<'a> {
     }
 
     /// The user crate is built with `-C opt-level` above 0 (`LibKrate::optimize`).
+    #[inline]
     pub fn optimize(&self) -> bool {
+        if let Some(kt) = self.krate_table.as_deref() {
+            return kt.user_optimize();
+        }
         self.libs.iter().find(|l| l.krate == self.user_krate).is_some_and(|l| l.optimize)
     }
 
@@ -1978,5 +2060,32 @@ mod tests {
         assert_eq!(compiler_builtin_libm_module("__rust_mulhc3"), "compiler_builtins::float::complex::mul");
         assert_eq!(compiler_builtin_libm_module("__divsc3"), "compiler_builtins::float::complex::div");
         assert_eq!(compiler_builtin_libm_module("__rust_divtc3"), "compiler_builtins::float::complex::div");
+    }
+
+    #[test]
+    fn krate_table_matches_linear_libs_scan_exact() {
+        use super::KrateTable;
+        use crate::inst::LibKrate;
+        let mk = |krate, overflow_checks, optimize| LibKrate {
+            krate,
+            file: String::new(),
+            root: std::path::PathBuf::new(),
+            overflow_checks,
+            disambiguator: 0,
+            optimize,
+        };
+        let libs = vec![mk(4, true, false), mk(7, false, true), mk(4, false, true), mk(12, false, false)];
+        // user_krate = 7 with user_ovf = true overrides lib[1].overflow_checks = false, while keeping optimize = true.
+        let kt = KrateTable::build(7, true, &libs);
+        assert!(kt.user_optimize());
+        for k in [0u32, 3, 4, 7, 12, 99, u32::MAX] {
+            let exp_user = k == 7 || libs.iter().any(|l| l.krate == k);
+            let exp_ovf = if k == 7 { Some(true) } else { libs.iter().find(|l| l.krate == k).map(|l| l.overflow_checks) };
+            assert_eq!(kt.is_user(k), exp_user, "is_user mismatch for krate {k}");
+            assert_eq!(kt.ovf(k), exp_ovf, "ovf mismatch for krate {k}");
+        }
+        let kt_no_opt = KrateTable::build(12, false, &libs);
+        assert!(!kt_no_opt.user_optimize());
+        assert_eq!(kt_no_opt.ovf(12), Some(false));
     }
 }

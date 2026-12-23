@@ -240,6 +240,12 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
         drop(awake);
         (resolved, lowered, body_paths, None)
     };
+    // Under burst-locked `CONCORDE_DEFER_GPU_LOCK=1` (concurrent Cargo `build.rs` processes), release the cross-process
+    // GPU lock the instant `resolve + collect` retires (when no GPU `body_paths_pending` flight remains) instead of
+    // holding it across `side.join()`, `bg_drop.join()`, `duplicate_defs()`, and `Front::into_world()`.
+    if defer_gpu_lock && body_paths_pending.as_ref().is_none_or(|b| b.ready_ref().is_some()) {
+        concorde_gpu::release_lock_when_idle();
+    }
     let w = Instant::now();
     let side = {
         let _span = trace::span("front: wait for the side job");

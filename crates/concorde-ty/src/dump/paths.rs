@@ -125,14 +125,14 @@ impl DefPaths {
         };
         let listed_bit = |def: &Def| if def.kind != dk::MOD && def.node != NONE { LISTED_BIT } else { 0 };
         let in_order = defs.iter().enumerate().all(|(k, x)| x.id as usize == k);
-        let (parent, seg, text) = if n >= 4096 && overrides.is_none() && in_order {
-            const CHUNKS: usize = 4;
-            let per = n.div_ceil(CHUNKS).max(1);
+        let chunks = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
+        let (parent, seg, text) = if chunks > 1 && n >= 4096 && overrides.is_none() && in_order {
+            let per = n.div_ceil(chunks).max(1);
             type ChunkPart = (Vec<u32>, Vec<(u32, u32)>, Vec<u8>);
             let parts: Vec<ChunkPart> = std::thread::scope(|sc| {
-                let mut hs = Vec::with_capacity(CHUNKS - 1);
+                let mut hs = Vec::with_capacity(chunks - 1);
                 let mut last = None;
-                for c in 0..CHUNKS {
+                for c in 0..chunks {
                     let (lo, hi) = ((c * per).min(n), ((c + 1) * per).min(n));
                     let run = move || -> ChunkPart {
                         let len = hi - lo;
@@ -146,7 +146,7 @@ impl DefPaths {
                         }
                         (p, sg, tx)
                     };
-                    if c + 1 == CHUNKS { last = Some(run()); } else { hs.push(sc.spawn(run)); }
+                    if c + 1 == chunks { last = Some(run()); } else { hs.push(sc.spawn(run)); }
                 }
                 hs.into_iter().map(|h| h.join().unwrap()).chain(last).collect()
             });
@@ -346,11 +346,126 @@ impl DefPaths {
             }
         })
     }
+
+    /// Resolves the first indexed def for every path in `paths` (`out[i] == self.find(paths[i]).next()`), using the
+    /// built hash index when already present or a single L1-Bloom-filtered sequential scan of `self.hash` otherwise
+    /// (never triggering the ~6 MB `get_or_build_index` allocation on normal builds).
+    pub fn find_first_many(&self, paths: &[&str]) -> Vec<Option<u32>> {
+        let m = paths.len();
+        if m == 0 {
+            return Vec::new();
+        }
+        if self.index.get().is_some() {
+            return paths.iter().map(|p| self.find(p).next()).collect();
+        }
+        let mut out = vec![None; m];
+        let cap = (m * 4).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut slot_h = vec![0u64; cap];
+        let mut slot_i = vec![u32::MAX; cap];
+        let mut bits1 = [0u64; 16];
+        let mut bits2 = [0u64; 16];
+        for (i, &p) in paths.iter().enumerate() {
+            let h = fnv(FNV_INIT, p.as_bytes());
+            let b1 = (h as usize) & 1023;
+            let b2 = ((h >> 16) as usize) & 1023;
+            bits1[b1 >> 6] |= 1u64 << (b1 & 63);
+            bits2[b2 >> 6] |= 1u64 << (b2 & 63);
+            let mut s = (h as usize) & mask;
+            while slot_i[s] != u32::MAX {
+                s = (s + 1) & mask;
+            }
+            slot_h[s] = h;
+            slot_i[s] = i as u32;
+        }
+        let mut remaining = m;
+        for (d, &h) in self.hash.iter().enumerate() {
+            let b1 = (h as usize) & 1023;
+            if (bits1[b1 >> 6] >> (b1 & 63)) & 1 == 0 {
+                continue;
+            }
+            let b2 = ((h >> 16) as usize) & 1023;
+            if (bits2[b2 >> 6] >> (b2 & 63)) & 1 == 0 {
+                continue;
+            }
+            if self.seg[d].1 & LISTED_BIT == 0 {
+                continue;
+            }
+            let mut s = (h as usize) & mask;
+            while slot_i[s] != u32::MAX {
+                if slot_h[s] == h {
+                    let i = slot_i[s] as usize;
+                    if out[i].is_none() && self.get(d).is_some_and(|p| p == paths[i]) {
+                        out[i] = Some(d as u32);
+                        remaining -= 1;
+                    }
+                }
+                s = (s + 1) & mask;
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        out
+    }
 }
 
 impl std::ops::Index<usize> for DefPaths {
     type Output = String;
     fn index(&self, d: usize) -> &String {
         self.get(d).expect("def path index out of range")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_paths(entries: &[(u32, &str, bool)]) -> DefPaths {
+        let mut parent = Vec::with_capacity(entries.len());
+        let mut seg = Vec::with_capacity(entries.len());
+        let mut text = Vec::new();
+        let mut hash = Vec::with_capacity(entries.len());
+        for &(p, name, listed) in entries {
+            let lo = text.len() as u32;
+            text.extend_from_slice(name.as_bytes());
+            let hi = (text.len() as u32) | if listed { LISTED_BIT } else { 0 };
+            let base = if p == NONE { FNV_INIT } else { fnv(hash[p as usize], b"::") };
+            hash.push(fnv(base, name.as_bytes()));
+            parent.push(p);
+            seg.push((lo, hi));
+        }
+        DefPaths::from_raw_parts(parent, seg, text, hash)
+    }
+
+    #[test]
+    fn find_first_many_matches_find_before_and_after_index() {
+        let paths = make_paths(&[
+            (NONE, "core", false),
+            (0, "ops", false),
+            (1, "Add", true),
+            (1, "Add", true), // duplicate path: must return earliest def (2)
+            (2, "Output", true),
+            (0, "pin", false),
+            (5, "Pin", true),
+            (5, "Hidden", false), // unlisted: must return None
+        ]);
+        let queries = [
+            "core::ops::Add",
+            "core::ops::Add::Output",
+            "core::pin::Pin",
+            "core::pin::Hidden",
+            "core::ops::Missing",
+            "core::ops::Add", // duplicate query in batch
+            "core",           // unlisted module
+        ];
+        let got_scan = paths.find_first_many(&queries);
+        assert!(paths.index.get().is_none(), "find_first_many must not eagerly build index");
+        assert_eq!(got_scan, vec![Some(2), Some(4), Some(6), None, None, Some(2), None]);
+        // Force index build and verify identical results both via `find` and post-index `find_first_many`.
+        let _ = paths.get_or_build_index();
+        let expected: Vec<Option<u32>> = queries.iter().map(|q| paths.find(q).next()).collect();
+        assert_eq!(got_scan, expected);
+        assert_eq!(paths.find_first_many(&queries), expected);
     }
 }

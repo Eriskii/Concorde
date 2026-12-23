@@ -100,6 +100,7 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
         ctor,
         fields: FxMap::with_capacity_and_hasher(n / 12, Default::default()),
         variants: FxMap::with_capacity_and_hasher(n / 24, Default::default()),
+        lifetimes: FxMap::with_capacity_and_hasher(n / 32, Default::default()),
         param_index: FxMap::with_capacity_and_hasher(n / 8, Default::default()),
         param_defs: FxMap::with_capacity_and_hasher(n / 12, Default::default()),
         field_vis: FxMap::with_capacity_and_hasher(n / 8, Default::default()),
@@ -109,8 +110,26 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
     let defs_slice = d.defs.as_slice();
     let mut tuple_ctors: Vec<u32> = Vec::with_capacity(n / 32);
     let mut local_traits: Vec<(u32, u32)> = Vec::new();
-    let has_self = std::thread::scope(|sc| {
-        let hs = sc.spawn(move || has_self_all(defs_slice, head, size, ids_dense));
+    // Coalesce contiguous AST-ordered runs of fields/variants sharing the same parent into one map probe.
+    let flush_run = |map: &mut FxMap<u32, Vec<u32>>, rp: &mut u32, rids: &mut Vec<u32>| {
+        if *rp != NONE {
+            match map.entry(*rp) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(std::mem::take(rids));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().extend_from_slice(rids);
+                    rids.clear();
+                }
+            }
+            *rp = NONE;
+        }
+    };
+    let (mut fld_parent, mut fld_ids) = (NONE, Vec::new());
+    let (mut var_parent, mut var_ids) = (NONE, Vec::new());
+    let (mut par_parent, mut par_ids) = (NONE, Vec::new());
+    let (mut par_base, mut par_seen) = (0u32, 0u32);
+    let mut run_body = |f: &mut Facts| {
         for def in &d.defs {
             let id = def.id;
             if def.vis != PUBLIC
@@ -140,11 +159,21 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
                         0
                     };
                 }
-                dk::FIELD if def.parent != NONE => f.fields.entry(def.parent).or_default().push(id),
+                dk::FIELD if def.parent != NONE => {
+                    if def.parent != fld_parent {
+                        flush_run(&mut f.fields, &mut fld_parent, &mut fld_ids);
+                        fld_parent = def.parent;
+                    }
+                    fld_ids.push(id);
+                }
                 _ => {}
             }
             if def.kind == dk::VARIANT && def.parent != NONE {
-                f.variants.entry(def.parent).or_default().push(id);
+                if def.parent != var_parent {
+                    flush_run(&mut f.variants, &mut var_parent, &mut var_ids);
+                    var_parent = def.parent;
+                }
+                var_ids.push(id);
             }
             // Lifetime parameters of types and traits (`type_name` prints them as `'_`).
             if matches!(def.kind, dk::STRUCT | dk::ENUM | dk::UNION | dk::TRAIT) && def.node != NONE
@@ -160,16 +189,23 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
             }
             if matches!(def.kind, dk::TY_PARAM | dk::CONST_PARAM) && def.parent != NONE {
                 let p = def.parent;
-                let pd = f.param_defs.entry(p).or_default();
-                let pos = pd.len() as u32;
-                pd.push(id);
-                let (own, total) = generics(d, p);
-                let own_off = total.saturating_sub(own);
-                let self_off = (d.defs[p as usize].kind == dk::TRAIT) as u32;
-                f.param_index.insert(id, own_off + self_off + pos);
+                if p != par_parent {
+                    flush_run(&mut f.param_defs, &mut par_parent, &mut par_ids);
+                    par_parent = p;
+                    let (own, total) = generics(d, p);
+                    let own_off = total.saturating_sub(own);
+                    let self_off = (d.defs[p as usize].kind == dk::TRAIT) as u32;
+                    par_base = own_off + self_off;
+                    par_seen = f.param_defs.get(&p).map_or(0, |v| v.len() as u32);
+                }
+                let pos = par_seen;
+                par_seen += 1;
+                par_ids.push(id);
+                let pidx = par_base + pos;
+                f.param_index.insert(id, pidx);
                 let is_ty_kind = |kd| (concorde_syntax::ast::TY_PATH..=concorde_syntax::ast::TY_TYPEOF).contains(&kd);
                 if def.kind == dk::CONST_PARAM {
-                    f.const_params.entry(p).or_default().push(own_off + self_off + pos);
+                    f.const_params.entry(p).or_default().push(pidx);
                     if def.node != NONE
                         && let Some(ch) = ast_kids(size, def.node)
                             .find(|&ch| is_ty_kind(concorde_syntax::ast::kind_of(head[ch as usize])))
@@ -195,8 +231,20 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
                 }
             }
         }
-        hs.join().expect("has_self_all thread")
-    });
+        flush_run(&mut f.fields, &mut fld_parent, &mut fld_ids);
+        flush_run(&mut f.variants, &mut var_parent, &mut var_ids);
+        flush_run(&mut f.param_defs, &mut par_parent, &mut par_ids);
+    };
+    let has_self = if concorde_cpu::Capabilities::global().cpu_threads >= 3 && n >= 4096 {
+        std::thread::scope(|sc| {
+            let hs = sc.spawn(move || has_self_all(defs_slice, head, size, ids_dense));
+            run_body(&mut f);
+            hs.join().expect("has_self_all thread")
+        })
+    } else {
+        run_body(&mut f);
+        has_self_all(defs_slice, head, size, ids_dense)
+    };
     f.has_self = has_self;
     (f, tuple_ctors, local_traits)
 }
@@ -391,18 +439,38 @@ pub fn stability(d: &Dump<'_>) -> Stability {
     let (head, size, payload) = (parsed.ast.head.as_slice(), parsed.ast.size.as_slice(), parsed.ast.payload.as_slice());
     let tok_hi = parsed.ast.tok_hi.as_slice();
     let all_defs = d.defs.as_slice();
+    // `Facts::unstable` is only queried on trait methods and inherent impl methods (never trait-impl methods).
+    // Indexing inherent impl defs up front skips ~75-80% of `ASSOC_FN` forward/backward token walks across std.
+    let n_impls = d.l.index.n_impls.as_slice()[0] as usize;
+    let r0 = &d.l.index.irec0.as_slice()[..n_impls];
+    let mut inh_impls: FxSet<u32> = FxSet::with_capacity_and_hasher(n_impls / 4, Default::default());
+    for rec in r0 {
+        if rec[0] != NONE && rec[1] == NONE {
+            inh_impls.insert(rec[0]);
+        }
+    }
     let scan_slice = |defs: &[concorde_resolve::output::Def]| -> (Vec<(u32, String)>, Vec<(u32, Vec<u32>)>) {
         let mut unst = Vec::new();
         let mut leg = Vec::new();
         let mut toks = Vec::with_capacity(64);
+        let (mut last_parent, mut last_keep) = (NONE, false);
         for def in defs {
             if def.node == NONE || def.node as usize >= n_nodes {
                 continue;
             }
-            if matches!(def.kind, dk::ASSOC_FN | dk::TRAIT)
-                && def.parent != NONE
-                && (def.kind != dk::ASSOC_FN || matches!(all_defs[def.parent as usize].kind, dk::IMPL | dk::TRAIT))
-            {
+            let check_unstable = match def.kind {
+                dk::TRAIT => def.parent != NONE,
+                dk::ASSOC_FN if def.parent != NONE => {
+                    if def.parent != last_parent {
+                        last_parent = def.parent;
+                        let pk = all_defs[last_parent as usize].kind;
+                        last_keep = pk == dk::TRAIT || (pk == dk::IMPL && inh_impls.contains(&last_parent));
+                    }
+                    last_keep
+                }
+                _ => false,
+            };
+            if check_unstable {
                 let t0 = (tok_lo[def.node as usize] as usize).min(n_tok);
                 let mut found: Option<String> = None;
                 let mut t = t0;
@@ -598,19 +666,9 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
         // The whole wrapper moves in (a closure would capture only the field it names).
         let dump = dr;
         let d = dump.0;
-        let mut assoc: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(d.defs.len() / 32, Default::default());
-        for def in &d.defs {
-            if def.kind != dk::ASSOC_FN || def.parent == NONE || def.parent % shards != s {
-                continue;
-            }
-            let pk = d.defs[def.parent as usize].kind;
-            if pk == dk::TRAIT || pk == dk::IMPL {
-                assoc.insert((def.parent, def.name & 0x7FFF_FFFF), def.id);
-            }
-        }
         let impls = (0..n_impls).map(|k| (r0[k][0], r0[k][1], r1[k][0])).filter(|i| i.0 % shards == s);
         let has_self = |x: u32| has_self_param(head, size, d.defs[x as usize].node);
-        method_indices_of(impls, assoc.into_iter(), inh_cap, |x| d.defs[x as usize].kind, has_self)
+        method_indices_shard(&d.defs, impls, inh_cap, s, shards, has_self)
     };
     let parts = super::bodies::par_index_on(true, shards as usize, shards as usize, |s| shard(s as u32));
     // The shards' lists of one key together, sorted once at the end.
@@ -640,28 +698,46 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     (by_name, inherent)
 }
 
-/// The method indices from the impl records (def, trait, simplified self type) and the associated fns (unsorted; the
-/// caller merges shards and sorts once).
-fn method_indices_of(
+/// One shard (`parent % shards == s`) of `method_indices`: builds `inh_simp` first so trait-impl `ASSOC_FN`s
+/// (~75-80% of all `dk::IMPL` methods) are skipped before `assoc` insertion and `has_self_param` AST walks, while
+/// preserving exact last-def-wins deduplication for every trait and inherent impl.
+fn method_indices_shard(
+    defs: &[concorde_resolve::output::Def],
     impls: impl Iterator<Item = (u32, u32, u32)>,
-    assoc: impl Iterator<Item = ((u32, u32), u32)>,
     inh_cap: usize,
-    kind: impl Fn(u32) -> u32,
+    shard: u32,
+    shards: u32,
     has_self: impl Fn(u32) -> bool,
 ) -> MethodIndices {
-    let mut by_name: FxMap<u32, Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap / 2, Default::default());
-    let mut inherent: FxMap<(u32, u32), Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap, Default::default());
     let mut inh_simp: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(inh_cap, Default::default());
     for (def, trait_def, simp) in impls {
         if trait_def == NONE && simp != u32::MAX && def != NONE {
             inh_simp.insert(def, simp);
         }
     }
+    let assoc_cap = (defs.len() / (16 * shards as usize)).max(64);
+    let mut assoc: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(assoc_cap, Default::default());
+    let (mut last_parent, mut last_keep) = (NONE, false);
+    for def in defs {
+        if def.kind != dk::ASSOC_FN || def.parent == NONE || def.parent % shards != shard {
+            continue;
+        }
+        if def.parent != last_parent {
+            last_parent = def.parent;
+            let pk = defs[last_parent as usize].kind;
+            last_keep = pk == dk::TRAIT || (pk == dk::IMPL && inh_simp.contains_key(&last_parent));
+        }
+        if last_keep {
+            assoc.insert((def.parent, def.name & 0x7FFF_FFFF), def.id);
+        }
+    }
+    let mut by_name: FxMap<u32, Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap / 2, Default::default());
+    let mut inherent: FxMap<(u32, u32), Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap, Default::default());
     for ((parent, name), item) in assoc {
         if !has_self(item) {
             continue;
         }
-        if kind(parent) == dk::TRAIT {
+        if defs[parent as usize].kind == dk::TRAIT {
             by_name.entry(name).or_default().push((parent, item));
         } else if let Some(&simp) = inh_simp.get(&parent) {
             inherent.entry((simp, name)).or_default().push((parent, item));
@@ -709,17 +785,66 @@ fn has_self_all(defs: &[concorde_resolve::output::Def], head: &[u32], size: &[u3
 
 /// Whether the fn whose item node is `node` takes `self` (`Facts::has_self`): its params' first child.
 fn has_self_param(head: &[u32], size: &[u32], node: u32) -> bool {
-    node != NONE
-        && ast_kids(size, node).any(|ch| {
-            concorde_syntax::ast::kind_of(head[ch as usize]) == k::PARAMS
-                && ch + 1 < ch + size[ch as usize]
-                && concorde_syntax::ast::kind_of(head[(ch + 1) as usize]) == k::SELF_PARAM
-        })
+    if node == NONE {
+        return false;
+    }
+    for ch in ast_kids(size, node) {
+        if concorde_syntax::ast::kind_of(head[ch as usize]) == k::PARAMS {
+            return size[ch as usize] > 1 && concorde_syntax::ast::kind_of(head[(ch + 1) as usize]) == k::SELF_PARAM;
+        }
+    }
+    false
 }
 
-/// The text of every symbol (`Facts::syms`).
+/// The text of every symbol (`Facts::syms`), built directly from raw slices (avoiding per-symbol Metal buffer calls)
+/// and parallelized across threads on large workspaces.
 pub fn sym_texts(c: &Corpus) -> Vec<String> {
-    (0..c.sym_text_count()).map(|s| c.sym_text(s)).collect()
+    let total = c.sym_text_count() as usize;
+    let sym_lo = c.parsed.lex.sym_lo.as_slice();
+    let sym_hi = c.parsed.lex.sym_hi.as_slice();
+    let src = c.parsed.src();
+    let n_lex = c.n_lex_symbols;
+    let crate_syms = c.crate_sym_names.as_slice();
+    let make_one = |i: usize| -> String {
+        if i < n_lex {
+            let lo = sym_lo[i];
+            if lo == u32::MAX {
+                concorde_lex::sym::PRESEEDED.get(i).copied().unwrap_or("").to_owned()
+            } else {
+                String::from_utf8_lossy(&src[lo as usize..sym_hi[i] as usize]).into_owned()
+            }
+        } else if let Some(s) = crate_syms.get(i - n_lex) {
+            s.clone()
+        } else {
+            format!("_gensym{i}")
+        }
+    };
+    let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
+    if total < 8192 || pieces == 1 {
+        return (0..total).map(make_one).collect();
+    }
+    let per = total.div_ceil(pieces);
+    let make_ref = &make_one;
+    let parts = std::thread::scope(|sc| {
+        let mut hs = Vec::with_capacity(pieces - 1);
+        let mut last = Vec::new();
+        for p in 0..pieces {
+            let lo = (p * per).min(total);
+            let hi = ((p + 1) * per).min(total);
+            if p + 1 == pieces {
+                last = (lo..hi).map(make_ref).collect();
+            } else {
+                hs.push(sc.spawn(move || (lo..hi).map(make_ref).collect::<Vec<String>>()));
+            }
+        }
+        let mut out = Vec::with_capacity(total);
+        for h in hs {
+            out.extend(h.join().expect("sym_texts chunk"));
+        }
+        out.extend(last);
+        out
+    });
+    parts
 }
 
 /// The containers of the crate preludes the traits in scope include: `core::prelude::rust_2024` (for `core` and
@@ -728,18 +853,24 @@ pub fn sym_texts(c: &Corpus) -> Vec<String> {
 pub fn preludes(d: &Dump<'_>) -> [Option<u32>; 2] {
     let sym = d.c.sym_bytes_fn();
     let named = |x: u32, name: &[u8]| d.defs[x as usize].kind == dk::MOD && *sym(d.defs[x as usize].name) == *name;
-    let cidx_of = |root: &[u8]| {
-        d.defs
-            .iter()
-            .find(|x| {
-                x.cidx != NONE && named(x.id, b"rust_2024") && x.parent != NONE && named(x.parent, b"prelude") && {
-                    let r = d.defs[x.parent as usize].parent;
-                    r != NONE && named(r, root) && d.defs[r as usize].parent == NONE
+    let (mut core_p, mut std_p) = (None, None);
+    for x in &d.defs {
+        if x.cidx != NONE && x.kind == dk::MOD && *sym(x.name) == *b"rust_2024" && x.parent != NONE && named(x.parent, b"prelude") {
+            let r = d.defs[x.parent as usize].parent;
+            if r != NONE && d.defs[r as usize].parent == NONE && d.defs[r as usize].kind == dk::MOD {
+                let rname = sym(d.defs[r as usize].name);
+                if core_p.is_none() && *rname == *b"core" {
+                    core_p = Some(x.cidx);
+                } else if std_p.is_none() && *rname == *b"std" {
+                    std_p = Some(x.cidx);
                 }
-            })
-            .map(|x| x.cidx)
-    };
-    [cidx_of(b"core"), cidx_of(b"std")]
+                if core_p.is_some() && std_p.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    [core_p, std_p]
 }
 
 /// Module container -> traits in scope there (`Facts::scope_traits`).
@@ -822,25 +953,61 @@ impl ScopeIndex {
         let sh = r.params.sym_bits;
         let (ekey, eval, evis) = (r.ekey.as_slice(), r.eval.as_slice(), r.evis.as_slice());
         let defs = d.defs.as_slice();
-        for e in 0..n_ent {
-            let key = ekey[e];
-            if ((key >> sh) & 3) as u32 != NS_TYPE {
-                continue;
+        let scan_entries = |lo: usize, hi: usize| -> Vec<(usize, u32, u32)> {
+            let mut hits = Vec::new();
+            for e in lo..hi {
+                let key = ekey[e];
+                if ((key >> sh) & 3) as u32 != NS_TYPE {
+                    continue;
+                }
+                let rs = eval[e];
+                if rs == 0 || rs == ABSENT || res::class(rs) != res::DEF {
+                    continue;
+                }
+                let dd = res::payload(rs);
+                // A trait alias brings the traits it names (`Chk::new` puts them in scope).
+                if let Some(def) = defs.get(dd as usize)
+                    && matches!(def.kind, dk::TRAIT | dk::TRAIT_ALIAS)
+                {
+                    hits.push(((key >> (sh + 2)) as usize, dd, evis[e]));
+                }
             }
-            let rs = eval[e];
-            if rs == 0 || rs == ABSENT || res::class(rs) != res::DEF {
-                continue;
+            hits
+        };
+        let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
+        if n_ent >= 32_768 && pieces > 1 {
+            let per = n_ent.div_ceil(pieces);
+            let scan_ref = &scan_entries;
+            let parts = std::thread::scope(|sc| {
+                let mut hs = Vec::with_capacity(pieces - 1);
+                let mut last = Vec::new();
+                for p in 0..pieces {
+                    let lo = (p * per).min(n_ent);
+                    let hi = ((p + 1) * per).min(n_ent);
+                    if p + 1 == pieces {
+                        last = scan_ref(lo, hi);
+                    } else {
+                        hs.push(sc.spawn(move || scan_ref(lo, hi)));
+                    }
+                }
+                let mut parts: Vec<Vec<(usize, u32, u32)>> = hs.into_iter().map(|h| h.join().expect("scope_index entries")).collect();
+                parts.push(last);
+                parts
+            });
+            for hits in parts {
+                for (cu, dd, vis) in hits {
+                    if cu >= explicit.len() {
+                        explicit.resize_with(cu + 1, Vec::new);
+                    }
+                    explicit[cu].push((dd, vis));
+                }
             }
-            let dd = res::payload(rs);
-            // A trait alias brings the traits it names (`Chk::new` puts them in scope).
-            if let Some(def) = defs.get(dd as usize)
-                && matches!(def.kind, dk::TRAIT | dk::TRAIT_ALIAS)
-            {
-                let cu = (key >> (sh + 2)) as usize;
+        } else {
+            for (cu, dd, vis) in scan_entries(0, n_ent) {
                 if cu >= explicit.len() {
                     explicit.resize_with(cu + 1, Vec::new);
                 }
-                explicit[cu].push((dd, evis[e]));
+                explicit[cu].push((dd, vis));
             }
         }
         let mut globs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_conts];
@@ -1394,5 +1561,35 @@ mod tests {
         assert_eq!(lookup_type_entry(&ekey, &eval, sh, &defs, 1, 7), Some(3));
         assert_eq!(lookup_type_entry(&ekey, &eval, sh, &defs, 2, 5), None);
         assert_eq!(lookup_type_entry(&ekey, &eval, sh, &defs, 1, NONE), None);
+    }
+
+    #[test]
+    fn method_indices_shard_skips_trait_impl_methods_and_preserves_last_wins() {
+        let def = |id: u32, kind: u32, parent: u32, name: u32| {
+            let mut d = test_def(id, kind, 0);
+            d.parent = parent;
+            d.name = name;
+            d
+        };
+        let defs = vec![
+            def(0, dk::TRAIT, NONE, 1),     // trait T
+            def(1, dk::IMPL, NONE, 0),      // inherent impl (simp=42)
+            def(2, dk::IMPL, NONE, 0),      // trait impl for T (must NOT call has_self)
+            def(3, dk::ASSOC_FN, 0, 10),    // T::a (has self)
+            def(4, dk::ASSOC_FN, 1, 20),    // inh::b (has self)
+            def(5, dk::ASSOC_FN, 1, 20),    // inh::b duplicate without self (last wins -> excluded!)
+            def(6, dk::ASSOC_FN, 1, 30),    // inh::c (has self)
+            def(7, dk::ASSOC_FN, 2, 10),    // trait impl method (must be skipped before has_self!)
+        ];
+        let impls = [(1, NONE, 42), (2, 0, 42)];
+        let has_self_calls = std::cell::RefCell::new(Vec::new());
+        let (by_name, inherent) = method_indices_shard(&defs, impls.into_iter(), 8, 0, 1, |id| {
+            has_self_calls.borrow_mut().push(id);
+            matches!(id, 3 | 4 | 6 | 7)
+        });
+        assert!(!has_self_calls.borrow().contains(&7), "trait-impl ASSOC_FN must be skipped before has_self");
+        assert_eq!(by_name.get(&10), Some(&vec![(0, 3)]));
+        assert!(inherent.get(&(42, 20)).is_none(), "last-wins non-self duplicate must shadow earlier self method");
+        assert_eq!(inherent.get(&(42, 30)), Some(&vec![(1, 6)]));
     }
 }

@@ -88,7 +88,7 @@ impl Expander {
         // start of every round) and the statements and expressions waiting for one.
         let mut out = concorde_cpu::FxSet::default();
         if !self.attr_pending.is_empty() {
-            let is_pm_attr = |i: u32, memo: &mut crate::driver::scope::ResolveCtxMemo| -> bool {
+            let is_pm_attr = |i: u32, memo: &mut crate::driver::scope::ResolveCtxMemo<'_>| -> bool {
                 self.dead[i as usize] == 0
                     && !self.exp_of.contains_key(&i)
                     && matches!(
@@ -98,26 +98,30 @@ impl Expander {
             };
             if self.attr_pending.len() >= 64 {
                 self.prescan_uses();
-                let flags = self.par_map_blocks_with(
-                    self.attr_pending.len(),
-                    32,
-                    self.attr_pending.len(),
-                    crate::driver::scope::ResolveCtxMemo::default,
-                    |memo, idx| is_pm_attr(self.attr_pending[idx], memo),
-                );
-                for (&i, keep) in self.attr_pending.iter().zip(flags) {
-                    if keep {
-                        out.insert(i);
-                    }
-                }
-            } else {
-                let mut memo = crate::driver::scope::ResolveCtxMemo::default();
-                for &i in &self.attr_pending {
-                    if is_pm_attr(i, &mut memo) {
-                        out.insert(i);
-                    }
-                }
             }
+            self.with_renames_read(|ren| {
+                if self.attr_pending.len() >= 64 {
+                    let flags = self.par_map_blocks_with(
+                        self.attr_pending.len(),
+                        32,
+                        self.attr_pending.len(),
+                        || crate::driver::scope::ResolveCtxMemo::with_renames(ren),
+                        |memo, idx| is_pm_attr(self.attr_pending[idx], memo),
+                    );
+                    for (&i, keep) in self.attr_pending.iter().zip(flags) {
+                        if keep {
+                            out.insert(i);
+                        }
+                    }
+                } else {
+                    let mut memo = crate::driver::scope::ResolveCtxMemo::with_renames(ren);
+                    for &i in &self.attr_pending {
+                        if is_pm_attr(i, &mut memo) {
+                            out.insert(i);
+                        }
+                    }
+                }
+            });
         }
         for &i in &pm.body_targets {
             if self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i) {

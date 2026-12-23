@@ -123,7 +123,10 @@ impl Shard<'_> {
         let (ms, counts, base_roots) = (self.ms, self.counts, std::mem::take(&mut self.base_roots));
         let Shard { mut cx, m, .. } = self;
         let items = std::mem::take(&mut cx.items);
-        let ceval = std::mem::take(&mut cx.ceval);
+        // Take only reusable scratch modules/stacks/generic (`reuse()`), keeping `ceval.installed`'s `Rc<CVal>`
+        // clones inside `cx` so `cx.take_garbage()` clears them before asserting `Rc::strong_count == 1` and moving
+        // `const_vals` into `CxGarbage: Send`.
+        let ceval = cx.ceval.reuse();
         let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
         let tcx = std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare);
         let mangle = std::mem::take(&mut cx.mangle);
@@ -276,15 +279,35 @@ pub(super) fn merged(
     st.missing_imports = merged.missing.map(|h| (h, ext_calls, m.n_ops));
     drop(span);
     // On large graphs (`> 120k` defs or `>= 256 MiB` of shard Metal buffers), release all shard `ModuleBuf`s, `bm`,
-    // and per-shard `CxGarbage` synchronously right after merge so `1–4.5 GiB` of GPU/heap memory is freed BEFORE
-    // symbol mangling, `concorde-opt`, and `concorde-codegen` allocate their buffers.
+    // and per-shard `CxGarbage` synchronously in parallel across `shared_pool()` right after merge so `1–4.5 GiB` of
+    // GPU/heap memory is reclaimed BEFORE symbol mangling, `concorde-opt`, and `concorde-codegen` allocate their buffers
+    // without paying 16× serial teardown latency on one thread.
     let bm = if sync_drop {
         let _s = trace::span("lower: free shard modules (sync)");
-        apps.clear();
-        apps.shrink_to_fit();
-        garbages.clear();
-        garbages.shrink_to_fit();
-        drop(bm);
+        struct SendDrop<T>(T);
+        // SAFETY: exclusive owned values (`Appendix`, `CxGarbage`, `ModuleBuf`) whose Metal buffers release
+        // thread-safely and have no remaining references after merge completes (same invariant as `Dead`).
+        unsafe impl<T> Send for SendDrop<T> {}
+        let mut pairs: Vec<Mutex<Option<SendDrop<(Option<Appendix>, Option<crate::cx::CxGarbage>, Option<ModuleBuf>)>>>> =
+            Vec::with_capacity(apps.len().max(garbages.len()) + 1);
+        let mut a_it = std::mem::take(&mut apps).into_iter();
+        let mut g_it = std::mem::take(&mut garbages).into_iter();
+        loop {
+            let a = a_it.next();
+            let g = g_it.next();
+            if a.is_none() && g.is_none() {
+                break;
+            }
+            pairs.push(Mutex::new(Some(SendDrop((a, g, None)))));
+        }
+        pairs.push(Mutex::new(Some(SendDrop((None, None, Some(bm))))));
+        if pairs.len() >= 2 {
+            concorde_cpu::shared_pool().for_each_claimed(pairs.len(), 1, |i| {
+                let _ = pairs[i].lock().unwrap_or_else(|e| e.into_inner()).take();
+            });
+        } else {
+            drop(pairs);
+        }
         None
     } else {
         Some(bm)
@@ -405,7 +428,39 @@ pub(super) fn merged(
     let dead = Dead(cevals, apps, logs, spans, garbages, pool, claim_order, bm);
     if sync_drop {
         let _s = trace::span("lower: free the shards' scratch and logs (sync)");
-        drop(dead);
+        let Dead(cevals, apps, logs, spans, garbages, pool, claim_order, bm) = dead;
+        struct SendDrop<T>(T);
+        // SAFETY: `Dead` is `Send`; each slot exclusively owns disjoint shard teardown payloads.
+        unsafe impl<T> Send for SendDrop<T> {}
+        let mut tasks: Vec<Mutex<Option<SendDrop<Box<dyn FnOnce()>>>>> =
+            Vec::with_capacity(cevals.len().max(logs.len()).max(spans.len()) + 2);
+        let mut c_it = cevals.into_iter();
+        let mut l_it = logs.into_iter();
+        let mut s_it = spans.into_iter();
+        loop {
+            let c = c_it.next();
+            let l = l_it.next();
+            let s = s_it.next();
+            if c.is_none() && l.is_none() && s.is_none() {
+                break;
+            }
+            tasks.push(Mutex::new(Some(SendDrop(Box::new(move || drop((c, l, s)))))));
+        }
+        tasks.push(Mutex::new(Some(SendDrop(Box::new(move || drop((pool, apps, garbages, bm)))))));
+        tasks.push(Mutex::new(Some(SendDrop(Box::new(move || drop(claim_order))))));
+        if tasks.len() >= 2 {
+            concorde_cpu::shared_pool().for_each_claimed(tasks.len(), 1, |i| {
+                if let Some(SendDrop(f)) = tasks[i].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    f();
+                }
+            });
+        } else {
+            for t in tasks {
+                if let Some(SendDrop(f)) = t.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    f();
+                }
+            }
+        }
     } else {
         std::thread::spawn(move || {
             concorde_cpu::Qos::Utility.set_current();

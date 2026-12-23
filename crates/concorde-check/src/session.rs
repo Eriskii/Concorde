@@ -273,7 +273,7 @@ impl Session<'_> {
                 if od.get_closed(d).is_some() {
                     continue;
                 }
-                match od.check_and_materialize(d, self.f, self.w, prov, tcx, &mut self.od_cache) {
+                match od.check_and_materialize(d, self.f, self.w, &self.lang, prov, tcx, &mut self.od_cache) {
                     Some((tb, is_closed)) => {
                         if !is_closed {
                             self.local_typed.insert(d, tb);

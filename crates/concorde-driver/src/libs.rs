@@ -93,8 +93,23 @@ pub fn disambiguator(name: &str, metadata: &[String]) -> u64 {
 }
 
 fn abs(p: &str) -> String {
+    abs_with_cwd(p, None)
+}
+
+fn abs_with_cwd(p: &str, cwd: Option<&Path>) -> String {
     if p.starts_with('/') && !p.ends_with('/') && !p.contains("/.") && !p.contains("//") {
         return p.to_string();
+    }
+    if let Some(base) = cwd
+        && !p.starts_with('/')
+        && !p.is_empty()
+        && !p.starts_with("./")
+        && !p.starts_with("../")
+        && !p.contains("/.")
+        && !p.contains("//")
+        && !p.ends_with('/')
+    {
+        return base.join(p).to_string_lossy().into_owned();
     }
     std::path::absolute(p).map_or_else(|_| p.to_string(), |a| a.to_string_lossy().into_owned())
 }
@@ -327,16 +342,52 @@ pub(crate) fn scan_env_macros(src: &str, out: &mut Vec<String>) {
 }
 
 /// Custom environment variable keys referenced by `env!`/`option_env!` in this library crate (supports `cargo:rustc-env`).
-fn crate_env_vars(root: &Path, src: &str) -> Vec<String> {
+fn crate_env_vars(root: &Path, src: &str, include_tests: bool) -> Vec<String> {
     let mut out = Vec::new();
-    if src.contains("mod ") || src.contains("mod\t") || src.contains("mod\n") || src.contains("mod\r") {
-        for (_, text) in crate::modwalk::crate_files(root) {
-            scan_env_macros(&text, &mut out);
-        }
-    } else {
-        scan_env_macros(src, &mut out);
-    }
+    let _ = crate::modwalk::walk_crate_stream(root, src, include_tests, |_, text| {
+        scan_env_macros(text, &mut out);
+    });
     out
+}
+
+fn build_manifest_with_env(cfg: &Cfg, ty: &str, root: &Path, src: &str, extra_env: &[String]) -> Manifest {
+    let name = crate_name(root, src, cfg.crate_name.as_deref());
+    let mut env: Vec<(String, String)> = Vec::with_capacity(cfg.env_set.len() + extra_env.len() + 32);
+    env.extend(cfg.env_set.iter().cloned());
+    let n_set = env.len();
+    for (ko, vo) in std::env::vars_os() {
+        let Some(k) = ko.to_str() else { continue };
+        if (is_build_env_var(k) || extra_env.iter().any(|x| x == k)) && !env[..n_set].iter().any(|e| e.0 == k) {
+            if let Ok(v) = vo.into_string() {
+                env.push((k.to_string(), v));
+            }
+        }
+    }
+    env.sort_unstable();
+    // Resolve `current_dir()` once per manifest instead of calling `getcwd()` per `--extern` / `-L` path.
+    let needs_cwd = cfg.externs.iter().any(|(_, p)| p.as_deref().is_some_and(|s| !s.starts_with('/')))
+        || cfg.lib_dirs.iter().any(|d| !d.starts_with('/'))
+        || cfg.framework_dirs.iter().any(|d| !d.starts_with('/'));
+    let cwd = needs_cwd.then(|| std::env::current_dir().ok()).flatten();
+    let cwd_ref = cwd.as_deref();
+    Manifest {
+        name,
+        crate_type: ty.to_string(),
+        edition: cfg.edition,
+        root: root.to_path_buf(),
+        given: cfg.shown_path(&cfg.file),
+        cfgs: cfg.user_cfgs(),
+        overflow_checks: cfg.overflow_checks,
+        externs: cfg.externs.iter().map(|(n, p)| (n.clone(), p.as_deref().map(|s| abs_with_cwd(s, cwd_ref)))).collect(),
+        search: cfg.lib_dirs.iter().map(|d| abs_with_cwd(d, cwd_ref)).collect(),
+        env,
+        link: cfg.libs.clone(),
+        framework_search: cfg.framework_dirs.iter().map(|d| abs_with_cwd(d, cwd_ref)).collect(),
+        frameworks: cfg.frameworks.clone(),
+        metadata: cfg.metadata.clone(),
+        target: Some(cfg.target.triple.to_string()),
+        sysroot_externs: Some(sysroot_extern_flags(src)),
+    }
 }
 
 /// The library step: the manifest of `cfg.file` as a crate of type `ty`, written to `cfg.out`.
@@ -363,36 +414,26 @@ pub fn manifest_of(cfg: &Cfg, ty: &str) -> Result<Manifest, String> {
 
 /// Like `manifest_of`, reusing already-read root source text `src` (avoids reading `lib.rs` twice in `rustc.rs`).
 pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Manifest, String> {
-    let name = crate_name(root, src, cfg.crate_name.as_deref());
-    let extra_env = crate_env_vars(root, src);
-    let mut env: Vec<(String, String)> = Vec::with_capacity(cfg.env_set.len() + extra_env.len() + 32);
-    env.extend(cfg.env_set.iter().cloned());
-    let n_set = env.len();
-    for (k, v) in std::env::vars() {
-        if (is_build_env_var(&k) || extra_env.iter().any(|x| x == &k)) && !env[..n_set].iter().any(|e| e.0 == k) {
-            env.push((k, v));
-        }
-    }
-    env.sort_unstable();
-    let m = Manifest {
-        name,
-        crate_type: ty.to_string(),
-        edition: cfg.edition,
-        root: root.to_path_buf(),
-        given: cfg.shown_path(&cfg.file),
-        cfgs: cfg.user_cfgs(),
-        overflow_checks: cfg.overflow_checks,
-        externs: cfg.externs.iter().map(|(n, p)| (n.clone(), p.as_deref().map(abs))).collect(),
-        search: cfg.lib_dirs.iter().map(|d| abs(d)).collect(),
-        env,
-        link: cfg.libs.clone(),
-        framework_search: cfg.framework_dirs.iter().map(|d| abs(d)).collect(),
-        frameworks: cfg.frameworks.clone(),
-        metadata: cfg.metadata.clone(),
-        target: Some(cfg.target.triple.to_string()),
-        sysroot_externs: Some(sysroot_extern_flags(src)),
-    };
-    Ok(m)
+    let include_tests = cfg.cfgs.iter().any(|c| c == "test");
+    let extra_env = crate_env_vars(root, src, include_tests);
+    Ok(build_manifest_with_env(cfg, ty, root, src, &extra_env))
+}
+
+/// Single-pass manifest + dep-info file discovery: walks the crate's source tree ONCE via `modwalk::walk_crate_stream`
+/// (reusing `src`, zero buffered file strings) to collect both `env!`/`option_env!` keys and `(source_files, data_files)`.
+pub fn manifest_of_src_with_files(
+    cfg: &Cfg,
+    ty: &str,
+    root: &Path,
+    src: &str,
+    include_tests: bool,
+) -> Result<(Manifest, Vec<PathBuf>, Vec<PathBuf>), String> {
+    let mut extra_env = Vec::new();
+    let (files, data) = crate::modwalk::walk_crate_stream(root, src, include_tests, |_, text| {
+        scan_env_macros(text, &mut extra_env);
+    });
+    let m = build_manifest_with_env(cfg, ty, root, src, &extra_env);
+    Ok((m, files, data))
 }
 
 /// The libraries of a build: every crate the user crate names, transitively, each once.

@@ -13,7 +13,7 @@ use concorde_codegen::ir::{Block, FuncId, ModuleBuf};
 use concorde_codegen::opcodes::*;
 use concorde_layout::abi::Integer;
 use concorde_layout::calc_coro::CoroShape;
-use concorde_ty::consts::{CONST_TAG, coro, tk, ty};
+use concorde_ty::consts::{coro, tk, ty};
 use concorde_ty::solve_cpu::tcx::{Coro, FxMap};
 use std::rc::Rc;
 
@@ -25,8 +25,10 @@ pub const SUSPEND0: u32 = 3;
 /// A shard's coroutine measurements (`Cx::coro`).
 #[derive(Default)]
 pub struct CoroCx {
-    /// Types already scanned for coroutines (`measure_coros`).
-    seen: FxMap<u32, ()>,
+    /// Types already scanned for coroutines (`prepare_compound_layout`).
+    pub(crate) seen: FxMap<u32, ()>,
+    /// Types that are themselves a coroutine or transitively contain one (kept out of `sh.canon_layouts` / `clean_shapes`).
+    pub(crate) has_coro: concorde_cpu::FxSet<u32>,
     /// Coroutine types being measured (a coroutine that holds itself is an error, not a loop).
     active: Vec<u32>,
     /// Active recursive coroutines temporarily given a placeholder shape (e.g. `Box::pin(self_async_fn()).await`).
@@ -44,51 +46,9 @@ pub struct CoroCx {
 }
 
 impl Cx<'_> {
-    /// Measures every coroutine type reachable by value in `t`'s layout whose saved locals this shard does not know
-    /// yet: its body is lowered into a scratch module (`kind::CORO`), which records them. Does not follow pointers or
-    /// references (`Pin<Box<Self>>` in recursive `async fn`s does not depend on `Self`'s layout).
-    pub fn measure_coros(&mut self, t: u32) -> R<()> {
-        if self.coro.seen.contains_key(&t)
-            && (t == 0 || t == u32::MAX || t & CONST_TAG != 0 || self.tcx().coro_of(t).is_none()
-                || self.lc.tcx.coro_body.contains_key(&t))
-        {
-            return Ok(());
-        }
-        let mut stack = vec![t];
-        let mut found = vec![];
-        while let Some(x) = stack.pop() {
-            if x == 0 || x == u32::MAX || x & CONST_TAG != 0 || x as usize >= self.tcx().n_ents() {
-                continue;
-            }
-            // (A coroutine seen while another one was measured may still be unmeasured: the by-move future of an
-            // `async` closure holds its body's coroutine.)
-            if self.tcx().coro_of(x).is_some() && !self.lc.tcx.coro_body.contains_key(&x) && !found.contains(&x) {
-                found.push(x);
-            }
-            if self.coro.seen.insert(x, ()).is_some() {
-                continue;
-            }
-            match self.tcx().kind(x) {
-                tk::ADT => {
-                    let kk = concorde_layout::TyCx::kind(&mut self.lc.tcx, x);
-                    if let concorde_layout::tycx::Kind::Adt(a) = kk {
-                        stack.extend(a.variants.iter().flatten().copied());
-                    }
-                }
-                tk::TUPLE | tk::ARRAY | tk::SLICE => {
-                    let mut kids = vec![];
-                    self.tcx().kids(x, &mut kids);
-                    stack.extend(kids.into_iter().filter(|&c| c & CONST_TAG == 0));
-                }
-                tk::CLOSURE => {
-                    let e = self.ent(x);
-                    if let Some(&ups) = self.tcx().list(e[2]).last() {
-                        stack.push(ups);
-                    }
-                }
-                _ => {}
-            }
-        }
+    /// Measures each coroutine type in `found` (parents first -> measured inner-first in reverse order) whose saved
+    /// locals this shard does not know yet (`prepare_compound_layout`).
+    pub(crate) fn measure_coro_list(&mut self, found: Vec<u32>) -> R<()> {
         // Inner coroutines first (found parents first).
         for x in found.into_iter().rev() {
             if self.lc.tcx.coro_body.contains_key(&x) {

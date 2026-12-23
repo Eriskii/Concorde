@@ -221,10 +221,10 @@ impl<O: Olds> W<'_, '_, O> {
         if self.old_list(l, Lk::Words)? {
             return Some(());
         }
-        let elems = self.tcx.list(l).to_vec();
+        let elems = self.tcx.list(l);
         self.push(tag::WORDS)?;
         self.push(elems.len() as u32)?;
-        for e in elems {
+        for &e in elems {
             self.push(e)?;
         }
         Some(())
@@ -235,10 +235,10 @@ impl<O: Olds> W<'_, '_, O> {
         if self.old_list(l, Lk::Args)? {
             return Some(());
         }
-        let elems = self.tcx.list(l).to_vec();
+        let elems = self.tcx.list(l);
         self.push(tag::LIST)?;
         self.push(elems.len() as u32)?;
-        for e in elems {
+        for &e in elems {
             self.arg(e, d + 1)?;
         }
         Some(())
@@ -249,12 +249,12 @@ impl<O: Olds> W<'_, '_, O> {
         if self.old_list(l, Lk::FnPtr)? {
             return Some(());
         }
-        let elems = self.tcx.list(l).to_vec();
+        let elems = self.tcx.list(l);
         self.push(tag::FN_SIG)?;
         self.push(elems.len() as u32)?;
         let (&header, rest) = elems.split_first()?;
         self.push(header)?;
-        for e in rest.iter().copied() {
+        for &e in rest {
             self.arg(e, d + 1)?;
         }
         Some(())
@@ -265,11 +265,11 @@ impl<O: Olds> W<'_, '_, O> {
         if self.old_list(l, Lk::Dyn)? {
             return Some(());
         }
-        let elems = self.tcx.list(l).to_vec();
+        let elems = self.tcx.list(l);
         if elems.len() < 4 {
             return None;
         }
-        let parts = dyn_parts(&elems);
+        let parts = dyn_parts(elems);
         if parts.binds.end > elems.len() {
             return None;
         }
@@ -297,7 +297,7 @@ impl<O: Olds> W<'_, '_, O> {
         if self.old_list(c, Lk::Const)? {
             return Some(());
         }
-        let l = self.tcx.list(c).to_vec();
+        let l = self.tcx.list(c);
         self.push(tag::CONST)?;
         self.push(l.len() as u32)?;
         let (&k, rest) = l.split_first()?;

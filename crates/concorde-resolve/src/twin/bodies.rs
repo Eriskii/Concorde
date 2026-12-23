@@ -21,14 +21,29 @@ pub(super) const fn kk(x: u16) -> u32 {
     x as u32
 }
 
+#[inline(always)]
 fn body_path_kind(x: u32) -> bool {
-    x == kk(k::E_PATH)
-        || x == kk(k::TY_PATH)
-        || x == kk(k::TRAIT_BOUND)
-        || x == kk(k::PAT_PATH)
-        || x == kk(k::PAT_IDENT)
-        || x == kk(k::E_FIELD_INIT)
-        || x == kk(k::PAT_FIELD)
+    const fn bit_mask(kinds: &[u16]) -> [u64; 4] {
+        let mut m = [0u64; 4];
+        let mut i = 0;
+        while i < kinds.len() {
+            let k = kinds[i] as usize;
+            assert!(k < 256);
+            m[k >> 6] |= 1u64 << (k & 63);
+            i += 1;
+        }
+        m
+    }
+    const M: [u64; 4] = bit_mask(&[
+        k::E_PATH,
+        k::TY_PATH,
+        k::TRAIT_BOUND,
+        k::PAT_PATH,
+        k::PAT_IDENT,
+        k::E_FIELD_INIT,
+        k::PAT_FIELD,
+    ]);
+    x < 256 && ((M[(x >> 6) as usize] >> (x & 63)) & 1) != 0
 }
 
 /// `is_def_kind` (`common.metal`).
@@ -145,6 +160,7 @@ pub(super) fn emit(out: &mut Vec<[u32; 3]>, cap: usize, i: u32, mut p: PathOut, 
 
 /// Whether node `i` of kind `x` gets a record (shorthand field patterns and initialisers only; the leaves of `use`
 /// trees, not their groups).
+#[inline(always)]
 fn gets_record(a: &Arena<'_>, i: u32, x: u32) -> bool {
     let fl = a.flags(i);
     if x == kk(k::USE_TREE) {
@@ -372,6 +388,10 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
     // Items and `use`s of the blocks around the owner (a nested fn sees them, not the locals).
     let mut blocks = [(0u32, 0u32); BODY_BLOCKS];
     let mut nb = outer_blocks(a, up, &mut blocks, &mut st, &mut o, m);
+    let mut block_end = [0u32; BODY_BLOCKS];
+    for bi in 0..nb {
+        block_end[bi] = blocks[bi].0.wrapping_add(a.size(blocks[bi].0));
+    }
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
     let mut nested_binds = true;
@@ -432,7 +452,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
             i = i.wrapping_add(a.size(i));
             continue;
         }
-        while nb > 0 && i >= blocks[nb - 1].0.wrapping_add(a.size(blocks[nb - 1].0)) {
+        while nb > 0 && i >= block_end[nb - 1] {
             nb -= 1;
         }
         // Locals whose scope ended are never found again: off the top of the slice (fewer steps for every scan).
@@ -445,7 +465,9 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
             }
             nl -= 1;
         }
-        m.note(class::LOCALS, f);
+        if !SINGLE {
+            m.note(class::LOCALS, f);
+        }
         if starts_nested_item(x) {
             nested_until = nested_until.max(i.wrapping_add(a.size(i)));
             nested_def = def_of_node0(d0, i, m);
@@ -458,6 +480,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
             if bm != 0 {
                 if nb < BODY_BLOCKS {
                     blocks[nb] = (i, bm);
+                    block_end[nb] = i.wrapping_add(a.size(i));
                     nb += 1;
                 } else {
                     st |= bst::BLOCKS;
@@ -496,21 +519,25 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
             if !wd.qself && wd.cnt > 0 && w0 < seg::SPECIAL {
                 let ns0 = if wd.cnt == 1 { wd.ns_last } else { NS_TYPE };
                 if ns0 == NS_VALUE && !nested && !(x == kk(k::PAT_IDENT) && !pbc) {
-                    let mut r = nl;
                     let mut f = 0;
-                    while r > 0 && first == 0 {
-                        f += 1;
-                        if f > fuel::LOCALS {
-                            o |= ovf::FUEL;
-                            break;
+                    if nl > 0 {
+                        let mut r = nl;
+                        while r > 0 && first == 0 {
+                            f += 1;
+                            if f > fuel::LOCALS {
+                                o |= ovf::FUEL;
+                                break;
+                            }
+                            let l = locals_buf[r - 1];
+                            if l[0] == w0 && l[2] <= i && i < l[3] && same_local_ctx(a, l[1], l[2], i) {
+                                first = res::make(res::LOCAL, l[1]);
+                            }
+                            r -= 1;
                         }
-                        let l = locals_buf[r - 1];
-                        if l[0] == w0 && l[2] <= i && i < l[3] && same_local_ctx(a, l[1], l[2], i) {
-                            first = res::make(res::LOCAL, l[1]);
-                        }
-                        r -= 1;
                     }
-                    m.note(class::LOCALS, f);
+                    if !SINGLE {
+                        m.note(class::LOCALS, f);
+                    }
                 }
             }
             // A nested item in a module declared in the body: that module's scope (`module_scope`).
@@ -559,21 +586,25 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                 // two `x`s of different macros in one pattern are two bindings).
                 let mut dup = false;
                 let mut f = 0;
-                let nc_ctx = name_ctx(a, i);
-                for r in (1..=nl).rev() {
-                    f += 1;
-                    if f > fuel::LOCALS {
-                        o |= ovf::FUEL;
-                        break;
-                    }
-                    let l = locals_buf[r - 1];
-                    if l[0] == name && l[2] == vf && l[3] == se && name_ctx(a, l[1]) == nc_ctx {
-                        dup = true;
-                        p.res = res::make(res::LOCAL, l[1]);
-                        break;
+                if nl > 0 {
+                    let nc_ctx = name_ctx(a, i);
+                    for r in (1..=nl).rev() {
+                        f += 1;
+                        if f > fuel::LOCALS {
+                            o |= ovf::FUEL;
+                            break;
+                        }
+                        let l = locals_buf[r - 1];
+                        if l[0] == name && l[2] == vf && l[3] == se && name_ctx(a, l[1]) == nc_ctx {
+                            dup = true;
+                            p.res = res::make(res::LOCAL, l[1]);
+                            break;
+                        }
                     }
                 }
-                m.note(class::LOCALS, f);
+                if !SINGLE {
+                    m.note(class::LOCALS, f);
+                }
                 if !dup && !add_local!(name, i, vf, se, i, &mut o, m) {
                     st |= bst::LOCALS;
                 }
@@ -582,7 +613,9 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
         emit_rec!(i, p);
         i += 1;
     }
-    m.note(class::WALK, fw);
+    if !SINGLE {
+        m.note(class::WALK, fw);
+    }
     if SINGLE {
         if (o & ovf::FUEL) != 0 {
             out.truncate(first_out);

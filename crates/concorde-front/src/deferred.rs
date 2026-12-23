@@ -42,8 +42,14 @@ impl Deferred {
         d: &[(u32, &PlanOut)],
         after: Option<&concorde_gpu::GpuBuffer<u32>>,
     ) -> Result<Option<Deferred>, String> {
-        let kept: Vec<(u32, &PlanOut)> = d.iter().copied().filter(|x| x.1.n_tok <= DEFERRED_GPU_MAX_TOKS).collect();
-        let n: usize = kept.iter().map(|x| x.1.n_tok as usize).sum();
+        let mut kept: Vec<(u32, &PlanOut)> = Vec::new();
+        let mut n = 0usize;
+        for &(leaf, plan) in d {
+            if plan.n_tok <= DEFERRED_GPU_MAX_TOKS && n + plan.n_tok as usize <= crate::early::EARLY_GPU_MAX_TOKENS {
+                n += plan.n_tok as usize;
+                kept.push((leaf, plan));
+            }
+        }
         if n < GPU_MIN_TOKENS {
             return Ok(None);
         }

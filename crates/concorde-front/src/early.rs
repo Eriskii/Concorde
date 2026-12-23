@@ -9,7 +9,7 @@
 //! together piece by piece into the arena that one parse of the whole staged range gives: a unit's nodes are
 //! contiguous, ordered by token, and depend on its tokens and entry only.
 
-use crate::bodies::{GPU_MIN_TOKENS, Gpu, unparsed_leaves};
+use crate::bodies::{GPU_MIN_TOKENS, Gpu, unparsed_leaves_but};
 use crate::upload::Dst;
 use concorde_cpu::{FxMap, RawSlice};
 use concorde_expand::arena::{Arena, NONE, k};
@@ -27,6 +27,13 @@ unsafe impl<T> Send for SendDrop<T> {}
 /// Percent of `early` body tokens routed to the background CPU twin (the longest functions) so GPU deep parse depth
 /// drops dramatically and finishes well before `deferred` / `late` body batches submit.
 const EARLY_CPU_SHARE: usize = 32;
+
+/// Upper bound on tokens submitted in a single Metal GPU fragment-parse batch (Rule-0 safety cap: keeps every GPU
+/// body parse under ~15–20 ms even on 80-crate `rustc-main` graphs while overflow pieces parse cleanly on CPU).
+pub(crate) const EARLY_GPU_MAX_TOKENS: usize = 1_600_000;
+pub(crate) const LATE_GPU_MAX_TOKENS: usize = 1_600_000;
+/// Upper bound on early background CPU body tokens queued during item expansion.
+const EARLY_CPU_MAX_TOKENS: usize = 3_000_000;
 
 /// Background CPU twin half of the early batch (the longest `EARLY_CPU_SHARE`% of early body tokens).
 enum EarlyCpu {
@@ -71,13 +78,56 @@ impl Early {
         if !ex.deferred.is_empty() {
             return Ok(None);
         }
+        Self::start_filtered(ex, gpu, &[], None)
+    }
+
+    /// Like [`start`](Self::start), skipping crates marked in `skip_crates` and leaves `< before` in `done_before`
+    /// crates (so `lazy_std_bodies` and `FrontSnapshot` builds pre-parse non-std / downstream crate bodies on GPU +
+    /// background CPU during item expansion), skipping any deferred placeholder leaf, and capping GPU/CPU token counts
+    /// for GPU Safety Rule 0.
+    pub fn start_filtered(
+        ex: &Expander,
+        gpu: Gpu,
+        skip_crates: &[bool],
+        done_before: Option<(usize, &[bool])>,
+    ) -> Result<Option<Early>, String> {
+        Self::start_filtered_with_cpu_share(ex, gpu, skip_crates, done_before, EARLY_CPU_SHARE)
+    }
+
+    /// Like [`start_filtered`](Self::start_filtered), letting callers choose the percentage of tokens routed to
+    /// `EarlyCpu` (e.g. a higher share when overlapping against a long proc-macro host turn).
+    pub fn start_filtered_with_cpu_share(
+        ex: &Expander,
+        gpu: Gpu,
+        skip_crates: &[bool],
+        done_before: Option<(usize, &[bool])>,
+        cpu_share_pct: usize,
+    ) -> Result<Option<Early>, String> {
+        Self::start_filtered_with_budget(ex, gpu, skip_crates, done_before, cpu_share_pct, EARLY_CPU_MAX_TOKENS)
+    }
+
+    /// Like [`start_filtered_with_cpu_share`](Self::start_filtered_with_cpu_share), with an explicit `cpu_max_tokens`
+    /// cap for `EarlyCpu` (keeping Metal GPU strictly bounded by `EARLY_GPU_MAX_TOKENS`, Rule-0 safe).
+    pub fn start_filtered_with_budget(
+        ex: &Expander,
+        gpu: Gpu,
+        skip_crates: &[bool],
+        done_before: Option<(usize, &[bool])>,
+        cpu_share_pct: usize,
+        cpu_max_tokens: usize,
+    ) -> Result<Option<Early>, String> {
         let t0 = std::time::Instant::now();
         let _span = concorde_cpu::trace::span("early body batch: gather + commit");
-        let leaves = unparsed_leaves(ex, 0);
+        let leaves = unparsed_leaves_but(ex, 0, skip_crates, done_before, None);
+        let first_def = ex.deferred.first().map_or(u32::MAX, |d| d.tok);
+        let last_def = ex.deferred.last().map_or(0, |d| d.tok);
         let mut all: Vec<(u32, u32, (u32, u32))> = Vec::with_capacity(leaves.len());
         for leaf in leaves {
             let Some(entry) = entry_of(ex, leaf) else { continue };
             let (a, b) = (ex.arena.tok_lo[leaf as usize], ex.arena.tok_hi[leaf as usize]);
+            if a >= first_def && a <= last_def && ex.deferred_at(a).is_some() {
+                continue;
+            }
             all.push((leaf, entry, (a, b)));
         }
         let total: usize = all.iter().map(|x| (x.2.1 - x.2.0) as usize).sum();
@@ -87,19 +137,52 @@ impl Early {
         let workers = concorde_cpu::Capabilities::global().default_worker_threads();
         let to_cpu: Vec<bool> = if total >= GPU_MIN_TOKENS * 2 && workers >= 8 {
             let idxs: Vec<usize> = (0..all.len()).collect();
-            cpu_share(&idxs, |i| (all[i].2.1 - all[i].2.0) as usize, total, EARLY_CPU_SHARE)
+            let cpu_budget = (total * cpu_share_pct / 100).min(cpu_max_tokens);
+            cpu_share_budget(&idxs, |i| (all[i].2.1 - all[i].2.0) as usize, total, cpu_budget)
         } else {
             vec![false; all.len()]
+        };
+        let gpu_cand_toks: usize =
+            all.iter().enumerate().filter(|&(i, _)| !to_cpu[i]).map(|(_, x)| (x.2.1 - x.2.0) as usize).sum();
+        let to_gpu: Vec<bool> = if gpu_cand_toks <= EARLY_GPU_MAX_TOKENS {
+            to_cpu.iter().map(|&c| !c).collect()
+        } else {
+            // Take shortest bodies first up to `EARLY_GPU_MAX_TOKENS` so Metal GPU finishes in < 20 ms (Rule 0).
+            let mut by_short: Vec<u64> = all
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !to_cpu[i])
+                .map(|(i, x)| ((x.2.1 - x.2.0) as u64) << 32 | i as u64)
+                .collect();
+            by_short.sort_unstable();
+            let mut sel = vec![false; all.len()];
+            let mut taken = 0usize;
+            for key in by_short {
+                let (i, l) = ((key & 0xFFFF_FFFF) as usize, (key >> 32) as usize);
+                if taken + l > EARLY_GPU_MAX_TOKENS {
+                    break;
+                }
+                taken += l;
+                sel[i] = true;
+            }
+            sel
         };
         let (mut gpu_ranges, mut gpu_entries) = (Vec::with_capacity(all.len()), Vec::with_capacity(all.len()));
         let (mut cpu_ranges, mut cpu_entries) = (vec![], vec![]);
         let mut pieces = Vec::with_capacity(all.len());
         for (i, &(leaf, entry, range)) in all.iter().enumerate() {
-            let (ranges, entries) =
-                if to_cpu[i] { (&mut cpu_ranges, &mut cpu_entries) } else { (&mut gpu_ranges, &mut gpu_entries) };
-            pieces.push((leaf, to_cpu[i], ranges.len() as u32, range));
-            ranges.push(range);
-            entries.push(entry);
+            if to_cpu[i] {
+                pieces.push((leaf, true, cpu_ranges.len() as u32, range));
+                cpu_ranges.push(range);
+                cpu_entries.push(entry);
+            } else if to_gpu[i] {
+                pieces.push((leaf, false, gpu_ranges.len() as u32, range));
+                gpu_ranges.push(range);
+                gpu_entries.push(entry);
+            }
+        }
+        if gpu_ranges.is_empty() {
+            return Ok(None);
         }
         // In arena order already (`unparsed_leaves`).
         if !pieces.is_sorted_by_key(|p| p.0) {
@@ -139,10 +222,15 @@ impl Early {
     /// Launches the background CPU parse of the longest early bodies once heavy item round 0 has finished, overlapping
     /// it with the lightly-loaded later item rounds and `body::stage`.
     pub fn start_cpu(&mut self, syn: &Syn) {
-        let Some(EarlyCpu::Queued { kind, flags, aux, starts, entries }) = self.cpu.take() else { return };
         let workers = concorde_cpu::Capabilities::global().default_worker_threads();
-        let threads = (workers / 3).clamp(3, 6);
-        self.cpu = Some(EarlyCpu::Running(syn.parse_cols_bg(kind, flags, aux, starts, entries, threads)));
+        self.start_cpu_with_threads(syn, (workers / 3).clamp(3, 6));
+    }
+
+    /// Like [`start_cpu`](Self::start_cpu), with an explicit background thread count (e.g. wider parallelism while
+    /// overlapping against a long proc-macro host turn where our process's cores are otherwise idle).
+    pub fn start_cpu_with_threads(&mut self, syn: &Syn, threads: usize) {
+        let Some(EarlyCpu::Queued { kind, flags, aux, starts, entries }) = self.cpu.take() else { return };
+        self.cpu = Some(EarlyCpu::Running(syn.parse_cols_bg(kind, flags, aux, starts, entries, threads.max(1))));
     }
 
     /// Parses the pieces staged in `st` (`copies` from `StagePlan::copies`) and appends their nodes to the arena, in
@@ -204,9 +292,33 @@ impl Early {
         }
         let late_n: usize = late.iter().map(|&i| (end(i) - st.starts[i]) as usize).sum();
         // The CPU twin parses the longest late pieces while the GPU parses the others: the GPU parse is bound by the
-        // depth of its longest units, which the CPU runs at native speed.
+        // depth of its longest units, which the CPU runs at native speed. Also cap `on_gpu` to `LATE_GPU_MAX_TOKENS`
+        // (Rule-0 safety bound) so multi-million-token late rounds keep GPU dispatches < 20 ms.
         let share = late_cpu_share_pct(dcur > 0);
-        let to_cpu = cpu_share(&late, |i| (end(i) - st.starts[i]) as usize, late_n, share);
+        let mut to_cpu = cpu_share(&late, |i| (end(i) - st.starts[i]) as usize, late_n, share);
+        let mut late_gpu_toks: usize = late
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| !to_cpu[k])
+            .map(|(_, &i)| (end(i) - st.starts[i]) as usize)
+            .sum();
+        if late_gpu_toks > LATE_GPU_MAX_TOKENS {
+            let mut by_long: Vec<u64> = late
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| !to_cpu[k])
+                .map(|(k, &i)| (!(end(i) - st.starts[i]) as u64) << 32 | k as u64)
+                .collect();
+            by_long.sort_unstable();
+            for key in by_long {
+                if late_gpu_toks <= LATE_GPU_MAX_TOKENS {
+                    break;
+                }
+                let (k, l) = ((key & 0xFFFF_FFFF) as usize, !(key >> 32) as u32 as usize);
+                to_cpu[k] = true;
+                late_gpu_toks = late_gpu_toks.saturating_sub(l);
+            }
+        }
         let (mut on_gpu, mut on_cpu) = ((vec![], vec![]), (vec![], vec![]));
         for (k, &i) in late.iter().enumerate() {
             let (side, part) = if to_cpu[k] { (&mut on_cpu, 2) } else { (&mut on_gpu, 1) };
@@ -374,6 +486,11 @@ impl Early {
 /// Which of the late pieces `late` (lengths `len`, `total` tokens in all) the CPU twin parses: the longest ones, up to
 /// `pct` percent of the tokens; all of them when the GPU would not be used.
 fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize, pct: usize) -> Vec<bool> {
+    cpu_share_budget(late, len, total, total * pct / 100)
+}
+
+/// Like `cpu_share`, taking the longest pieces up to `max_tokens` (all of them if `total < GPU_MIN_TOKENS`).
+fn cpu_share_budget(late: &[usize], len: impl Fn(usize) -> usize, total: usize, max_tokens: usize) -> Vec<bool> {
     if total < GPU_MIN_TOKENS {
         return vec![true; late.len()];
     }
@@ -384,7 +501,7 @@ fn cpu_share(late: &[usize], len: impl Fn(usize) -> usize, total: usize, pct: us
     let (mut out, mut taken) = (vec![false; late.len()], 0usize);
     for key in by_len {
         let (k, l) = ((key & 0xFFFF_FFFF) as usize, !(key >> 32) as u32 as usize);
-        if (taken + l) * 100 > total * pct {
+        if taken + l > max_tokens {
             break;
         }
         taken += l;
@@ -420,30 +537,55 @@ fn gather_starts(ranges: &[(u32, u32)]) -> (Vec<u32>, usize) {
     (starts, n)
 }
 
-/// Copies `ranges` into the three freshly-allocated destination columns (`kind`, `flags`, `aux`), one worker thread
-/// per column so each buffer's VM object faults linearly with zero multi-thread `vm_map` lock contention.
+/// Copies `ranges` into the three freshly-allocated destination columns (`kind`, `flags`, `aux`), splitting the 4x
+/// wider `aux` column into up to 4 large range chunks when `n >= 262_144` so `aux` never tail-straggles behind
+/// `kind` and `flags`.
 fn gather_into(
     ex: &Expander,
     ranges: &[(u32, u32)],
+    starts: &[u32],
+    n: usize,
     kind: RawSlice<u8>,
     flags: RawSlice<u8>,
     aux: RawSlice<u32>,
 ) {
-    fn copy_col<T: Copy>(src: &[T], dst: RawSlice<T>, ranges: &[(u32, u32)]) {
-        let mut d = 0usize;
+    fn copy_col<T: Copy>(src: &[T], dst: RawSlice<T>, ranges: &[(u32, u32)], mut d: usize) {
         for &(a, b) in ranges {
             let (a, b) = (a as usize, b as usize);
             let e = d + (b - a);
-            // SAFETY: caller gives exclusive column ownership and total length equals `dst.len()`.
+            // SAFETY: caller gives exclusive column/range ownership and total length equals `dst.len()`.
             unsafe { dst.slice_mut(d, e).copy_from_slice(&src[a..b]) };
             d = e;
         }
     }
     let t = &ex.toks;
-    ex.pool.for_each_claimed(3, 1, |col| match col {
-        0 => copy_col(&t.aux, aux, ranges),
-        1 => copy_col(&t.kind, kind, ranges),
-        _ => copy_col(&t.flags, flags, ranges),
+    let aux_parts = if n >= 262_144 && ranges.len() >= 16 { (n / 262_144).clamp(2, 4) } else { 1 };
+    if aux_parts == 1 {
+        ex.pool.for_each_claimed(3, 1, |col| match col {
+            0 => copy_col(&t.aux, aux, ranges, 0),
+            1 => copy_col(&t.kind, kind, ranges, 0),
+            _ => copy_col(&t.flags, flags, ranges, 0),
+        });
+        return;
+    }
+    let mut cuts = [0usize; 5];
+    cuts[0] = 0;
+    for p in 1..aux_parts {
+        let target = (n * p / aux_parts) as u32;
+        cuts[p] = starts.partition_point(|&s| s < target).min(ranges.len());
+    }
+    cuts[aux_parts] = ranges.len();
+    ex.pool.for_each_claimed(aux_parts + 2, 1, |task| {
+        if task < aux_parts {
+            let (r0, r1) = (cuts[task], cuts[task + 1]);
+            if r0 < r1 {
+                copy_col(&t.aux, aux, &ranges[r0..r1], starts[r0] as usize);
+            }
+        } else if task == aux_parts {
+            copy_col(&t.kind, kind, ranges, 0);
+        } else {
+            copy_col(&t.flags, flags, ranges, 0);
+        }
     });
 }
 
@@ -457,6 +599,8 @@ fn gather_cpu(ex: &Expander, ranges: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>, Vec<u3
     gather_into(
         ex,
         ranges,
+        &starts,
+        n,
         RawSlice::new(kind_v.as_mut_ptr(), n),
         RawSlice::new(flags_v.as_mut_ptr(), n),
         RawSlice::new(aux_v.as_mut_ptr(), n),
@@ -482,6 +626,8 @@ fn gather(
     gather_into(
         ex,
         ranges,
+        &starts,
+        n,
         RawSlice::new(toks.kind.as_mut_slice().as_mut_ptr(), n),
         RawSlice::new(toks.flags.as_mut_slice().as_mut_ptr(), n),
         RawSlice::new(toks.aux.as_mut_slice().as_mut_ptr(), n),
@@ -671,8 +817,20 @@ fn assemble(
     let roots_out = RawSlice::new(first_roots.as_mut_ptr(), src.len());
     drop(span);
     let _span = concorde_cpu::trace::span("assemble: write");
-    const BLOCK: usize = 64;
-    ex.pool.for_each_claimed(src.len().div_ceil(BLOCK), 2, |b| {
+    const BLOCK: usize = 32;
+    let n_blocks = src.len().div_ceil(BLOCK);
+    // Schedule heaviest node blocks first so mega-function blocks never tail-straggle at the end of `assemble`.
+    let mut order: Vec<usize> = (0..n_blocks).collect();
+    if n_blocks >= 4 {
+        order.sort_unstable_by_key(|&b| {
+            let lo = b * BLOCK;
+            let hi = (lo + BLOCK).min(src.len());
+            let end_dst = if hi < src.len() { dst[hi] } else { total };
+            std::cmp::Reverse(end_dst - dst[lo])
+        });
+    }
+    ex.pool.for_each_claimed(n_blocks, 1, |k| {
+        let b = order[k];
         for i in b * BLOCK..((b + 1) * BLOCK).min(src.len()) {
             let (w, p) = src[i];
             let [head, parent, size, tok_lo, tok_hi, payload] = parts[w].cols;
@@ -690,7 +848,6 @@ fn assemble(
             // Tokens to global indices, parents to arena indices (roots directly under their leaf).
             let dt = st.starts[i].wrapping_sub(parts[w].at[p]);
             let dn = ((base + d0) as u32).wrapping_sub(n0);
-            let mut first_root = NONE;
             // SAFETY: piece `i` owns `d0..d1` of each reserved column and slot `i` of `first_roots`.
             unsafe {
                 out[0].slice_mut(d0, d1).copy_from_slice(&head[s0..s1]);
@@ -708,19 +865,33 @@ fn assemble(
                     }
                     let dpl = out[5].slice_mut(d0, d1);
                     for ((&h, &pl), dst_v) in head[s0..s1].iter().zip(&payload[s0..s1]).zip(dpl.iter_mut()) {
-                        *dst_v = if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(dt) } else { pl };
+                        *dst_v = pl.wrapping_add(if Arena::payload_is_token_of(h, pl) { dt } else { 0 });
                     }
                 }
-                for (off, (&par, dst_v)) in parent[s0..s1].iter().zip(out[1].slice_mut(d0, d1).iter_mut()).enumerate() {
-                    *dst_v = if par == NONE {
-                        if first_root == NONE {
-                            first_root = (base + d0 + off) as u32;
-                        }
-                        leaf
-                    } else {
-                        par.wrapping_add(dn)
-                    };
-                }
+                let src_par = &parent[s0..s1];
+                let dst_par = out[1].slice_mut(d0, d1);
+                // Every valid parsed piece starts with a root (`src_par[0] == NONE`); hoisting `first_root` out of
+                // the loop lets LLVM auto-vectorize the parent rewrite across all remaining nodes.
+                let first_root = if src_par[0] == NONE {
+                    dst_par[0] = leaf;
+                    for (&par, dst_v) in src_par[1..].iter().zip(&mut dst_par[1..]) {
+                        *dst_v = if par == NONE { leaf } else { par.wrapping_add(dn) };
+                    }
+                    (base + d0) as u32
+                } else {
+                    let mut fr = NONE;
+                    for (off, (&par, dst_v)) in src_par.iter().zip(dst_par.iter_mut()).enumerate() {
+                        *dst_v = if par == NONE {
+                            if fr == NONE {
+                                fr = (base + d0 + off) as u32;
+                            }
+                            leaf
+                        } else {
+                            par.wrapping_add(dn)
+                        };
+                    }
+                    fr
+                };
                 roots_out.set_unchecked(i, first_root);
             }
         }
@@ -755,4 +926,29 @@ fn errors(st: &StagedBodies, src: &[(usize, usize)], parts: &[Part]) -> Vec<SynE
     }
     out.sort_by_key(|e| (e.file, e.token));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_cpu_budget_and_rule0_caps_bound_huge_batches() {
+        // 10,000 bodies with lengths 200..=1200 (~7M total tokens, rustc-main scale).
+        let lens: Vec<usize> = (0..10_000).map(|i| 200 + (i % 1001)).collect();
+        let total: usize = lens.iter().sum();
+        let idxs: Vec<usize> = (0..lens.len()).collect();
+        for share in [EARLY_CPU_SHARE, 45] {
+            let cpu_budget = (total * share / 100).min(EARLY_CPU_MAX_TOKENS);
+            let to_cpu = cpu_share_budget(&idxs, |i| lens[i], total, cpu_budget);
+            let cpu_toks: usize = lens.iter().enumerate().filter(|&(i, _)| to_cpu[i]).map(|(_, &l)| l).sum();
+            assert!(cpu_toks <= EARLY_CPU_MAX_TOKENS, "cpu_toks {cpu_toks} exceeded cap {EARLY_CPU_MAX_TOKENS}");
+            assert!(cpu_toks <= cpu_budget, "cpu_toks {cpu_toks} exceeded budget {cpu_budget}");
+            assert!(cpu_toks >= cpu_budget - 1200, "cpu_toks {cpu_toks} underutilized budget {cpu_budget}");
+            // Verify CPU takes the longest bodies first (min CPU len >= max non-CPU len).
+            let min_cpu = lens.iter().enumerate().filter(|&(i, _)| to_cpu[i]).map(|(_, &l)| l).min().unwrap();
+            let max_rem = lens.iter().enumerate().filter(|&(i, _)| !to_cpu[i]).map(|(_, &l)| l).max().unwrap();
+            assert!(min_cpu >= max_rem, "min_cpu {min_cpu} < max_rem {max_rem}");
+        }
+    }
 }

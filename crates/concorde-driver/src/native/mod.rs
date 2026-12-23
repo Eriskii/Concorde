@@ -49,6 +49,9 @@ const SYSTEM_FRAMEWORK_DIRS: &[&str] =
 /// Extracts macOS framework names from live `#[link(name = "..", kind = "framework")]` attributes (including
 /// `#[cfg_attr(..., link(...))]` whose predicate held) on `extern` blocks of the user and loaded library crates.
 pub fn link_frameworks(ast: &Ast, ex: &Expander, facts: &Facts, sw: &World, libs: &[LibKrate]) -> Vec<String> {
+    let Some(link_sym) = facts.syms.iter().position(|s| s == "link").map(|i| i as u32) else {
+        return vec![];
+    };
     let mut out = vec![];
     let max_k = libs.iter().map(|l| l.krate as usize).max().unwrap_or(0);
     let mut in_lib = vec![false; max_k + 1];
@@ -57,14 +60,14 @@ pub fn link_frameworks(ast: &Ast, ex: &Expander, facts: &Facts, sw: &World, libs
     }
     let (head, size, payload) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
     let (tok_lo, tok_hi) = (ast.tok_lo.as_slice(), ast.tok_hi.as_slice());
-    let in_crates = |d: u32| {
-        facts.krate.get(d as usize).is_some_and(|&k| in_lib.get(k as usize).copied().unwrap_or(false))
-    };
-    for d in 0..sw.defs.len() as u32 {
-        if sw.kind(d) != dk::FOREIGN_MOD || !in_crates(d) {
+    let krate = facts.krate.as_slice();
+    for (d, info) in sw.defs.iter().enumerate() {
+        if info.kind != dk::FOREIGN_MOD
+            || !krate.get(d).is_some_and(|&k| in_lib.get(k as usize).copied().unwrap_or(false))
+        {
             continue;
         }
-        let node = sw.defs[d as usize].node as usize;
+        let node = info.node as usize;
         if node >= ast.n_nodes {
             continue;
         }
@@ -73,13 +76,18 @@ pub fn link_frameworks(ast: &Ast, ex: &Expander, facts: &Facts, sw: &World, libs
         while c < end {
             let at = c;
             c += size[at].max(1) as usize;
-            if concorde_syntax::ast::kind_of(head[at]) != concorde_syntax::ast::ATTR {
-                continue;
-            }
-            if !facts.syms.get(payload[at] as usize).is_some_and(|s| s == "link") {
+            if concorde_syntax::ast::kind_of(head[at]) != concorde_syntax::ast::ATTR || payload[at] != link_sym {
                 continue;
             }
             let (lo, hi) = (tok_lo[at] as usize, tok_hi[at] as usize);
+            let has_fw = (lo..hi).any(|t| {
+                let (Some(&a), Some(&b)) = (ex.toks.lo.get(t), ex.toks.hi.get(t)) else { return false };
+                let bytes = ex.src.text(a, b);
+                bytes == b"\"framework\"" || bytes == b"framework"
+            });
+            if !has_fw {
+                continue;
+            }
             let mut toks = Vec::with_capacity(hi.saturating_sub(lo));
             for t in lo..hi {
                 let (Some(&a), Some(&b)) = (ex.toks.lo.get(t), ex.toks.hi.get(t)) else { break };

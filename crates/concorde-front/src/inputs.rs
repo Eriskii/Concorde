@@ -31,10 +31,13 @@ pub struct Staged {
     pub ctx_crate: GpuBuffer<u32>,
     pub n_ctx: u32,
     pub kind: GpuBuffer<u8>,
+    pub flags: GpuBuffer<u8>,
     pub aux: GpuBuffer<u32>,
     pub lo: GpuBuffer<u32>,
     pub hi: GpuBuffer<u32>,
     pub src: GpuBuffer<u8>,
+    pub sym_lo: GpuBuffer<u32>,
+    pub sym_hi: GpuBuffer<u32>,
     pub crates: Vec<CrateInfo>,
     pub mod_files: Vec<ModFile>,
     pub wk: WellKnown,
@@ -234,10 +237,9 @@ fn ctx_tables_into(ex: &Expander, m: &Merged, out: &mut [u32]) {
     } else {
         Vec::new()
     };
-    let local = crate::splice::local_rules(ex);
-    let has_local = !local.is_empty();
+    let has_local = !m.local_rules.is_empty();
     let mac_local: Vec<(bool, u32)> = if has_local {
-        let local_set: concorde_cpu::FxSet<u32> = local.into_iter().collect();
+        let local_set: concorde_cpu::FxSet<u32> = m.local_rules.iter().copied().collect();
         ex.macros
             .iter()
             .map(|mi| {
@@ -369,10 +371,13 @@ pub fn stage(
         ctx_crate,
         n_ctx: ex.hyg.ctx.len() as u32,
         kind: tb.kind,
+        flags: tb.flags,
         aux: tb.aux,
         lo: tb.lo,
         hi: tb.hi,
         src: tb.src,
+        sym_lo: tb.sym_lo.expect("TokBufs::fit allocates sym_lo"),
+        sym_hi: tb.sym_hi.expect("TokBufs::fit allocates sym_hi"),
         crates,
         mod_files: m.mod_files.clone(),
         wk: well_known(),

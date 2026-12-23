@@ -601,22 +601,92 @@ pub(crate) fn collect_live_relocs(m: &ModuleBuf, funcs: Option<&Funcs>) -> (Vec<
     let items = &m.data_items;
     let item_live = funcs.map_or(&[][..], |f| &f.item_live[..]);
     let prune_items = !items.is_empty() && item_live.len() == items.len();
-    let item_dead = |o: u32| -> bool {
+    let item_dead_hint = |o: u32, hint: &mut usize| -> bool {
         if !prune_items {
             return false;
+        }
+        let h = *hint;
+        if let Some(&(lo, len)) = items.get(h) {
+            if o >= lo {
+                if o < lo + len {
+                    return !item_live[h];
+                }
+                if let Some(&(lo2, len2)) = items.get(h + 1)
+                    && o < lo2 + len2
+                {
+                    if o >= lo2 {
+                        *hint = h + 1;
+                        return !item_live[h + 1];
+                    }
+                    return false;
+                }
+            }
         }
         let Some(i) = items.partition_point(|x| x.0 <= o).checked_sub(1) else {
             return false;
         };
+        *hint = i;
         o < items[i].0 + items[i].1 && !item_live[i]
     };
     let vfe_dead = funcs.map_or(&[][..], |f| &f.vfe_dead[..]);
-    let vfe_pruned = |r: &Reloc| {
-        !vfe_dead.is_empty() && matches!(r.target, RelocTarget::Func(_)) && vfe_dead.binary_search(&r.at).is_ok()
+    let vfe_pruned_hint = |r: &Reloc, hint: &mut usize| -> bool {
+        if vfe_dead.is_empty() || !matches!(r.target, RelocTarget::Func(_)) {
+            return false;
+        }
+        let mut h = *hint;
+        if h < vfe_dead.len() && vfe_dead[h] <= r.at {
+            while h < vfe_dead.len() && vfe_dead[h] < r.at {
+                h += 1;
+            }
+            *hint = h;
+            return h < vfe_dead.len() && vfe_dead[h] == r.at;
+        }
+        let p = vfe_dead.partition_point(|&x| x < r.at);
+        *hint = p;
+        p < vfe_dead.len() && vfe_dead[p] == r.at
     };
-    let mut data_relocs: Vec<Reloc> =
-        m.relocs.iter().copied().filter(|r| !item_dead(r.at) && !vfe_pruned(r)).collect();
-    data_relocs.sort_unstable_by_key(|r| r.at);
+    let m_relocs = m.relocs.as_slice();
+    let mut data_relocs: Vec<Reloc> = if m_relocs.len() >= 16_384 && (prune_items || !vfe_dead.is_empty()) {
+        const RELOC_CHUNK: usize = 4096;
+        let n_chunks = m_relocs.len().div_ceil(RELOC_CHUNK);
+        let mut chunks: Vec<Vec<Reloc>> = (0..n_chunks).map(|_| Vec::new()).collect();
+        let chunks_base = chunks.as_mut_ptr() as usize;
+        crate::cpu::par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+            let (mut item_hint, mut vfe_hint) = (0usize, 0usize);
+            for c in lo_c..hi_c {
+                let lo = c * RELOC_CHUNK;
+                let hi = (lo + RELOC_CHUNK).min(m_relocs.len());
+                let mut local = Vec::with_capacity(hi - lo);
+                for &r in &m_relocs[lo..hi] {
+                    if !item_dead_hint(r.at, &mut item_hint) && !vfe_pruned_hint(&r, &mut vfe_hint) {
+                        local.push(r);
+                    }
+                }
+                // SAFETY: chunk index `c` is uniquely owned by this worker.
+                unsafe { *(chunks_base as *mut Vec<Reloc>).add(c) = local };
+            }
+        });
+        let kept_n: usize = chunks.iter().map(Vec::len).sum();
+        let mut v = Vec::with_capacity(kept_n);
+        for ch in chunks {
+            v.extend(ch);
+        }
+        v
+    } else if prune_items || !vfe_dead.is_empty() {
+        let (mut item_hint, mut vfe_hint) = (0usize, 0usize);
+        let mut v = Vec::with_capacity(m_relocs.len());
+        for &r in m_relocs {
+            if !item_dead_hint(r.at, &mut item_hint) && !vfe_pruned_hint(&r, &mut vfe_hint) {
+                v.push(r);
+            }
+        }
+        v
+    } else {
+        m_relocs.to_vec()
+    };
+    if !data_relocs.is_sorted_by_key(|r| r.at) {
+        data_relocs.sort_unstable_by_key(|r| r.at);
+    }
 
     let tlv_live = funcs.map_or(&[][..], |f| &f.tlv_live[..]);
     let tlv_spans: Vec<(u32, u32, usize)> =
@@ -639,7 +709,9 @@ pub(crate) fn collect_live_relocs(m: &ModuleBuf, funcs: Option<&Funcs>) -> (Vec<
         o < tlv_spans[k].1 && !tlv_live[tlv_spans[k].2]
     };
     let mut tdata_relocs: Vec<Reloc> = m.tdata_relocs.iter().copied().filter(|r| !tlv_dead(r.at)).collect();
-    tdata_relocs.sort_unstable_by_key(|r| r.at);
+    if !tdata_relocs.is_sorted_by_key(|r| r.at) {
+        tdata_relocs.sort_unstable_by_key(|r| r.at);
+    }
     (data_relocs, tdata_relocs)
 }
 

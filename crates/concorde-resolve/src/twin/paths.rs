@@ -191,7 +191,7 @@ fn self_res(d0: &[[u32; 4]], d: u32, o: &mut u32, m: &mut Meter) -> u32 {
 
 /// Direct-mapped worker-persistent cache of module-scope `lex_lookup` results (`(mm, cr, w, ns_key) -> (res, flags)`).
 /// Pure function of immutable `Tab` tables, shared across all bodies resolved on the same worker thread.
-pub const MOD_CACHE: usize = 256;
+pub const MOD_CACHE: usize = 1024;
 
 pub struct ModCache {
     key: [[u32; 4]; MOD_CACHE],
@@ -295,8 +295,11 @@ pub(super) fn first_named_cached(
         let single_ty = n == 1 && ns_last == NS_TYPE;
         let ns_key = ns0 | ((single_ty as u32) << 2);
         if let Some(mc) = mc {
-            let slot = (w ^ mm.wrapping_mul(31) ^ cr.wrapping_mul(131) ^ ns_key.wrapping_mul(17)) as usize
-                & (MOD_CACHE - 1);
+            let h = w.wrapping_mul(0x9E37_79B1)
+                ^ mm.wrapping_mul(0x85EB_CA77)
+                ^ cr.wrapping_mul(0xC2B2_AE35)
+                ^ ns_key.wrapping_mul(0x27D4_EB2D);
+            let slot = ((h ^ (h >> 16)) as usize) & (MOD_CACHE - 1);
             if mc.key[slot] == [mm, cr, w, ns_key] {
                 *flags |= mc.val[slot][1];
                 return mc.val[slot][0];

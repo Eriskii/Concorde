@@ -548,3 +548,70 @@ fn vfe_strips_uncalled_vtable_methods_and_keeps_live_and_drop() {
     assert!(Command::new("codesign").args(["-v", "--strict", &path]).output().unwrap().status.success());
     assert_eq!(run(&path), (0, "dl".into()));
 }
+
+/// Verifies `strip::walk`'s linear `item_rels` sweep handles non-item root relocations before, between, and after
+/// `data_items`, reloc-free items, and chained item -> item -> func references identically.
+#[test]
+fn data_items_with_root_gaps_empty_items_and_chains_preserve_exact_reachability() {
+    use concorde_codegen::strip::Funcs;
+
+    let ctx = MetalContext::empty().unwrap();
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 16, blocks: 16 }).unwrap();
+    let main = m.declare_func();
+    let root_before_fn = m.declare_func();
+    let root_gap_fn = m.declare_func();
+    let root_after_fn = m.declare_func();
+    let chained_live_fn = m.declare_func();
+    let dead_item_fn = m.declare_func();
+    m.entry_func = main.0;
+
+    // Layout in `m.data`:
+    //   [root_before: 8B] -> root_before_fn (outside `data_items`: always rooted)
+    //   [item_empty:  8B] (no relocs)
+    //   [item_live_a: 8B] -> item_live_b (reached from `main`)
+    //   [root_gap:    8B] -> root_gap_fn (outside `data_items`: always rooted)
+    //   [item_dead:   8B] -> dead_item_fn (unreachable!)
+    //   [item_live_b: 8B] -> chained_live_fn (reached via item_live_a)
+    //   [root_after:  8B] -> root_after_fn (outside `data_items`: always rooted)
+    let root_before = m.add_data(&[0u8; 8], 8);
+    let item_empty = m.add_data(&[0u8; 8], 8);
+    let item_live_a = m.add_data(&[0u8; 8], 8);
+    let root_gap = m.add_data(&[0u8; 8], 8);
+    let item_dead = m.add_data(&[0u8; 8], 8);
+    let item_live_b = m.add_data(&[0u8; 8], 8);
+    let root_after = m.add_data(&[0u8; 8], 8);
+
+    // Add relocations deliberately out of order to exercise sorting + two-pointer item sweep.
+    m.add_reloc(root_after, RelocTarget::Func(root_after_fn), 0);
+    m.add_reloc(item_dead, RelocTarget::Func(dead_item_fn), 0);
+    m.add_reloc(item_live_b, RelocTarget::Func(chained_live_fn), 0);
+    m.add_reloc(root_gap, RelocTarget::Func(root_gap_fn), 0);
+    m.add_reloc(item_live_a, RelocTarget::Data(item_live_b), 0);
+    m.add_reloc(root_before, RelocTarget::Func(root_before_fn), 0);
+
+    m.data_items = vec![(item_empty, 8), (item_live_a, 8), (item_dead, 8), (item_live_b, 8)];
+
+    for f in [root_before_fn, root_gap_fn, root_after_fn, chained_live_fn, dead_item_fn] {
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        b.ret();
+        b.finish();
+    }
+    {
+        let mut b = FuncBuilder::new(&mut m, main, 0);
+        let p = b.slot(TY_PTR);
+        b.global_addr(p, false, item_live_a);
+        let rc = b.konst_new(TY_I32, 0);
+        b.ret_val(TY_I32, rc);
+        b.finish();
+    }
+
+    let fs = Funcs::reachable(&m);
+    let is_live = |f: FuncId| fs.live[fs.of_id[f.0 as usize] as usize];
+    assert!(is_live(main));
+    assert!(is_live(root_before_fn));
+    assert!(is_live(root_gap_fn));
+    assert!(is_live(root_after_fn));
+    assert!(is_live(chained_live_fn));
+    assert!(!is_live(dead_item_fn));
+    assert_eq!(fs.item_live, vec![false, true, false, true]);
+}

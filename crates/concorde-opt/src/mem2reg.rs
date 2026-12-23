@@ -105,9 +105,90 @@ pub fn run(f: &mut SsaFn) -> usize {
         return 0;
     }
 
+    // Fast path for single-block functions (no dominators, no preds, no phis!).
+    if nb == 1 {
+        let mut cur_val: Vec<Option<Val>> = vec![None; np];
+        let mut undef_zero: Vec<Option<Val>> = vec![None; np];
+        let mut entry_inits: Vec<Inst> = Vec::new();
+        let mut val_remap: Vec<Val> = vec![Val::INVALID; f.val_ty.len()];
+        let old_insts = std::mem::take(&mut f.blocks[0].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for inst in old_insts {
+            match inst {
+                Inst::SlotStore { ty, slot, val, .. } if slot_to_prom[slot.index()] != u32::MAX => {
+                    let pi = slot_to_prom[slot.index()] as usize;
+                    let cty = prom_tys[pi];
+                    let v = if ty != cty {
+                        let cast = f.new_val(cty);
+                        val_remap.push(Val::INVALID);
+                        new_insts.push(Inst::Bitcast { dst: cast, dst_ty: cty, src: val });
+                        cast
+                    } else {
+                        val
+                    };
+                    cur_val[pi] = Some(v);
+                }
+                Inst::SlotLoad { dst, ty, slot, .. } if slot_to_prom[slot.index()] != u32::MAX => {
+                    let pi = slot_to_prom[slot.index()] as usize;
+                    let cty = prom_tys[pi];
+                    let cur = if let Some(v) = cur_val[pi] {
+                        v
+                    } else if let Some(z) = undef_zero[pi] {
+                        z
+                    } else {
+                        let z = f.new_val(cty);
+                        val_remap.push(Val::INVALID);
+                        if cty == Ty::I128 {
+                            entry_inits.push(Inst::Const128 { dst: z, lo: 0, hi: 0 });
+                        } else {
+                            entry_inits.push(Inst::Const { dst: z, ty: cty, val: 0 });
+                        }
+                        undef_zero[pi] = Some(z);
+                        z
+                    };
+                    if ty.bytes() < cty.bytes() {
+                        let (src_v, src_int_ty) = if cty.is_float() {
+                            let ity = if cty == Ty::F64 { Ty::I64 } else { Ty::I32 };
+                            let cast = f.new_val(ity);
+                            val_remap.push(Val::INVALID);
+                            new_insts.push(Inst::Bitcast { dst: cast, dst_ty: ity, src: cur });
+                            (cast, ity)
+                        } else {
+                            (cur, cty)
+                        };
+                        new_insts.push(Inst::Trunc { dst, dst_ty: ty, src_ty: src_int_ty, src: src_v });
+                    } else if ty != cty {
+                        new_insts.push(Inst::Bitcast { dst, dst_ty: ty, src: cur });
+                    } else {
+                        val_remap[dst.index()] = cur;
+                    }
+                }
+                other => new_insts.push(other),
+            }
+        }
+        if !entry_inits.is_empty() {
+            let insert_at = new_insts.iter().take_while(|i| matches!(i, Inst::Param { .. })).count();
+            new_insts.splice(insert_at..insert_at, entry_inits);
+        }
+        let remap_val = |v: &mut Val| {
+            let r = resolve_remap(&val_remap, *v);
+            if r != *v {
+                *v = r;
+            }
+        };
+        for inst in &mut new_insts {
+            inst.remap_uses(remap_val);
+        }
+        f.blocks[0].insts = new_insts;
+        f.blocks[0].term.remap_uses(remap_val);
+        for sid in prom_slots {
+            f.slots[sid.index()].dead = true;
+        }
+        return np;
+    }
+
     // Step 2: Compute dominators, predecessors, and per-slot def blocks + upward-exposed use blocks.
-    let dom = DomTree::compute(f);
-    let preds = f.preds();
+    let (dom, preds) = DomTree::compute_with_preds(f);
 
     let mut def_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); np];
     let mut up_use_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); np];
@@ -146,7 +227,7 @@ pub fn run(f: &mut SsaFn) -> usize {
 
     // Only compute dominance frontiers if at least one promoted slot actually has cross-block upward-exposed uses!
     let needs_any_phi = up_use_blocks.iter().any(|u| !u.is_empty());
-    let df = if needs_any_phi { dom.frontiers(f) } else { Vec::new() };
+    let df = if needs_any_phi { dom.frontiers_with_preds(nb, &preds) } else { Vec::new() };
 
     // Step 3: Insert minimal pruned `Phi` nodes using exact backward liveness per cross-block slot.
     // `new_phis[bi]` records `(phi_index_in_block, prom_idx)` for each `Phi` inserted in this pass.
@@ -256,52 +337,106 @@ pub fn run(f: &mut SsaFn) -> usize {
 
     enum DfsStep {
         Enter(BlockId),
-        Exit(Vec<usize>),
+        Exit(usize),
     }
 
+    let mut pushed_pool: Vec<usize> = Vec::with_capacity(np.saturating_mul(2).min(256));
+    let mut succs: Vec<BlockId> = Vec::with_capacity(8);
     let mut dfs = Vec::with_capacity(dom.rpo.len().min(64) * 2);
     dfs.push(DfsStep::Enter(BlockId::ENTRY));
 
     while let Some(step) = dfs.pop() {
         match step {
-            DfsStep::Exit(pushed) => {
-                for pi in pushed {
+            DfsStep::Exit(base_len) => {
+                for pi in pushed_pool.drain(base_len..) {
                     stacks[pi].pop();
                 }
             }
             DfsStep::Enter(bb) => {
                 let bi = bb.index();
-                let mut pushed: Vec<usize> = Vec::new();
+                let base_len = pushed_pool.len();
 
                 // 4a. Push newly inserted `Phi` definitions for this block.
                 for &(phi_idx, pi) in &new_phis[bi] {
                     let dst = f.blocks[bi].phis[phi_idx].dst;
                     stacks[pi].push(dst);
-                    pushed.push(pi);
+                    pushed_pool.push(pi);
                 }
 
-                // 4b. Rewrite `SlotLoad` and `SlotStore` on promoted slots in this block.
-                let old_insts = std::mem::take(&mut f.blocks[bi].insts);
-                let mut new_insts = Vec::with_capacity(old_insts.len());
-                for inst in old_insts {
-                    match inst {
-                        Inst::SlotStore { ty, slot, val, .. } if slot_to_prom[slot.index()] != u32::MAX => {
-                            let pi = slot_to_prom[slot.index()] as usize;
-                            let cty = prom_tys[pi];
-                            let v = if ty != cty {
-                                let cast = f.new_val(cty);
-                                val_remap.push(Val::INVALID);
-                                new_insts.push(Inst::Bitcast { dst: cast, dst_ty: cty, src: val });
-                                cast
-                            } else {
-                                val
-                            };
-                            stacks[pi].push(v);
-                            pushed.push(pi);
+                // 4b. Rewrite `SlotLoad` and `SlotStore` on promoted slots in this block (skip blocks with none!).
+                let has_prom = f.blocks[bi].insts.iter().any(|inst| match *inst {
+                    Inst::SlotStore { slot, .. } | Inst::SlotLoad { slot, .. } => {
+                        slot_to_prom[slot.index()] != u32::MAX
+                    }
+                    _ => false,
+                });
+                if has_prom {
+                    let old_insts = std::mem::take(&mut f.blocks[bi].insts);
+                    let mut new_insts = Vec::with_capacity(old_insts.len());
+                    for inst in old_insts {
+                        match inst {
+                            Inst::SlotStore { ty, slot, val, .. } if slot_to_prom[slot.index()] != u32::MAX => {
+                                let pi = slot_to_prom[slot.index()] as usize;
+                                let cty = prom_tys[pi];
+                                let v = if ty != cty {
+                                    let cast = f.new_val(cty);
+                                    val_remap.push(Val::INVALID);
+                                    new_insts.push(Inst::Bitcast { dst: cast, dst_ty: cty, src: val });
+                                    cast
+                                } else {
+                                    val
+                                };
+                                stacks[pi].push(v);
+                                pushed_pool.push(pi);
+                            }
+                            Inst::SlotLoad { dst, ty, slot, .. } if slot_to_prom[slot.index()] != u32::MAX => {
+                                let pi = slot_to_prom[slot.index()] as usize;
+                                let cur = get_or_zero(
+                                    pi,
+                                    &stacks,
+                                    &mut undef_zero,
+                                    &prom_tys,
+                                    f,
+                                    &mut val_remap,
+                                    &mut entry_inits,
+                                );
+                                let cty = prom_tys[pi];
+                                if ty.bytes() < cty.bytes() {
+                                    // Little-endian narrow read at offset 0 of a wider full-store slot -> `Inst::Trunc`.
+                                    let (src_v, src_int_ty) = if cty.is_float() {
+                                        let ity = if cty == Ty::F64 { Ty::I64 } else { Ty::I32 };
+                                        let cast = f.new_val(ity);
+                                        val_remap.push(Val::INVALID);
+                                        new_insts.push(Inst::Bitcast { dst: cast, dst_ty: ity, src: cur });
+                                        (cast, ity)
+                                    } else {
+                                        (cur, cty)
+                                    };
+                                    new_insts.push(Inst::Trunc { dst, dst_ty: ty, src_ty: src_int_ty, src: src_v });
+                                } else if ty != cty {
+                                    new_insts.push(Inst::Bitcast { dst, dst_ty: ty, src: cur });
+                                } else {
+                                    val_remap[dst.index()] = cur;
+                                }
+                            }
+                            other => new_insts.push(other),
                         }
-                        Inst::SlotLoad { dst, ty, slot, .. } if slot_to_prom[slot.index()] != u32::MAX => {
-                            let pi = slot_to_prom[slot.index()] as usize;
-                            let cur = get_or_zero(
+                    }
+                    f.blocks[bi].insts = new_insts;
+                }
+
+                // 4c. Populate outgoing `Phi` operands on all CFG successors (including `Call` landing pads).
+                if needs_any_phi {
+                    succs.clear();
+                    f.blocks[bi].for_each_succ(|s| {
+                        if !succs.contains(&s) {
+                            succs.push(s);
+                        }
+                    });
+                    for &succ in &succs {
+                        let si = succ.index();
+                        for &(phi_idx, pi) in &new_phis[si] {
+                            let v = get_or_zero(
                                 pi,
                                 &stacks,
                                 &mut undef_zero,
@@ -310,55 +445,13 @@ pub fn run(f: &mut SsaFn) -> usize {
                                 &mut val_remap,
                                 &mut entry_inits,
                             );
-                            let cty = prom_tys[pi];
-                            if ty.bytes() < cty.bytes() {
-                                // Little-endian narrow read at offset 0 of a wider full-store slot -> `Inst::Trunc`.
-                                let (src_v, src_int_ty) = if cty.is_float() {
-                                    let ity = if cty == Ty::F64 { Ty::I64 } else { Ty::I32 };
-                                    let cast = f.new_val(ity);
-                                    val_remap.push(Val::INVALID);
-                                    new_insts.push(Inst::Bitcast { dst: cast, dst_ty: ity, src: cur });
-                                    (cast, ity)
-                                } else {
-                                    (cur, cty)
-                                };
-                                new_insts.push(Inst::Trunc { dst, dst_ty: ty, src_ty: src_int_ty, src: src_v });
-                            } else if ty != cty {
-                                new_insts.push(Inst::Bitcast { dst, dst_ty: ty, src: cur });
-                            } else {
-                                val_remap[dst.index()] = cur;
-                            }
+                            f.blocks[si].phis[phi_idx].args.push((bb, v));
                         }
-                        other => new_insts.push(other),
-                    }
-                }
-                f.blocks[bi].insts = new_insts;
-
-                // 4c. Populate outgoing `Phi` operands on all CFG successors (including `Call` landing pads).
-                let mut succs: Vec<BlockId> = Vec::new();
-                f.blocks[bi].for_each_succ(|s| {
-                    if !succs.contains(&s) {
-                        succs.push(s);
-                    }
-                });
-                for succ in succs {
-                    let si = succ.index();
-                    for &(phi_idx, pi) in &new_phis[si] {
-                        let v = get_or_zero(
-                            pi,
-                            &stacks,
-                            &mut undef_zero,
-                            &prom_tys,
-                            f,
-                            &mut val_remap,
-                            &mut entry_inits,
-                        );
-                        f.blocks[si].phis[phi_idx].args.push((bb, v));
                     }
                 }
 
                 // 4d. Schedule `Exit` and push dominator children in reverse order.
-                dfs.push(DfsStep::Exit(pushed));
+                dfs.push(DfsStep::Exit(base_len));
                 for &child in dom.children[bi].iter().rev() {
                     dfs.push(DfsStep::Enter(child));
                 }

@@ -178,7 +178,7 @@ impl Fx<'_, '_, '_> {
                         if self.fl(cur) & (k::F_HAS_BASE | k::F_STRUCT_REST) != 0 {
                             return Ok(false);
                         }
-                        let Some(fields) = self.cx.f.fields.get(&def).cloned() else {
+                        let Some(fields) = self.cx.f.fields.get(&def).map(Vec::as_slice) else {
                             return Ok(false);
                         };
                         if fields.len() != fts.len() {
@@ -199,7 +199,7 @@ impl Fx<'_, '_, '_> {
                             if ckids.len() != 1 {
                                 return Ok(false);
                             }
-                            let Some(fi) = self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
+                            let Some(fi) = self.tb.body.field_pos(c, fields, |f| self.cx.w.defs[f as usize].name)
                             else {
                                 return Ok(false);
                             };
@@ -293,16 +293,30 @@ impl Fx<'_, '_, '_> {
     pub fn array_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
         let tl = self.tl(t)?;
-        if self.kids(n).is_empty() {
+        let kids = self.kids(n);
+        if kids.is_empty() {
             // `[]`: nothing to store (its element type may be one the checker left open).
             let p = self.obj(0, tl.align);
             return Ok(self.load_v(p, &tl));
         }
-        if tl.size >= 16 && self.is_packable_const_ty(t) {
-            let mut bytes = vec![0u8; tl.size as usize];
-            if self.pack_const_into(n, t, &mut bytes)? {
+        if tl.size >= 16
+            && matches!(
+                self.nk(kids[0]),
+                k::E_LIT | k::E_UNARY | k::E_PAREN | k::E_TUPLE | k::E_ARRAY | k::E_STRUCT | k::E_CALL
+            )
+            && self.is_packable_const_ty(t)
+        {
+            let mut stack_buf = [0u8; 256];
+            let mut heap_buf = Vec::new();
+            let bytes: &mut [u8] = if tl.size <= 256 {
+                &mut stack_buf[..tl.size as usize]
+            } else {
+                heap_buf.resize(tl.size as usize, 0);
+                &mut heap_buf
+            };
+            if self.pack_const_into(n, t, bytes)? {
                 let p = self.dest_or_obj(n, &tl);
-                let off = self.cx.rodata(self.b.m, &bytes);
+                let off = self.cx.rodata(self.b.m, bytes);
                 let ro = self.tmp(TY_PTR);
                 self.b.global_addr(ro, true, off);
                 if tl.size > 256 {
@@ -320,7 +334,7 @@ impl Fx<'_, '_, '_> {
         let (et, _) = self.array_parts(t)?;
         let etl = self.tl(et)?;
         let p = self.dest_or_obj(n, &tl);
-        let (kids, mark) = (self.kids(n), self.arg_ents.len());
+        let mark = self.arg_ents.len();
         for (i, &c) in kids.iter().enumerate() {
             let (v, _) = self.expr_dest(c, Some(p.at(i as u32 * etl.size)))?;
             self.store_v(p.at(i as u32 * etl.size), v, &etl);
@@ -430,28 +444,43 @@ impl Fx<'_, '_, '_> {
             },
         };
         let vi = self.cx.variant_of_def(def);
-        let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+        let fields: &[u32] = self.cx.f.fields.get(&def).map_or(&[], Vec::as_slice);
         let ftys = self.field_tys(t, vi)?;
         let p = self.dest_or_obj(n, &tl);
         self.set_variant(p, t, vi)?;
-        let mut given = vec![false; fields.len()];
         // `..base` is the last child; it may be a path itself (`S { a, ..s }`).
         let base = if self.fl(n) & k::F_HAS_BASE != 0 { kids.last().copied() } else { None };
-        let inits: Vec<u32> =
-            kids[1..].iter().copied().filter(|&c| Some(c) != base && self.nk(c) == k::E_FIELD_INIT).collect();
         let has_default_rest = self.fl(n) & k::F_STRUCT_REST != 0 && base.is_none();
-        let mut init_fis = Vec::with_capacity(inits.len());
-        for &c in &inits {
+        let mut given = if has_default_rest || base.is_some() { vec![false; fields.len()] } else { Vec::new() };
+        let mut init_arr = [(0u32, 0usize); 16];
+        let mut init_len = 0usize;
+        let mut init_vec = Vec::new();
+        for &c in &kids[1..] {
+            if Some(c) == base || self.nk(c) != k::E_FIELD_INIT {
+                continue;
+            }
             let fi = (self.tb.body)
-                .field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
+                .field_pos(c, fields, |f| self.cx.w.defs[f as usize].name)
                 .ok_or("unknown field in a struct literal")?;
-            init_fis.push(fi);
-            given[fi] = true;
+            if !given.is_empty() {
+                given[fi] = true;
+            }
+            if init_vec.is_empty() && init_len < init_arr.len() {
+                init_arr[init_len] = (c, fi);
+                init_len += 1;
+            } else {
+                if init_vec.is_empty() {
+                    init_vec.reserve(kids.len());
+                    init_vec.extend_from_slice(&init_arr[..init_len]);
+                }
+                init_vec.push((c, fi));
+            }
         }
+        let inits: &[(u32, usize)] = if init_vec.is_empty() { &init_arr[..init_len] } else { &init_vec };
         let omitted: Vec<usize> =
             if has_default_rest { (0..fields.len()).filter(|&fi| !given[fi]).collect() } else { Vec::new() };
         let mark = self.arg_ents.len();
-        for (ii, (&c, &fi)) in inits.iter().zip(&init_fis).enumerate() {
+        for (ii, &(c, fi)) in inits.iter().enumerate() {
             let fp = self.field_pl(p, t, vi, fi)?;
             let (v, _) = self.expr_dest(c, Some(fp))?;
             let ftl = self.tl(ftys[fi])?;
@@ -552,7 +581,7 @@ impl Fx<'_, '_, '_> {
         }
         let tl = self.tl(t)?;
         let def = self.cx.ent(t)[1];
-        let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+        let fields: &[u32] = self.cx.f.fields.get(&def).map_or(&[], Vec::as_slice);
         let ftys = self.field_tys(t, 0)?;
         let flags = self.fl(n);
         let kids = self.kids(n);
@@ -561,8 +590,7 @@ impl Fx<'_, '_, '_> {
         let hi = if flags & k::F_RANGE_HI != 0 { it.next() } else { None };
         let p = self.obj(tl.size, tl.align);
         for (fi, &fd) in fields.iter().enumerate() {
-            let name = self.cx.name_of(fd);
-            let src = match name.as_str() {
+            let src = match self.cx.name_str(fd) {
                 "start" => lo,
                 "end" => hi,
                 _ => None,

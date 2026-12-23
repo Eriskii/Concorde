@@ -95,12 +95,18 @@ pub fn order_blocks(f: &mut SsaFn) {
     let mut visited = vec![false; n];
     let mut hot_post: Vec<BlockId> = Vec::with_capacity(n);
     let mut deferred_cold: Vec<BlockId> = Vec::new();
-    let mut stack: Vec<(BlockId, Vec<BlockId>)> = Vec::with_capacity(n.min(64));
+    let mut succ_pool: Vec<BlockId> = Vec::with_capacity(n.saturating_mul(2).min(256));
+    let mut raw_term_succs: Vec<BlockId> = Vec::with_capacity(8);
+    let mut frames: Vec<(BlockId, usize)> = Vec::with_capacity(n.min(64));
 
-    let collect_ordered_succs = |f: &SsaFn, bi: usize, cold: &[bool], deferred: &mut Vec<BlockId>| -> Vec<BlockId> {
+    let push_ordered_succs = |f: &SsaFn,
+                              bi: usize,
+                              cold: &[bool],
+                              deferred: &mut Vec<BlockId>,
+                              raw: &mut Vec<BlockId>,
+                              pool: &mut Vec<BlockId>| {
         let b = &f.blocks[bi];
         let my_depth = b.loop_depth;
-        let mut hot_succs: Vec<BlockId> = Vec::new();
         // Landing pads are always cold and deferred.
         for inst in &b.insts {
             if let Inst::Call(ci) = inst
@@ -113,65 +119,70 @@ pub fn order_blocks(f: &mut SsaFn) {
         // Order terminator successors: we want the BEST fallthrough (hot, same/deeper loop depth, `else_bb` on
         // conditional branches) to appear IMMEDIATELY AFTER `bi` in RPO. In iterative post-order DFS (`hot_post.reverse()`),
         // the successor visited LAST finishes LAST -> sits closest to `bi` in `hot_post` -> sits IMMEDIATELY AFTER `bi`
-        // in RPO! Since `succs.pop()` pops from the end, the preferred immediate successor belongs at INDEX 0!
-        let mut raw_term_succs: Vec<BlockId> = Vec::new();
+        // in RPO! Since `pool.pop()` pops from the end, the preferred immediate successor belongs at `base`!
+        raw.clear();
         match &b.term {
             Terminator::BrIf { then_bb, else_bb, .. }
             | Terminator::BrICmp { then_bb, else_bb, .. }
             | Terminator::BrICmpImm { then_bb, else_bb, .. } => {
                 // `else_bb` at index 0 so on equal loop depth it is popped LAST -> immediate fallthrough after `bi`!
-                raw_term_succs.push(*else_bb);
+                raw.push(*else_bb);
                 if *then_bb != *else_bb {
-                    raw_term_succs.push(*then_bb);
+                    raw.push(*then_bb);
                 }
             }
             _ => {
                 b.term.for_each_succ(|s| {
-                    if !raw_term_succs.contains(&s) {
-                        raw_term_succs.push(s);
+                    if !raw.contains(&s) {
+                        raw.push(s);
                     }
                 });
             }
         }
-        for s in raw_term_succs {
+        let base = pool.len();
+        for &s in raw.iter() {
             if s.index() >= n {
                 continue;
             }
             if cold[s.index()] {
                 deferred.push(s);
             } else {
-                hot_succs.push(s);
+                pool.push(s);
             }
         }
-        // Stable sort placing highest-priority successor at index 0 (popped LAST -> immediate RPO successor):
+        // Stable sort placing highest-priority successor at `base` (popped LAST -> immediate RPO successor):
         // deeper loop (`0`) < same non-zero loop (`1`) < shallower/outer (`2`), tie-broken by deeper `sd`, then
         // preserving `else_bb` before `then_bb`!
-        hot_succs.sort_by_key(|s| {
-            let sd = f.blocks[s.index()].loop_depth;
-            let loop_prio: u8 = if sd > my_depth {
-                0
-            } else if sd == my_depth && my_depth > 0 {
-                1
-            } else {
-                2
-            };
-            (loop_prio, Reverse(sd))
-        });
-        hot_succs
+        let slice = &mut pool[base..];
+        if slice.len() > 1 {
+            slice.sort_by_key(|s| {
+                let sd = f.blocks[s.index()].loop_depth;
+                let loop_prio: u8 = if sd > my_depth {
+                    0
+                } else if sd == my_depth && my_depth > 0 {
+                    1
+                } else {
+                    2
+                };
+                (loop_prio, Reverse(sd))
+            });
+        }
     };
 
     visited[0] = true;
-    let s0 = collect_ordered_succs(f, 0, &cold, &mut deferred_cold);
-    stack.push((BlockId::ENTRY, s0));
-    while let Some((b, mut succs)) = stack.pop() {
-        if let Some(next) = succs.pop() {
-            stack.push((b, succs));
+    push_ordered_succs(f, 0, &cold, &mut deferred_cold, &mut raw_term_succs, &mut succ_pool);
+    frames.push((BlockId::ENTRY, 0));
+    while let Some(&(b, base)) = frames.last() {
+        if succ_pool.len() > base {
+            let next = succ_pool.pop().unwrap();
             if !visited[next.index()] {
                 visited[next.index()] = true;
-                let ns = collect_ordered_succs(f, next.index(), &cold, &mut deferred_cold);
-                stack.push((next, ns));
+                let child_base = succ_pool.len();
+                push_ordered_succs(f, next.index(), &cold, &mut deferred_cold, &mut raw_term_succs, &mut succ_pool);
+                frames.push((next, child_base));
             }
         } else {
+            frames.pop();
             hot_post.push(b);
         }
     }
@@ -179,37 +190,38 @@ pub fn order_blocks(f: &mut SsaFn) {
 
     // Phase 2: Reachable cold blocks in RPO, appended strictly after all hot blocks!
     let mut cold_order: Vec<BlockId> = Vec::new();
-    let mut cold_stack: Vec<(BlockId, Vec<BlockId>)> = Vec::new();
     let mut cold_post: Vec<BlockId> = Vec::new();
     for seed in deferred_cold {
         if seed.index() >= n || visited[seed.index()] {
             continue;
         }
         visited[seed.index()] = true;
-        let mut ns = Vec::new();
+        succ_pool.clear();
+        frames.clear();
         f.blocks[seed.index()].for_each_succ(|s| {
             if s.index() < n && !visited[s.index()] {
-                ns.push(s);
+                succ_pool.push(s);
             }
         });
-        ns.reverse();
-        cold_stack.push((seed, ns));
+        succ_pool.reverse();
+        frames.push((seed, 0));
         cold_post.clear();
-        while let Some((b, mut succs)) = cold_stack.pop() {
-            if let Some(next) = succs.pop() {
-                cold_stack.push((b, succs));
+        while let Some(&(b, base)) = frames.last() {
+            if succ_pool.len() > base {
+                let next = succ_pool.pop().unwrap();
                 if !visited[next.index()] {
                     visited[next.index()] = true;
-                    let mut nns = Vec::new();
+                    let child_base = succ_pool.len();
                     f.blocks[next.index()].for_each_succ(|s| {
                         if s.index() < n && !visited[s.index()] {
-                            nns.push(s);
+                            succ_pool.push(s);
                         }
                     });
-                    nns.reverse();
-                    cold_stack.push((next, nns));
+                    succ_pool[child_base..].reverse();
+                    frames.push((next, child_base));
                 }
             } else {
+                frames.pop();
                 cold_post.push(b);
             }
         }
@@ -291,6 +303,14 @@ pub fn order_blocks(f: &mut SsaFn) {
 /// (`cluster_heat / est_bytes`) so dense hot query/arena/hash-table kernels pack into the first 16 KiB iTLB pages,
 /// and segregates ALL cold panic/abort/error functions strictly to the tail.
 pub fn compute_func_order(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<u32> {
+    compute_func_order_with_ranges(fns, m, None)
+}
+
+pub(crate) fn compute_func_order_with_ranges(
+    fns: &[Option<SsaFn>],
+    m: &ModuleBuf,
+    fn_ranges_hint: Option<&[(u32, u32)]>,
+) -> Vec<u32> {
     const MAX_CLUSTER_BYTES: u64 = 128 * 1024;
     const MAX_CLUSTER_FUNCS: usize = 256;
     const PAGE_DENSE_BYTES: u64 = 16 * 1024;
@@ -325,8 +345,14 @@ pub fn compute_func_order(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<u32> {
     let mut adj: Vec<Vec<(u32, u64)>> = vec![Vec::new(); n];
     let mut est_bytes: Vec<u64> = vec![16; n];
     let ops = m.ops.as_slice();
-    let fn_ranges = compute_fn_op_ranges(m);
-    let fn_ranges_ref: &[(u32, u32)] = &fn_ranges;
+    let owned_ranges: Vec<(u32, u32)>;
+    let fn_ranges_ref: &[(u32, u32)] = match fn_ranges_hint {
+        Some(r) => r,
+        None => {
+            owned_ranges = compute_fn_op_ranges(m);
+            &owned_ranges
+        }
+    };
     let adj_raw = DisjointMut::new(&mut adj);
     let bytes_raw = DisjointMut::new(&mut est_bytes);
     shared_pool().for_each_claimed(n, 64, |fid| {

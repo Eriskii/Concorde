@@ -339,7 +339,7 @@ fn write_symbols_impl(
     dst: &mut [u8],
     recs_base: usize,
     parallel: bool,
-    remap: Option<&(dyn Fn(u32) -> u32 + Sync)>,
+    remap: Option<&(dyn Fn(u32, &mut usize) -> u32 + Sync)>,
 ) {
     let nsyms = plan.kept.len();
     assert!(dst.len() >= plan.total_bytes);
@@ -354,7 +354,7 @@ fn write_symbols_impl(
         dst[sym_bytes + plan.strlen..plan.total_bytes].fill(0);
     }
     let hi_vm = ((VM_BASE >> 32) as u32).to_le_bytes();
-    let write_chunk = |c: usize, syms_ptr: *mut u8, strs_ptr: *mut u8, recs_ptr: *mut u8| {
+    let write_chunk = |c: usize, syms_ptr: *mut u8, strs_ptr: *mut u8, recs_ptr: *mut u8, hint: &mut usize| {
         let lo = c * SYM_CHUNK;
         let hi = (lo + SYM_CHUNK).min(nsyms);
         let mut s = plan.chunk_str_bases[c];
@@ -363,7 +363,7 @@ fn write_symbols_impl(
             let name = names[id as usize].as_bytes();
             let op = funcs.starts[r as usize];
             let op = match remap {
-                Some(f) => f(op),
+                Some(f) => f(op, hint),
                 None => op,
             };
             let rec = [at + 16 * idx as u32 + 8, crate::unwind::R_SYM, op, 0u32];
@@ -388,13 +388,15 @@ fn write_symbols_impl(
     let strs_base = unsafe { dst.as_mut_ptr().add(sym_bytes) } as usize;
     if parallel && nsyms >= 4096 {
         par_chunks(concorde_cpu::shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+            let mut hint = 0usize;
             for c in lo_c..hi_c {
-                write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut u8);
+                write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut u8, &mut hint);
             }
         });
     } else {
+        let mut hint = 0usize;
         for c in 0..n_chunks {
-            write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut u8);
+            write_chunk(c, syms_base as *mut u8, strs_base as *mut u8, recs_base as *mut u8, &mut hint);
         }
     }
 }
@@ -957,7 +959,7 @@ impl ImagePlan {
         m: &ModuleBuf,
         funcs: Option<&Funcs>,
         dst: &mut [u8],
-        remap: Option<&(dyn Fn(u32) -> u32 + Sync)>,
+        remap: Option<&(dyn Fn(u32, &mut usize) -> u32 + Sync)>,
     ) -> (usize, usize, usize, usize, usize) {
         let blob_aligned = self.total_blob.next_multiple_of(16);
         let regions_off = blob_aligned;
@@ -1007,14 +1009,28 @@ impl ImagePlan {
 
         let dst_base = dst.as_mut_ptr() as usize;
         let write_recs = |recs: &[[u32; 4]], base_off: usize, do_remap: bool| {
+            if recs.is_empty() {
+                return;
+            }
+            #[cfg(target_endian = "little")]
+            if !do_remap || remap.is_none() {
+                let nbytes = recs.len() * 16;
+                // SAFETY: `[u32; 4]` has no padding and native little-endian bytes match wire LE layout.
+                let src = unsafe { std::slice::from_raw_parts(recs.as_ptr() as *const u8, nbytes) };
+                // SAFETY: `dst[base_off..base_off + nbytes]` is uniquely owned inside `dst`.
+                let out = unsafe { std::slice::from_raw_parts_mut((dst_base as *mut u8).add(base_off), nbytes) };
+                par_copy_bytes(out, src);
+                return;
+            }
             let chunk = if recs.len() >= 16_384 { 4096 } else { recs.len().max(1) };
             par_chunks(concorde_cpu::shared_pool(), recs.len(), chunk, &|lo, hi| {
                 let out = dst_base as *mut u8;
+                let mut hint = 0usize;
                 for (j, &(mut r)) in recs[lo..hi].iter().enumerate() {
                     if do_remap && let Some(map) = remap {
-                        r[2] = map(r[2]);
+                        r[2] = map(r[2], &mut hint);
                         if (r[1] & 0xFF) == crate::unwind::R_DIFF {
-                            r[3] = map(r[3]);
+                            r[3] = map(r[3], &mut hint);
                         }
                     }
                     // SAFETY: disjoint 16-byte slots within `dst`.
@@ -1301,7 +1317,7 @@ pub(crate) fn build_image_for_native(
     let got_size = got_pages(m) * PAGE;
 
     // Symbol table (`LC_SYMTAB`) using direct `fn_word_off[fid]` in `R_SYM` records, ordered by ascending word offset.
-    let mut sym_items: Vec<(u32, u32)> = Vec::new(); // (word_off, fid)
+    let mut sym_items: Vec<(u32, u32)> = Vec::with_capacity(m.names.len().min(m.n_funcs)); // (word_off, fid)
     for (fid, name) in m.names.iter().enumerate().take(m.n_funcs) {
         if !name.is_empty()
             && live_ids.get(fid).copied().unwrap_or(false)
@@ -1392,29 +1408,63 @@ pub(crate) fn build_image_for_native(
         plan.write_into(m, &mut blob[data_start..data_start + data_pad as usize]);
     }
 
-    // Write local symbol table entries (`nlist_64` + string table) and collect `R_SYM` records.
-    let mut sym_recs = Vec::with_capacity(sym_items.len());
+    // Write local symbol table entries (`nlist_64` + string table) and collect `R_SYM` records (parallel when large).
+    let mut sym_recs = vec![[0u32; 4]; sym_items.len()];
     if nsyms > 0 {
         let sym_le_at = fixups_len + exports_len;
         let sym_blob_off = le_start + sym_le_at as usize;
         let str_blob_off = sym_blob_off + (nsyms as usize) * 16;
         blob[str_blob_off] = b' ';
         blob[str_blob_off + 1] = 0;
-        let mut strx = 2usize;
         let vm_hi = (VM_BASE >> 32) as u32;
-        for (idx, &(word_off, fid)) in sym_items.iter().enumerate() {
-            let name = m.names[fid as usize].as_bytes();
-            let ent = sym_blob_off + idx * 16;
-            blob[ent..ent + 4].copy_from_slice(&(strx as u32).to_le_bytes());
-            blob[ent + 4] = 0x0E; // N_SECT
-            blob[ent + 5] = 1;    // __text
-            blob[ent + 6..ent + 8].copy_from_slice(&0u16.to_le_bytes());
-            blob[ent + 8..ent + 12].copy_from_slice(&0u32.to_le_bytes());
-            blob[ent + 12..ent + 16].copy_from_slice(&vm_hi.to_le_bytes());
-            blob[str_blob_off + strx..str_blob_off + strx + name.len()].copy_from_slice(name);
-            blob[str_blob_off + strx + name.len()] = 0;
-            strx += name.len() + 1;
-            sym_recs.push([sym_le_at + (idx as u32) * 16 + 8, crate::unwind::R_SYM, word_off, 0]);
+        if nsyms >= 2048 {
+            let mut str_offs = Vec::with_capacity(sym_items.len());
+            let mut strx = 2u32;
+            for &(_, fid) in &sym_items {
+                str_offs.push(strx);
+                strx += m.names[fid as usize].len() as u32 + 1;
+            }
+            let blob_ptr = blob.as_mut_ptr() as usize;
+            let recs_ptr = sym_recs.as_mut_ptr() as usize;
+            let names = &m.names;
+            par_chunks(concorde_cpu::shared_pool(), sym_items.len(), 1024, &|lo, hi| {
+                let bp = blob_ptr as *mut u8;
+                let rp = recs_ptr as *mut [u32; 4];
+                for idx in lo..hi {
+                    let (word_off, fid) = sym_items[idx];
+                    let sx = str_offs[idx];
+                    let name = names[fid as usize].as_bytes();
+                    let ent = sym_blob_off + idx * 16;
+                    let str_at = str_blob_off + sx as usize;
+                    // SAFETY: each `idx` owns a disjoint 16-byte `nlist_64` slot, disjoint string slice, and `sym_recs[idx]`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(sx.to_le_bytes().as_ptr(), bp.add(ent), 4);
+                        *bp.add(ent + 4) = 0x0E; // N_SECT
+                        *bp.add(ent + 5) = 1;    // __text
+                        std::ptr::write_bytes(bp.add(ent + 6), 0, 6);
+                        std::ptr::copy_nonoverlapping(vm_hi.to_le_bytes().as_ptr(), bp.add(ent + 12), 4);
+                        std::ptr::copy_nonoverlapping(name.as_ptr(), bp.add(str_at), name.len());
+                        *bp.add(str_at + name.len()) = 0;
+                        *rp.add(idx) = [sym_le_at + (idx as u32) * 16 + 8, crate::unwind::R_SYM, word_off, 0];
+                    }
+                }
+            });
+        } else {
+            let mut strx = 2usize;
+            for (idx, &(word_off, fid)) in sym_items.iter().enumerate() {
+                let name = m.names[fid as usize].as_bytes();
+                let ent = sym_blob_off + idx * 16;
+                blob[ent..ent + 4].copy_from_slice(&(strx as u32).to_le_bytes());
+                blob[ent + 4] = 0x0E; // N_SECT
+                blob[ent + 5] = 1;    // __text
+                blob[ent + 6..ent + 8].copy_from_slice(&0u16.to_le_bytes());
+                blob[ent + 8..ent + 12].copy_from_slice(&0u32.to_le_bytes());
+                blob[ent + 12..ent + 16].copy_from_slice(&vm_hi.to_le_bytes());
+                blob[str_blob_off + strx..str_blob_off + strx + name.len()].copy_from_slice(name);
+                blob[str_blob_off + strx + name.len()] = 0;
+                strx += name.len() + 1;
+                sym_recs[idx] = [sym_le_at + (idx as u32) * 16 + 8, crate::unwind::R_SYM, word_off, 0];
+            }
         }
     }
 

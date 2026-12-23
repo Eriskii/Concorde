@@ -98,8 +98,7 @@ impl Funcs {
 
     /// The functions of `m`, keeping only what the image refers to.
     pub fn reachable(m: &ModuleBuf) -> Funcs {
-        let mut f = Funcs::of(m);
-        f.of_id = functions_of_ids(m, &f);
+        let mut f = Funcs::of_inner(m, true);
         let (live, item_live, tlv_live, vfe_dead, native_live) = walk(m, &f);
         f.live = live;
         f.item_live = item_live;
@@ -111,18 +110,24 @@ impl Funcs {
 
     /// The functions of `m`, all kept.
     pub fn all(m: &ModuleBuf) -> Funcs {
-        let mut f = Funcs::of(m);
+        let mut f = Funcs::of_inner(m, false);
         f.live = vec![true; f.starts.len()];
         f
     }
 
     /// The functions of `m` (none kept yet): those `m.measured` lists, and the runs of the other ops.
-    fn of(m: &ModuleBuf) -> Funcs {
+    /// When `with_of_id` is true, also populates `of_id` in the same pass over `m.measured` (checking `usable` once).
+    fn of_inner(m: &ModuleBuf, with_of_id: bool) -> Funcs {
         let ops = m.ops();
-        let Some(ms) = m.measured.as_deref().filter(|ms| usable(ms, ops.len())) else {
+        let n_ops = ops.len();
+        let Some(ms) = m.measured.as_deref().filter(|ms| usable(ms, n_ops)) else {
             let (starts, pads) = crate::unwind::functions(ops);
             let n = starts.len();
-            return Funcs { starts, pads, words: vec![u32::MAX; n], refs: vec![None; n], ..Default::default() };
+            let mut f = Funcs { starts, pads, words: vec![u32::MAX; n], refs: vec![None; n], ..Default::default() };
+            if with_of_id {
+                f.of_id = functions_of_ids_fallback(m, &f);
+            }
+            return f;
         };
         let cap = ms.funcs.len() + 64;
         let mut f = Funcs {
@@ -133,10 +138,16 @@ impl Funcs {
             ..Default::default()
         };
         f.scan(ops, 0, ms.lo);
+        let head = f.starts.len();
+        let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+        let mut of_id = if with_of_id { vec![u32::MAX; ffo.len()] } else { Vec::new() };
         // Ops after the measured ones before the next `Prologue` belong to the last measured function.
         let joined = ops.get(ms.hi as usize).is_some_and(|op| op.code != OP_PROLOGUE);
         for (k, mf) in ms.funcs.iter().enumerate() {
             f.starts.push(mf.first);
+            if with_of_id && ffo.get(mf.id as usize) == Some(&mf.first) {
+                of_id[mf.id as usize] = (head + k) as u32;
+            }
             if mf.words == u32::MAX || (joined && k + 1 == ms.funcs.len()) {
                 // Changed since it was measured (`Measured::forget`), or longer.
                 let end = ms.funcs.get(k + 1).map_or(ms.hi, |x| x.first);
@@ -149,7 +160,15 @@ impl Funcs {
                 f.refs.push(Some(mf.refs));
             }
         }
-        f.scan(ops, ms.hi, ops.len() as u32);
+        f.scan(ops, ms.hi, n_ops as u32);
+        if with_of_id {
+            let n = n_ops as u32;
+            let lookup = |o: u32| if o < n { f.holder(o).map_or(u32::MAX, |i| i as u32) } else { u32::MAX };
+            for (id, x) in of_id.iter_mut().enumerate().filter(|(_, x)| **x == u32::MAX) {
+                *x = lookup(ffo[id]);
+            }
+            f.of_id = of_id;
+        }
         f
     }
 
@@ -266,25 +285,12 @@ fn prefetch<T>(x: &T) {
 /// How far ahead (in functions) the walk asks for a function's references.
 const AHEAD: usize = 8;
 
-/// Each function id's function (index into `f.starts`; `u32::MAX` for none): from `m.measured` where it says, else
-/// looked up by its first op.
-fn functions_of_ids(m: &ModuleBuf, f: &Funcs) -> Vec<u32> {
+/// Fallback `of_id` lookup by binary-searching `f.starts` when `m.measured` is absent or unusable.
+fn functions_of_ids_fallback(m: &ModuleBuf, f: &Funcs) -> Vec<u32> {
     let n = m.n_ops as u32;
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     let lookup = |o: u32| if o < n { f.holder(o).map_or(u32::MAX, |i| i as u32) } else { u32::MAX };
     let mut of_id = vec![u32::MAX; ffo.len()];
-    if let Some(ms) = m.measured.as_deref().filter(|ms| usable(ms, n as usize)) {
-        let head = f.starts.partition_point(|&s| s < ms.lo);
-        for (k, mf) in ms.funcs.iter().enumerate() {
-            if ffo.get(mf.id as usize) == Some(&mf.first) {
-                of_id[mf.id as usize] = (head + k) as u32;
-            }
-        }
-        for (id, x) in of_id.iter_mut().enumerate().filter(|(_, x)| **x == u32::MAX) {
-            *x = lookup(ffo[id]);
-        }
-        return of_id;
-    }
     let out = Out(of_id.as_mut_ptr());
     par_chunks(shared_pool(), ffo.len(), 4096, &|lo, hi| {
         for (id, &o) in ffo.iter().enumerate().take(hi).skip(lo) {
@@ -293,6 +299,25 @@ fn functions_of_ids(m: &ModuleBuf, f: &Funcs) -> Vec<u32> {
         }
     });
     of_id
+}
+
+/// Tests whether sorted `vfe_dead` contains `at`, using a monotonic hint cursor to avoid binary searches on sorted relocs.
+#[inline]
+fn vfe_contains_hint(vfe_dead: &[u32], at: u32, hint: &mut usize) -> bool {
+    if vfe_dead.is_empty() {
+        return false;
+    }
+    let mut h = *hint;
+    if h < vfe_dead.len() && vfe_dead[h] <= at {
+        while h < vfe_dead.len() && vfe_dead[h] < at {
+            h += 1;
+        }
+        *hint = h;
+        return h < vfe_dead.len() && vfe_dead[h] == at;
+    }
+    let p = vfe_dead.partition_point(|&x| x < at);
+    *hint = p;
+    p < vfe_dead.len() && vfe_dead[p] == at
 }
 
 /// Which functions (indices into `f.starts`), data items, and TLVs the image keeps: a worklist from the roots over
@@ -309,9 +334,6 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>,
         (o < items[i].0 + items[i].1).then_some(i)
     };
     let vfe_dead = vfe_dead_reloc_offs(m);
-    let is_vfe_dead = |at: u32, target: RelocTarget| {
-        !vfe_dead.is_empty() && matches!(target, RelocTarget::Func(_)) && vfe_dead.binary_search(&at).is_ok()
-    };
     let m_relocs = m.relocs.as_slice();
     let mut rels: Vec<(u32, RelocTarget)> = if m_relocs.len() >= 16_384 && !vfe_dead.is_empty() {
         const REL_CHUNK: usize = 4096;
@@ -319,12 +341,13 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>,
         let mut chunks: Vec<Vec<(u32, RelocTarget)>> = (0..n_chunks).map(|_| Vec::new()).collect();
         let chunks_base = chunks.as_mut_ptr() as usize;
         par_chunks(shared_pool(), n_chunks, 1, &|lo_c, hi_c| {
+            let mut vfe_hint = 0usize;
             for c in lo_c..hi_c {
                 let lo = c * REL_CHUNK;
                 let hi = (lo + REL_CHUNK).min(m_relocs.len());
                 let mut local = Vec::with_capacity(hi - lo);
                 for r in &m_relocs[lo..hi] {
-                    if !is_vfe_dead(r.at, r.target) {
+                    if !(matches!(r.target, RelocTarget::Func(_)) && vfe_contains_hint(&vfe_dead, r.at, &mut vfe_hint)) {
                         local.push((r.at, r.target));
                     }
                 }
@@ -339,7 +362,12 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>,
         }
         v
     } else {
-        m_relocs.iter().filter(|r| !is_vfe_dead(r.at, r.target)).map(|r| (r.at, r.target)).collect()
+        let mut vfe_hint = 0usize;
+        m_relocs
+            .iter()
+            .filter(|r| !(matches!(r.target, RelocTarget::Func(_)) && vfe_contains_hint(&vfe_dead, r.at, &mut vfe_hint)))
+            .map(|r| (r.at, r.target))
+            .collect()
     };
     if !rels.is_sorted_by_key(|r| r.0) {
         rels.sort_by_key(|r| r.0);
@@ -419,14 +447,21 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>,
     for &(_, off) in &m.data_exports {
         w.item(item_of(off));
     }
-    // Relocations outside every listed item.
-    let mut k = 0;
+    // Single O(|items| + |rels|) two-pointer sweep: follows relocations outside every listed item AND records each
+    // item's exact `(lo, hi)` slice in `rels` so the BFS visits every reachable item in O(1) with zero binary searches.
+    let mut item_rels: Vec<(u32, u32)> = Vec::with_capacity(items.len());
+    let mut k = 0usize;
     for &(at, len) in items {
         while k < rels.len() && rels[k].0 < at {
             follow(&mut w, rels[k].1);
             k += 1;
         }
-        k = k.max(rels.partition_point(|r| r.0 < at + len));
+        let lo = k;
+        let end = at.saturating_add(len);
+        while k < rels.len() && rels[k].0 < end {
+            k += 1;
+        }
+        item_rels.push((lo as u32, k as u32));
     }
     for r in &rels[k..] {
         follow(&mut w, r.1);
@@ -442,9 +477,8 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>,
     let mut next = 0;
     loop {
         if let Some(i) = w.items.pop() {
-            let (at, len) = items[i as usize];
-            let lo = rels.partition_point(|r| r.0 < at);
-            for r in rels[lo..].iter().take_while(|r| r.0 < at + len) {
+            let (lo, hi) = item_rels[i as usize];
+            for r in &rels[lo as usize..hi as usize] {
                 follow(&mut w, r.1);
             }
             continue;
@@ -610,7 +644,9 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
     // Address-taken / ABI-rooted `FuncId`s cannot be folded without changing pointer identity (`fn_a as usize == fn_b`).
     let pinned_fid: Vec<AtomicBool> = (0..n_funcs).map(|_| AtomicBool::new(false)).collect();
     let pin = |f: u32| {
-        if let Some(slot) = pinned_fid.get(f as usize) {
+        if let Some(slot) = pinned_fid.get(f as usize)
+            && !slot.load(Ordering::Relaxed)
+        {
             slot.store(true, Ordering::Relaxed);
         }
     };
@@ -624,10 +660,12 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
     let m_relocs = m.relocs.as_slice();
     let vfe_dead = &plan.vfe_dead;
     let pin_relocs = |lo: usize, hi: usize| {
+        let mut vfe_hint = 0usize;
         for r in &m_relocs[lo..hi] {
             if let RelocTarget::Func(f) = r.target
-                && (vfe_dead.is_empty() || vfe_dead.binary_search(&r.at).is_err())
+                && !vfe_contains_hint(vfe_dead, r.at, &mut vfe_hint)
                 && let Some(slot) = pinned_fid.get(f.0 as usize)
+                && !slot.load(Ordering::Relaxed)
             {
                 slot.store(true, Ordering::Relaxed);
             }
@@ -654,22 +692,37 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
     if live_rs.len() < 2 {
         return 0;
     }
-    let scan_funcaddr = |lo: usize, hi: usize| {
-        for &r in &live_rs[lo..hi] {
+    // Fused parallel scan over live functions: pins `OP_FUNCADDR` targets (read-before-write to avoid 16-core cache-line
+    // ping-pong on hot vtable/drop targets) AND computes `(fast_sig, active_end)` while `ops[s..e]` is hot in L1 cache.
+    let mut pre_sigs = vec![(0u64, 0u32); live_rs.len()];
+    let pre_out = HashOut(pre_sigs.as_mut_ptr());
+    let scan_and_sig = |lo: usize, hi: usize| {
+        for i in lo..hi {
+            let r = live_rs[i];
             let (s, e) = (plan.starts[r] as usize, plan.end(r, n_ops) as usize);
             for op in &ops[s..e] {
                 if op.code == OP_FUNCADDR
                     && let Some(slot) = pinned_fid.get(op.a as usize)
+                    && !slot.load(Ordering::Relaxed)
                 {
                     slot.store(true, Ordering::Relaxed);
                 }
             }
+            if !plan.pads[r] && s < e && ops[s].code == OP_PROLOGUE {
+                let mut active_end = e;
+                while active_end > s + 1 && ops[active_end - 1].code == OP_NOP {
+                    active_end -= 1;
+                }
+                let sig = fast_sig(ops, s, active_end);
+                // SAFETY: each chunk writes its own disjoint index `i`.
+                unsafe { *pre_out.p().add(i) = (sig, active_end as u32) };
+            }
         }
     };
     if live_rs.len() >= 512 {
-        par_chunks(shared_pool(), live_rs.len(), 256, &scan_funcaddr);
+        par_chunks(shared_pool(), live_rs.len(), 256, &scan_and_sig);
     } else {
-        scan_funcaddr(0, live_rs.len());
+        scan_and_sig(0, live_rs.len());
     }
 
     // Per-function pin flags (O(n_funcs), zero CSR allocation).
@@ -685,38 +738,11 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
         }
     }
 
-    // Parallel `active_end` + O(1) `fast_sig` pre-filter across live functions (eliminates cold `ops` cache misses
-    // from the serial hash-table probe; zero false negatives, 100% deterministic ascending `r` order).
-    let mut pre_sigs = vec![(0u64, 0u32); live_rs.len()];
-    let pre_out = HashOut(pre_sigs.as_mut_ptr());
-    let compute_sigs = |lo: usize, hi: usize| {
-        for i in lo..hi {
-            let r = live_rs[i];
-            let s = plan.starts[r] as usize;
-            let e = plan.end(r, n_ops) as usize;
-            if plan.pads[r] || pinned_r[r] || s >= e || ops[s].code != OP_PROLOGUE {
-                continue;
-            }
-            let mut active_end = e;
-            while active_end > s + 1 && ops[active_end - 1].code == OP_NOP {
-                active_end -= 1;
-            }
-            let sig = fast_sig(ops, s, active_end);
-            // SAFETY: each chunk writes its own disjoint index `i`.
-            unsafe { *pre_out.p().add(i) = (sig, active_end as u32) };
-        }
-    };
-    if live_rs.len() >= 1024 {
-        par_chunks(shared_pool(), live_rs.len(), 256, &compute_sigs);
-    } else {
-        compute_sigs(0, live_rs.len());
-    }
-
     let mut elig_meta: Vec<(usize, usize)> = Vec::with_capacity(live_rs.len());
     let mut sig_first: FxMap<u64, u32> = FxMap::with_capacity_and_hasher(live_rs.len(), Default::default());
     let mut need_hash: Vec<bool> = Vec::with_capacity(live_rs.len());
     for (&r, &(sig, active_end)) in live_rs.iter().zip(&pre_sigs) {
-        if active_end == 0 {
+        if active_end == 0 || pinned_r[r] {
             continue;
         }
         let idx = elig_meta.len() as u32;

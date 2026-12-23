@@ -308,11 +308,11 @@ impl Expander {
     }
 
     /// `resolve_call` reusing a per-worker ancestor context memo during a read-only parallel resolution batch.
-    pub(super) fn resolve_call_memo(&self, call: u32, memo: &mut ResolveCtxMemo) -> Option<u32> {
+    pub(super) fn resolve_call_memo(&self, call: u32, memo: &mut ResolveCtxMemo<'_>) -> Option<u32> {
         self.resolve_call_with(call, Some(memo))
     }
 
-    fn resolve_call_with(&self, call: u32, memo: Option<&mut ResolveCtxMemo>) -> Option<u32> {
+    fn resolve_call_with(&self, call: u32, memo: Option<&mut ResolveCtxMemo<'_>>) -> Option<u32> {
         let a = &self.arena;
         let global = a.flags(call as usize) & crate::arena::F_GLOBAL != 0;
         let mut segs: SmallBuf<(u32, u32), 8> = SmallBuf::new();
@@ -329,11 +329,6 @@ impl Expander {
         self.with_renames(|r| r.alias_names.contains(&name))
     }
 
-    /// Runs `f` with a shared reference to the set of `use ... as alias;` symbol names (single lock for batch scans).
-    pub(crate) fn with_use_aliases<T>(&self, f: impl FnOnce(&concorde_cpu::FxSet<u32>) -> T) -> T {
-        self.with_renames(|r| f(&r.alias_names))
-    }
-
     /// Resolves a macro path as written at node `at`: `segs` are `(name, first token)` of its segments.
     pub fn resolve_path(&self, at: u32, segs: &[(u32, u32)], global: bool) -> Option<u32> {
         self.resolve_path_top(at, segs, global, None, None)
@@ -345,7 +340,7 @@ impl Expander {
         at: u32,
         segs: &[(u32, u32)],
         global: bool,
-        memo: &mut ResolveCtxMemo,
+        memo: &mut ResolveCtxMemo<'_>,
     ) -> Option<u32> {
         self.resolve_path_top(at, segs, global, None, Some(memo))
     }
@@ -356,7 +351,7 @@ impl Expander {
         at: u32,
         segs: &[(u32, u32)],
         dollar: Option<u16>,
-        memo: &mut ResolveCtxMemo,
+        memo: &mut ResolveCtxMemo<'_>,
     ) -> Option<u32> {
         self.resolve_path_top(at, segs, false, dollar, Some(memo))
     }
@@ -366,7 +361,7 @@ impl Expander {
         at: u32,
         name: u32,
         tag: u8,
-        mut memo: Option<&mut ResolveCtxMemo>,
+        mut memo: Option<&mut ResolveCtxMemo<'_>>,
         bare_local: bool,
         compute: impl FnOnce(u16) -> Option<u32>,
     ) -> Option<u32> {
@@ -409,7 +404,7 @@ impl Expander {
         segs: &[(u32, u32)],
         global: bool,
         dollar: Option<u16>,
-        mut memo: Option<&mut ResolveCtxMemo>,
+        mut memo: Option<&mut ResolveCtxMemo<'_>>,
     ) -> Option<u32> {
         let last = segs.last()?.0;
         if segs.len() == 1 && !global {
@@ -458,37 +453,79 @@ impl Expander {
 
     /// Ensures `renames` is caught up and computes `(epoch, own_crate, module_node, inner_use_block)` in one walk.
     fn resolve_context(&self, at: u32) -> ((usize, u64), u16, u32, u32) {
-        let a = &self.arena;
-        let (rev, inner_block, mod_node, root) = self.with_renames(|r| {
-            let has_blocks = !r.block_anchors.is_empty();
-            let mut inner_block = if has_blocks && a.kind(at as usize) == k::E_BLOCK && r.block_anchors.contains(&at) {
-                at
-            } else {
-                NONE
-            };
-            let (mut mod_node, mut cur) = (NONE, at);
-            loop {
-                let p = a.parent[cur as usize];
-                if p == NONE {
-                    return (r.rev, inner_block, mod_node, cur);
-                }
-                match a.kind(p as usize) {
-                    k::E_BLOCK if inner_block == NONE && has_blocks && r.block_anchors.contains(&p) => {
-                        inner_block = p;
-                    }
-                    k::MOD if mod_node == NONE => mod_node = p,
-                    _ => {}
-                }
-                cur = p;
-            }
-        });
-        let own = self.root_crate.get(&root).copied().unwrap_or(0);
-        ((self.macros.len(), rev), own, mod_node, inner_block)
+        self.with_renames(|r| self.resolve_context_with(at, r))
     }
 
-    /// Cached `resolve_context` reusing the enclosing `E_BLOCK | MOD | FILE` anchor during a read-only parallel batch.
-    fn resolve_context_memo(&self, at: u32, memo: &mut ResolveCtxMemo) -> ((usize, u64), u16, u32, u32) {
+    fn resolve_context_with(&self, at: u32, r: &Renames) -> ((usize, u64), u16, u32, u32) {
         let a = &self.arena;
+        let has_blocks = !r.block_anchors.is_empty();
+        let inner_block = if has_blocks && a.kind(at as usize) == k::E_BLOCK && r.block_anchors.contains(&at) {
+            at
+        } else {
+            NONE
+        };
+        self.resolve_context_up(at, r, has_blocks, NONE, inner_block)
+    }
+
+    #[inline]
+    fn resolve_context_up(
+        &self,
+        mut cur: u32,
+        r: &Renames,
+        has_blocks: bool,
+        mut mod_node: u32,
+        mut inner_block: u32,
+    ) -> ((usize, u64), u16, u32, u32) {
+        let a = &self.arena;
+        loop {
+            let p = a.parent[cur as usize];
+            if p == NONE {
+                let own = self.root_crate.get(&cur).copied().unwrap_or(0);
+                return ((self.macros.len(), r.rev), own, mod_node, inner_block);
+            }
+            match a.kind(p as usize) {
+                k::E_BLOCK if inner_block == NONE && has_blocks && r.block_anchors.contains(&p) => {
+                    inner_block = p;
+                }
+                k::MOD if mod_node == NONE => mod_node = p,
+                _ => {}
+            }
+            cur = p;
+        }
+    }
+
+    /// Cached `resolve_context` reusing the enclosing `MOD | FILE | use-bearing E_BLOCK` anchor during a read-only
+    /// parallel batch (zero `RwLock::read()` calls when `memo` holds `&Renames`).
+    fn resolve_context_memo(&self, at: u32, memo: &mut ResolveCtxMemo<'_>) -> ((usize, u64), u16, u32, u32) {
+        let a = &self.arena;
+        if let Some(r) = memo.renames {
+            let has_blocks = !r.block_anchors.is_empty();
+            if !(has_blocks && a.kind(at as usize) == k::E_BLOCK && r.block_anchors.contains(&at)) {
+                let mut anc = a.parent[at as usize];
+                while anc != NONE {
+                    match a.kind(anc as usize) {
+                        k::MOD | k::FILE => break,
+                        k::E_BLOCK if has_blocks && r.block_anchors.contains(&anc) => break,
+                        _ => anc = a.parent[anc as usize],
+                    }
+                }
+                if anc != NONE {
+                    if memo.anchor == anc {
+                        return memo.ctx;
+                    }
+                    let (mod_node, inner_block) = match a.kind(anc as usize) {
+                        k::MOD => (anc, NONE),
+                        k::E_BLOCK => (NONE, anc),
+                        _ => (NONE, NONE),
+                    };
+                    let ctx = self.resolve_context_up(anc, r, has_blocks, mod_node, inner_block);
+                    memo.anchor = anc;
+                    memo.ctx = ctx;
+                    return ctx;
+                }
+            }
+            return self.resolve_context_with(at, r);
+        }
         if a.kind(at as usize) != k::E_BLOCK {
             let mut anc = a.parent[at as usize];
             while anc != NONE && !matches!(a.kind(anc as usize), k::E_BLOCK | k::MOD | k::FILE) {
@@ -553,7 +590,7 @@ impl Expander {
         })
     }
 
-    pub(super) fn resolve_imported_memo(&self, at: u32, name: u32, memo: &mut ResolveCtxMemo) -> Option<u32> {
+    pub(super) fn resolve_imported_memo(&self, at: u32, name: u32, memo: &mut ResolveCtxMemo<'_>) -> Option<u32> {
         self.cached_bare(at, name, 2, Some(memo), false, |own| {
             self.resolve_local_use(at, own, name, 0, &mut UseSeen::default(), true)
         })

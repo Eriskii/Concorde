@@ -49,9 +49,17 @@ impl Expander {
 
     /// `resolve_call` of the nodes of `calls` that `take` takes (`None` for the others), on the pool for many.
     fn resolve_calls(&self, calls: &[u32], take: &(dyn Fn(u32) -> bool + Sync)) -> Vec<Option<u32>> {
-        self.par_map_blocks_with(calls.len(), 64, calls.len() / 16, super::scope::ResolveCtxMemo::default, |memo, i| {
-            let node = calls[i];
-            take(node).then(|| self.resolve_call_memo(node, memo)).flatten()
+        self.with_renames_read(|ren| {
+            self.par_map_blocks_with(
+                calls.len(),
+                64,
+                calls.len() / 16,
+                || super::scope::ResolveCtxMemo::with_renames(ren),
+                |memo, i| {
+                    let node = calls[i];
+                    take(node).then(|| self.resolve_call_memo(node, memo)).flatten()
+                },
+            )
         })
     }
 
@@ -296,26 +304,32 @@ impl Expander {
             self.prescan_uses();
         }
         let n_calls = calls.len();
-        let prepped = self.par_map_blocks_with(
-            n_calls,
-            64,
-            n_calls / 4,
-            super::scope::ResolveCtxMemo::default,
-            |memo, idx| {
-                let node = calls[idx];
-                if self.dead[node as usize] != 0 {
-                    return (None, false, false, None);
-                }
-                let meta = self.call_of_node(node);
-                let docs = meta.is_some_and(|call| {
-                    !(held_from != u16::MAX && self.crate_of(node) >= held_from)
-                        && self.has_docs(call.args.0, call.args.1)
-                });
-                let is_held = no_rules_attrs && self.pm_in_held(node, &pre_held);
-                let res = (no_rules_attrs && !is_held).then(|| self.resolve_call_memo(node, memo)).flatten();
-                (meta, docs, is_held, res)
-            },
-        );
+        let prepped = if n_calls == 0 {
+            vec![]
+        } else {
+            self.with_renames_read(|ren| {
+                self.par_map_blocks_with(
+                    n_calls,
+                    64,
+                    n_calls / 4,
+                    || super::scope::ResolveCtxMemo::with_renames(ren),
+                    |memo, idx| {
+                        let node = calls[idx];
+                        if self.dead[node as usize] != 0 {
+                            return (None, false, false, None);
+                        }
+                        let meta = self.call_of_node(node);
+                        let docs = meta.is_some_and(|call| {
+                            !(held_from != u16::MAX && self.crate_of(node) >= held_from)
+                                && self.has_docs(call.args.0, call.args.1)
+                        });
+                        let is_held = no_rules_attrs && self.pm_in_held(node, &pre_held);
+                        let res = (no_rules_attrs && !is_held).then(|| self.resolve_call_memo(node, memo)).flatten();
+                        (meta, docs, is_held, res)
+                    },
+                )
+            })
+        };
         let mut doc_args: concorde_cpu::FxMap<u32, (usize, usize)> = Default::default();
         for (&node, &(meta, docs, is_held, pre)) in calls.iter().zip(&prepped) {
             if !docs {
@@ -469,7 +483,9 @@ impl Expander {
             self.stats.push(st.clone());
             return Ok(loaded.then_some(st));
         }
-        outs.sort_by_key(|o| o.lo);
+        if !outs.is_sorted_by_key(|o| o.lo) {
+            outs.sort_by_key(|o| o.lo);
+        }
         let starts: Vec<u32> = outs.iter().map(|o| o.lo).collect();
         let jobs: Vec<(u32, u32, u32)> = outs.iter().map(|o| (o.scope, o.macro_id, o.arm)).collect();
         let round_hi = self.toks.len();

@@ -90,6 +90,14 @@ impl Facts {
     pub fn lookup(&self, path: &str) -> u32 {
         self.def(path).unwrap_or(u32::MAX)
     }
+    /// Batch-resolves `paths` in one pass via [`DefPaths::find_first_many`] (never triggers the ~6 MB full index).
+    pub fn defs_many(&self, paths: &[&str]) -> Vec<Option<u32>> {
+        self.paths.find_first_many(paths)
+    }
+    /// Like [`Self::defs_many`], mapping missing entries to `u32::MAX`.
+    pub fn lookups_many(&self, paths: &[&str]) -> Vec<u32> {
+        self.paths.find_first_many(paths).into_iter().map(|x| x.unwrap_or(u32::MAX)).collect()
+    }
 }
 
 impl Names for Facts {

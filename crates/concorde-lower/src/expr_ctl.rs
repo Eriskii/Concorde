@@ -77,8 +77,8 @@ impl Fx<'_, '_, '_> {
         let (dst, tl) = self.result_dst_at(n, t)?;
         let kids = self.kids(n);
         let labeled = self.fl(n) & k::F_BLOCK_LABEL != 0;
-        let end = self.b.new_block();
-        if labeled {
+        let end = labeled.then(|| self.b.new_block());
+        if let Some(end) = end {
             let label = self.tb.body.payload[kids[0] as usize];
             let l = self.loop_cx(label, end, None, dst, self.scopes.len(), n);
             self.loops.push(l);
@@ -86,15 +86,18 @@ impl Fx<'_, '_, '_> {
         self.push_scope();
         // (What `super let`s hold for the statement around the block comes after this, `stmt`.)
         let held_mark = self.temps.len();
-        let stmts: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::LIFETIME).collect();
+        let last_stmt_idx = kids.iter().rposition(|&c| self.nk(c) != k::LIFETIME);
         // Edition 2024 drops the tail's temporaries before the block's locals; older editions after them (they belong
         // to the enclosing statement or terminating scope).
         let mut tail = None;
         // A `let` initializer's extension reaches through the tail, not into the statements (but `super let`s).
         let ext = std::mem::replace(&mut self.extending, false);
         let saved_super = std::mem::replace(&mut self.super_ext, ext);
-        for (i, &c) in stmts.iter().enumerate() {
-            if i + 1 == stmts.len() && self.nk(c) == k::STMT_EXPR {
+        for (i, &c) in kids.iter().enumerate() {
+            if self.nk(c) == k::LIFETIME {
+                continue;
+            }
+            if Some(i) == last_stmt_idx && self.nk(c) == k::STMT_EXPR {
                 let Some(e) = self.flatten_tail_stmts(c)? else { continue };
                 let mark = self.temps.len();
                 let late = self.node_edition(n) < 2024;
@@ -129,7 +132,7 @@ impl Fx<'_, '_, '_> {
         if term && (tail.is_some() || self.temps.len() > held_mark) {
             self.flush_temps(held_mark)?;
         }
-        if labeled {
+        if let Some(end) = end {
             self.loops.pop();
             self.enter(end);
         }
@@ -199,10 +202,9 @@ impl Fx<'_, '_, '_> {
         self.loops.push(l);
         let kids = self.kids(n);
         self.push_scope();
-        let stmts: Vec<u32> = kids.iter().copied().filter(|&c| self.nk(c) != k::LIFETIME).collect();
-        let tail = stmts.last().copied().filter(|&c| self.nk(c) == k::STMT_EXPR);
-        for &c in &stmts {
-            if Some(c) != tail {
+        let tail = kids.iter().rev().copied().find(|&c| self.nk(c) != k::LIFETIME).filter(|&c| self.nk(c) == k::STMT_EXPR);
+        for &c in &kids {
+            if self.nk(c) != k::LIFETIME && Some(c) != tail {
                 self.stmt(c)?;
             }
         }
@@ -355,9 +357,95 @@ impl Fx<'_, '_, '_> {
         Ok(())
     }
 
-    /// Evaluates a side-effect-free compile-time boolean condition (e.g. `T::IS_ZST`, `!T::IS_ZST`, or a bool
-    /// `ASSOC_CONST`/`CONST`) so `if_expr` can elide dead monomorphization branches (`slice::Iter::next`, `Vec`,
-    /// `BTreeMap`, `hashbrown`).
+    /// Evaluates a side-effect-free compile-time unsigned integer expression (`size_of::<T>()`, `align_of::<T>()`,
+    /// primitive `::BITS`, literals, and single-tail `const { ... }` wrappers) for zero-cost dead-branch elision.
+    fn try_const_u64(&mut self, n: u32) -> Option<u64> {
+        if self.tb.adj.get(&n).is_some_and(|a| !a.is_empty()) {
+            return None;
+        }
+        match self.nk(n) {
+            k::E_PAREN => self.try_const_u64(self.kids(n)[0]),
+            k::E_BLOCK if self.fl(n) & k::F_CONST != 0 => {
+                let kids = self.kids(n);
+                if kids.len() == 1 && self.nk(kids[0]) == k::STMT_EXPR {
+                    let sk = self.kids(kids[0]);
+                    if sk.len() == 1 {
+                        return self.try_const_u64(sk[0]);
+                    }
+                }
+                None
+            }
+            k::E_LIT if self.tb.body.lit[n as usize] == concorde_check::ast::lit::INT => {
+                let ty = self.nty(n).ok()?;
+                let (ir_ty, false) = self.cx.tint(ty)? else { return None };
+                if ir_ty == TY_I128 {
+                    return None;
+                }
+                let mask = if ir_ty == TY_I64 { u64::MAX } else { (1u64 << (8u32 << ir_ty)) - 1 };
+                Some(self.tb.body.litval[n as usize] & mask)
+            }
+            k::E_CALL => {
+                let kids = self.kids(n);
+                if kids.len() != 1 {
+                    return None;
+                }
+                let &(d, ref a) = self.tb.callee.get(&kids[0])?;
+                if a.len() != 1 || !self.cx.in_core_or_alloc(d) {
+                    return None;
+                }
+                let name = self.cx.name_str(d);
+                if !matches!(name, "size_of" | "align_of" | "min_align_of" | "pref_align_of") {
+                    return None;
+                }
+                let path = self.cx.path_str(d);
+                if !matches!(
+                    path,
+                    "core::mem::size_of"
+                        | "core::mem::align_of"
+                        | "core::intrinsics::size_of"
+                        | "core::intrinsics::align_of"
+                        | "core::intrinsics::min_align_of"
+                        | "core::intrinsics::pref_align_of"
+                ) {
+                    return None;
+                }
+                let raw = a[0];
+                let ty = self.mono(raw).ok()?;
+                let tl = self.tl(ty).ok()?;
+                Some(if name == "size_of" { tl.l.size } else { tl.align.max(1) as u64 })
+            }
+            k::E_PATH => {
+                use concorde_resolve::consts::dk;
+                let ty = self.nty(n).ok()?;
+                let (ir_ty, false) = self.cx.tint(ty)? else { return None };
+                if ir_ty == TY_I128 {
+                    return None;
+                }
+                let &(d, ref a) = self.tb.callee.get(&n)?;
+                if a.is_empty()
+                    && matches!(self.cx.w.kind(d), dk::CONST | dk::ASSOC_CONST)
+                    && self.cx.in_core_or_alloc(d)
+                    && self.cx.name_str(d) == "BITS"
+                {
+                    return match self.cx.path_str(d) {
+                        "core::num::<impl u8>::BITS" | "core::num::<impl i8>::BITS" => Some(8),
+                        "core::num::<impl u16>::BITS" | "core::num::<impl i16>::BITS" => Some(16),
+                        "core::num::<impl u32>::BITS" | "core::num::<impl i32>::BITS" => Some(32),
+                        "core::num::<impl u64>::BITS" | "core::num::<impl i64>::BITS" => Some(64),
+                        "core::num::<impl u128>::BITS" | "core::num::<impl i128>::BITS" => Some(128),
+                        "core::num::<impl usize>::BITS" | "core::num::<impl isize>::BITS" => Some(64),
+                        _ => None,
+                    };
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates a side-effect-free compile-time boolean condition (e.g. `T::IS_ZST`, `size_of::<T>() == 0`,
+    /// `needs_drop::<T>()`, `const { ... }`, short-circuit `false && ..` / `true || ..`, or bool `CONST`/`ASSOC_CONST`)
+    /// so `if_expr` elides dead monomorphization branches (`Vec`, `RawVec`, `slice`, `BTreeMap`, `hashbrown`, `std`).
     fn try_const_bool(&mut self, n: u32) -> Option<bool> {
         if self.tb.adj.get(&n).is_some_and(|a| !a.is_empty()) {
             return None;
@@ -367,6 +455,16 @@ impl Fx<'_, '_, '_> {
                 Some(self.tb.body.litval[n as usize] != 0)
             }
             k::E_PAREN => self.try_const_bool(self.kids(n)[0]),
+            k::E_BLOCK if self.fl(n) & k::F_CONST != 0 => {
+                let kids = self.kids(n);
+                if kids.len() == 1 && self.nk(kids[0]) == k::STMT_EXPR {
+                    let sk = self.kids(kids[0]);
+                    if sk.len() == 1 {
+                        return self.try_const_bool(sk[0]);
+                    }
+                }
+                None
+            }
             k::E_UNARY
                 if self.fl(n) & 3 == k::U_NOT && {
                     let kid = self.kids(n)[0];
@@ -377,17 +475,80 @@ impl Fx<'_, '_, '_> {
             {
                 Some(!self.try_const_bool(self.kids(n)[0])?)
             }
+            k::E_BINARY => {
+                let op = self.fl(n) & k::F_OP_MASK;
+                let kids = self.kids(n);
+                match op {
+                    k::B_AND | k::B_OR => {
+                        if self.has_let(kids[0]) || self.has_let(kids[1]) {
+                            return None;
+                        }
+                        let lv = self.try_const_bool(kids[0])?;
+                        if op == k::B_AND {
+                            if !lv {
+                                (!has_const_block(&self.tb.body, kids[1])).then_some(false)
+                            } else {
+                                self.try_const_bool(kids[1])
+                            }
+                        } else if lv {
+                            (!has_const_block(&self.tb.body, kids[1])).then_some(true)
+                        } else {
+                            self.try_const_bool(kids[1])
+                        }
+                    }
+                    k::B_EQ | k::B_NE | k::B_LT | k::B_LE | k::B_GT | k::B_GE => {
+                        let lt = self.nty(kids[0]).ok()?;
+                        let rt = self.nty(kids[1]).ok()?;
+                        if lt != rt {
+                            return None;
+                        }
+                        let (l_ir, false) = self.cx.tint(lt)? else { return None };
+                        if l_ir == TY_I128 {
+                            return None;
+                        }
+                        let lv = self.try_const_u64(kids[0])?;
+                        let rv = self.try_const_u64(kids[1])?;
+                        Some(match op {
+                            k::B_EQ => lv == rv,
+                            k::B_NE => lv != rv,
+                            k::B_LT => lv < rv,
+                            k::B_LE => lv <= rv,
+                            k::B_GT => lv > rv,
+                            _ => lv >= rv,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            k::E_CALL => {
+                let kids = self.kids(n);
+                if kids.len() != 1 {
+                    return None;
+                }
+                let &(d, ref a) = self.tb.callee.get(&kids[0])?;
+                if a.len() == 1
+                    && self.cx.in_core_or_alloc(d)
+                    && self.cx.name_str(d) == "needs_drop"
+                    && matches!(self.cx.path_str(d), "core::mem::needs_drop" | "core::intrinsics::needs_drop")
+                {
+                    let raw = a[0];
+                    let ty = self.mono(raw).ok()?;
+                    return Some(self.cx.needs_drop(ty));
+                }
+                None
+            }
             k::E_PATH if self.nty(n).ok() == Some(concorde_ty::consts::ty::BOOL) => {
                 use concorde_resolve::consts::dk;
-                let (d, a) = self.tb.callee.get(&n).cloned()?;
+                let &(d, ref a) = self.tb.callee.get(&n)?;
                 if !matches!(self.cx.w.kind(d), dk::CONST | dk::ASSOC_CONST) {
                     return None;
                 }
                 if self.cx.in_core_or_alloc(d) && self.cx.name_str(d) == "IS_ZST" && a.len() == 1 {
-                    let ty = self.mono(a[0]).ok()?;
+                    let raw = a[0];
+                    let ty = self.mono(raw).ok()?;
                     return Some(self.tl(ty).ok()?.size == 0);
                 }
-                let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>().ok()?;
+                let (_, args) = self.mono_callee(n).ok()??;
                 let concorde_ty::solve_cpu::Instance::Item { def: rd, args: ra } =
                     self.cx.resolve_instance(d, &args)
                 else {
@@ -406,34 +567,45 @@ impl Fx<'_, '_, '_> {
         let kids = self.kids(n);
         let has_else = self.fl(n) & k::F_HAS_ELSE != 0;
         let npairs = if has_else { (kids.len() - 1) / 2 } else { kids.len() / 2 };
-        if npairs == 1
-            && !self.in_coro()
-            && !self.cx.ceval.mode
-            && !self.has_let(kids[0])
-            && let Some(val) = self.try_const_bool(kids[0])
-        {
-            let dead = if val { has_else.then(|| kids[2]) } else { Some(kids[1]) };
-            let dead_has_const = dead.is_some_and(|root| {
-                let body = &self.tb.body;
-                let end = body.end(root) as usize;
-                (root as usize..end).any(|i| body.kind[i] == k::E_BLOCK && body.flags[i] & k::F_CONST != 0)
-            });
-            if !dead_has_const {
-                return match (val, has_else) {
-                    (true, _) => {
-                        self.term_into(kids[1], dst)?;
-                        Ok(self.finish_result(dst, &tl))
+        let mut first_live = 0usize;
+        if npairs >= 1 && !self.in_coro() && !self.cx.ceval.mode {
+            while first_live < npairs {
+                let cond = kids[2 * first_live];
+                if self.has_let(cond) {
+                    break;
+                }
+                match self.try_const_bool(cond) {
+                    Some(false) => {
+                        if has_const_block(&self.tb.body, kids[2 * first_live + 1]) {
+                            break;
+                        }
+                        first_live += 1;
                     }
-                    (false, true) => {
-                        self.term_into(kids[2], dst)?;
-                        Ok(self.finish_result(dst, &tl))
+                    Some(true) => {
+                        let tail_has_const = ((first_live + 1)..npairs).any(|j| {
+                            has_const_block(&self.tb.body, kids[2 * j])
+                                || has_const_block(&self.tb.body, kids[2 * j + 1])
+                        }) || (has_else && has_const_block(&self.tb.body, *kids.last().unwrap()));
+                        if !tail_has_const {
+                            self.term_into(kids[2 * first_live + 1], dst)?;
+                            return Ok(self.finish_result(dst, &tl));
+                        }
+                        break;
                     }
-                    (false, false) => Ok(V::Zst),
+                    None => break,
+                }
+            }
+            if first_live == npairs {
+                return if has_else {
+                    self.term_into(*kids.last().unwrap(), dst)?;
+                    Ok(self.finish_result(dst, &tl))
+                } else {
+                    Ok(V::Zst)
                 };
             }
         }
         let end = self.b.new_block();
-        for i in 0..npairs {
+        for i in first_live..npairs {
             let (cond, blk) = (kids[2 * i], kids[2 * i + 1]);
             let (then, next) = (self.b.new_block(), self.b.new_block());
             self.push_scope();
@@ -452,17 +624,21 @@ impl Fx<'_, '_, '_> {
             self.extending = ext;
             self.tail_level = None;
             r?;
-            let ents = self.temps[mark..].to_vec();
-            let binds = self.scopes.last().unwrap().clone();
+            let has_ents = self.temps.len() > mark;
+            let has_binds = !self.scopes.last().unwrap().is_empty();
+            let ents = if has_ents { self.temps[mark..].to_vec() } else { Vec::new() };
+            let binds = if !is_let && has_binds { self.scopes.last().unwrap().clone() } else { Vec::new() };
             self.b.place(then);
-            if !is_let {
+            if !is_let && has_ents {
                 self.temps.truncate(mark);
                 self.drop_ents(&ents)?;
             }
             self.term_into(blk, dst)?;
             if is_let && !late {
-                let s = self.scopes.last().unwrap().clone();
-                self.drop_ents(&by_seq(&s, &ents))?;
+                if has_ents || !self.scopes.last().unwrap().is_empty() {
+                    let s = self.scopes.last().unwrap().clone();
+                    self.drop_ents(&by_seq(&s, &ents))?;
+                }
                 self.pop_scope_quiet();
             } else {
                 self.pop_scope()?;
@@ -473,7 +649,7 @@ impl Fx<'_, '_, '_> {
                 if !late {
                     self.temps.truncate(mark);
                 }
-            } else {
+            } else if has_ents || !binds.is_empty() {
                 self.temps.truncate(mark);
                 self.drop_ents(&by_seq(&binds, &ents))?;
             }
@@ -488,9 +664,17 @@ impl Fx<'_, '_, '_> {
     pub fn loop_expr(&mut self, n: u32) -> R<V> {
         let t = self.nty(n)?;
         let (dst, tl) = self.result_dst_at(n, t)?;
-        let kids = self.kids(n);
-        let label = if self.fl(n) & k::F_LABEL != 0 { self.tb.body.payload[kids[0] as usize] } else { NONE };
-        let kids: Vec<u32> = kids.into_iter().filter(|&c| self.nk(c) != k::LIFETIME).collect();
+        let raw_kids = self.kids(n);
+        let has_label = self.fl(n) & k::F_LABEL != 0;
+        let label = if has_label { self.tb.body.payload[raw_kids[0] as usize] } else { NONE };
+        let start = usize::from(raw_kids.first().is_some_and(|&c| self.nk(c) == k::LIFETIME));
+        let kids_owned: Vec<u32>;
+        let kids: &[u32] = if raw_kids[start..].iter().all(|&c| self.nk(c) != k::LIFETIME) {
+            &raw_kids[start..]
+        } else {
+            kids_owned = raw_kids.into_iter().filter(|&c| self.nk(c) != k::LIFETIME).collect();
+            &kids_owned
+        };
         let (head, done) = (self.b.new_block(), self.b.new_block());
         let depth = self.scopes.len();
         let mut exit_ents = vec![];
@@ -903,6 +1087,14 @@ impl Fx<'_, '_, '_> {
         let op = self.field_pl(cp, t, ok_var, 0)?;
         Ok(Some(self.load_v(op, &otl)))
     }
+}
+
+/// Whether subtree `root` contains a `const { ... }` block (which Rust still requires to be evaluated for
+/// post-monomorphization errors even inside a dead branch).
+#[inline]
+fn has_const_block(body: &concorde_check::ast::Body, root: u32) -> bool {
+    let end = body.end(root) as usize;
+    (root as usize..end).any(|i| body.kind[i] == k::E_BLOCK && body.flags[i] & k::F_CONST != 0)
 }
 
 /// The entries of `a` and `b` in creation order (`drop_ents` drops them newest first).

@@ -99,6 +99,12 @@ impl Expander {
         f(&r)
     }
 
+    /// Runs `f` under a single shared read guard on an up-to-date `Renames` so read-only parallel resolution batches
+    /// can thread `&Renames` through `ResolveCtxMemo` with zero per-call `RwLock::read()` contention.
+    pub(crate) fn with_renames_read<T>(&self, f: impl FnOnce(&Renames) -> T) -> T {
+        self.with_renames(f)
+    }
+
     /// Scans any newly added (or newly linked) `EXTERN_CRATE`, `MOD`, and `USE_TREE` nodes into `self.renames`.
     fn scan_uses_write(&self) {
         let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());

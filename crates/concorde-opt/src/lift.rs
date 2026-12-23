@@ -7,7 +7,7 @@
 
 use concorde_codegen::ir::{LPAD_CATCH, ModuleBuf, Op};
 use concorde_codegen::opcodes::*;
-use concorde_cpu::FxSet;
+use concorde_cpu::{FxMap, FxSet};
 
 use crate::ir::*;
 
@@ -586,6 +586,192 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
         }
     }
 
+    // Pass 1B: When `OP_FRAMEADDR` is present, trace `OP_FRAMEADDR -> OP_COPY / OP_ADDI -> OP_MEMCPY / OP_LOAD /
+    // OP_STORE` pointer chains to collect exact `required_ranges` (`[base + off, base + off + len)`). This both
+    // guarantees `eff_frame` covers every frame-pointer access AND catches any undersized/stale `frame_objs` boundary
+    // before `used_exact_objs` can ever under-allocate a `StackSlot`!
+    let mut required_ranges: Vec<(u32, u32)> = Vec::new();
+    if !fa_offsets.is_empty() {
+        // Track single-writer pointer slots across blocks (`OP_FRAMEADDR`, `OP_COPY`, `OP_ADDI`) plus intra-block defs.
+        let mut write_cnt: FxMap<u32, u32> = FxMap::default();
+        let mut single_def: FxMap<u32, (u8, u32, u32)> = FxMap::default();
+        for op in &ops[1..len] {
+            let writes_d = !matches!(
+                op.code,
+                OP_NOP
+                    | OP_FENCE
+                    | OP_RET
+                    | OP_RETI
+                    | OP_TRAP
+                    | OP_BR
+                    | OP_JMPNZ
+                    | OP_JMPZ
+                    | OP_BR_OVF
+                    | OP_JMP_EQ..=OP_JMP_SLE
+                    | OP_STORE
+                    | OP_STORE_IDX
+                    | OP_MEMCPY
+                    | OP_COPYN
+                    | OP_ARG
+                    | OP_ARGS
+                    | OP_ARGF
+                    | OP_ARGSTK
+                    | OP_CALL
+                    | OP_CALLIND
+                    | OP_CALLEXT
+                    | OP_TAILCALL
+                    | OP_TAILCALLIND
+                    | OP_ATOMIC_STORE
+            );
+            if writes_d {
+                let c = write_cnt.entry(op.d).or_insert(0);
+                *c = c.saturating_add(1);
+                if *c == 1 {
+                    match op.code {
+                        OP_FRAMEADDR => {
+                            single_def.insert(op.d, (OP_FRAMEADDR, op.a, 0));
+                        }
+                        OP_COPY if matches!(op.ty, TY_PTR | TY_I64) => {
+                            single_def.insert(op.d, (OP_COPY, op.a, 0));
+                        }
+                        OP_ADDI if matches!(op.ty, TY_PTR | TY_I64) => {
+                            single_def.insert(op.d, (OP_ADDI, op.a, op.b));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    single_def.remove(&op.d);
+                }
+            }
+        }
+        let mut single_ptr: FxMap<u32, u32> = FxMap::default();
+        for (&slot, _) in &single_def {
+            let mut cur = slot;
+            let mut add = 0u32;
+            for _ in 0..8 {
+                let Some(&(code, a, b)) = single_def.get(&cur) else {
+                    break;
+                };
+                if code == OP_FRAMEADDR {
+                    if let Some(tot) = a.checked_add(add)
+                        && tot < (1 << 24)
+                    {
+                        single_ptr.insert(slot, tot);
+                    }
+                    break;
+                } else if code == OP_COPY {
+                    cur = a;
+                } else if code == OP_ADDI {
+                    let Some(na) = add.checked_add(b) else {
+                        break;
+                    };
+                    add = na;
+                    cur = a;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let mut cur_ptr: FxMap<u32, u32> = FxMap::default();
+        let rec_req = |lo: u32, sz: u32, req: &mut Vec<(u32, u32)>, mb: &mut u32| {
+            if sz == 0 {
+                return;
+            }
+            if let Some(hi) = lo.checked_add(sz)
+                && hi <= (1 << 24)
+            {
+                req.push((lo, hi));
+                if hi > *mb {
+                    *mb = hi;
+                }
+            }
+        };
+        for i in 1..len {
+            if is_head[i] {
+                cur_ptr.clear();
+            }
+            let op = ops[i];
+            match op.code {
+                OP_FRAMEADDR => {
+                    cur_ptr.insert(op.d, op.a);
+                }
+                OP_COPY if matches!(op.ty, TY_PTR | TY_I64) => {
+                    if let Some(&base) = cur_ptr.get(&op.a).or_else(|| single_ptr.get(&op.a)) {
+                        cur_ptr.insert(op.d, base);
+                    } else {
+                        cur_ptr.remove(&op.d);
+                    }
+                }
+                OP_ADDI if matches!(op.ty, TY_PTR | TY_I64) => {
+                    if let Some(&base) = cur_ptr.get(&op.a).or_else(|| single_ptr.get(&op.a))
+                        && let Some(off) = base.checked_add(op.b)
+                        && off < (1 << 24)
+                    {
+                        cur_ptr.insert(op.d, off);
+                    } else {
+                        cur_ptr.remove(&op.d);
+                    }
+                }
+                OP_MEMCPY if op.b > 0 => {
+                    if let Some(&base) = cur_ptr.get(&op.d).or_else(|| single_ptr.get(&op.d)) {
+                        rec_req(base, op.b, &mut required_ranges, &mut max_byte);
+                    }
+                    if let Some(&base) = cur_ptr.get(&op.a).or_else(|| single_ptr.get(&op.a)) {
+                        rec_req(base, op.b, &mut required_ranges, &mut max_byte);
+                    }
+                }
+                OP_LOAD => {
+                    if let Some(&base) = cur_ptr.get(&op.a).or_else(|| single_ptr.get(&op.a))
+                        && let Some(lo) = base.checked_add(op.b)
+                    {
+                        rec_req(lo, tsz(op.ty), &mut required_ranges, &mut max_byte);
+                    }
+                    cur_ptr.remove(&op.d);
+                }
+                OP_STORE => {
+                    if let Some(&base) = cur_ptr.get(&op.d).or_else(|| single_ptr.get(&op.d))
+                        && let Some(lo) = base.checked_add(op.b)
+                    {
+                        rec_req(lo, tsz(op.ty), &mut required_ranges, &mut max_byte);
+                    }
+                }
+                OP_COPYN => {
+                    // Any direct overwrite of a pointer slot invalidates `cur_ptr`.
+                    if !cur_ptr.is_empty() {
+                        let d_lo = op.d;
+                        let d_hi = op.d.saturating_add(op.b);
+                        cur_ptr.retain(|&k, _| k.saturating_add(8) <= d_lo || k >= d_hi);
+                    }
+                }
+                OP_NOP
+                | OP_FENCE
+                | OP_RET
+                | OP_RETI
+                | OP_TRAP
+                | OP_BR
+                | OP_JMPNZ
+                | OP_JMPZ
+                | OP_BR_OVF
+                | OP_JMP_EQ..=OP_JMP_SLE
+                | OP_STORE_IDX
+                | OP_ARG
+                | OP_ARGS
+                | OP_ARGF
+                | OP_ARGSTK
+                | OP_CALL
+                | OP_CALLIND
+                | OP_CALLEXT
+                | OP_TAILCALL
+                | OP_TAILCALLIND
+                | OP_ATOMIC_STORE => {}
+                _ => {
+                    cur_ptr.remove(&op.d);
+                }
+            }
+        }
+    }
+
     let eff_frame = max_byte.next_multiple_of(16);
 
     // Build `SsaFn` and partition frame byte ranges into disjoint `StackSlot`s.
@@ -652,6 +838,28 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
             zst_offs.sort_unstable();
             zst_offs.dedup();
 
+            // Hard soundness invariant 1: recorded `frame_objs` MUST be pairwise disjoint (rejects any stale
+            // overlapping entries from speculative lowering/rollback!).
+            if pos_objs.windows(2).any(|w| w[0].1 > w[1].0) {
+                valid = false;
+            }
+
+            // Hard soundness invariant 2: every tracked `OP_MEMCPY`/`OP_LOAD`/`OP_STORE` and `OP_COPYN` span
+            // overlapping a recorded object must lie 100% inside that object (never under-size a `StackSlot`!).
+            if valid {
+                for &(rlo, rhi) in required_ranges.iter().chain(copyn_ranges.iter()) {
+                    let i = pos_objs.partition_point(|&(_, hi)| hi <= rlo);
+                    if let Some(&(o, hi)) = pos_objs.get(i)
+                        && o < rhi
+                        && (rlo < o || rhi > hi)
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if valid {
             let mut escaped_objs: Vec<(u32, u32)> = Vec::new();
             let mut covered_fa = vec![false; fa_offsets.len()];
             for &(o, hi) in &pos_objs {
@@ -666,7 +874,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 }
             }
 
-            // Handle any remaining uncovered `OP_FRAMEADDR` (explicit `sz == 0` ZSTs, trailing ZST / 1-past-the-end
+            // Handle any remaining uncovered `OP_FRAMEADDR` (explicit `sz == 0` ZSTs, exact end-of-frame 1-past-the-end
             // pointers, or unrecorded temps/params) WITHOUT aborting `used_exact_objs` for the rest of the frame!
             for j in 0..fa_offsets.len() {
                 if covered_fa[j] {
@@ -694,25 +902,22 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
+                // Only treat `fa` as a 0-byte 1-past-the-end edge of `prev_obj` when ZERO bytes remain between `fa`
+                // and `next_obj_lo.unwrap_or(eff_frame)` (never drop an unrecorded `Base::Far` object whose accesses
+                // are all indirect via `OP_FRAMEADDR + OP_MEMCPY` and therefore absent from `intervals`!).
+                let raw_gap_hi = next_obj_lo.unwrap_or(eff_frame);
+                if raw_gap_hi <= fa && escaped_objs.iter().any(|&(_, hi)| hi == fa) {
+                    covered_fa[j] = true;
+                    continue;
+                }
                 let Some(fa_plus1) = fa.checked_add(1) else {
                     valid = false;
                     break;
                 };
-                let gap_hi = next_obj_lo.unwrap_or(eff_frame).max(fa_plus1);
+                let gap_hi = raw_gap_hi.max(fa_plus1);
                 if gap_hi > (1 << 24) {
                     valid = false;
                     break;
-                }
-                // If `fa` is the exact 1-past-the-end / trailing ZST edge of an already-escaped object and the gap
-                // `[fa, gap_hi)` has no `intervals` or additional `OP_FRAMEADDR`s, `lookup_slot(fa, 0)` resolves
-                // directly to `(prev_slot, prev_len)` preserving exact pointer identity without a conflicting slot.
-                let has_next_fa_in_gap = fa_offsets.get(j + 1).is_some_and(|&nfa| nfa < gap_hi);
-                if !has_next_fa_in_gap
-                    && escaped_objs.iter().any(|&(_, hi)| hi == fa)
-                    && !intervals.iter().any(|&(ilo, ihi)| ilo < gap_hi && ihi > fa)
-                {
-                    covered_fa[j] = true;
-                    continue;
                 }
                 // Synthesize a sound bounding escaped interval `[fa, gap_hi)` strictly disjoint from every
                 // recorded `pos_objs` local, covering all unrecorded temps/fields in the gap.
@@ -725,9 +930,11 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
             }
 
             if valid && covered_fa.iter().all(|&c| c) {
-                let mut merged_iv: Vec<(u32, u32)> = Vec::with_capacity(intervals.len() + escaped_objs.len());
+                let mut merged_iv: Vec<(u32, u32)> =
+                    Vec::with_capacity(intervals.len() + escaped_objs.len() + required_ranges.len());
                 merged_iv.extend_from_slice(&intervals);
                 merged_iv.extend_from_slice(&escaped_objs);
+                merged_iv.extend_from_slice(&required_ranges);
                 merged_iv.sort_unstable();
                 slot_map.reserve(merged_iv.len());
                 for (lo, hi) in merged_iv {
@@ -743,10 +950,13 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 }
                 // Verify every escaped `StackSlot`'s start alignment is at least as strict as every `OP_FRAMEADDR`
                 // resolving inside it (including trailing-edge `fa == hi`), shifting `lo` down into free padding
-                // if needed so `align_of::<T>()` and Rust's bit-0 tagged `fmt::Arguments` are always exact.
-                let mut align_ok = true;
+                // — or locally merging backward into the immediately preceding slot(s) if `new_lo < prev_hi` —
+                // so `align_of::<T>()` and Rust's bit-0 tagged `fmt::Arguments` are always exact without ever
+                // aborting `used_exact_objs` for the rest of the frame!
                 let mut slot_has_fa = vec![false; slot_map.len()];
-                for idx in 0..slot_map.len() {
+                let mut slot_max_fa_tz = vec![0u32; slot_map.len()];
+                let mut idx = 0usize;
+                while idx < slot_map.len() {
                     let (lo, hi, _) = slot_map[idx];
                     let k = fa_offsets.partition_point(|&fa| fa < lo);
                     let mut max_fa_tz = 0u32;
@@ -765,19 +975,33 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                         max_fa_tz = max_fa_tz.max(fa_offsets[j].trailing_zeros().min(4));
                     }
                     slot_has_fa[idx] = has_fa;
-                    if has_fa && lo.trailing_zeros().min(4) < max_fa_tz {
-                        let mask = (1u32 << max_fa_tz) - 1;
-                        let new_lo = lo & !mask;
+                    slot_max_fa_tz[idx] = max_fa_tz;
+                    while slot_has_fa[idx] && slot_map[idx].0.trailing_zeros().min(4) < slot_max_fa_tz[idx] {
+                        let mask = (1u32 << slot_max_fa_tz[idx]) - 1;
+                        let new_lo = slot_map[idx].0 & !mask;
                         let prev_hi = if idx > 0 { slot_map[idx - 1].1 } else { 0 };
                         if new_lo >= prev_hi {
                             slot_map[idx].0 = new_lo;
-                        } else {
-                            align_ok = false;
                             break;
                         }
+                        // Merge only the immediately preceding neighbor slot instead of collapsing the whole frame.
+                        slot_map[idx - 1].1 = slot_map[idx].1;
+                        slot_has_fa[idx - 1] = true;
+                        slot_max_fa_tz[idx - 1] = slot_max_fa_tz[idx - 1].max(slot_max_fa_tz[idx]);
+                        slot_map.remove(idx);
+                        slot_has_fa.remove(idx);
+                        slot_max_fa_tz.remove(idx);
+                        idx -= 1;
                     }
+                    idx += 1;
                 }
-                if align_ok {
+                // Hard soundness invariant 3: verify every `required_ranges` and `copyn_ranges` span fits 100% inside
+                // a single `slot_map` entry so NO `MemCpy`/`Load`/`Store`/`SlotCopy` can ever overflow a `StackSlot`!
+                let spans_ok = required_ranges.iter().chain(copyn_ranges.iter()).all(|&(rlo, rhi)| {
+                    let p = slot_map.partition_point(|&(lo, _, _)| lo <= rlo);
+                    p > 0 && slot_map[p - 1].0 <= rlo && rhi <= slot_map[p - 1].1
+                });
+                if spans_ok {
                     for (idx, entry) in slot_map.iter_mut().enumerate() {
                         let sz = entry.1 - entry.0;
                         let align = if slot_has_fa[idx] {
@@ -2281,5 +2505,165 @@ mod tests {
         crate::sroa::run(&mut f_ssa);
         crate::mem2reg::run(&mut f_ssa);
         assert!(f_ssa.slots.iter().find(|s| s.orig_off == x_off).unwrap().dead, "x must be 100% promoted by mem2reg");
+    }
+
+    #[test]
+    fn wave79_exact_frame_objs_backward_merges_misaligned_neighbor_without_collapsing_frame() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 16 }).unwrap();
+        m.record_frame_objs = true;
+        let fid = m.declare_func();
+        m.names = vec!["_opt_w79_local_align_merge".into()];
+
+        let (lo_un_off, esc_off, hi_un_off);
+        {
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let arg = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_I64, 0, arg, 0, 0);
+            // Force a tight neighbor `[16, 24)` immediately before an unaligned object `[24, 40)` whose
+            // interior `OP_FRAMEADDR` sits at 16-byte aligned offset `32` (`new_lo = 16 < prev_hi = 24`)!
+            let _pad0 = b.slot_bytes(8, 8);
+            lo_un_off = b.slot_bytes(8, 8);
+            let unaligned_obj = b.slot_bytes(16, 8);
+            esc_off = unaligned_obj + 8;
+            assert_eq!(esc_off % 16, 0, "esc_off must be 16-byte aligned inside an 8-byte-aligned object");
+            hi_un_off = b.slot(TY_I64);
+
+            b.copy(TY_I64, lo_un_off, arg);
+            // Touch `unaligned_obj` at offset `unaligned_obj` so the merged interval starts at `unaligned_obj` (% 16 == 8).
+            b.copy(TY_I64, unaligned_obj, arg);
+            let p = b.slot(TY_PTR);
+            b.frame_addr(p, esc_off);
+            b.store(TY_I64, p, arg, 0);
+            b.copy(TY_I64, hi_un_off, arg);
+            let ld = b.slot(TY_I64);
+            b.load(TY_I64, ld, p, 0);
+            let out = b.bin_new(OP_ADD, TY_I64, hi_un_off, ld);
+            b.ret_val(TY_I64, out);
+            b.finish();
+        }
+
+        let mut f_ssa = lift_fn(&m, fid.0).expect("lift_fn");
+        let slot_hi = f_ssa.slots.iter().find(|s| s.orig_off == hi_un_off).expect("hi_un_off isolated slot");
+        assert_eq!(
+            slot_hi.size, 8,
+            "backward-merging misaligned neighbor must NOT abort used_exact_objs or swallow hi_un_off!"
+        );
+        crate::sroa::run(&mut f_ssa);
+        crate::mem2reg::run(&mut f_ssa);
+        assert!(
+            f_ssa.slots.iter().find(|s| s.orig_off == hi_un_off).unwrap().dead,
+            "higher non-escaped local must still promote to SSA register!"
+        );
+    }
+
+    #[test]
+    fn wave79_cfg_of_sk0_frame_objs_soundness_guards_prevent_stack_smash() {
+        // 1. Undersized `frame_objs` (`0x5ef0` recorded while `OP_MEMCPY` writes `0x5f00` bytes into `0xbf30`!)
+        //    MUST be rejected by Pass 1B `required_ranges` validation so `local_bytes` NEVER under-allocates!
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 16 }).unwrap();
+        m.record_frame_objs = true;
+        let fid = m.declare_func();
+        m.names = vec!["_opt_w79_sk0_undersized".into()];
+
+        let (off_a, off_b, off_c);
+        {
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let src_p = b.slot(TY_PTR);
+            let p_a = b.slot(TY_PTR);
+            let p_b = b.slot(TY_PTR);
+            let p_c = b.slot(TY_PTR);
+            let ld = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_PTR, 0, src_p, 0, 0);
+            off_a = b.slot_bytes(0x5f10, 16);
+            off_b = b.slot_bytes(0x5f00, 16);
+            off_c = b.slot_bytes(0x5f00, 16);
+            b.frame_addr(p_a, off_a);
+            b.frame_addr(p_b, off_b);
+            b.frame_addr(p_c, off_c);
+            b.op(OP_MEMCPY, TY_I8, 0, p_c, src_p, 0x5f00);
+            b.op(OP_MEMCPY, TY_I8, 0, p_b, p_c, 0x5f00);
+            b.op(OP_MEMCPY, TY_I8, 0, p_a, p_b, 0x5f00);
+            b.load(TY_I64, ld, p_a, 0);
+            b.ret_val(TY_I64, ld);
+            b.finish();
+        }
+        // Corrupt `off_c`'s recorded size in `frame_objs` to `0x5ef0` (16 bytes too small, modeling `#2053`!).
+        let (st, ln, fr) = m.func_frame_objs[fid.0 as usize];
+        let mut objs = m.frame_objs[st as usize..(st + ln) as usize].to_vec();
+        for (o, sz) in &mut objs {
+            if *o == off_c {
+                *sz = 0x5ef0;
+            }
+        }
+        m.set_func_frame_objs(fid.0, &objs, fr);
+
+        let f_ssa = lift_fn(&m, fid.0).expect("lift_fn");
+        // Verify the slot holding `off_c` has at least `0x5f00` remaining bytes from `rel_off` to `slot.size`!
+        let mut checked_c = false;
+        for blk in &f_ssa.blocks {
+            for inst in &blk.insts {
+                if let Inst::StackAddr { slot, off, .. } = *inst {
+                    let s = &f_ssa.slots[slot.index()];
+                    if s.orig_off + (off as u32) == off_c {
+                        assert!(
+                            s.size - (off as u32) >= 0x5f00,
+                            "slot for off_c must cover full 0x5f00 MemCpy (got size={:#x}, off={:#x})",
+                            s.size,
+                            off
+                        );
+                        checked_c = true;
+                    }
+                }
+            }
+        }
+        assert!(checked_c, "must find StackAddr for off_c");
+
+        // 2. Unrecorded `Base::Far` object starting at `off_c == prev_obj.hi` with 0 direct `intervals` MUST NOT
+        //    be skipped as a 0-byte trailing ZST!
+        objs.retain(|&(o, _)| o != off_c);
+        m.set_func_frame_objs(fid.0, &objs, fr);
+        let f_ssa2 = lift_fn(&m, fid.0).expect("lift_fn unrecorded tail");
+        let mut checked_c2 = false;
+        for blk in &f_ssa2.blocks {
+            for inst in &blk.insts {
+                if let Inst::StackAddr { slot, off, .. } = *inst {
+                    let s = &f_ssa2.slots[slot.index()];
+                    if s.orig_off + (off as u32) == off_c {
+                        assert!(
+                            s.size - (off as u32) >= 0x5f00,
+                            "unrecorded tail Base::Far object at prev_obj.hi must get full [off_c, eff_frame) slot (got size={:#x}, off={:#x})",
+                            s.size,
+                            off
+                        );
+                        checked_c2 = true;
+                    }
+                }
+            }
+        }
+        assert!(checked_c2, "must find StackAddr for unrecorded off_c");
+
+        // 3. Overlapping `rollback_inline`-style `frame_objs` MUST be rejected cleanly without under-allocating!
+        let mut bad_overlap = objs;
+        bad_overlap.push((off_c, 0x5ef0));
+        bad_overlap.push((off_c - 0x10, 0x5f00));
+        m.set_func_frame_objs(fid.0, &bad_overlap, fr);
+        let f_ssa3 = lift_fn(&m, fid.0).expect("lift_fn overlapping frame_objs");
+        for blk in &f_ssa3.blocks {
+            for inst in &blk.insts {
+                if let Inst::StackAddr { slot, off, .. } = *inst {
+                    let s = &f_ssa3.slots[slot.index()];
+                    if s.orig_off + (off as u32) == off_c {
+                        assert!(
+                            s.size - (off as u32) >= 0x5f00,
+                            "overlapping frame_objs must fall back safely covering 0x5f00 (got size={:#x}, off={:#x})",
+                            s.size,
+                            off
+                        );
+                    }
+                }
+            }
+        }
     }
 }

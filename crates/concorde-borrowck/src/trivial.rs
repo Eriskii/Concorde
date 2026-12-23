@@ -53,6 +53,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
     }
     SharedCache::ensure_slot(cx, &mut sc.shared);
     let shared: &SharedCache = sc.shared.as_deref().unwrap();
+    let wk = shared.well_known(cx);
     let (carry_memo, copy_memo) = (&mut sc.carry, &mut sc.copy);
     let copy_ok = |t: u32, copy_memo: &mut FxMap<u32, Copyness>| -> bool {
         if t == 0 || !cx.tys.ok(t) {
@@ -171,7 +172,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                     return false;
                 }
             }
-            k::E_CALL if tb.callee.get(&(i as u32)).is_some_and(|&(d, _)| shared.well_known(cx).is_cell_write(d)) => {
+            k::E_CALL if tb.callee.get(&(i as u32)).is_some_and(|&(d, _)| wk.is_cell_write(d)) => {
                 return false;
             }
             k::E_METHOD => {
@@ -179,7 +180,7 @@ pub fn is_trivial_clean(cx: &Cx<'_>, tb: &TypedBody, sc: &mut crate::Scratch) ->
                     return false;
                 }
                 let Some(&(d, ref args)) = tb.callee.get(&(i as u32)) else { return false };
-                if shared.well_known(cx).is_cell_write(d) {
+                if wk.is_cell_write(d) {
                     return false;
                 }
                 let sr = shared.self_ref_cached(cx, d);

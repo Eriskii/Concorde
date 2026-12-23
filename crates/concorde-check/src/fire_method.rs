@@ -25,6 +25,10 @@ impl Chk<'_> {
         } else {
             self.resolve(rt)
         };
+        let fp = Self::hash_resolved(&[rr]);
+        if self.pend[i].seen == fp && self.phase == 0 {
+            return Fire::Wait;
+        }
         // `&_`: the autoderef chain ends in an unknown type (a projection still to normalize): decide later. The
         // probe takes the chain from here (it would make the same one again).
         let mut steps = None;
@@ -34,10 +38,6 @@ impl Chk<'_> {
                 return Fire::Wait;
             }
             steps = Some(s);
-        }
-        let fp = Self::hash_resolved(&[rr]);
-        if self.pend[i].seen == fp && self.phase == 0 {
-            return Fire::Wait;
         }
         let name = b.payload[seg as usize];
         let Some(pick) = self.probe(bi, g, rr, name, steps) else {

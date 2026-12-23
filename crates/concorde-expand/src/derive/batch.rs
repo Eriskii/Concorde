@@ -106,12 +106,46 @@ impl Expander {
         }
         self.syms.prepare(&self.src);
         let is_sym = |k: u8, a: u32| k == kind::IDENT || k == kind::LIFETIME || (kind::is_lit(k) && a != NO_SYM);
+        struct WorkerLex {
+            w: LexWorker,
+            map: Vec<u32>,
+            cap: usize,
+            tk: Vec<u8>,
+            tf: Vec<u8>,
+            tl: Vec<u32>,
+            th: Vec<u32>,
+            ta: Vec<u32>,
+        }
+        impl WorkerLex {
+            fn new() -> Self {
+                Self {
+                    w: LexWorker::new(),
+                    map: Vec::new(),
+                    cap: 0,
+                    tk: Vec::new(),
+                    tf: Vec::new(),
+                    tl: Vec::new(),
+                    th: Vec::new(),
+                    ta: Vec::new(),
+                }
+            }
+            fn ensure_cap(&mut self, cap: usize) {
+                if cap > self.cap {
+                    self.tk.reserve(cap - self.tk.len());
+                    self.tf.reserve(cap - self.tf.len());
+                    self.tl.reserve(cap - self.tl.len());
+                    self.th.reserve(cap - self.th.len());
+                    self.ta.reserve(cap - self.ta.len());
+                    self.cap = cap;
+                }
+            }
+        }
         let slots: Vec<Result<Option<LexedGen>, String>> = self.par_map_blocks_with(
             n,
             16,
             n,
-            || (LexWorker::new(), Vec::<u32>::new()),
-            |(w, map), j| {
+            WorkerLex::new,
+            |st, j| {
                 let custom: Vec<u32> = if has_custom {
                     self.custom_derives_of(items[j] as usize).iter().map(|x| x.0).collect()
                 } else {
@@ -136,26 +170,33 @@ impl Expander {
                     }));
                 }
                 let cap = bytes.len() + 1;
-                let (mut tk, mut tf) = (vec![0u8; cap], vec![0u8; cap]);
-                let (mut tl, mut th, mut ta) = (vec![0u32; cap], vec![0u32; cap], vec![0u32; cap]);
-                w.tab.init_small();
+                st.ensure_cap(cap);
+                st.w.tab.init_small();
                 let mut out = TokenOut {
-                    kind: tk.as_mut_ptr(),
-                    flags: tf.as_mut_ptr(),
-                    lo: tl.as_mut_ptr(),
-                    hi: th.as_mut_ptr(),
-                    aux: ta.as_mut_ptr(),
+                    kind: st.tk.as_mut_ptr(),
+                    flags: st.tf.as_mut_ptr(),
+                    lo: st.tl.as_mut_ptr(),
+                    hi: st.th.as_mut_ptr(),
+                    aux: st.ta.as_mut_ptr(),
                     n: 0,
                 };
-                let nt = lex_file_into(w, &bytes, 0, bytes.len(), &mut out);
-                let ns = w.tab.keys.len();
-                if map.len() < ns {
-                    map.resize(ns, 0);
+                let nt = lex_file_into(&mut st.w, &bytes, 0, bytes.len(), &mut out);
+                // SAFETY: `lex_file_into` initialized `0..nt` in each scratch buffer (`nt <= cap <= capacity`).
+                unsafe {
+                    st.tk.set_len(nt);
+                    st.tf.set_len(nt);
+                    st.tl.set_len(nt);
+                    st.th.set_len(nt);
+                    st.ta.set_len(nt);
+                }
+                let ns = st.w.tab.keys.len();
+                if st.map.len() < ns {
+                    st.map.resize(ns, 0);
                 }
                 let mut unknown_spans = Vec::new();
-                for (id, key) in w.tab.keys.iter().enumerate().skip(FIRST_DYNAMIC as usize) {
+                for (id, key) in st.w.tab.keys.iter().enumerate().skip(FIRST_DYNAMIC as usize) {
                     let s = &bytes[key.lo as usize..(key.lo + key.len) as usize];
-                    map[id] = match self.syms.peek(&self.src, s) {
+                    st.map[id] = match self.syms.peek(&self.src, s) {
                         Some(gid) => gid,
                         None => {
                             let idx = unknown_spans.len() as u32;
@@ -164,26 +205,31 @@ impl Expander {
                         }
                     };
                 }
-                for (&kd, a) in tk[..nt].iter().zip(&mut ta[..nt]) {
+                for (&kd, a) in st.tk[..nt].iter().zip(&mut st.ta[..nt]) {
                     if is_sym(kd, *a) && (*a & LOCAL_TAG) != 0 {
-                        *a = map[(*a & !LOCAL_TAG) as usize];
+                        *a = st.map[(*a & !LOCAL_TAG) as usize];
                     }
                 }
-                tk.truncate(nt);
-                tf.truncate(nt);
-                tl.truncate(nt);
-                th.truncate(nt);
-                ta.truncate(nt);
+                let kind = st.tk[..nt].to_vec();
+                let flags = st.tf[..nt].to_vec();
+                let lo = st.tl[..nt].to_vec();
+                let hi = st.th[..nt].to_vec();
+                let aux = st.ta[..nt].to_vec();
+                st.tk.clear();
+                st.tf.clear();
+                st.tl.clear();
+                st.th.clear();
+                st.ta.clear();
                 Ok(Some(LexedGen {
                     text: bytes,
                     bodies: g.bodies,
                     crate_marker: g.crate_marker,
                     body_marker: g.body_marker,
-                    kind: tk,
-                    flags: tf,
-                    lo: tl,
-                    hi: th,
-                    aux: ta,
+                    kind,
+                    flags,
+                    lo,
+                    hi,
+                    aux,
                     unknown_spans,
                 }))
             },

@@ -89,9 +89,9 @@ fn wants_gpu() -> bool {
         }
         if bs {
             // SAFETY: `wants_gpu()` executes inside `__mod_init_func` strictly single-threaded before any boot or
-            // worker thread spawns. Setting these defaults (when unset) keeps `concorde-gpu.lock` strictly bounded to
-            // the short `upload + resolve + header paths + collect` burst (~15 ms), skipping `concorde_lex`,
-            // `concorde_syntax`, and `concorde_codegen` Metal shader boot across concurrent Cargo `build.rs` waves.
+            // worker thread spawns. Keep async `boot_at_start!` compiling ONLY `concorde_front::specs()` (needed by
+            // `concorde_resolve`/`concorde_ty`) while running lex/body-parse/check/codegen on CPU and deferring
+            // `concorde-gpu.lock` strictly to the short `< 2 ms` resolve+collect burst!
             for (k, v) in [
                 ("CONCORDE_LOAD_LEX", "cpu"),
                 ("CONCORDE_BODY_PARSE", "cpu"),

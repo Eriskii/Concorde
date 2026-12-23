@@ -139,12 +139,11 @@ impl Solver<'_> {
                 }
                 let obls = self.impl_obls(im.def, &fresh);
                 w.obls.extend(obls);
-                for &(p, t, from_pat) in &st.deferred.clone() {
+                for (p, t, from_pat) in std::mem::take(&mut st.deferred) {
                     let l = if from_pat { self.tcx.subst(p, &fresh) } else { p };
                     w.obls.push(Obl::Eq(l, t));
                 }
                 w.np = np;
-                st.deferred.clear();
                 w.st = st;
             }
             CandKind::Builtin => {
@@ -248,11 +247,11 @@ impl Solver<'_> {
     }
 
     fn cand_answer(&mut self, w: &CandWork, status: Status) -> Answer {
-        let vt = w.st.ivar.clone();
+        let vt = &w.st.ivar;
         let mut resolved = Vec::with_capacity(w.ng as usize);
         for k in 0..w.ng as usize {
             let t = vt.get(k).copied().unwrap_or(UNSET);
-            resolved.push(if t == UNSET { UNSET } else { self.tcx.resolve(t, &vt) });
+            resolved.push(if t == UNSET { UNSET } else { self.tcx.resolve(t, vt) });
         }
         // If a goal var `k` resolved directly to a local var `v >= w.ng`, map `v -> k` so any other goal var
         // referencing `v` expresses it in terms of `?k` instead of allocating a fresh existential var.
@@ -316,10 +315,10 @@ impl Solver<'_> {
             }
         }
         let binds_l = if w.ng == 0 || binds.iter().all(|&b| b == UNSET) { 0 } else { self.tcx.intern_list(&binds) };
-        let mut args = Vec::new();
+        let mut args = Vec::with_capacity(w.np as usize);
         for p in 0..w.np as usize {
             let t = vt[w.ng as usize + p];
-            let r = if t == UNSET { UNSET } else { self.tcx.resolve(t, &vt) };
+            let r = if t == UNSET { UNSET } else { self.tcx.resolve(t, vt) };
             args.push(if r == UNSET || self.has_local_var(r, w.ng) { UNSET } else { r });
         }
         // Open impl params: ambiguous if goal has vars (docs/TYPES.md rule 700), else `Why::Unbound`.
@@ -387,9 +386,9 @@ impl Solver<'_> {
         if t == UNSET || t & CONST_TAG != 0 || self.tcx.flags(t) & tf::HAS_PROJ == 0 {
             return Some(t);
         }
-        let (canon, vars) = self.tcx.canonicalize(&[t]);
-        let env = self.child_env(w.env, &canon);
-        let key = Key([op::NORM << 24, canon[0], env, 0]);
+        let (canon, vars) = self.tcx.canonicalize_one(t);
+        let env = self.child_env(w.env, &[canon]);
+        let key = Key([op::NORM << 24, canon, env, 0]);
         match self.child(g, key, &mut w.last[i][1])? {
             (_, a) if matches!(a.status, Status::Ok | Status::Rigid) => Some(self.tcx.uncanon(a.term, &vars)),
             _ => Some(t),
@@ -424,167 +423,193 @@ impl Solver<'_> {
     }
 
     fn obl_step(&mut self, g: u32, w: &mut CandWork, i: usize) -> OblRes {
-        match w.obls[i].clone() {
-            Obl::Trait { def, args } => {
-                let mut elems: Vec<u32> = args.iter().map(|&a| self.resolved(w, a)).collect();
-                // Only a general inference variable (`class == 0`) is stuck; integer / float class variables
-                // (`{integer}`, `{float}`) evaluate against the primitive impls (matching `step_trait`), so
-                // e.g. `{integer}: core::error::Error` rejects with `Status::No` instead of staying `Ambig`.
-                if matches!(self.tcx.as_infer(elems[0]), Some((_, 0))) {
-                    return OblRes::Stuck;
+        let (trait_def, proj_pair, eq_pair) = match &w.obls[i] {
+            Obl::Trait { def, .. } => (Some(*def), None, None),
+            &Obl::Proj { alias, term } => (None, Some((alias, term)), None),
+            &Obl::Eq(l, r) => (None, None, Some((l, r))),
+        };
+        if let Some(def) = trait_def {
+            let mut elems_stack = [0u32; 8];
+            let mut elems_heap: Vec<u32>;
+            let elems: &mut [u32] = {
+                let Obl::Trait { args, .. } = &w.obls[i] else { unreachable!() };
+                if args.len() <= 8 {
+                    for (j, &a) in args.iter().enumerate() {
+                        elems_stack[j] = self.tcx.resolve(a, &w.st.ivar);
+                    }
+                    &mut elems_stack[..args.len()]
+                } else {
+                    elems_heap = args.iter().map(|&a| self.tcx.resolve(a, &w.st.ivar)).collect();
+                    &mut elems_heap
                 }
-                // `<char as Pattern>::Searcher: DoubleEndedSearcher` (an impl's associated-type bound) is about
-                // `CharSearcher`.
-                if self.norm_all_in_obl(g, w, i, &mut elems).is_none() {
-                    return OblRes::Wait;
-                }
-                // A projection that cannot normalize yet (`<?B as ToOwned>::Owned: Default`) is undecided, as rustc's
-                // ambiguous projection, not false.
-                if matches!(self.tcx.as_infer(elems[0]), Some((_, 0))) || self.open_alias(elems[0]) {
-                    return OblRes::Stuck;
-                }
-                let (canon, vars) = self.tcx.canonicalize(&elems);
-                let list = self.tcx.intern_list(&canon);
-                let env = self.child_env(w.env, &canon);
-                let key = Key([op::EVAL << 24 | def & 0xFF_FFFF, list, env, 0]);
-                match self.child(g, key, &mut w.last[i][0]) {
-                    None => OblRes::Wait,
-                    Some((_, a)) => match a.status {
-                        Status::Ok | Status::Rigid => {
-                            if self.apply_binds(w, &a, &vars) {
-                                OblRes::Done
-                            } else {
-                                OblRes::Fail(Answer::of(Status::No))
-                            }
-                        }
-                        // An ambiguous evaluation of one selected candidate still binds what it determined.
-                        Status::Ambig if a.binds != 0 => {
-                            let before = w.st.ivar.iter().filter(|&&v| v != UNSET).count();
-                            if !self.apply_binds(w, &a, &vars) {
-                                return OblRes::Fail(Answer::of(Status::No));
-                            }
-                            let after = w.st.ivar.iter().filter(|&&v| v != UNSET).count();
-                            if after > before { OblRes::StuckBound } else { OblRes::Stuck }
-                        }
-                        Status::Ambig | Status::None => OblRes::Stuck,
-                        Status::No => OblRes::Fail(Answer::of(Status::No)),
-                        Status::Err => OblRes::Fail(Answer::err(Why::Child)),
-                    },
-                }
+            };
+            // Only a general inference variable (`class == 0`) is stuck; integer / float class variables
+            // (`{integer}`, `{float}`) evaluate against the primitive impls (matching `step_trait`), so
+            // e.g. `{integer}: core::error::Error` rejects with `Status::No` instead of staying `Ambig`.
+            if matches!(self.tcx.as_infer(elems[0]), Some((_, 0))) {
+                return OblRes::Stuck;
             }
-            Obl::Proj { alias, term } => {
-                let al = self.resolved(w, alias);
-                let e = self.tcx.ent(al);
-                if e[0] != tk::ALIAS_PROJ {
-                    let t = self.resolved(w, term);
-                    return if unify_tgt(&self.tcx, al, t, &mut w.st) {
-                        OblRes::Done
-                    } else {
-                        OblRes::Fail(Answer::of(Status::No))
-                    };
-                }
-                let mut elems = self.tcx.list(e[2]).to_vec();
-                if self.tcx.as_infer(elems[0]).is_some() {
-                    return OblRes::Stuck;
-                }
-                // The projection's own arguments and the term are normalized too: `<<Map<I, F> as Iterator>::Item
-                // as IntoIterator>::Item == <<U as IntoIterator>::IntoIter as Iterator>::Item` holds through
-                // `<U as IntoIterator>::Item` on both sides.
-                let want = self.resolved(w, term);
-                let mut want = [want];
-                if self.norm_all_in_obl(g, w, i, &mut elems).is_none()
-                    || self.norm_all_in_obl(g, w, i, &mut want).is_none()
-                {
-                    return OblRes::Wait;
-                }
-                if self.tcx.as_infer(elems[0]).is_some() || self.open_alias(elems[0]) {
-                    return OblRes::Stuck;
-                }
-                let (canon, vars) = self.tcx.canonicalize(&elems);
-                let list = self.tcx.intern_list(&canon);
-                let env = self.child_env(w.env, &canon);
-                let key = Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, list, env, 0]);
-                match self.child(g, key, &mut w.last[i][0]) {
-                    None => OblRes::Wait,
-                    Some((_, a)) => match a.status {
-                        Status::Ok | Status::Rigid => {
-                            let got = self.tcx.uncanon(a.term, &vars);
-                            let got = self.resolved(w, got);
-                            let want = self.resolved(w, want[0]);
-                            if unify_tgt(&self.tcx, got, want, &mut w.st) {
-                                OblRes::Done
-                            } else {
-                                OblRes::Fail(Answer::of(Status::No))
-                            }
-                        }
-                        Status::Ambig | Status::None => OblRes::Stuck,
-                        Status::No => OblRes::Fail(Answer::of(Status::No)),
-                        Status::Err => OblRes::Fail(Answer::err(Why::Child)),
-                    },
-                }
+            // `<char as Pattern>::Searcher: DoubleEndedSearcher` (an impl's associated-type bound) is about
+            // `CharSearcher`.
+            if self.norm_all_in_obl(g, w, i, elems).is_none() {
+                return OblRes::Wait;
             }
-            Obl::Eq(l, r) => {
-                let mut side = [l, r];
-                let mut ambig = false;
-                for s in 0..2 {
-                    side[s] = self.resolved(w, side[s]);
-                    if side[s] & CONST_TAG == 0 && self.tcx.flags(side[s]) & tf::HAS_PROJ != 0 {
-                        let (canon, vars) = self.tcx.canonicalize(&[side[s]]);
-                        let env = self.child_env(w.env, &canon);
-                        let key = Key([op::NORM << 24, canon[0], env, 0]);
-                        match self.child(g, key, &mut w.last[i][s]) {
-                            None => return OblRes::Wait,
-                            Some((_, a)) if a.status == Status::Ok || a.status == Status::Rigid => {
-                                side[s] = self.tcx.uncanon(a.term, &vars)
-                            }
-                            Some((_, a)) if a.status == Status::Ambig => {
-                                if self.tcx.flags(side[s]) & tf::HAS_INFER == 0 {
-                                    ambig = true;
-                                }
-                            }
-                            Some(_) => return OblRes::Fail(Answer::err(Why::Child)),
+            // A projection that cannot normalize yet (`<?B as ToOwned>::Owned: Default`) is undecided, as rustc's
+            // ambiguous projection, not false.
+            if matches!(self.tcx.as_infer(elems[0]), Some((_, 0))) || self.open_alias(elems[0]) {
+                return OblRes::Stuck;
+            }
+            let (canon, vars) = self.tcx.canonicalize_cow(elems);
+            let list = self.tcx.intern_list(&canon);
+            let env = self.child_env(w.env, &canon);
+            let key = Key([op::EVAL << 24 | def & 0xFF_FFFF, list, env, 0]);
+            return match self.child(g, key, &mut w.last[i][0]) {
+                None => OblRes::Wait,
+                Some((_, a)) => match a.status {
+                    Status::Ok | Status::Rigid => {
+                        if self.apply_binds(w, &a, &vars) {
+                            OblRes::Done
+                        } else {
+                            OblRes::Fail(Answer::of(Status::No))
                         }
                     }
-                }
-                if ambig {
-                    return OblRes::Stuck;
-                }
-                let (a, b) = (self.resolved(w, side[0]), self.resolved(w, side[1]));
-                let before = w.st.deferred.len();
-                if !unify_tgt(&self.tcx, a, b, &mut w.st) {
-                    return OblRes::Fail(Answer::of(Status::No));
-                }
-                // Re-queue deferred projections whose inference vars were bound by `unify_tgt` above so they normalize
-                // before checking rigidity; reject rigid projections matched against another concrete/param head.
-                let mut stuck_class_proj = false;
-                for k in before..w.st.deferred.len() {
-                    let (dx, dy, _) = w.st.deferred[k];
-                    let (x, y) = (self.resolved(w, dx), self.resolved(w, dy));
-                    let gained_binding = |orig: u32, res: u32| {
-                        orig != res
-                            && orig & CONST_TAG == 0
-                            && self.tcx.flags(orig) & tf::HAS_INFER != 0
-                            && res & CONST_TAG == 0
-                            && self.tcx.flags(res) & tf::HAS_PROJ != 0
-                    };
-                    if gained_binding(dx, x) || gained_binding(dy, y) {
-                        w.obls.push(Obl::Eq(x, y));
-                        w.done.push(false);
-                        w.last.push([None, None]);
-                        continue;
+                    // An ambiguous evaluation of one selected candidate still binds what it determined.
+                    Status::Ambig if a.binds != 0 => {
+                        let before = w.st.ivar.iter().filter(|&&v| v != UNSET).count();
+                        if !self.apply_binds(w, &a, &vars) {
+                            return OblRes::Fail(Answer::of(Status::No));
+                        }
+                        let after = w.st.ivar.iter().filter(|&&v| v != UNSET).count();
+                        if after > before { OblRes::StuckBound } else { OblRes::Stuck }
                     }
-                    if self.rigid_against_other(x, y) || self.rigid_against_other(y, x) {
-                        return OblRes::Fail(Answer::of(Status::No));
-                    }
-                    if (self.open_alias(x) && matches!(self.tcx.as_infer(y), Some((_, 1 | 2))))
-                        || (self.open_alias(y) && matches!(self.tcx.as_infer(x), Some((_, 1 | 2))))
-                    {
-                        stuck_class_proj = true;
-                    }
+                    Status::Ambig | Status::None => OblRes::Stuck,
+                    Status::No => OblRes::Fail(Answer::of(Status::No)),
+                    Status::Err => OblRes::Fail(Answer::err(Why::Child)),
+                },
+            };
+        }
+        if let Some((alias, term)) = proj_pair {
+            let al = self.resolved(w, alias);
+            let e = self.tcx.ent(al);
+            if e[0] != tk::ALIAS_PROJ {
+                let t = self.resolved(w, term);
+                return if unify_tgt(&self.tcx, al, t, &mut w.st) {
+                    OblRes::Done
+                } else {
+                    OblRes::Fail(Answer::of(Status::No))
+                };
+            }
+            let mut elems_stack = [0u32; 8];
+            let mut elems_heap: Vec<u32>;
+            let elems: &mut [u32] = {
+                let l = self.tcx.list(e[2]);
+                if l.len() <= 8 {
+                    elems_stack[..l.len()].copy_from_slice(l);
+                    &mut elems_stack[..l.len()]
+                } else {
+                    elems_heap = l.to_vec();
+                    &mut elems_heap
                 }
-                if stuck_class_proj { OblRes::Stuck } else { OblRes::Done }
+            };
+            if self.tcx.as_infer(elems[0]).is_some() {
+                return OblRes::Stuck;
+            }
+            // The projection's own arguments and the term are normalized too: `<<Map<I, F> as Iterator>::Item
+            // as IntoIterator>::Item == <<U as IntoIterator>::IntoIter as Iterator>::Item` holds through
+            // `<U as IntoIterator>::Item` on both sides.
+            let want = self.resolved(w, term);
+            let mut want = [want];
+            if self.norm_all_in_obl(g, w, i, elems).is_none()
+                || self.norm_all_in_obl(g, w, i, &mut want).is_none()
+            {
+                return OblRes::Wait;
+            }
+            if self.tcx.as_infer(elems[0]).is_some() || self.open_alias(elems[0]) {
+                return OblRes::Stuck;
+            }
+            let (canon, vars) = self.tcx.canonicalize_cow(elems);
+            let list = self.tcx.intern_list(&canon);
+            let env = self.child_env(w.env, &canon);
+            let key = Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, list, env, 0]);
+            return match self.child(g, key, &mut w.last[i][0]) {
+                None => OblRes::Wait,
+                Some((_, a)) => match a.status {
+                    Status::Ok | Status::Rigid => {
+                        let got = self.tcx.uncanon(a.term, &vars);
+                        let got = self.resolved(w, got);
+                        let want = self.resolved(w, want[0]);
+                        if unify_tgt(&self.tcx, got, want, &mut w.st) {
+                            OblRes::Done
+                        } else {
+                            OblRes::Fail(Answer::of(Status::No))
+                        }
+                    }
+                    Status::Ambig | Status::None => OblRes::Stuck,
+                    Status::No => OblRes::Fail(Answer::of(Status::No)),
+                    Status::Err => OblRes::Fail(Answer::err(Why::Child)),
+                },
+            };
+        }
+        let (l, r) = eq_pair.unwrap();
+        let mut side = [l, r];
+        let mut ambig = false;
+        for s in 0..2 {
+            side[s] = self.resolved(w, side[s]);
+            if side[s] & CONST_TAG == 0 && self.tcx.flags(side[s]) & tf::HAS_PROJ != 0 {
+                let (canon, vars) = self.tcx.canonicalize_one(side[s]);
+                let env = self.child_env(w.env, &[canon]);
+                let key = Key([op::NORM << 24, canon, env, 0]);
+                match self.child(g, key, &mut w.last[i][s]) {
+                    None => return OblRes::Wait,
+                    Some((_, a)) if a.status == Status::Ok || a.status == Status::Rigid => {
+                        side[s] = self.tcx.uncanon(a.term, &vars)
+                    }
+                    Some((_, a)) if a.status == Status::Ambig => {
+                        if self.tcx.flags(side[s]) & tf::HAS_INFER == 0 {
+                            ambig = true;
+                        }
+                    }
+                    Some(_) => return OblRes::Fail(Answer::err(Why::Child)),
+                }
             }
         }
+        if ambig {
+            return OblRes::Stuck;
+        }
+        let (a, b) = (self.resolved(w, side[0]), self.resolved(w, side[1]));
+        let before = w.st.deferred.len();
+        if !unify_tgt(&self.tcx, a, b, &mut w.st) {
+            return OblRes::Fail(Answer::of(Status::No));
+        }
+        // Re-queue deferred projections whose inference vars were bound by `unify_tgt` above so they normalize
+        // before checking rigidity; reject rigid projections matched against another concrete/param head.
+        let mut stuck_class_proj = false;
+        for k in before..w.st.deferred.len() {
+            let (dx, dy, _) = w.st.deferred[k];
+            let (x, y) = (self.resolved(w, dx), self.resolved(w, dy));
+            let gained_binding = |orig: u32, res: u32| {
+                orig != res
+                    && orig & CONST_TAG == 0
+                    && self.tcx.flags(orig) & tf::HAS_INFER != 0
+                    && res & CONST_TAG == 0
+                    && self.tcx.flags(res) & tf::HAS_PROJ != 0
+            };
+            if gained_binding(dx, x) || gained_binding(dy, y) {
+                w.obls.push(Obl::Eq(x, y));
+                w.done.push(false);
+                w.last.push([None, None]);
+                continue;
+            }
+            if self.rigid_against_other(x, y) || self.rigid_against_other(y, x) {
+                return OblRes::Fail(Answer::of(Status::No));
+            }
+            if (self.open_alias(x) && matches!(self.tcx.as_infer(y), Some((_, 1 | 2))))
+                || (self.open_alias(y) && matches!(self.tcx.as_infer(x), Some((_, 1 | 2))))
+            {
+                stuck_class_proj = true;
+            }
+        }
+        if stuck_class_proj { OblRes::Stuck } else { OblRes::Done }
     }
 }
 

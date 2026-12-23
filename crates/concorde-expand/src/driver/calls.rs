@@ -96,7 +96,7 @@ const PAR_PER_BLOCK: usize = 16;
 
 impl Expander {
     /// Macro node `node` of a round (read-only: the round's nodes are resolved on the pool).
-    fn found(&self, node: u32, memo: &mut super::scope::ResolveCtxMemo) -> Found {
+    fn found(&self, node: u32, memo: &mut super::scope::ResolveCtxMemo<'_>) -> Found {
         if self.dead[node as usize] != 0 || self.exp_of.contains_key(&node) {
             return Found::Skip;
         }
@@ -164,20 +164,22 @@ impl Expander {
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
         self.prescan_uses();
         let mut calls: Vec<BodyCall> = vec![];
-        let found: Vec<Found> = if nodes.len() < 4 * RESOLVE_BLOCK {
-            let mut memo = super::scope::ResolveCtxMemo::default();
-            nodes.iter().map(|&node| self.found(node, &mut memo)).collect()
-        } else {
-            // Resolved on the pool into disjoint slots (zero mutexes), then taken in node order.
-            let n_blocks = nodes.len().div_ceil(RESOLVE_BLOCK);
-            self.par_map_blocks_with(
-                nodes.len(),
-                RESOLVE_BLOCK,
-                n_blocks * PAR_PER_BLOCK,
-                super::scope::ResolveCtxMemo::default,
-                |memo, idx| self.found(nodes[idx], memo),
-            )
-        };
+        let found: Vec<Found> = self.with_renames_read(|ren| {
+            if nodes.len() < 4 * RESOLVE_BLOCK {
+                let mut memo = super::scope::ResolveCtxMemo::with_renames(ren);
+                nodes.iter().map(|&node| self.found(node, &mut memo)).collect()
+            } else {
+                // Resolved on the pool into disjoint slots (zero mutexes), then taken in node order.
+                let n_blocks = nodes.len().div_ceil(RESOLVE_BLOCK);
+                self.par_map_blocks_with(
+                    nodes.len(),
+                    RESOLVE_BLOCK,
+                    n_blocks * PAR_PER_BLOCK,
+                    || super::scope::ResolveCtxMemo::with_renames(ren),
+                    |memo, idx| self.found(nodes[idx], memo),
+                )
+            }
+        });
         for (node, f) in nodes.into_iter().zip(found) {
             match f {
                 Found::Skip => {}

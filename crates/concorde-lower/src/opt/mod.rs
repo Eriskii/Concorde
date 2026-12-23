@@ -150,7 +150,9 @@ impl OptCfg {
                 max_ops: 4096,
                 max_bbs: 512,
             },
-            // `O3` and post-release `INTENSE_MIN..=250` (`-O4` / `-Omax`).
+            // `O3` and post-release `INTENSE_MIN..=250` (`-O4` / `-Omax`): keep `unroll_factor = 1` in the pre-lift
+            // IR pass so canonical `step=1` IV headers stay intact for `concorde-opt`'s SSA BCE -> NEON vectorize ->
+            // unroll pipeline.
             _ => Self {
                 enable_sroa: true,
                 enable_cfg: true,
@@ -161,13 +163,17 @@ impl OptCfg {
                 enable_licm: true,
                 enable_loop_weight: true,
                 enable_bce: true,
-                unroll_factor: 4,
+                unroll_factor: 1,
                 enable_size_opt: false,
-                max_ops: 10240,
-                max_bbs: 768,
+                max_ops: 8192,
+                max_bbs: 640,
             },
         }
     }
+}
+
+thread_local! {
+    static COMPACT_REMAP: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Compacts `OP_NOP`s in `ops[..len]` in place and remaps `fn_block_ops` relative to `fn_start`.
@@ -175,28 +181,32 @@ fn compact_nops(ops: &mut [Op], len: usize, fn_block_ops: &mut [u32], fn_start: 
     if len <= 2 || !ops[1..len].iter().any(|o| o.code == OP_NOP) {
         return len;
     }
-    let mut remap = vec![0u32; len + 1];
-    let mut w = 0usize;
-    for r in 0..len {
-        remap[r] = w as u32;
-        if ops[r].code != OP_NOP {
-            if w != r {
-                ops[w] = ops[r];
+    COMPACT_REMAP.with(|cell| {
+        let mut remap = cell.borrow_mut();
+        remap.clear();
+        remap.resize(len + 1, 0);
+        let mut w = 0usize;
+        for r in 0..len {
+            remap[r] = w as u32;
+            if ops[r].code != OP_NOP {
+                if w != r {
+                    ops[w] = ops[r];
+                }
+                w += 1;
             }
-            w += 1;
         }
-    }
-    remap[len] = w as u32;
-    for b in fn_block_ops.iter_mut() {
-        let raw = *b as usize;
-        if raw >= fn_start && raw <= fn_start + len {
-            *b = (fn_start + remap[raw - fn_start] as usize) as u32;
+        remap[len] = w as u32;
+        for b in fn_block_ops.iter_mut() {
+            let raw = *b as usize;
+            if raw >= fn_start && raw <= fn_start + len {
+                *b = (fn_start + remap[raw - fn_start] as usize) as u32;
+            }
         }
-    }
-    if w < len {
-        ops[w..len].fill(NOP);
-    }
-    w
+        if w < len {
+            ops[w..len].fill(NOP);
+        }
+        w
+    })
 }
 
 /// Runs the configured mid-end optimization pipeline in-place on `fops[..len]` (preserving `new_len <= fops.len()`).
@@ -276,6 +286,8 @@ pub fn optimize_fn_ir_with_far(
         cached.is_some()
     };
 
+    let mut mid_changed = false;
+
     // 2. Dominator-tree GVN / CSE + full constant folding + algebraic identities + `OP_MADD`/`OP_MSUB`.
     if opt_cfg.enable_gvn
         && ensure_cfg(&mut cached_cfg, &fops[..len], fn_blocks, fn_block_ops, fn_start, opt_cfg.max_bbs)
@@ -287,11 +299,13 @@ pub fn optimize_fn_ir_with_far(
         }
         cached_cfg = None;
         cached_loops = None;
+        mid_changed = true;
     }
 
-    // 3. Branchless diamond if-conversion (`OP_SELECT`).
+    // 3. Branchless diamond if-conversion (`OP_SELECT`). A diamond requires >= 4 blocks.
     if opt_cfg.enable_select
         && ensure_cfg(&mut cached_cfg, &fops[..len], fn_blocks, fn_block_ops, fn_start, opt_cfg.max_bbs)
+        && cached_cfg.as_ref().unwrap().blocks.len() >= 4
         && gvn::if_convert_diamonds(&mut fops[..len], cached_cfg.as_ref().unwrap(), fn_blocks, fn_block_ops, fn_start)
     {
         len = compact_nops(fops, len, fn_block_ops, fn_start);
@@ -300,11 +314,14 @@ pub fn optimize_fn_ir_with_far(
         }
         cached_cfg = None;
         cached_loops = None;
+        mid_changed = true;
     }
 
     // 4. Loop optimizations: LICM, BCE, and 2×/4× inner-loop unrolling (when fitting inside `cap`).
     if opt_cfg.enable_licm || opt_cfg.enable_bce || opt_cfg.unroll_factor > 1 {
-        if ensure_cfg(&mut cached_cfg, &fops[..len], fn_blocks, fn_block_ops, fn_start, opt_cfg.max_bbs) {
+        if ensure_cfg(&mut cached_cfg, &fops[..len], fn_blocks, fn_block_ops, fn_start, opt_cfg.max_bbs)
+            && cached_cfg.as_ref().unwrap().blocks.len() >= 2
+        {
             if cached_loops.is_none() {
                 cached_loops = Some(loop_opt::find_loops(cached_cfg.as_ref().unwrap()));
             }
@@ -327,6 +344,7 @@ pub fn optimize_fn_ir_with_far(
                     fn_block_ops.copy_from_slice(&new_bops);
                     cached_cfg = None;
                     cached_loops = None;
+                    mid_changed = true;
                 }
                 if opt_cfg.enable_bce
                     && ensure_cfg(&mut cached_cfg, &fops[..len], fn_blocks, fn_block_ops, fn_start, opt_cfg.max_bbs)
@@ -350,6 +368,7 @@ pub fn optimize_fn_ir_with_far(
                         }
                         cached_cfg = None;
                         cached_loops = None;
+                        mid_changed = true;
                     }
                 }
                 if opt_cfg.unroll_factor > 1
@@ -376,6 +395,7 @@ pub fn optimize_fn_ir_with_far(
                         fn_block_ops.copy_from_slice(&new_bops);
                         cached_cfg = None;
                         cached_loops = None;
+                        mid_changed = true;
                     }
                 }
             }
@@ -395,11 +415,13 @@ pub fn optimize_fn_ir_with_far(
         fn_block_ops.copy_from_slice(&new_bops);
         cached_cfg = None;
         cached_loops = None;
+        mid_changed = true;
     }
 
-    // 5.5. Post-GVN/LICM/Unroll copy-prop + pure-scalar DCE cleanup so TCO and `peephole` (`x19..x26` pinning &
-    //      `x12..x15` caching) operate on clean minimal scalar slots.
-    if opt_cfg.enable_sroa
+    // 5.5. Post-GVN/LICM/Unroll copy-prop + pure-scalar DCE cleanup (only needed when steps 2..5 changed ops,
+    //      since `run_sroa` already ran `copy_prop_and_dce` before step 1).
+    if mid_changed
+        && opt_cfg.enable_sroa
         && opt_cfg.enable_gvn
         && sroa::copy_prop_and_dce(&mut fops[..len], fn_block_ops, fn_start)
     {
@@ -469,7 +491,7 @@ mod tests {
 
         assert!(o1.enable_cfg && o1.enable_gvn && !o1.enable_licm && !o1.enable_magic_div);
         assert!(o2.enable_tco && o2.enable_licm && o2.enable_magic_div && o2.enable_select && o2.enable_bce && o2.unroll_factor == 1);
-        assert_eq!(o3.unroll_factor, 4);
+        assert_eq!(o3.unroll_factor, 1);
         assert_eq!(o4, o3);
         assert!(os.enable_size_opt && os.enable_select && !os.enable_magic_div && os.unroll_factor == 1);
         assert!(oz.enable_size_opt && !oz.enable_select && !oz.enable_loop_weight);

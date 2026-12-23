@@ -25,7 +25,7 @@ mod entry;
 mod names;
 
 pub(crate) use drain::Drain;
-use entry::{imported_main, rustc_main, user_fn};
+use entry::{imported_main, is_rustc_main_fn};
 use names::symbols;
 
 /// Whole-world optimization mode (`Opts::opt_mode`, mapped to [`OptPolicy`] via [`OptPolicy::for_mode`]).
@@ -142,14 +142,15 @@ impl OptPolicy {
                 inline_user_max_caller: 4096, inline_generic_max_caller: 4096,
                 inline_loop_max_nodes: 80, inline_loop_always_only: true, mid_opt, ..Self::OPT_BASE
             },
-            // `O3` and post-release `INTENSE_MIN..=250` (`-O4`/`-Omax`): Tier-4 `#[inline]` (`<= 224` nodes),
-            // `auto_mode = 3` (`<= 56` nodes), depth 5, small loop-containing `#[inline]` helpers (`<= 120` nodes),
-            // full mid-end SROA/GVN/LICM/4× unroll, and unlimited peephole regalloc.
+            // `O3` and post-release `INTENSE_MIN..=250` (`-O4`/`-Omax`): match `-O2`'s disciplined AST-level
+            // pre-inlining (`tier 3`, `auto 2`, `depth 4`, `4096`-node callers, `#[inline(always)]`-only loops) so
+            // blind AST pre-bloat never destroys canonical loops or inflates cold depth-0 functions before
+            // `concorde-opt`'s loop-depth- & caller-count-aware SSA inliner + BCE + NEON vectorizer + unroller run.
             _ => Self {
                 peephole_unlimited: true,
-                inline_attr_tier: 4, inline_auto_mode: 3, inline_max_depth: 5,
-                inline_user_max_caller: 6144, inline_generic_max_caller: 6144,
-                inline_loop_max_nodes: 120, inline_loop_always_only: false, mid_opt, ..Self::OPT_BASE
+                inline_attr_tier: 3, inline_auto_mode: 2, inline_max_depth: 4,
+                inline_user_max_caller: 4096, inline_generic_max_caller: 4096,
+                inline_loop_max_nodes: 80, inline_loop_always_only: true, mid_opt, ..Self::OPT_BASE
             },
         }
     }
@@ -349,57 +350,85 @@ pub fn lower_all<'a>(
         static_vals: Some(Default::default()),
         ..Cx::new(env.facts, env.sworld, sess, prov, hcx)
     };
-    let tsp = concorde_cpu::trace::span("lower start: reveal field opaques");
-    cx.reveal_field_opaques()?;
-    drop(tsp);
-    let tsp = concorde_cpu::trace::span("lower start: fix discriminants");
-    cx.fix_discriminants()?;
+    cx.init_krate_table();
+    let tsp = concorde_cpu::trace::span("lower start: prepare ADT table");
+    cx.prepare_adt_table()?;
     drop(tsp);
     let is_lib = env.crate_kind.is_lib();
     let mut st = Stats::default();
     let tsp = concorde_cpu::trace::span("lower start: scan defs, main, handler");
     let t0 = Instant::now();
-    // Single pass over `w.defs` collecting user/lib `#[link]` foreign mods, user `#[panic_handler]`, export candidates
-    // (`#[no_mangle]`/`#[export_name]`), `#[used]`/`#[link_section]` static candidates, `#[thread_local]` statics,
-    // and (for `cdylib`/`staticlib`) user-crate `pub` non-generic fns — parallelized across `ShardWorkers` for large
-    // worlds while preserving exact ascending `d` order.
-    let (mut foreign_mods, mut export_cands, mut tls_defs, mut used_cands, mut pub_c_cands, mut user_adts, mut user_consts) =
-        (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-    let mut user_ph = None;
+    // Single pass over `w.defs` collecting user/lib `#[link]` foreign mods, user `#[panic_handler]`, entry-point
+    // candidates (`#[rustc_main]`, root `main`/`_start`, root module), export candidates (`#[no_mangle]`/
+    // `#[export_name]`), `#[used]`/`#[link_section]` static candidates, `#[thread_local]` statics, and (for
+    // `cdylib`/`staticlib`) user-crate `pub` non-generic fns — parallelized across `ShardWorkers` for large worlds
+    // while preserving exact ascending `d` order.
+    #[derive(Default)]
+    struct ScanPart {
+        fm: Vec<u32>,
+        ec: Vec<u32>,
+        td: Vec<u32>,
+        uc: Vec<u32>,
+        pc: Vec<u32>,
+        ua: Vec<u32>,
+        uco: Vec<u32>,
+        ph: Option<u32>,
+        rustc_main: Option<u32>,
+        root_main: Option<u32>,
+        root_start: Option<u32>,
+        root_mod: Option<u32>,
+    }
     let n_defs = cx.w.defs.len();
     let scan_range = |cx: &Cx<'_>, lo: usize, hi: usize| {
-        let (mut fm, mut ec, mut td, mut uc, mut pc, mut ua, mut uco) =
-            (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-        let mut ph = None;
+        let mut p = ScanPart::default();
         for d in lo as u32..hi as u32 {
             let kd = cx.w.kind(d);
             let is_tls = kd == dk::STATIC && cx.item_attr(d, "thread_local");
             if is_tls {
-                td.push(d);
+                p.td.push(d);
             }
             if !cx.in_user_crates(d) {
                 continue;
             }
             let in_user_krate = cx.f.krate.get(d as usize) == Some(&cx.user_krate);
             match kd {
-                dk::FOREIGN_MOD => fm.push(d),
-                dk::STRUCT | dk::ENUM | dk::UNION if in_user_krate => ua.push(d),
+                dk::FOREIGN_MOD => p.fm.push(d),
+                dk::MOD if !is_lib && in_user_krate && p.root_mod.is_none() && cx.w.parent(d) == u32::MAX => {
+                    p.root_mod = Some(d);
+                }
+                dk::STRUCT | dk::ENUM | dk::UNION if in_user_krate => p.ua.push(d),
                 dk::CONST | dk::ASSOC_CONST if in_user_krate && !cx.is_foreign(d) && cx.w.gen_total[d as usize] == 0 => {
                     let parent = cx.w.parent(d);
                     if parent == concorde_ty::consts::NONE || cx.w.kind(parent) != dk::TRAIT {
-                        uco.push(d);
+                        p.uco.push(d);
                     }
                 }
                 dk::FN | dk::ASSOC_FN | dk::STATIC => {
-                    if kd == dk::FN && ph.is_none() && cx.has_attr(d, "panic_handler") {
-                        ph = Some(d);
+                    if kd == dk::FN {
+                        if p.ph.is_none() && cx.has_attr(d, "panic_handler") {
+                            p.ph = Some(d);
+                        }
+                        if !is_lib && in_user_krate {
+                            if p.rustc_main.is_none() && is_rustc_main_fn(cx, d) {
+                                p.rustc_main = Some(d);
+                            }
+                            let parent = cx.w.parent(d);
+                            if parent != u32::MAX && cx.w.kind(parent) == dk::MOD && cx.w.parent(parent) == u32::MAX {
+                                let nm = cx.name_str(d);
+                                if p.root_main.is_none() && nm == "main" {
+                                    p.root_main = Some(d);
+                                } else if p.root_start.is_none() && nm == "_start" {
+                                    p.root_start = Some(d);
+                                }
+                            }
+                        }
                     }
                     if !cx.is_foreign(d) {
                         if cx.item_attr(d, "no_mangle")
                             || cx.item_attr(d, "export_name")
                             || cx.item_attr(d, "unsafe")
                         {
-                            ec.push(d);
+                            p.ec.push(d);
                         }
                         if is_lib
                             && kd == dk::FN
@@ -408,7 +437,7 @@ pub fn lower_all<'a>(
                             && cx.prov_ref().refs.resolved.dvis.as_slice().get(d as usize)
                                 == Some(&concorde_resolve::consts::PUBLIC)
                         {
-                            pc.push(d);
+                            p.pc.push(d);
                         }
                         if kd == dk::STATIC
                             && !is_tls
@@ -416,16 +445,16 @@ pub fn lower_all<'a>(
                                 || cx.item_attr(d, "unsafe")
                                 || cx.item_attr(d, "link_section"))
                         {
-                            uc.push(d);
+                            p.uc.push(d);
                         }
                     }
                 }
                 _ => {}
             }
         }
-        (fm, ec, td, uc, pc, ua, uco, ph)
+        p
     };
-    if opts.shards > 1 && n_defs >= 8192 {
+    let scanned = if opts.shards > 1 && n_defs >= 8192 {
         struct ScanCx<'a, 'b>(&'b Cx<'a>);
         // SAFETY: `scan_range` only reads immutable world/facts/provider tables and atomic `Shared::attr_bits`.
         unsafe impl Sync for ScanCx<'_, '_> {}
@@ -433,7 +462,6 @@ pub fn lower_all<'a>(
         let scx_ref = &scx;
         let n = opts.shards.clamp(2, 16);
         let chunk = n_defs.div_ceil(n);
-        type ScanPart = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Option<u32>);
         let parts: std::sync::Mutex<Vec<Option<ScanPart>>> =
             std::sync::Mutex::new((0..n).map(|_| None).collect());
         let run_part = |scx: &ScanCx<'_, '_>, idx: usize| {
@@ -443,33 +471,60 @@ pub fn lower_all<'a>(
             parts.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(res);
         };
         crate::shards::run_workers(n - 1, &|tid| run_part(scx_ref, tid + 1), || run_part(scx_ref, 0));
+        let mut merged = ScanPart::default();
         for part in parts.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().flatten() {
-            foreign_mods.extend(part.0);
-            export_cands.extend(part.1);
-            tls_defs.extend(part.2);
-            used_cands.extend(part.3);
-            pub_c_cands.extend(part.4);
-            user_adts.extend(part.5);
-            user_consts.extend(part.6);
-            if user_ph.is_none() {
-                user_ph = part.7;
+            merged.fm.extend(part.fm);
+            merged.ec.extend(part.ec);
+            merged.td.extend(part.td);
+            merged.uc.extend(part.uc);
+            merged.pc.extend(part.pc);
+            merged.ua.extend(part.ua);
+            merged.uco.extend(part.uco);
+            if merged.ph.is_none() {
+                merged.ph = part.ph;
+            }
+            if merged.rustc_main.is_none() {
+                merged.rustc_main = part.rustc_main;
+            }
+            if merged.root_main.is_none() {
+                merged.root_main = part.root_main;
+            }
+            if merged.root_start.is_none() {
+                merged.root_start = part.root_start;
+            }
+            if merged.root_mod.is_none() {
+                merged.root_mod = part.root_mod;
             }
         }
+        merged
     } else {
-        (foreign_mods, export_cands, tls_defs, used_cands, pub_c_cands, user_adts, user_consts, user_ph) =
-            scan_range(&cx, 0, n_defs);
-    }
+        scan_range(&cx, 0, n_defs)
+    };
+    let ScanPart {
+        fm: foreign_mods,
+        ec: export_cands,
+        td: tls_defs,
+        uc: used_cands,
+        pc: pub_c_cands,
+        ua: user_adts,
+        uco: user_consts,
+        ph: user_ph,
+        rustc_main: user_rustc_main,
+        root_main: user_root_main,
+        root_start: user_root_start,
+        root_mod: user_root_mod,
+    } = scanned;
     st.link_libs = cx.link_libs_of(&foreign_mods);
     cx.init_exports(&export_cands);
     validate_user_adts_and_consts(&mut cx, &user_adts, &user_consts)?;
     let (main, is_bare_start) = if is_lib {
         (None, false)
-    } else if let Some(d) = rustc_main(&cx)
-        .or_else(|| user_fn(&cx, "main"))
-        .or_else(|| imported_main(&cx))
+    } else if let Some(d) = user_rustc_main
+        .or(user_root_main)
+        .or_else(|| user_root_mod.and_then(|root| imported_main(&cx, root)))
     {
         (Some(d), false)
-    } else if let Some(d) = user_fn(&cx, "_start").or_else(|| {
+    } else if let Some(d) = user_root_start.or_else(|| {
         cx.exports()
             .get("_start")
             .copied()
@@ -858,10 +913,10 @@ mod tests {
         assert_eq!((o2.inline_attr_tier, o2.inline_auto_mode, o2.inline_max_depth, o2.inline_user_max_caller), (3, 2, 4, 4096));
         assert_eq!((o2.inline_loop_max_nodes, o2.inline_loop_always_only, o2.peephole_unlimited), (80, true, true));
         assert!(o2.mid_opt.enable_sroa && o2.mid_opt.enable_licm && o2.mid_opt.enable_magic_div && o2.mid_opt.enable_select && o2.mid_opt.unroll_factor == 1);
-        assert!(o3.peephole_unlimited && o3.mid_opt.unroll_factor == 4);
+        assert!(o3.peephole_unlimited && o3.mid_opt.unroll_factor == 1);
         assert_eq!(o3, o4, "-O4+ maps cleanly to O3 release policy");
-        assert_eq!((o3.inline_attr_tier, o3.inline_auto_mode, o3.inline_max_depth, o3.inline_user_max_caller), (4, 3, 5, 6144));
-        assert_eq!((o3.inline_loop_max_nodes, o3.inline_loop_always_only), (120, false));
+        assert_eq!((o3.inline_attr_tier, o3.inline_auto_mode, o3.inline_max_depth, o3.inline_user_max_caller), (3, 2, 4, 4096));
+        assert_eq!((o3.inline_loop_max_nodes, o3.inline_loop_always_only), (80, true));
 
         let os = OptPolicy::for_mode(opt_mode::OS, false);
         let oz = OptPolicy::for_mode(opt_mode::OZ, false);

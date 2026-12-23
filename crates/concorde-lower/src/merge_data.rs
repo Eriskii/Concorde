@@ -163,10 +163,10 @@ pub fn prepare(m: &ModuleBuf, base: &Base, items: &[Item]) -> Result<Prep, Strin
 pub fn rodata(out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Spots>, String> {
     let n: usize = shards.iter().map(|sh| sh.items.len()).sum();
     let mut ids: FxMap<Pre<(u32, &[u8])>, u32> = FxMap::with_capacity_and_hasher(n, Default::default());
-    let mut uniq: Vec<(u64, u32, &[u8])> = vec![];
-    let mut of: Vec<Vec<u32>> = vec![];
+    let mut uniq: Vec<(u64, u32, &[u8])> = Vec::with_capacity(n / 2 + 64);
+    let mut of: Vec<Vec<u32>> = Vec::with_capacity(shards.len());
     for sh in shards {
-        let mut v = vec![];
+        let mut v = Vec::with_capacity(sh.items.len());
         for (it, &h) in sh.items.iter().zip(&sh.prep.hash).filter(|(it, _)| it.kind == ik::RO) {
             let bytes = &sh.m.rodata[it.off as usize..(it.off + it.len) as usize];
             let next = uniq.len() as u32;
@@ -178,10 +178,19 @@ pub fn rodata(out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Spots>, St
         }
         of.push(v);
     }
-    let mut order: Vec<u32> = (0..uniq.len() as u32).collect();
-    order.sort_unstable_by(|&a, &b| uniq[a as usize].cmp(&uniq[b as usize]));
+    // Sort inline `(hash, idx)` tuples so comparisons stay in L1 cache and only dereference `uniq` on rare hash ties.
+    let mut order: Vec<(u64, u32)> = uniq.iter().enumerate().map(|(i, &(h, _, _))| (h, i as u32)).collect();
+    order.sort_unstable_by(|&(ha, a), &(hb, b)| {
+        ha.cmp(&hb).then_with(|| {
+            let (_, aa, ba) = uniq[a as usize];
+            let (_, ab, bb) = uniq[b as usize];
+            aa.cmp(&ab).then_with(|| ba.cmp(bb))
+        })
+    });
+    let est_bytes: usize = uniq.iter().map(|&(_, a, b)| b.len() + a.max(1) as usize - 1).sum();
+    out.rodata.reserve(est_bytes);
     let mut at = vec![0u32; uniq.len()];
-    for &u in &order {
+    for &(_, u) in &order {
         let (_, align, bytes) = uniq[u as usize];
         at[u as usize] = out.add_rodata(bytes, align as usize);
     }
@@ -258,19 +267,23 @@ pub fn layout(
     let span = concorde_cpu::trace::span("data layout: items, relocations in merged terms");
     // Each shard's data items (with their hash and relocations) and the relocations in merged terms.
     type Ditem = (Item, u64, (u32, u32));
-    let mut dsets: Vec<(Vec<Ditem>, Vec<Rel>)> = vec![];
-    for ((sh, sf), mp) in shards.iter().zip(shifts).zip(&maps) {
-        let items: Vec<Ditem> = sh
-            .items
+    let translate_shard = |sh_items: &[Item],
+                           sh_hash: &[u64],
+                           sh_rels: &[(u32, u32)],
+                           sh_relocs: &[Reloc],
+                           sf: &Shift,
+                           mp: &Maps|
+     -> Result<(Vec<Ditem>, Vec<Rel>), String> {
+        let items: Vec<Ditem> = sh_items
             .iter()
-            .zip(&sh.prep.hash)
-            .zip(&sh.prep.rels)
+            .zip(sh_hash)
+            .zip(sh_rels)
             .filter(|((it, _), _)| it.kind != ik::RO)
             .map(|((it, &h), &r)| (*it, h, r))
             .collect();
-        let mut rel: Vec<Rel> = Vec::with_capacity(sh.prep.relocs.len());
+        let mut rel: Vec<Rel> = Vec::with_capacity(sh_relocs.len());
         for (it, _, (lo, hi)) in &items {
-            for r in &sh.prep.relocs[*lo as usize..*hi as usize] {
+            for r in &sh_relocs[*lo as usize..*hi as usize] {
                 let mut addend = r.addend;
                 let t = match r.target {
                     RelocTarget::Func(f) => (0, sf.func(f.0)),
@@ -295,8 +308,35 @@ pub fn layout(
                 rel.push((r.at - it.off, t, addend));
             }
         }
-        dsets.push((items, rel));
-    }
+        Ok((items, rel))
+    };
+    let total_relocs: usize = shards.iter().map(|sh| sh.prep.relocs.len()).sum();
+    let dsets: Vec<(Vec<Ditem>, Vec<Rel>)> = if shards.len() >= 2 && total_relocs >= 2048 {
+        let inputs: Vec<_> = shards
+            .iter()
+            .zip(shifts)
+            .zip(&maps)
+            .map(|((sh, sf), mp)| (&sh.items[..], &sh.prep.hash[..], &sh.prep.rels[..], &sh.prep.relocs[..], sf, mp))
+            .collect();
+        let slots: Vec<std::sync::Mutex<Option<Result<(Vec<Ditem>, Vec<Rel>), String>>>> =
+            (0..inputs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        concorde_cpu::shared_pool().for_each_claimed(inputs.len(), 1, |s| {
+            let (sh_items, sh_hash, sh_rels, sh_relocs, sf, mp) = inputs[s];
+            let res = translate_shard(sh_items, sh_hash, sh_rels, sh_relocs, sf, mp);
+            *slots[s].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        });
+        let mut out = Vec::with_capacity(inputs.len());
+        for slot in slots {
+            out.push(slot.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap()?);
+        }
+        out
+    } else {
+        let mut out = Vec::with_capacity(shards.len());
+        for ((sh, sf), mp) in shards.iter().zip(shifts).zip(&maps) {
+            out.push(translate_shard(&sh.items, &sh.prep.hash, &sh.prep.rels, &sh.prep.relocs, sf, mp)?);
+        }
+        out
+    };
     drop(span);
     let span = concorde_cpu::trace::span("data layout: one of each");
     let bytes_of = |s: usize, it: &Item| &shards[s].m.data[it.off as usize..(it.off + it.len) as usize];
@@ -433,11 +473,15 @@ pub fn layout(
                     })
                     .collect();
             let k = (*h, bytes_of(s as usize, it), it.align, rels);
-            let next = keys.len() as u32;
-            of.push(*kid.entry(k.clone()).or_insert_with(|| {
+            let id = if let Some(&id) = kid.get(&k) {
+                id
+            } else {
+                let next = keys.len() as u32;
+                kid.insert(k.clone(), next);
                 keys.push(k);
                 next
-            }));
+            };
+            of.push(id);
         }
         let mut korder: Vec<u32> = (0..keys.len() as u32).collect();
         korder.sort_unstable_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]));

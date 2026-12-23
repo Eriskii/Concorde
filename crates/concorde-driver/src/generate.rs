@@ -196,8 +196,8 @@ pub(crate) fn ssa_opt_mode(opt_mode: u8) -> u8 {
 }
 
 #[inline]
-fn ssa_opt_mode_for(cfg: &Cfg, no_ssa_env: bool) -> Option<(u8, concorde_opt::OptTarget)> {
-    if cfg.pm_host || no_ssa_env {
+fn ssa_opt_mode_for(cfg: &Cfg, no_ssa_env: bool, allow_bs_env: bool) -> Option<(u8, concorde_opt::OptTarget)> {
+    if cfg.pm_host || no_ssa_env || (cfg.build_script && !allow_bs_env) {
         return None;
     }
     let opt_target = match (cfg.target.arch, cfg.target.os) {
@@ -213,9 +213,11 @@ fn ssa_opt_mode_for(cfg: &Cfg, no_ssa_env: bool) -> Option<(u8, concorde_opt::Op
 }
 
 #[inline]
-fn should_run_ssa_opt(cfg: &Cfg) -> Option<(u8, concorde_opt::OptTarget)> {
+pub(crate) fn should_run_ssa_opt(cfg: &Cfg) -> Option<(u8, concorde_opt::OptTarget)> {
     // Fast path: check cheap scalar fields first so `-O0` and `--fast` never even touch `std::env`.
-    let spec = ssa_opt_mode_for(cfg, false)?;
+    let allow_bs = cfg.build_script
+        && std::env::var_os("CONCORDE_OPT_BUILD_SCRIPTS").is_some_and(|v| !v.is_empty() && v != "0");
+    let spec = ssa_opt_mode_for(cfg, false, allow_bs)?;
     std::env::var_os("CONCORDE_NO_SSA_OPT").is_none().then_some(spec)
 }
 
@@ -228,7 +230,7 @@ fn should_run_superopt_for(cfg: &Cfg, allow_bs_env: bool) -> bool {
 /// Cargo `build_script_build` scripts by default so `-O4 --superopt-budget=15s` spends 100% of its
 /// budget on the target crate unless `CONCORDE_SUPEROPT_BUILD_SCRIPTS=1` opts in.
 #[inline]
-fn should_run_superopt(cfg: &Cfg) -> bool {
+pub(crate) fn should_run_superopt(cfg: &Cfg) -> bool {
     if !cfg.superopt || cfg.pm_host {
         return false;
     }
@@ -304,7 +306,7 @@ pub(crate) fn codegen(
             let mut runs = vec![];
             // Wave 58: Rodata deduplication & string-tail merging (`--merge-rodata`, auto-on in `-Os`/`-Oz`).
             // Runs before `concorde-opt` so deduplicated rodata offsets lift straight into `NativeReloc::RodataAddr`.
-            let rodata_note = if cfg.merge_rodata && !cfg.pm_host {
+            let rodata_note = if cfg.merge_rodata && !cfg.pm_host && !cfg.build_script {
                 let t_ro = Instant::now();
                 let st = concorde_codegen::strip::merge_rodata(m);
                 Some((st, ms(t_ro)))
@@ -580,37 +582,43 @@ mod tests {
     fn ssa_opt_gating_respects_mode_target_pm_host_and_escape_hatch() {
         use concorde_opt::OptTarget;
         let base = |extra: &[&str]| cfg_for("aarch64-apple-darwin", extra);
-        assert_eq!(ssa_opt_mode_for(&base(&[]), false), None);
-        assert_eq!(ssa_opt_mode_for(&base(&["-O0"]), false), None);
-        assert_eq!(ssa_opt_mode_for(&base(&["--fast"]), false), None);
-        assert_eq!(ssa_opt_mode_for(&base(&["-O1"]), false), Some((1, OptTarget::Arm64Macos)));
-        assert_eq!(ssa_opt_mode_for(&base(&["-O2"]), false), Some((2, OptTarget::Arm64Macos)));
-        assert_eq!(ssa_opt_mode_for(&base(&["-O3"]), false), Some((3, OptTarget::Arm64Macos)));
-        assert_eq!(ssa_opt_mode_for(&base(&["-O4"]), false), Some((4, OptTarget::Arm64Macos)));
-        assert_eq!(ssa_opt_mode_for(&base(&["-Omax"]), false), Some((4, OptTarget::Arm64Macos)));
-        assert_eq!(ssa_opt_mode_for(&base(&["-Os"]), false), Some((5, OptTarget::Arm64Macos)));
-        assert_eq!(ssa_opt_mode_for(&base(&["-Oz"]), false), Some((6, OptTarget::Arm64Macos)));
-        assert_eq!(ssa_opt_mode_for(&base(&["-O3"]), true), None);
+        assert_eq!(ssa_opt_mode_for(&base(&[]), false, false), None);
+        assert_eq!(ssa_opt_mode_for(&base(&["-O0"]), false, false), None);
+        assert_eq!(ssa_opt_mode_for(&base(&["--fast"]), false, false), None);
+        assert_eq!(ssa_opt_mode_for(&base(&["-O1"]), false, false), Some((1, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-O2"]), false, false), Some((2, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-O3"]), false, false), Some((3, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-O4"]), false, false), Some((4, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-Omax"]), false, false), Some((4, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-Os"]), false, false), Some((5, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-Oz"]), false, false), Some((6, OptTarget::Arm64Macos)));
+        assert_eq!(ssa_opt_mode_for(&base(&["-O3"]), true, false), None);
 
         let mut pm = base(&["-O3"]);
         pm.pm_host = true;
-        assert_eq!(ssa_opt_mode_for(&pm, false), None);
+        assert_eq!(ssa_opt_mode_for(&pm, false, false), None);
+
+        // Throwaway Cargo `build_script_build` scripts skip heavy Fat-LTO SSA opt by default unless opted in.
+        let mut bs = base(&["-O3"]);
+        bs.build_script = true;
+        assert_eq!(ssa_opt_mode_for(&bs, false, false), None);
+        assert_eq!(ssa_opt_mode_for(&bs, false, true), Some((3, OptTarget::Arm64Macos)));
 
         // Wave 73: All 3 Concorde 1.0 targets (ARM64 macOS, ARM64 Linux ELF, x86_64 Linux ELF) are enabled!
         let arm64_linux = cfg_for("aarch64-unknown-linux-gnu", &["-O3"]);
-        assert_eq!(ssa_opt_mode_for(&arm64_linux, false), Some((3, OptTarget::Arm64Linux)));
+        assert_eq!(ssa_opt_mode_for(&arm64_linux, false, false), Some((3, OptTarget::Arm64Linux)));
         let arm64_musl = cfg_for("aarch64-unknown-linux-musl", &["-O2"]);
-        assert_eq!(ssa_opt_mode_for(&arm64_musl, false), Some((2, OptTarget::Arm64Linux)));
+        assert_eq!(ssa_opt_mode_for(&arm64_musl, false, false), Some((2, OptTarget::Arm64Linux)));
         let x64_linux = cfg_for("x86_64-unknown-linux-gnu", &["-O3"]);
-        assert_eq!(ssa_opt_mode_for(&x64_linux, false), Some((3, OptTarget::X86_64Linux)));
+        assert_eq!(ssa_opt_mode_for(&x64_linux, false, false), Some((3, OptTarget::X86_64Linux)));
         let x64_musl = cfg_for("x86_64-unknown-linux-musl", &["-O4"]);
-        assert_eq!(ssa_opt_mode_for(&x64_musl, false), Some((4, OptTarget::X86_64Linux)));
+        assert_eq!(ssa_opt_mode_for(&x64_musl, false, false), Some((4, OptTarget::X86_64Linux)));
         // `-O0` and `--fast` remain 0-overhead disabled on Linux targets too.
-        assert_eq!(ssa_opt_mode_for(&cfg_for("x86_64-unknown-linux-gnu", &["-O0"]), false), None);
-        assert_eq!(ssa_opt_mode_for(&cfg_for("aarch64-unknown-linux-gnu", &["--fast"]), false), None);
+        assert_eq!(ssa_opt_mode_for(&cfg_for("x86_64-unknown-linux-gnu", &["-O0"]), false, false), None);
+        assert_eq!(ssa_opt_mode_for(&cfg_for("aarch64-unknown-linux-gnu", &["--fast"]), false, false), None);
 
         let x86_mac = cfg_for("x86_64-apple-darwin", &["-O3"]);
-        assert_eq!(ssa_opt_mode_for(&x86_mac, false), None);
+        assert_eq!(ssa_opt_mode_for(&x86_mac, false, false), None);
     }
 
     #[test]

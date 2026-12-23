@@ -69,30 +69,49 @@ impl BodySrc {
     }
 }
 
+/// Compile-time 256-bit kind mask for `items_by_tok` (skipping ~97% of 2M–10M arena nodes in 2 instructions).
+const ITEM_KIND_MASK: [u64; 4] = {
+    const KINDS: [u16; 10] = [
+        k::FN,
+        k::CONST,
+        k::STATIC,
+        k::STRUCT,
+        k::UNION,
+        k::ENUM,
+        k::TYPE_ALIAS,
+        k::REUSE,
+        k::REUSE_ITEM,
+        k::FIELD,
+    ];
+    let mut m = [0u64; 4];
+    let mut i = 0;
+    while i < KINDS.len() {
+        let kd = KINDS[i] as usize;
+        assert!(kd < 256);
+        m[kd >> 6] |= 1u64 << (kd & 63);
+        i += 1;
+    }
+    m
+};
+
 /// The fn, const, static, struct, union, enum and type alias nodes of the expander's arena by their first token (the
 /// last such node for a token): how a def's header node finds its arena node.
 pub fn items_by_tok(ex: &Expander) -> FxMap<u32, u32> {
     let n = ex.arena.len();
+    let head = ex.arena.head.as_slice();
+    let tok_lo = ex.arena.tok_lo.as_slice();
     let scan = |lo: usize, hi: usize| -> Vec<(u32, u32)> {
         let mut out = Vec::with_capacity((hi - lo) / 32);
         for i in lo..hi {
             // A delegated fn's node is its `REUSE` or `REUSE_ITEM` (`prep/deleg.rs`); a struct/variant field with a
             // default initializer (`#![feature(default_field_values)]`) has a `CONST_INIT` child.
-            let kd = ex.arena.kind(i);
-            if matches!(
-                kd,
-                k::FN
-                    | k::CONST
-                    | k::STATIC
-                    | k::STRUCT
-                    | k::UNION
-                    | k::ENUM
-                    | k::TYPE_ALIAS
-                    | k::REUSE
-                    | k::REUSE_ITEM
-            ) || (kd == k::FIELD && ex.arena.children(i).any(|c| ex.arena.kind(c) == k::CONST_INIT))
-            {
-                out.push((ex.arena.tok_lo[i], i as u32));
+            let kd = concorde_syntax::ast::kind_of(head[i]);
+            let kdu = kd as usize;
+            if kdu >= 256 || (ITEM_KIND_MASK[kdu >> 6] >> (kdu & 63)) & 1 == 0 {
+                continue;
+            }
+            if kd != k::FIELD || ex.arena.children(i).any(|c| ex.arena.kind(c) == k::CONST_INIT) {
+                out.push((tok_lo[i], i as u32));
             }
         }
         out
@@ -409,6 +428,9 @@ pub fn prepare_sig_consts(
         };
         picked.push((owner, len, fnode, leaf as u32, ret));
     }
+    if picked.is_empty() {
+        return Ok(vec![]);
+    }
     let leaves: Vec<u32> = picked.iter().map(|p| p.3).collect();
     let mut scan_from = ex.arena.len();
     ex.expand_bodies(&mut src.syn, &leaves)?;
@@ -658,7 +680,17 @@ pub(super) fn par_blocks_on<T: Sync, R: Send>(
 }
 
 fn query_chunked(w: &WorldRefs<'_>, qs: &[Query]) -> Result<Vec<QueryResult>, String> {
+    if qs.is_empty() {
+        return Ok(Vec::new());
+    }
     let arena = w.corpus.input().arena;
+    // Small query batches (e.g. `prepare_sig_consts` with ~20-500 queries) and CPU-only builds (`build.rs`) run
+    // faster on CPU (`< 0.1 ms`) than acquiring `concorde-gpu.lock` and submitting a Metal command buffer (`~1-2 ms`).
+    let cpu_only = !concorde_cpu::Capabilities::global().has_gpu()
+        || std::env::var_os("CONCORDE_CHECK_CPU_ONLY").is_some_and(|v| v == "1");
+    if qs.len() <= 2048 || cpu_only {
+        return Ok(w.resolved.query_cpu(&arena, qs));
+    }
     let mut out = Vec::with_capacity(qs.len());
     for c in qs.chunks(QUERY_CHUNK) {
         out.extend(w.resolved.query(w.ctx, &arena, c)?);

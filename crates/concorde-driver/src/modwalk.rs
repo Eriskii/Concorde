@@ -9,103 +9,249 @@ use std::path::{Path, PathBuf};
 const MAX_FILES: usize = 4096;
 
 /// A word, a string literal's contents, or a punctuation character, from Rust source with its comments dropped.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Tok<'a> {
     Word(&'a str),
     Str(&'a str),
     Punct(u8),
 }
 
-fn tokens(src: &str) -> Vec<Tok<'_>> {
-    let b = src.as_bytes();
-    let mut v = Vec::with_capacity(b.len() / 6);
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-        } else if b[i..].starts_with(b"//") {
-            i = b[i + 2..].iter().position(|&x| x == b'\n').map_or(b.len(), |k| i + 2 + k);
-        } else if b[i..].starts_with(b"/*") {
-            let mut depth = 0usize;
-            while i < b.len() {
-                if b[i..].starts_with(b"/*") {
-                    depth += 1;
-                    i += 2;
-                } else if b[i..].starts_with(b"*/") {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
+/// Zero-allocation streaming Rust lexer cursor over `src` (skips comments, strings, raw strings, and char literals
+/// identically to `tokens()`, without ever allocating a `Vec<Tok>`).
+#[derive(Clone, Copy)]
+struct Scan<'a> {
+    src: &'a str,
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Scan<'a> {
+    #[inline]
+    fn new(src: &'a str) -> Self {
+        Self { src, b: src.as_bytes(), i: 0 }
+    }
+
+    #[inline]
+    fn skip_raw_str(&mut self, hashes: usize, body: usize) -> &'a str {
+        const CLOSE_SMALL: &[u8] = b"\"####";
+        let owned;
+        let close: &[u8] = if hashes <= 4 {
+            &CLOSE_SMALL[..1 + hashes]
+        } else {
+            owned = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect::<Vec<u8>>();
+            &owned
+        };
+        let end = if close.len() == 1 {
+            self.b[body..].iter().position(|&x| x == b'"').map_or(self.b.len(), |k| body + k)
+        } else {
+            self.b[body..].windows(close.len()).position(|w| w == close).map_or(self.b.len(), |k| body + k)
+        };
+        self.i = (end + close.len()).min(self.b.len());
+        &self.src[body..end]
+    }
+
+    #[inline]
+    fn skip_str(&mut self) -> &'a str {
+        let mut k = self.i + 1;
+        while k < self.b.len() && self.b[k] != b'"' {
+            k += if self.b[k] == b'\\' { 2 } else { 1 };
+        }
+        let s = &self.src[self.i + 1..k.min(self.b.len())];
+        self.i = (k + 1).min(self.b.len());
+        s
+    }
+
+    #[inline]
+    fn skip_char_or_lifetime(&mut self) {
+        let next = self.b.get(self.i + 1).copied();
+        if next == Some(b'\\') {
+            self.i = match self.b[self.i + 2..].iter().position(|&x| x == b'\'') {
+                Some(k) => self.i + 3 + k,
+                None => self.i + 1,
+            };
+        } else {
+            let n = match next {
+                Some(x) if x < 0x80 => 1,
+                _ => self.src[self.i + 1..].chars().next().map_or(1, char::len_utf8),
+            };
+            self.i = if self.b.get(self.i + 1 + n) == Some(&b'\'') { self.i + 2 + n } else { self.i + 1 };
+        }
+    }
+
+    #[inline]
+    fn skip_block_comment(&mut self) {
+        let mut depth = 0usize;
+        while self.i < self.b.len() {
+            if self.b[self.i..].starts_with(b"/*") {
+                depth += 1;
+                self.i += 2;
+            } else if self.b[self.i..].starts_with(b"*/") {
+                depth -= 1;
+                self.i += 2;
+                if depth == 0 {
+                    break;
                 }
-            }
-        } else if (c == b'r' || c == b'b')
-            && let Some((hashes, body)) = raw_str_start(b, i)
-        {
-            const CLOSE_SMALL: &[u8] = b"\"####";
-            let owned;
-            let close: &[u8] = if hashes <= 4 {
-                &CLOSE_SMALL[..1 + hashes]
             } else {
-                owned = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect::<Vec<u8>>();
-                &owned
-            };
-            let end = if close.len() == 1 {
-                b[body..].iter().position(|&x| x == b'"').map_or(b.len(), |k| body + k)
-            } else {
-                b[body..].windows(close.len()).position(|w| w == close).map_or(b.len(), |k| body + k)
-            };
-            v.push(Tok::Str(&src[body..end]));
-            i = (end + close.len()).min(b.len());
-        } else if c == b'"' {
-            let mut k = i + 1;
-            while k < b.len() && b[k] != b'"' {
-                k += if b[k] == b'\\' { 2 } else { 1 };
+                self.i += 1;
             }
-            v.push(Tok::Str(&src[i + 1..k.min(b.len())]));
-            i = k + 1;
-        } else if c == b'\'' {
-            // A char literal (`'x'`, `'\n'`, `'"'`) or a lifetime (`'a`): only the former is skipped as a unit.
-            let next = b.get(i + 1).copied();
-            if next == Some(b'\\') {
-                i = match b[i + 2..].iter().position(|&x| x == b'\'') {
-                    Some(k) => i + 3 + k,
-                    None => i + 1,
-                };
-            } else {
-                let n = match next {
-                    Some(x) if x < 0x80 => 1,
-                    _ => src[i + 1..].chars().next().map_or(1, char::len_utf8),
-                };
-                i = if b.get(i + 1 + n) == Some(&b'\'') { i + 2 + n } else { i + 1 };
-            }
-        } else if c.is_ascii_alphanumeric() || c == b'_' {
-            let mut k = i + 1;
-            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
-                k += 1;
-            }
-            if k < b.len() && b[k] >= 0x80 {
-                k = src[k..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(src.len(), |d| k + d);
-            }
-            v.push(Tok::Word(&src[i..k]));
-            i = k;
-        } else if c >= 0x80 {
-            let k = src[i..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(src.len(), |k| i + k);
-            if k > i {
-                v.push(Tok::Word(&src[i..k]));
-                i = k;
-            } else {
+        }
+    }
+
+    fn next_tok(&mut self) -> Option<Tok<'a>> {
+        let b = self.b;
+        while self.i < b.len() {
+            let c = b[self.i];
+            if c.is_ascii_whitespace() {
+                self.i += 1;
+            } else if c == b'/' && b.get(self.i + 1) == Some(&b'/') {
+                self.i = b[self.i + 2..].iter().position(|&x| x == b'\n').map_or(b.len(), |k| self.i + 2 + k);
+            } else if c == b'/' && b.get(self.i + 1) == Some(&b'*') {
+                self.skip_block_comment();
+            } else if (c == b'r' || c == b'b')
+                && let Some((hashes, body)) = raw_str_start(b, self.i)
+            {
+                return Some(Tok::Str(self.skip_raw_str(hashes, body)));
+            } else if c == b'"' {
+                return Some(Tok::Str(self.skip_str()));
+            } else if c == b'\'' {
+                self.skip_char_or_lifetime();
+            } else if c.is_ascii_alphanumeric() || c == b'_' {
+                let start = self.i;
+                let mut k = start + 1;
+                while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                    k += 1;
+                }
+                if k < b.len() && b[k] >= 0x80 {
+                    k = self.src[k..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(self.src.len(), |d| k + d);
+                }
+                self.i = k;
+                return Some(Tok::Word(&self.src[start..k]));
+            } else if c >= 0x80 {
+                let k = self.src[self.i..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(self.src.len(), |k| self.i + k);
+                if k > self.i {
+                    let w = &self.src[self.i..k];
+                    self.i = k;
+                    return Some(Tok::Word(w));
+                }
                 // A non-ASCII character outside words (a BOM, an emoji, `\u{85}`): skipped whole, so `i` stays on a
                 // character boundary (one byte in, `src[i..]` panicked).
-                i += src[i..].chars().next().map_or(1, char::len_utf8);
+                self.i += self.src[self.i..].chars().next().map_or(1, char::len_utf8);
+            } else {
+                self.i += 1;
+                return Some(Tok::Punct(c));
             }
-        } else {
-            v.push(Tok::Punct(c));
-            i += 1;
         }
+        None
+    }
+
+    /// Fast streaming scan for `children()`: skips comments, strings, char literals, whitespace, numbers,
+    /// punctuation, and non-keyword identifiers in a tight byte loop, yielding ONLY `{`, `}`, `;`, `#`,
+    /// `mod`, `include`, `include_str`, and `include_bytes`.
+    fn next_interesting(&mut self) -> Option<Tok<'a>> {
+        let b = self.b;
+        let n = b.len();
+        while self.i < n {
+            let c = b[self.i];
+            match c {
+                b'{' | b'}' | b';' | b'#' => {
+                    self.i += 1;
+                    return Some(Tok::Punct(c));
+                }
+                b'/' if b.get(self.i + 1) == Some(&b'/') => {
+                    self.i = b[self.i + 2..].iter().position(|&x| x == b'\n').map_or(n, |k| self.i + 2 + k);
+                }
+                b'/' if b.get(self.i + 1) == Some(&b'*') => self.skip_block_comment(),
+                b'r' | b'b' if raw_str_start(b, self.i).is_some() => {
+                    if let Some((hashes, body)) = raw_str_start(b, self.i) {
+                        self.skip_raw_str(hashes, body);
+                    }
+                }
+                b'"' => {
+                    self.skip_str();
+                }
+                b'\'' => self.skip_char_or_lifetime(),
+                b'm' | b'i' => {
+                    let start = self.i;
+                    let mut k = start + 1;
+                    while k < n && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                        k += 1;
+                    }
+                    if k < n && b[k] >= 0x80 {
+                        k = self.src[k..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(n, |d| k + d);
+                    }
+                    self.i = k;
+                    let w = &self.src[start..k];
+                    if matches!(w, "mod" | "include" | "include_str" | "include_bytes") {
+                        return Some(Tok::Word(w));
+                    }
+                }
+                c if c.is_ascii_alphanumeric() || c == b'_' => {
+                    let mut k = self.i + 1;
+                    while k < n && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                        k += 1;
+                    }
+                    if k < n && b[k] >= 0x80 {
+                        k = self.src[k..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(n, |d| k + d);
+                    }
+                    self.i = k;
+                }
+                c if c >= 0x80 => {
+                    let k = self.src[self.i..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(n, |d| self.i + d);
+                    if k > self.i {
+                        self.i = k;
+                    } else {
+                        self.i += self.src[self.i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                _ => self.i += 1,
+            }
+        }
+        None
+    }
+
+    /// Skips balanced `{ ... }` after the opening `{` has been consumed, ignoring braces inside comments/strings/chars.
+    fn skip_brace_body(&mut self) {
+        let mut d = 1usize;
+        let b = self.b;
+        while self.i < b.len() && d > 0 {
+            let c = b[self.i];
+            match c {
+                b'{' => {
+                    d += 1;
+                    self.i += 1;
+                }
+                b'}' => {
+                    d -= 1;
+                    self.i += 1;
+                }
+                b'/' if b.get(self.i + 1) == Some(&b'/') => {
+                    self.i = b[self.i + 2..].iter().position(|&x| x == b'\n').map_or(b.len(), |k| self.i + 2 + k);
+                }
+                b'/' if b.get(self.i + 1) == Some(&b'*') => self.skip_block_comment(),
+                b'r' | b'b' if raw_str_start(b, self.i).is_some() => {
+                    if let Some((hashes, body)) = raw_str_start(b, self.i) {
+                        self.skip_raw_str(hashes, body);
+                    }
+                }
+                b'"' => {
+                    self.skip_str();
+                }
+                b'\'' => self.skip_char_or_lifetime(),
+                _ if c >= 0x80 => {
+                    self.i += self.src[self.i..].chars().next().map_or(1, char::len_utf8);
+                }
+                _ => self.i += 1,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn tokens(src: &str) -> Vec<Tok<'_>> {
+    let mut scan = Scan::new(src);
+    let mut v = Vec::with_capacity(src.len() / 6);
+    while let Some(t) = scan.next_tok() {
+        v.push(t);
     }
     v
 }
@@ -165,15 +311,65 @@ fn is_skip_mod_attr(t: &[Tok<'_>], at: usize, include_tests: bool) -> bool {
     false
 }
 
+#[inline]
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Zero-allocation whole-word pre-filter: returns `true` iff `src` contains a standalone `mod` keyword or an
+/// `include`/`include_str`/`include_bytes` identifier followed (possibly after whitespace) by `!`.
+/// Rejects ~80% of Rust files (which only mention `mode`/`module`/`modify`) in `< 2 µs` without allocating `Vec<Tok>`.
+fn has_mod_or_include_keyword(src: &str) -> bool {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    while i < n {
+        match b[i] {
+            b'm' if i + 3 <= n
+                && &b[i..i + 3] == b"mod"
+                && (i == 0 || !is_ascii_ident_byte(b[i - 1]))
+                && (i + 3 == n || !is_ascii_ident_byte(b[i + 3])) =>
+            {
+                return true;
+            }
+            b'i' if i + 7 <= n
+                && &b[i..i + 7] == b"include"
+                && (i == 0 || !is_ascii_ident_byte(b[i - 1])) =>
+            {
+                let rest = &b[i + 7..];
+                let after = if rest.starts_with(b"_str") {
+                    i + 11
+                } else if rest.starts_with(b"_bytes") {
+                    i + 13
+                } else {
+                    i + 7
+                };
+                if after == n || !is_ascii_ident_byte(b[after]) {
+                    let mut k = after;
+                    while k < n && b[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if b.get(k) == Some(&b'!') {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The source files (`mod name;`, `include!("...")`) and data files (`include_str!("...")`, `include_bytes!("...")`)
 /// named by a file with text `src` (`file_dir`: the file's parent directory, for `include*!` paths; `mod_dir`: where
 /// its own module's children live). When `include_tests` is false, `#[cfg(test)]` modules are skipped.
 fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> (Vec<(PathBuf, PathBuf)>, Vec<PathBuf>) {
-    // Fast path: every child source or data file requires either a `mod` item or an `include*!` macro.
-    if !src.contains("mod") && !src.contains("include") {
+    // Fast path: every child source or data file requires a standalone `mod` keyword or `include*!` macro.
+    if !has_mod_or_include_keyword(src) {
         return (vec![], vec![]);
     }
-    let t = tokens(src);
+    let mut scan = Scan::new(src);
     let mut out = vec![];
     let mut data = vec![];
     // The directories of the inline modules around the current token, and the brace depth each was opened at.
@@ -181,9 +377,9 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
     let mut depth = 0usize;
     let mut path_attr: Option<&str> = None;
     let mut skip_mod = false;
-    let mut i = 0;
-    while i < t.len() {
-        match &t[i] {
+
+    while let Some(tok) = scan.next_interesting() {
+        match tok {
             Tok::Punct(b'{') => depth += 1,
             Tok::Punct(b'}') => {
                 depth = depth.saturating_sub(1);
@@ -194,46 +390,77 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                 skip_mod = false;
             }
             // `#[path = "x.rs"]`, `#[cfg(test)]`, and `#[cfg_attr(all(), cfg(any()))]` apply to the `mod` item they precede.
-            Tok::Punct(b'#') if t.get(i + 1) == Some(&Tok::Punct(b'[')) => {
-                if let (Some(Tok::Word("path")), Some(Tok::Punct(b'=')), Some(Tok::Str(p))) =
-                    (t.get(i + 2), t.get(i + 3), t.get(i + 4))
-                {
-                    path_attr = Some(p);
-                } else if is_skip_mod_attr(&t, i + 2, include_tests) {
-                    skip_mod = true;
+            Tok::Punct(b'#') => {
+                let mut peek = scan;
+                if peek.next_tok() == Some(Tok::Punct(b'[')) {
+                    let mut small = [Tok::Punct(0); 24];
+                    let mut n_small = 0usize;
+                    let mut overflow: Vec<Tok<'_>> = Vec::new();
+                    let mut bdepth = 1usize;
+                    let mut attr_scan = peek;
+                    while let Some(at) = attr_scan.next_tok() {
+                        match at {
+                            Tok::Punct(b'[') => bdepth += 1,
+                            Tok::Punct(b']') => {
+                                bdepth -= 1;
+                                if bdepth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if overflow.is_empty() {
+                            if n_small < small.len() {
+                                small[n_small] = at;
+                                n_small += 1;
+                            } else {
+                                overflow.extend_from_slice(&small);
+                                overflow.push(at);
+                            }
+                        } else {
+                            overflow.push(at);
+                        }
+                    }
+                    let slice: &[Tok<'_>] = if overflow.is_empty() { &small[..n_small] } else { &overflow };
+                    if let (Some(Tok::Word("path")), Some(Tok::Punct(b'=')), Some(Tok::Str(p))) =
+                        (slice.first(), slice.get(1), slice.get(2))
+                    {
+                        path_attr = Some(p);
+                    } else if is_skip_mod_attr(slice, 0, include_tests) {
+                        skip_mod = true;
+                    }
+                    scan = attr_scan;
                 }
             }
-            Tok::Word(w @ ("include" | "include_str" | "include_bytes"))
-                if t.get(i + 1) == Some(&Tok::Punct(b'!')) =>
-            {
-                if let (Some(Tok::Punct(open)), Some(Tok::Str(rel)), Some(Tok::Punct(close))) =
-                    (t.get(i + 2), t.get(i + 3), t.get(i + 4))
-                    && matches!((*open, *close), (b'(', b')') | (b'[', b']') | (b'{', b'}'))
+            Tok::Word(w @ ("include" | "include_str" | "include_bytes")) => {
+                let mut peek = scan;
+                if peek.next_tok() == Some(Tok::Punct(b'!'))
+                    && let (Some(Tok::Punct(open)), Some(Tok::Str(rel)), Some(Tok::Punct(close))) =
+                        (peek.next_tok(), peek.next_tok(), peek.next_tok())
+                    && matches!((open, close), (b'(', b')') | (b'[', b']') | (b'{', b'}'))
                 {
                     let p = file_dir.join(rel);
                     if p.is_file() {
-                        if *w == "include" {
+                        if w == "include" {
                             let here = inline.last().map_or(mod_dir, |x| x.0.as_path());
                             out.push((p, here.to_path_buf()));
                         } else {
                             data.push(p);
                         }
                     }
-                    i += 4;
+                    scan = peek;
                 }
             }
             Tok::Word("mod") => {
-                if let Some(Tok::Word(name)) = t.get(i + 1) {
+                let mut peek = scan;
+                if let Some(Tok::Word(name)) = peek.next_tok() {
                     if skip_mod {
-                        if t.get(i + 2) == Some(&Tok::Punct(b'{')) {
-                            let mut d = 1usize;
-                            i += 3;
-                            while i < t.len() && d > 0 {
-                                d = match &t[i] { Tok::Punct(b'{') => d + 1, Tok::Punct(b'}') => d - 1, _ => d };
-                                i += 1;
-                            }
+                        let mut p2 = peek;
+                        if p2.next_tok() == Some(Tok::Punct(b'{')) {
+                            p2.skip_brace_body();
+                            scan = p2;
                         } else {
-                            i += 1;
+                            scan = peek;
                         }
                         path_attr = None;
                         skip_mod = false;
@@ -241,13 +468,20 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                     }
                     let name = name.strip_prefix("r#").unwrap_or(name);
                     let here = inline.last().map_or(mod_dir, |x| x.0.as_path());
-                    match t.get(i + 2) {
+                    let mut p2 = peek;
+                    match p2.next_tok() {
                         Some(Tok::Punct(b';')) => {
                             let found = match path_attr {
                                 Some(p) => Some(here.join(p)).filter(|f| f.is_file()),
-                                None => [here.join(format!("{name}.rs")), here.join(name).join("mod.rs")]
-                                    .into_iter()
-                                    .find(|p| p.is_file()),
+                                None => {
+                                    let f = here.join(format!("{name}.rs"));
+                                    if f.is_file() {
+                                        Some(f)
+                                    } else {
+                                        let m = here.join(name).join("mod.rs");
+                                        m.is_file().then_some(m)
+                                    }
+                                }
                             };
                             if let Some(f) = found {
                                 // A file module's children live in `name/` next to it, unless it is a `mod.rs` or
@@ -259,6 +493,7 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                                 };
                                 out.push((f, stem_dir));
                             }
+                            scan = p2;
                         }
                         Some(Tok::Punct(b'{')) => {
                             let d = match path_attr {
@@ -267,9 +502,11 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
                             };
                             inline.push((d, depth));
                             depth += 1;
-                            i += 2;
+                            scan = p2;
                         }
-                        _ => {}
+                        _ => {
+                            scan = peek;
+                        }
                     }
                 }
                 path_attr = None;
@@ -281,7 +518,6 @@ fn children(file_dir: &Path, mod_dir: &Path, src: &str, include_tests: bool) -> 
             }
             _ => {}
         }
-        i += 1;
     }
     (out, data)
 }
@@ -299,18 +535,61 @@ pub fn crate_files_filtered(root: &Path, include_tests: bool) -> Vec<(PathBuf, S
     walk_crate(root, src, include_tests).0
 }
 
+/// Streams every source file in the crate rooted at `root` (reusing `root_src` without cloning or buffering all
+/// module texts in memory), invoking `on_file(&path, &src)` once per visited source file and returning
+/// `(source_files, data_files)` for `.d` dep-info in a single disk pass.
+pub fn walk_crate_stream(
+    root: &Path,
+    root_src: &str,
+    include_tests: bool,
+    mut on_file: impl FnMut(&Path, &str),
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    on_file(root, root_src);
+    let mut files = vec![root.to_path_buf()];
+    let mut data: Vec<PathBuf> = Vec::new();
+    if !has_mod_or_include_keyword(root_src) {
+        return (files, data);
+    }
+    let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let (next, d0) = children(&dir, &dir, root_src, include_tests);
+    data.extend(d0);
+    let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
+    seen.insert(root.to_path_buf());
+    let mut queue: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (f, d) in next {
+        if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+            queue.push((f, d));
+        }
+    }
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (file, mod_dir) = queue[head].clone();
+        head += 1;
+        let Ok(src) = std::fs::read_to_string(&file) else { continue };
+        on_file(&file, &src);
+        let file_dir = file.parent().unwrap_or(Path::new("."));
+        let (next, more_data) = children(file_dir, &mod_dir, &src, include_tests);
+        data.extend(more_data);
+        for (f, d) in next {
+            if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+                queue.push((f, d));
+            }
+        }
+        files.push(file);
+    }
+    (files, data)
+}
+
 /// Lists the crate's source files (modules + `include!`) and data files (`include_str!`/`include_bytes!`) for `.d`
 /// dep-info without invoking `concorde_load::Loader`. Reuses `root_src` when already read by the caller.
 pub fn crate_files_with_data(root: &Path, root_src: Option<&str>, include_tests: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let src = match root_src {
-        Some(s) => s.to_string(),
+    match root_src {
+        Some(s) => walk_crate_stream(root, s, include_tests, |_, _| {}),
         None => match std::fs::read_to_string(root) {
-            Ok(s) => s,
-            Err(_) => return (vec![], vec![]),
+            Ok(s) => walk_crate_stream(root, &s, include_tests, |_, _| {}),
+            Err(_) => (vec![], vec![]),
         },
-    };
-    let (files, data) = walk_crate(root, src, include_tests);
-    (files.into_iter().map(|(p, _)| p).collect(), data)
+    }
 }
 
 /// Scans the crate rooted at `root` (reusing already-read `root_src`) for `extern crate test` and
@@ -340,7 +619,7 @@ pub fn scan_sysroot_externs(
     if (!want_test || found_test) && (!want_pm || found_pm) {
         return (found_test, found_pm);
     }
-    if !root_src.contains("mod") && !root_src.contains("include") {
+    if !has_mod_or_include_keyword(root_src) {
         return (found_test, found_pm);
     }
     let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -503,6 +782,33 @@ mod tests {
         assert_eq!(scan_sysroot_externs(&root, root_src, false, true, true), (false, true));
         // Single-file fast path avoids walking disk.
         assert_eq!(scan_sysroot_externs(&root, "fn main() {}", false, true, true), (false, false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keyword_prefilter_rejects_substrings_and_stream_matches_full_walk() {
+        assert!(!has_mod_or_include_keyword("fn mode(module: usize, modify: bool, included: &str) {}"));
+        assert!(!has_mod_or_include_keyword("let include_str_helper = 1; let my_mod = 2;"));
+        assert!(has_mod_or_include_keyword("pub mod foo;"));
+        assert!(has_mod_or_include_keyword("const X: &str = include_str ! (\"a.txt\");"));
+        assert!(has_mod_or_include_keyword("include!(\"gen.rs\");"));
+        assert!(has_mod_or_include_keyword("const B: &[u8] = include_bytes!(\"b.bin\");"));
+
+        let d = std::env::temp_dir().join(format!("concorde-modwalk-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let root_src = "mod sub;\nconst S: &str = include_str!(\"a.txt\");\n";
+        std::fs::write(d.join("lib.rs"), root_src).unwrap();
+        std::fs::write(d.join("a.txt"), "hello").unwrap();
+        std::fs::write(d.join("sub.rs"), "pub const K: &str = env!(\"MY_KEY\");\n").unwrap();
+        let mut visited = Vec::new();
+        let (files, data) = walk_crate_stream(&d.join("lib.rs"), root_src, false, |p, text| {
+            visited.push((p.to_path_buf(), text.to_string()));
+        });
+        assert_eq!(rel_sorted(&d, files.iter()), ["lib.rs", "sub.rs"]);
+        assert_eq!(rel_sorted(&d, data.iter()), ["a.txt"]);
+        assert_eq!(visited.len(), 2);
+        assert!(visited.iter().any(|(_, t)| t.contains("MY_KEY")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

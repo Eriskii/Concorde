@@ -223,14 +223,21 @@ fn defines(dump: &Dump<'_>, node: u32, name: &str) -> bool {
 
 /// Makes the opaque defs and replaces the leaves (in the serial tail, before the constructor signatures read the
 /// field types).
-pub fn define_taits(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &Sites) {
+pub(super) fn define_taits_with(
+    dump: &Dump<'_>,
+    r: &Resolved,
+    f: &mut Facts,
+    w: &mut World,
+    tcx: &mut Tcx,
+    sites: &Sites,
+    fn_once_output: u32,
+) {
     let (taits, users, pred_users) = sites;
     if taits.is_empty() {
         return;
     }
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
-    let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
     let leaf = ty::ERR0 + err::IMPL_TRAIT;
     // Per alias: `Some((n_alias_gens, opaque_defs))` in leaf order, or `None` if left alone.
     let mut ops: Vec<(u32, Option<(usize, Vec<u32>)>)> = vec![];

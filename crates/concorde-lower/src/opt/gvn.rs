@@ -138,20 +138,27 @@ enum ExprKey {
     BinaryImm(u8, u8, u16, u32, u32),
 }
 
+/// Thread-local pooled maps/stacks for `run_gvn` (eliminates per-function & per-BB `FxMap`/`Vec` allocations).
+#[derive(Default)]
+struct GvnScratch {
+    ssa_vn: FxMap<u32, u32>,
+    expr_vn: FxMap<ExprKey, (u32, u32)>,
+    vn_const: FxMap<u32, (u8, u64)>,
+    ssa_undo: Vec<u32>,
+    expr_undo: Vec<ExprKey>,
+    bb_vn: FxMap<u32, u32>,
+}
+
+thread_local! {
+    static GVN_SCRATCH: std::cell::RefCell<GvnScratch> = std::cell::RefCell::new(GvnScratch::default());
+}
+
 struct GvnState<'a> {
     ops: &'a mut [Op],
     cfg: &'a Cfg,
     slots: &'a SlotInfo,
     next_vn: u32,
-    /// Single-write (SSA) slot -> dominating `(vn, slot)` valid throughout dominator subtree.
-    ssa_vn: FxMap<u32, u32>,
-    /// Expression key -> dominating `(vn, ssa_slot)` (scoped per dominator subtree).
-    expr_vn: FxMap<ExprKey, (u32, u32)>,
-    /// Value number -> known constant `(ty, val)`.
-    vn_const: FxMap<u32, (u8, u64)>,
-    /// Scoped undo stacks for dominator-tree pre-order walk.
-    ssa_undo: Vec<u32>,
-    expr_undo: Vec<ExprKey>,
+    sc: &'a mut GvnScratch,
     changed: bool,
 }
 
@@ -163,14 +170,13 @@ impl<'a> GvnState<'a> {
     }
 
     fn walk_dom(&mut self, bb: u32) {
-        let ssa_mark = self.ssa_undo.len();
-        let expr_mark = self.expr_undo.len();
+        let ssa_mark = self.sc.ssa_undo.len();
+        let expr_mark = self.sc.expr_undo.len();
 
         let start = self.cfg.blocks[bb as usize].start;
         let end = self.cfg.blocks[bb as usize].end;
-        // Intra-BB live value-number & constant map (handles multi-write slots cleanly within one BB).
-        let mut bb_vn: FxMap<u32, u32> = FxMap::default();
-        let mut bb_slot_of_vn: FxMap<u32, u32> = FxMap::default();
+        // Intra-BB live value-number map (cleared on entry; never read after children recurse).
+        self.sc.bb_vn.clear();
 
         for i in start..end {
             let op = self.ops[i];
@@ -178,8 +184,7 @@ impl<'a> GvnState<'a> {
                 continue;
             }
             if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT | OP_TLSADDR | OP_INSN | OP_RAW_A64) {
-                bb_vn.clear();
-                bb_slot_of_vn.clear();
+                self.sc.bb_vn.clear();
                 continue;
             }
 
@@ -198,7 +203,11 @@ impl<'a> GvnState<'a> {
             };
 
             // 1. Constant folding + algebraic identities + pow2 strength reduction on clean scalar ops.
-            if let Some(folded) = fold_or_simplify_op(&op, |s, ty| get_const(s, ty, &bb_vn, &self.ssa_vn, &self.vn_const), |s| get_vn(s, &bb_vn, &self.ssa_vn)) {
+            if let Some(folded) = fold_or_simplify_op(
+                &op,
+                |s, ty| get_const(s, ty, &self.sc.bb_vn, &self.sc.ssa_vn, &self.sc.vn_const),
+                |s| get_vn(s, &self.sc.bb_vn, &self.sc.ssa_vn),
+            ) {
                 if folded != op {
                     self.ops[i] = folded;
                     self.changed = true;
@@ -217,36 +226,43 @@ impl<'a> GvnState<'a> {
                     OP_GLOBALADDR => Some(ExprKey::GlobalAddr((op.flags & 7) as u8, op.a)),
                     OP_FUNCADDR => Some(ExprKey::FuncAddr(op.a)),
                     OP_COPY => {
-                        if let Some(va) = get_vn(op.a, &bb_vn, &self.ssa_vn) {
-                            bb_vn.insert(d, va);
+                        if let Some(va) = get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn) {
+                            self.sc.bb_vn.insert(d, va);
                             if self.slots.is_ssa(d) {
-                                if !self.ssa_vn.contains_key(&d) {
-                                    self.ssa_vn.insert(d, va);
-                                    self.ssa_undo.push(d);
+                                if !self.sc.ssa_vn.contains_key(&d) {
+                                    self.sc.ssa_vn.insert(d, va);
+                                    self.sc.ssa_undo.push(d);
                                 }
                             }
                         } else {
                             let vn = self.fresh_vn();
-                            bb_vn.insert(d, vn);
+                            self.sc.bb_vn.insert(d, vn);
                         }
                         continue;
                     }
                     OP_NEG | OP_NOT | OP_TRUNC | OP_ZEXT | OP_SEXT => {
-                        get_vn(op.a, &bb_vn, &self.ssa_vn).map(|va| ExprKey::Unary(op.code, op.ty, op.flags & 7, va))
+                        get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn)
+                            .map(|va| ExprKey::Unary(op.code, op.ty, op.flags & 7, va))
                     }
                     OP_BITOP if (op.flags & 7) <= 2 => {
-                        get_vn(op.a, &bb_vn, &self.ssa_vn).map(|va| ExprKey::Unary(op.code, op.ty, op.flags & 7, va))
+                        get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn)
+                            .map(|va| ExprKey::Unary(op.code, op.ty, op.flags & 7, va))
                     }
                     OP_ADDI..=OP_ASHRI | OP_XORI => {
-                        get_vn(op.a, &bb_vn, &self.ssa_vn).map(|va| ExprKey::BinaryImm(op.code, op.ty, op.flags & 7, va, op.b))
+                        get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn)
+                            .map(|va| ExprKey::BinaryImm(op.code, op.ty, op.flags & 7, va, op.b))
                     }
                     OP_ICMP_EQ..=OP_ICMP_SLE if (op.flags & 7) == 1 => {
-                        get_vn(op.a, &bb_vn, &self.ssa_vn).map(|va| ExprKey::BinaryImm(op.code, op.ty, 1, va, op.b))
+                        get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn)
+                            .map(|va| ExprKey::BinaryImm(op.code, op.ty, 1, va, op.b))
                     }
                     OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_ASHR | OP_PTRIDX
                     | OP_MULHU | OP_MULHS | OP_ICMP_EQ..=OP_ICMP_SLE
                     | OP_BITOP => {
-                        match (get_vn(op.a, &bb_vn, &self.ssa_vn), get_vn(op.b, &bb_vn, &self.ssa_vn)) {
+                        match (
+                            get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn),
+                            get_vn(op.b, &self.sc.bb_vn, &self.sc.ssa_vn),
+                        ) {
                             (Some(mut va), Some(mut vb)) => {
                                 if is_commutative(op.code) && va > vb {
                                     std::mem::swap(&mut va, &mut vb);
@@ -260,7 +276,7 @@ impl<'a> GvnState<'a> {
                 };
 
                 if let Some(ek) = key {
-                    if let Some(&(existing_vn, leader_slot)) = self.expr_vn.get(&ek) {
+                    if let Some(&(existing_vn, leader_slot)) = self.sc.expr_vn.get(&ek) {
                         // Only emit `OP_COPY` for non-trivial expressions (constants stay `OP_CONST` unless already a copy).
                         let worth_cse = !matches!(ek, ExprKey::Const(_, v) if v < 65536);
                         let sz = tsz(op.ty);
@@ -273,27 +289,26 @@ impl<'a> GvnState<'a> {
                             self.ops[i] = Op { code: OP_COPY, ty: op.ty, flags: 0, d, a: leader_slot, b: 0 };
                             self.changed = true;
                         }
-                        bb_vn.insert(d, existing_vn);
-                        if self.slots.is_ssa(d) && !self.ssa_vn.contains_key(&d) {
-                            self.ssa_vn.insert(d, existing_vn);
-                            self.ssa_undo.push(d);
+                        self.sc.bb_vn.insert(d, existing_vn);
+                        if self.slots.is_ssa(d) && !self.sc.ssa_vn.contains_key(&d) {
+                            self.sc.ssa_vn.insert(d, existing_vn);
+                            self.sc.ssa_undo.push(d);
                         }
                         continue;
                     }
                     let vn = self.fresh_vn();
                     if let ExprKey::Const(cty, cval) = ek {
-                        self.vn_const.insert(vn, (cty, cval));
+                        self.sc.vn_const.insert(vn, (cty, cval));
                     }
-                    bb_vn.insert(d, vn);
-                    bb_slot_of_vn.insert(vn, d);
+                    self.sc.bb_vn.insert(d, vn);
                     if self.slots.is_ssa(d) {
-                        if !self.ssa_vn.contains_key(&d) {
-                            self.ssa_vn.insert(d, vn);
-                            self.ssa_undo.push(d);
+                        if !self.sc.ssa_vn.contains_key(&d) {
+                            self.sc.ssa_vn.insert(d, vn);
+                            self.sc.ssa_undo.push(d);
                         }
-                        if !self.expr_vn.contains_key(&ek) {
-                            self.expr_vn.insert(ek, (vn, d));
-                            self.expr_undo.push(ek);
+                        if !self.sc.expr_vn.contains_key(&ek) {
+                            self.sc.expr_vn.insert(ek, (vn, d));
+                            self.sc.expr_undo.push(ek);
                         }
                     }
                     continue;
@@ -306,28 +321,29 @@ impl<'a> GvnState<'a> {
                 if !a.input {
                     let w = slot_of(&op, a.field);
                     let vn = self.fresh_vn();
-                    bb_vn.insert(w, vn);
-                    if self.slots.is_ssa(w) && !self.ssa_vn.contains_key(&w) {
-                        self.ssa_vn.insert(w, vn);
-                        self.ssa_undo.push(w);
+                    self.sc.bb_vn.insert(w, vn);
+                    if self.slots.is_ssa(w) && !self.sc.ssa_vn.contains_key(&w) {
+                        self.sc.ssa_vn.insert(w, vn);
+                        self.sc.ssa_undo.push(w);
                     }
                 }
             }
         }
 
-        let children = self.cfg.dom_children[bb as usize].clone();
-        for ch in children {
+        let n_ch = self.cfg.dom_children[bb as usize].len();
+        for ci in 0..n_ch {
+            let ch = self.cfg.dom_children[bb as usize][ci];
             self.walk_dom(ch);
         }
 
-        while self.expr_undo.len() > expr_mark {
-            if let Some(k) = self.expr_undo.pop() {
-                self.expr_vn.remove(&k);
+        while self.sc.expr_undo.len() > expr_mark {
+            if let Some(k) = self.sc.expr_undo.pop() {
+                self.sc.expr_vn.remove(&k);
             }
         }
-        while self.ssa_undo.len() > ssa_mark {
-            if let Some(s) = self.ssa_undo.pop() {
-                self.ssa_vn.remove(&s);
+        while self.sc.ssa_undo.len() > ssa_mark {
+            if let Some(s) = self.sc.ssa_undo.pop() {
+                self.sc.ssa_vn.remove(&s);
             }
         }
     }
@@ -675,20 +691,18 @@ fn fold_or_simplify_op(
 /// Runs dominator-tree GVN/CSE + constant folding + algebraic identities + adjacent-pair `OP_MADD`/`OP_MSUB` fusion.
 pub fn run_gvn(ops: &mut [Op], cfg: &Cfg) -> bool {
     let slots = SlotInfo::analyze(ops);
-    let mut st = GvnState {
-        ops,
-        cfg,
-        slots: &slots,
-        next_vn: 1,
-        ssa_vn: FxMap::default(),
-        expr_vn: FxMap::default(),
-        vn_const: FxMap::default(),
-        ssa_undo: Vec::new(),
-        expr_undo: Vec::new(),
-        changed: false,
-    };
-    st.walk_dom(0);
-    let mut changed = st.changed;
+    let mut changed = GVN_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.ssa_vn.clear();
+        sc.expr_vn.clear();
+        sc.vn_const.clear();
+        sc.ssa_undo.clear();
+        sc.expr_undo.clear();
+        sc.bb_vn.clear();
+        let mut st = GvnState { ops, cfg, slots: &slots, next_vn: 1, sc: &mut sc, changed: false };
+        st.walk_dom(0);
+        st.changed
+    });
     changed |= fuse_madd_msub(ops, cfg, &slots);
     changed
 }

@@ -46,7 +46,21 @@ fn effective(
         && kind::is_open(t.kind[lo + 1])
     {
         let (a, b) = (lo + 2, hi - 1);
-        let mut parts = vec![];
+        let mut stack_parts = [(0usize, 0usize); 8];
+        let mut n_stack = 0usize;
+        let mut heap_parts: Vec<(usize, usize)> = Vec::new();
+        let mut push_part = |p: (usize, usize)| {
+            if n_stack < stack_parts.len() {
+                stack_parts[n_stack] = p;
+                n_stack += 1;
+            } else {
+                if heap_parts.is_empty() {
+                    heap_parts.reserve(16);
+                    heap_parts.extend_from_slice(&stack_parts);
+                }
+                heap_parts.push(p);
+            }
+        };
         let (mut start, mut i) = (a, a);
         while i < b {
             if kind::is_open(t.kind[i]) {
@@ -55,15 +69,16 @@ fn effective(
             }
             if t.kind[i] == kind::PUNCT && t.aux[i] == b',' as u32 {
                 if i > start {
-                    parts.push((start, i));
+                    push_part((start, i));
                 }
                 start = i + 1;
             }
             i += 1;
         }
         if start < b {
-            parts.push((start, b));
+            push_part((start, b));
         }
+        let parts: &[(usize, usize)] = if heap_parts.is_empty() { &stack_parts[..n_stack] } else { &heap_parts };
         if let Some(&(p0, p1)) = parts.first()
             && cx.eval(cfg, p0, p1).unwrap_or(false)
         {

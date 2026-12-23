@@ -394,7 +394,18 @@ pub(crate) struct ReadOnlyData<'a> {
 }
 
 impl<'a> ReadOnlyData<'a> {
+    #[allow(dead_code)]
     pub(crate) fn analyze(m: &'a ModuleBuf, fns: &[Option<SsaFn>], fn_attrs: Option<&[FnAttrs]>) -> Self {
+        let fn_ranges = compute_fn_op_ranges(m);
+        Self::analyze_with_ranges(m, fns, fn_attrs, &fn_ranges)
+    }
+
+    pub(crate) fn analyze_with_ranges(
+        m: &'a ModuleBuf,
+        fns: &[Option<SsaFn>],
+        fn_attrs: Option<&[FnAttrs]>,
+        fn_ranges: &[(u32, u32)],
+    ) -> Self {
         let data = m.data.as_slice();
         let data_len = data.len();
         if data_len == 0 || m.n_funcs == 0 {
@@ -406,7 +417,6 @@ impl<'a> ReadOnlyData<'a> {
 
         let n_funcs = m.n_funcs.min(fns.len());
         let ops = m.ops.as_slice();
-        let fn_ranges = compute_fn_op_ranges(m);
 
         // 1. Establish sorted non-overlapping `m.data` object boundaries (`(offset, len)`).
         let valid_data_items = !m.data_items.is_empty()

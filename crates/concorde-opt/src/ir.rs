@@ -4,7 +4,6 @@
 //! native ARM64 backend (`isel`, `regalloc`, `peep_a64`, `emit_a64`) operate directly on these compact types.
 
 use concorde_codegen::opcodes::*;
-use concorde_cpu::FxSet;
 
 /// SSA value identifier, indexing into [`SsaFn::val_ty`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1039,25 +1038,30 @@ impl SsaFn {
         if n == 0 {
             return Vec::new();
         }
+        if n == 1 {
+            return vec![BlockId::ENTRY];
+        }
         let mut visited = vec![false; n];
         let mut post = Vec::with_capacity(n);
-        let mut stack: Vec<(BlockId, Vec<BlockId>)> = Vec::with_capacity(n.min(64));
+        let mut succ_pool: Vec<BlockId> = Vec::with_capacity(n.saturating_mul(2).min(256));
+        let mut frames: Vec<(BlockId, usize)> = Vec::with_capacity(n.min(64));
         visited[0] = true;
-        let mut succs0 = Vec::new();
-        self.blocks[0].for_each_succ(|s| succs0.push(s));
-        succs0.reverse();
-        stack.push((BlockId::ENTRY, succs0));
-        while let Some((b, mut succs)) = stack.pop() {
-            if let Some(next) = succs.pop() {
-                stack.push((b, succs));
-                if (next.index()) < n && !visited[next.index()] {
-                    visited[next.index()] = true;
-                    let mut ns = Vec::new();
-                    self.blocks[next.index()].for_each_succ(|s| ns.push(s));
-                    ns.reverse();
-                    stack.push((next, ns));
+        self.blocks[0].for_each_succ(|s| succ_pool.push(s));
+        succ_pool.reverse();
+        frames.push((BlockId::ENTRY, 0));
+        while let Some(&(b, base)) = frames.last() {
+            if succ_pool.len() > base {
+                let next = succ_pool.pop().unwrap();
+                let ni = next.index();
+                if ni < n && !visited[ni] {
+                    visited[ni] = true;
+                    let child_base = succ_pool.len();
+                    self.blocks[ni].for_each_succ(|s| succ_pool.push(s));
+                    succ_pool[child_base..].reverse();
+                    frames.push((next, child_base));
                 }
             } else {
+                frames.pop();
                 post.push(b);
             }
         }
@@ -1096,7 +1100,19 @@ impl SsaFn {
                     }
                 }
             }
+            let mut saw_non_param = false;
             for inst in &b.insts {
+                if bi != 0 {
+                    if matches!(inst, Inst::Param { .. }) {
+                        if saw_non_param {
+                            return Err(format!(
+                                "SsaFn::verify: bb{bi} has non-leading Inst::Param after non-Param instruction"
+                            ));
+                        }
+                    } else {
+                        saw_non_param = true;
+                    }
+                }
                 let mut err = Ok(());
                 inst.for_each_def(|v| {
                     if err.is_ok() {
@@ -1165,6 +1181,12 @@ pub struct DomTree {
 
 impl DomTree {
     pub fn compute(f: &SsaFn) -> Self {
+        Self::compute_with_preds(f).0
+    }
+
+    /// Computes both the Cooper-Harvey-Kennedy dominator tree and CFG predecessors in one pass
+    /// (avoiding duplicate `f.preds()` scans across `mem2reg`, `gvn`, `mem_opt`, and `loop_opt`).
+    pub fn compute_with_preds(f: &SsaFn) -> (Self, Vec<Vec<BlockId>>) {
         let n = f.blocks.len();
         let rpo = f.rpo();
         let mut rpo_idx = vec![u32::MAX; n];
@@ -1189,7 +1211,7 @@ impl DomTree {
             b1
         };
 
-        let mut changed = true;
+        let mut changed = rpo.len() > 1;
         while changed {
             changed = false;
             for &b in rpo.iter().skip(1) {
@@ -1218,7 +1240,7 @@ impl DomTree {
                 children[p as usize].push(b);
             }
         }
-        DomTree { rpo, rpo_idx, idom, children }
+        (DomTree { rpo, rpo_idx, idom, children }, preds)
     }
 
     #[inline]
@@ -1252,9 +1274,14 @@ impl DomTree {
 
     /// Computes dominance frontiers `df[b]` for every reachable block `b`.
     pub fn frontiers(&self, f: &SsaFn) -> Vec<Vec<BlockId>> {
-        let n = f.blocks.len();
         let preds = f.preds();
-        let mut df_sets: Vec<FxSet<u32>> = (0..n).map(|_| FxSet::default()).collect();
+        self.frontiers_with_preds(f.blocks.len(), &preds)
+    }
+
+    /// Computes dominance frontiers reusing precomputed `preds` with zero hash-set allocations.
+    pub fn frontiers_with_preds(&self, n: usize, preds: &[Vec<BlockId>]) -> Vec<Vec<BlockId>> {
+        let mut df: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        let mut last_stamp = vec![u32::MAX; n];
         for &b in &self.rpo {
             let bi = b.index();
             let mut reach_preds = 0usize;
@@ -1267,27 +1294,30 @@ impl DomTree {
                 continue;
             }
             let stop = self.idom[bi];
+            let stamp = b.0;
             for &p in &preds[bi] {
                 if !self.is_reachable(p) {
                     continue;
                 }
                 let mut runner = p.0;
                 while runner != stop && runner != u32::MAX {
-                    df_sets[runner as usize].insert(b.0);
+                    let ri = runner as usize;
+                    if last_stamp[ri] != stamp {
+                        last_stamp[ri] = stamp;
+                        df[ri].push(b);
+                    }
                     if runner == 0 {
                         break;
                     }
-                    runner = self.idom[runner as usize];
+                    runner = self.idom[ri];
                 }
             }
         }
-        df_sets
-            .into_iter()
-            .map(|s| {
-                let mut v: Vec<BlockId> = s.into_iter().map(BlockId).collect();
+        for v in &mut df {
+            if v.len() > 1 {
                 v.sort_unstable();
-                v
-            })
-            .collect()
+            }
+        }
+        df
     }
 }

@@ -421,19 +421,79 @@ impl SharedCache {
     #[inline]
     pub(crate) fn well_known(&self, cx: &Cx<'_>) -> &WellKnown {
         self.well_known.get_or_init(|| {
-            let def = |p: &str| cx.f.def(p).unwrap_or(u32::MAX);
-            let adp = |s: &str| def(&format!("core::iter::adapters::{s}"));
-            let iter_m = |s: &str| def(&format!("core::iter::traits::iterator::Iterator::{s}"));
-            let vec_adt = def("alloc::vec::Vec");
-            let peekable_adt = adp("peekable::Peekable");
-            let option_adt = def("core::option::Option");
-            let pin_opt = cx.f.def("core::pin::Pin");
+            const PATHS: [&str; 59] = [
+                "alloc::vec::Vec",                                             // 0
+                "core::iter::adapters::peekable::Peekable",                    // 1
+                "core::option::Option",                                        // 2
+                "core::pin::Pin",                                              // 3
+                "core::cell::UnsafeCell",                                      // 4
+                "core::cell::Cell",                                            // 5
+                "core::cell::RefCell",                                         // 6
+                "core::cell::once::OnceCell",                                  // 7
+                "core::cell::OnceCell",                                        // 8
+                "core::iter::adapters::flatten::FlatMap",                      // 9
+                "core::iter::adapters::filter::Filter",                        // 10
+                "core::iter::adapters::take_while::TakeWhile",                 // 11
+                "core::iter::adapters::skip_while::SkipWhile",                 // 12
+                "core::iter::adapters::inspect::Inspect",                      // 13
+                "core::iter::adapters::map::Map",                              // 14
+                "core::iter::adapters::filter_map::FilterMap",                 // 15
+                "core::iter::adapters::map_while::MapWhile",                   // 16
+                "core::iter::adapters::take::Take",                            // 17
+                "core::iter::adapters::skip::Skip",                            // 18
+                "core::iter::adapters::step_by::StepBy",                       // 19
+                "core::iter::adapters::enumerate::Enumerate",                  // 20
+                "core::iter::adapters::rev::Rev",                              // 21
+                "core::iter::adapters::fuse::Fuse",                            // 22
+                "core::iter::adapters::cycle::Cycle",                          // 23
+                "core::iter::adapters::cloned::Cloned",                        // 24
+                "core::iter::adapters::copied::Copied",                        // 25
+                "core::iter::traits::iterator::Iterator::next",                // 26
+                "core::iter::traits::iterator::Iterator::try_collect",         // 27
+                "core::iter::traits::iterator::Iterator::find",                // 28
+                "core::iter::traits::iterator::Iterator::find_map",            // 29
+                "core::iter::traits::iterator::Iterator::try_find",            // 30
+                "core::iter::traits::iterator::Iterator::nth",                 // 31
+                "core::iter::traits::iterator::Iterator::try_fold",            // 32
+                "core::iter::traits::iterator::Iterator::try_for_each",        // 33
+                "core::iter::traits::iterator::Iterator::collect",             // 34
+                "core::iter::traits::iterator::Iterator::last",                // 35
+                "core::iter::traits::iterator::Iterator::min",                 // 36
+                "core::iter::traits::iterator::Iterator::max",                 // 37
+                "core::iter::traits::iterator::Iterator::min_by",              // 38
+                "core::iter::traits::iterator::Iterator::max_by",              // 39
+                "core::iter::traits::iterator::Iterator::min_by_key",          // 40
+                "core::iter::traits::iterator::Iterator::max_by_key",          // 41
+                "core::iter::traits::iterator::Iterator::fold",                // 42
+                "core::iter::traits::iterator::Iterator::reduce",              // 43
+                "core::iter::traits::iterator::Iterator::try_reduce",          // 44
+                "core::iter::traits::iterator::Iterator::partition",           // 45
+                "core::iter::adapters::zip::zip",                              // 46
+                "core::iter::traits::iterator::Iterator::zip",                 // 47
+                "core::future::future::Future::poll",                          // 48
+                "core::mem::manually_drop::ManuallyDrop",                      // 49
+                "core::mem::maybe_uninit::MaybeUninit",                        // 50
+                "core::marker::PhantomData",                                   // 51
+                "core::clone::UseCloned",                                      // 52
+                "core::ops::deref::Deref",                                     // 53
+                "core::ops::deref::Deref::Target",                             // 54
+                "core::iter::traits::iterator::Iterator",                      // 55
+                "core::iter::traits::iterator::Iterator::Item",                // 56
+                "core::future::future::Future",                                // 57
+                "core::future::future::Future::Output",                        // 58
+            ];
+            let found = cx.f.defs_many(&PATHS);
+            let get = |i: usize| found[i].unwrap_or(u32::MAX);
+            let vec_adt = get(0);
+            let peekable_adt = get(1);
+            let option_adt = get(2);
+            let pin_opt = found[3];
             let pin_adt = pin_opt.unwrap_or(u32::MAX);
-            let unsafe_cell = cx.f.def("core::cell::UnsafeCell");
-            let cell_adt = def("core::cell::Cell");
-            let refcell_adt = def("core::cell::RefCell");
-            let once_cell_adt =
-                cx.f.def("core::cell::once::OnceCell").or_else(|| cx.f.def("core::cell::OnceCell")).unwrap_or(u32::MAX);
+            let unsafe_cell = found[4];
+            let cell_adt = get(5);
+            let refcell_adt = get(6);
+            let once_cell_adt = found[7].or(found[8]).unwrap_or(u32::MAX);
+            let flat_map_adt = get(9);
             // Single fast `(len, first_byte)`-dispatched pass over `cx.f.syms` for all 21 well-known names.
             let mut syms = [u32::MAX; 21];
             let mut left = syms.len();
@@ -499,27 +559,21 @@ impl SharedCache {
             let s_slice = 10 << 24;
             let (s_peek, s_vec, s_opt, s_pin) = (simp_adt(peekable_adt), simp_adt(vec_adt), simp_adt(option_adt), simp_adt(pin_adt));
             let (s_cell, s_refcell, s_once) = (simp_adt(cell_adt), simp_adt(refcell_adt), simp_adt(once_cell_adt));
-            let pair = |a: &str, b: &str| Some((cx.f.def(a)?, cx.f.def(b)?));
-            let flat_map_adt = adp("flatten::FlatMap");
+            let pair = |a: usize, b: usize| Some((found[a]?, found[b]?));
             WellKnown {
-                pred: ["filter::Filter", "take_while::TakeWhile", "skip_while::SkipWhile", "inspect::Inspect"].map(adp),
-                map: [adp("map::Map"), adp("filter_map::FilterMap"), flat_map_adt, adp("map_while::MapWhile")],
-                wrap: [
-                    adp("take::Take"), adp("skip::Skip"), adp("step_by::StepBy"), adp("enumerate::Enumerate"),
-                    adp("rev::Rev"), adp("fuse::Fuse"), peekable_adt, adp("cycle::Cycle"),
-                ],
-                deref_item: ["cloned::Cloned", "copied::Copied"].map(adp),
+                pred: [get(10), get(11), get(12), get(13)],
+                map: [get(14), get(15), flat_map_adt, get(16)],
+                wrap: [get(17), get(18), get(19), get(20), get(21), get(22), peekable_adt, get(23)],
+                deref_item: [get(24), get(25)],
                 mut_item_consumers: [
-                    iter_m("next"), iter_m("try_collect"), iter_m("find"), iter_m("find_map"),
-                    iter_m("try_find"), iter_m("nth"), iter_m("try_fold"), iter_m("try_for_each"),
+                    get(26), get(27), get(28), get(29), get(30), get(31), get(32), get(33),
                     inh(s_peek, syms[0]), inh(s_peek, syms[1]), inh(s_peek, syms[2]), inh(s_peek, syms[3]),
                 ],
                 val_item_consumers: [
-                    "collect", "last", "min", "max", "min_by", "max_by",
-                    "min_by_key", "max_by_key", "fold", "reduce", "try_reduce", "partition",
-                ]
-                .map(iter_m),
-                zip_fns: [adp("zip::zip"), iter_m("zip")],
+                    get(34), get(35), get(36), get(37), get(38), get(39),
+                    get(40), get(41), get(42), get(43), get(44), get(45),
+                ],
+                zip_fns: [get(46), get(47)],
                 vec_push: inh(s_vec, syms[4]),
                 vec_as_slice: [inh(s_vec, syms[5]), inh(s_vec, syms[6])],
                 vec_adt,
@@ -527,24 +581,18 @@ impl SharedCache {
                 option_map: inh(s_opt, syms[7]),
                 slice_concat: [inh(s_slice, syms[8]), inh(s_slice, syms[9])],
                 pin_as_ref: [inh(s_pin, syms[10]), inh(s_pin, syms[11])],
-                future_poll: def("core::future::future::Future::poll"),
-                no_drop_wrappers: [
-                    "core::mem::manually_drop::ManuallyDrop",
-                    "core::mem::maybe_uninit::MaybeUninit",
-                    "core::marker::PhantomData",
-                ]
-                .map(def),
+                future_poll: get(48),
+                no_drop_wrappers: [get(49), get(50), get(51)],
                 cell_adts: [unsafe_cell.unwrap_or(u32::MAX), cell_adt, refcell_adt, once_cell_adt],
                 cell_set_methods: [inh(s_cell, syms[12]), inh(s_cell, syms[13]), inh(s_refcell, syms[13]), inh(s_once, syms[12])],
                 cell_swap_methods: [inh(s_cell, syms[14]), inh(s_refcell, syms[14])],
                 unsafe_cell,
                 sym_promotable: (syms[15] != u32::MAX).then_some(syms[15]),
                 pin_adt: pin_opt,
-                use_cloned_trait: cx.f.def("core::clone::UseCloned"),
-                deref_trait: pair("core::ops::deref::Deref", "core::ops::deref::Deref::Target"),
-                iter_trait: pair("core::iter::traits::iterator::Iterator", "core::iter::traits::iterator::Iterator::Item"),
-                future_trait: pair("core::future::future::Future", "core::future::future::Future::Output")
-                    .map(|(f, o)| (f, o, [syms[16], syms[17], syms[18]])),
+                use_cloned_trait: found[52],
+                deref_trait: pair(53, 54),
+                iter_trait: pair(55, 56),
+                future_trait: pair(57, 58).map(|(f, o)| (f, o, [syms[16], syms[17], syms[18]])),
                 sym_future_output: [syms[16], syms[19], syms[20]],
             }
         })

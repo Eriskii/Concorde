@@ -133,6 +133,12 @@ impl Scratch {
             ..Default::default()
         }
     }
+
+    /// Drops cached `(Rc<CVal>, ..)` references installed into the finished module so every `Rc<CVal>` in
+    /// `Cx::const_vals` returns to `strong_count == 1` before `Cx::take_garbage` moves them to `CxGarbage: Send`.
+    pub(crate) fn clear_installed(&mut self) {
+        self.installed.clear();
+    }
 }
 
 /// A value computed at compile time, as data: its bytes and the pointers in them (rustc's interned allocation with its
@@ -1020,72 +1026,130 @@ impl Cx<'_> {
         b
     }
 
-    /// Evaluates unevaluated array lengths/generic args in ADT fields reachable from `root` before layout.
-    pub fn fix_shapes(&mut self, root: u32) -> R<()> {
+    /// Fused single-pass `fix_shapes` + `measure_coros` for compound layouts (`Cx::tl`): walks the ADT/tuple/array/
+    /// slice/closure field graph ONCE (1 `TyCx::kind` call per ADT, deferred `args` list copy only when an unevaluated
+    /// field exists, reusable `kids` buffer) and returns `(any_fixed, any_coro)` so `Cx::tl` caches strictly clean
+    /// ADTs (`!any_fixed && !any_coro`) in cross-shard `sh.canon_layouts` and marks `sh.clean_shapes[root] = 1`.
+    pub(crate) fn prepare_compound_layout(&mut self, root: u32) -> R<(bool, bool)> {
         let is_clean = |cx: &Self, id: u32| {
-            cx.sh.clean_shapes.get().and_then(|cs| cs.get(id as usize)).is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == 1)
+            cx.sh
+                .clean_shapes
+                .get()
+                .and_then(|cs| cs.get(id as usize))
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire) == 1)
         };
-        if is_clean(self, root) {
-            return Ok(());
+        let root_unmeasured_coro = root != 0
+            && root != u32::MAX
+            && root & CONST_TAG == 0
+            && (root as usize) < self.tcx().n_ents()
+            && self.tcx().coro_of(root).is_some()
+            && !self.lc.tcx.coro_body.contains_key(&root);
+        if !root_unmeasured_coro {
+            if is_clean(self, root) {
+                self.shapes_seen.insert(root);
+                self.coro.seen.insert(root, ());
+                return Ok((false, false));
+            }
+            if self.shapes_seen.contains(&root) && self.coro.seen.contains_key(&root) {
+                return Ok((self.shapes_fixed.contains(&root), self.coro.has_coro.contains(&root)));
+            }
         }
-        let mut stack = vec![root];
+        let mut stack: Vec<u32> = Vec::with_capacity(8);
+        stack.push(root);
+        let mut kids: Vec<u32> = Vec::new();
+        let mut found: Vec<u32> = Vec::new();
         let mut any_fixed = false;
+        let mut any_coro = false;
         while let Some(t) = stack.pop() {
-            if t == 0 || t & CONST_TAG != 0 || t as usize >= self.tcx().n_ents() {
+            if t == 0 || t == u32::MAX || t & CONST_TAG != 0 || t as usize >= self.tcx().n_ents() {
                 continue;
             }
-            if !self.shapes_seen.insert(t) {
-                if self.shapes_fixed.contains(&t) { any_fixed = true; }
+            if self.tcx().coro_of(t).is_some() {
+                any_coro = true;
+                self.coro.has_coro.insert(t);
+                if !self.lc.tcx.coro_body.contains_key(&t) && !found.contains(&t) {
+                    found.push(t);
+                }
+            }
+            let new_shape = self.shapes_seen.insert(t);
+            let new_coro = self.coro.seen.insert(t, ()).is_none();
+            if !new_shape && self.shapes_fixed.contains(&t) {
+                any_fixed = true;
+            }
+            if !new_coro && self.coro.has_coro.contains(&t) {
+                any_coro = true;
+            }
+            if !new_shape && !new_coro {
                 continue;
             }
-            if is_clean(self, t) {
+            if is_clean(self, t) && self.tcx().coro_of(t).is_none() {
                 continue;
             }
             match self.tcx().kind(t) {
-                concorde_ty::consts::tk::ADT => {}
+                concorde_ty::consts::tk::ADT => {
+                    let concorde_layout::tycx::Kind::Adt(a) = concorde_layout::TyCx::kind(&mut self.lc.tcx, t) else {
+                        continue;
+                    };
+                    let a = if new_shape {
+                        let mut fixed: Option<Vec<Vec<u32>>> = None;
+                        let mut args_opt: Option<(u32, Vec<u32>)> = None;
+                        for (vi, v) in a.variants.iter().enumerate() {
+                            for (fi, &ft) in v.iter().enumerate() {
+                                if !unevaluated(self.tcx(), ft) {
+                                    continue;
+                                }
+                                let (def, args) = args_opt.get_or_insert_with(|| {
+                                    let e = self.ent(t);
+                                    (e[1], self.list(e[2]))
+                                });
+                                let owner = self.f.variants.get(def).and_then(|vs| vs.get(vi).copied()).unwrap_or(*def);
+                                let fd = *self.f.fields.get(&owner).and_then(|fs| fs.get(fi)).ok_or("field def")?;
+                                let nt = self.field_ty_evaluated(fd, args)?;
+                                fixed.get_or_insert_with(|| a.variants.clone())[vi][fi] = nt;
+                            }
+                        }
+                        match fixed {
+                            Some(vs) => {
+                                any_fixed = true;
+                                self.shapes_fixed.insert(t);
+                                let na = std::rc::Rc::new(concorde_layout::tycx::Adt { variants: vs, ..(*a).clone() });
+                                self.lc.tcx.shapes.insert(t, na.clone());
+                                na
+                            }
+                            None => a,
+                        }
+                    } else {
+                        a
+                    };
+                    stack.extend(a.variants.iter().flatten().copied());
+                }
                 concorde_ty::consts::tk::TUPLE | concorde_ty::consts::tk::ARRAY | concorde_ty::consts::tk::SLICE => {
-                    let mut kids = vec![];
+                    kids.clear();
                     self.tcx().kids(t, &mut kids);
-                    stack.extend(kids);
-                    continue;
+                    stack.extend(kids.iter().copied().filter(|&c| c & CONST_TAG == 0));
                 }
                 concorde_ty::consts::tk::CLOSURE => {
                     let e = self.ent(t);
-                    if let Some(&ups) = self.tcx().list(e[2]).last() { stack.push(ups); }
-                    continue;
+                    if let Some(&ups) = self.tcx().list(e[2]).last() {
+                        stack.push(ups);
+                    }
                 }
-                _ => continue,
+                _ => {}
             }
-            let concorde_layout::tycx::Kind::Adt(a) = concorde_layout::TyCx::kind(&mut self.lc.tcx, t) else { continue };
-            let mut fixed: Option<Vec<Vec<u32>>> = None;
-            let e = self.ent(t);
-            let (def, args) = (e[1], self.list(e[2]));
-            for (vi, v) in a.variants.iter().enumerate() {
-                for (fi, &ft) in v.iter().enumerate() {
-                    if !unevaluated(self.tcx(), ft) { continue; }
-                    let owner = self.f.variants.get(&def).and_then(|vs| vs.get(vi).copied()).unwrap_or(def);
-                    let fd = *self.f.fields.get(&owner).and_then(|fs| fs.get(fi)).ok_or("field def")?;
-                    let nt = self.field_ty_evaluated(fd, &args)?;
-                    fixed.get_or_insert_with(|| a.variants.clone())[vi][fi] = nt;
-                }
-            }
-            let a = match fixed {
-                Some(vs) => {
-                    any_fixed = true;
-                    self.shapes_fixed.insert(t);
-                    let na = std::rc::Rc::new(concorde_layout::tycx::Adt { variants: vs, ..(*a).clone() });
-                    self.lc.tcx.shapes.insert(t, na.clone());
-                    na
-                }
-                None => a,
-            };
-            stack.extend(a.variants.iter().flatten().copied());
         }
-        if any_fixed { self.shapes_fixed.insert(root); }
+        if any_fixed {
+            self.shapes_fixed.insert(root);
+        }
+        if any_coro {
+            self.coro.has_coro.insert(root);
+        }
         if let Some(slot) = self.sh.clean_shapes.get().and_then(|cs| cs.get(root as usize)) {
-            slot.store(if any_fixed { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+            slot.store(if any_fixed || any_coro { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
         }
-        Ok(())
+        if !found.is_empty() {
+            self.measure_coro_list(found)?;
+        }
+        Ok((any_fixed, any_coro))
     }
 
     /// The type of field `fd` with the arguments `args`, its array lengths evaluated (paired in pre-order with the
@@ -1503,5 +1567,33 @@ mod tests {
         assert!(!can_place_in_rodata(true, false, true, 8));
         assert!(!can_place_in_rodata(false, false, false, 8));
         assert!(!can_place_in_rodata(true, true, false, 8));
+    }
+
+    #[test]
+    fn scratch_reuse_and_clear_installed_restore_unique_const_val_rc_ownership() {
+        use super::{CVal, Scratch};
+        use std::rc::Rc;
+
+        let v = Rc::new(CVal { bytes: vec![1, 2, 3, 4], align: 4, ptrs: vec![] });
+        let id = Rc::as_ptr(&v) as usize;
+        let mut sc = Scratch::default();
+        sc.stacks.push(vec![0u8; 64]);
+        sc.generic.insert((1, 2), true);
+        sc.installed.insert(id, (v.clone(), true, 16));
+        assert_eq!(Rc::strong_count(&v), 2);
+
+        // `Shard::finish` calls `cx.ceval.reuse()` before `cx.take_garbage()`: the reused `Scratch` takes only
+        // modules/stacks/generic and MUST NOT carry `installed`'s `Rc<CVal>` clone across `Out`.
+        let reused = sc.reuse();
+        assert_eq!(reused.stacks.len(), 1);
+        assert_eq!(reused.generic.get(&(1, 2)), Some(&true));
+        assert!(reused.installed.is_empty());
+        assert_eq!(Rc::strong_count(&v), 2);
+
+        // `Cx::take_garbage` clears `ceval.installed` before asserting `strong_count == 1` on `const_vals`.
+        sc.clear_installed();
+        assert_eq!(Rc::strong_count(&v), 1);
+        drop(reused);
+        assert_eq!(Rc::strong_count(&v), 1);
     }
 }

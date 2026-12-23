@@ -157,9 +157,14 @@ impl Chk<'_> {
         if self.is_infer(h) && self.phase < 2 {
             return Fire::Wait;
         }
-        let rr = self.resolve(bt);
         let is = self.shallow(it);
-        let idx_class_int = self.is_infer(is) && self.ent(is)[2] == 1;
+        let iskind = self.kind(is);
+        let idx_class_int = iskind == tk::INFER && self.ent(is)[2] == 1;
+        let idx_ref_unresolved = matches!(iskind, tk::REF | tk::REF_MUT) && self.is_unresolved_var(self.ent(is)[1]);
+        if self.phase == 0 && ((iskind == tk::INFER && !idx_class_int) || idx_ref_unresolved) {
+            return Fire::Wait;
+        }
+        let rr = self.resolve(bt);
         let (steps, stuck) = self.autoderef(bi, rr);
         // `&_`: the autoderef chain ends in an unknown type (a projection still to normalize): decide later, as
         // rustc's `structurally_resolve_type` on the base would have resolved it by now.
@@ -167,6 +172,7 @@ impl Chk<'_> {
             return Fire::Wait;
         }
         let t = self.ty[p.node as usize];
+        let usize_like = matches!(iskind, tk::UINT) || idx_class_int;
         for (si, &(s, _)) in steps.iter().enumerate() {
             let s = self.shallow(s);
             // Wait when an autoderef chain reaches an unresolved inference variable (`Box<?T>[0]` while an earlier
@@ -175,8 +181,6 @@ impl Chk<'_> {
                 return Fire::Wait;
             }
             let ek = self.kind(s);
-            let iskind = self.kind(is);
-            let usize_like = matches!(iskind, tk::UINT) || idx_class_int;
             if matches!(ek, tk::ARRAY | tk::SLICE) && usize_like {
                 self.unify(it, Self::usize_ty());
                 let e = self.ent(s)[1];
@@ -189,9 +193,7 @@ impl Chk<'_> {
             // Wait in Phase 0 when the index is an unresolved general var (`?I`) or a reference to one (`&?I`, e.g.
             // `map[&key]` while `for key in slice.iter()` hasn't typed `key: &K` yet): selecting `Index<&?Q>` early
             // would bind `?I = K` via `K: Borrow<?Q>` instead of letting `&&K` deref-coerce to `&K`.
-            let idx_ref_unresolved =
-                matches!(iskind, tk::REF | tk::REF_MUT) && self.is_unresolved_var(self.ent(is)[1]);
-            if ((self.is_infer(is) && !idx_class_int) || idx_ref_unresolved) && self.phase < 1 {
+            if ((iskind == tk::INFER && !idx_class_int) || idx_ref_unresolved) && self.phase < 1 {
                 return Fire::Wait;
             }
             let mut idx_ty = if idx_class_int && self.kind(s) == tk::ADT { Self::usize_ty() } else { it };

@@ -141,11 +141,44 @@ impl<'a> Lowering<'a> {
     }
 }
 
-/// Whether any back-end stage after `co_check` (lowering GPU merge or GPU codegen) will use the GPU.
-pub(crate) fn backend_uses_gpu(caps: Capabilities, build_script: bool) -> bool {
-    caps.has_gpu()
-        && (crate::codegen::on_gpu_for(build_script)
-            || std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")))
+/// Pure decision core for [`backend_uses_gpu`]: whether any back-end stage after `co_check` (GPU merge, GPU superopt,
+/// or GPU stencil codegen) will touch the Metal GPU. Native SSA builds (`-O1`/`-O2`/`-O3`/`-Os`/`-Oz` without
+/// `--superopt`) always produce `m.has_native_fns() == true` and link on CPU, so skipping `Awake` and releasing
+/// `concorde-gpu.lock` right after `front`/`bodies` eliminates GPU keep-awake contention and cross-process lock waits.
+fn backend_uses_gpu_with(
+    has_gpu: bool,
+    lower_merge_gpu: bool,
+    run_superopt: bool,
+    run_ssa_opt: bool,
+    cg_gpu: bool,
+    cfg: &Cfg,
+) -> bool {
+    if !has_gpu {
+        return false;
+    }
+    if lower_merge_gpu || run_superopt {
+        return true;
+    }
+    if run_ssa_opt
+        || cfg.in_memory
+        || cfg.output_kind == crate::pipeline::OutputKind::Staticlib
+        || (!cfg.target.is_macho() && cfg.target.arch == concorde_load::Arch::Aarch64)
+    {
+        return false;
+    }
+    cg_gpu
+}
+
+/// Whether any back-end stage after `co_check` (lowering GPU merge, GPU superopt, or GPU codegen) will use the GPU.
+pub(crate) fn backend_uses_gpu(caps: Capabilities, cfg: &Cfg) -> bool {
+    if !caps.has_gpu() {
+        return false;
+    }
+    let lower_merge_gpu = std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu"));
+    let run_superopt = crate::generate::should_run_superopt(cfg);
+    let run_ssa_opt = crate::generate::should_run_ssa_opt(cfg).is_some();
+    let cg_gpu = crate::codegen::on_gpu_for(cfg.build_script);
+    backend_uses_gpu_with(true, lower_merge_gpu, run_superopt, run_ssa_opt, cg_gpu, cfg)
 }
 
 /// Co-processing scheduler parameterized by the process's active `Capabilities`.
@@ -166,10 +199,11 @@ impl PhaseSched {
         self.threads > 1 || self.caps.has_gpu()
     }
 
-    /// Pre-spawns lowering's persistent worker pool off the critical path when multiple CPU threads are active.
+    /// Pre-spawns lowering's persistent worker pool off the critical path when multiple CPU threads are active
+    /// (skipped on concurrent Cargo build scripts to avoid competing with `tables` and `check`).
     pub(crate) fn warm_lower_pool(&self) {
         let n = crate::pipeline::LOWER_SHARDS.min(self.threads);
-        if self.caps.cpu_threads > 1 && n > 1 {
+        if !self.build_script && self.caps.cpu_threads > 1 && n > 1 {
             std::thread::spawn(move || concorde_lower::warm_pool(n));
         }
     }
@@ -298,6 +332,7 @@ pub(crate) fn co_check<'w>(
     host_reuse_buf: bool,
     split_copy: bool,
     check_only: bool,
+    backend_gpu: bool,
     main_only_lower: bool,
     want_score: bool,
     link_libs: Option<&[concorde_lower::inst::LibKrate]>,
@@ -327,8 +362,7 @@ pub(crate) fn co_check<'w>(
             let prepared = prepare_sig_consts(ex, refs, dump, src, facts, sw, &skip_sig);
             drop(s);
             let sig = prepared.map(|b| give.hand(b));
-            let release_early = sched.caps.has_gpu()
-                && (check_only || sched.build_script || !backend_uses_gpu(sched.caps, sched.build_script));
+            let release_early = sched.caps.has_gpu() && (check_only || sched.build_script || !backend_gpu);
             if release_early {
                 concorde_gpu::release_lock_when_idle();
             }
@@ -365,7 +399,7 @@ pub(crate) fn co_check<'w>(
         },
         move || check_cpu(facts, inputs, !check_only, tcx, bodies, threads, Some(later), Some(after)),
     );
-    if sched.caps.has_gpu() && (check_only || sched.build_script || !backend_uses_gpu(sched.caps, sched.build_script)) {
+    if sched.caps.has_gpu() && (check_only || sched.build_script || !backend_gpu) {
         concorde_gpu::release_lock_when_idle();
     }
     drop(span);
@@ -412,4 +446,50 @@ pub(crate) fn roots_of(
         .collect();
     roots.sort_unstable();
     (body_kind, roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backend_uses_gpu_with;
+    use crate::pipeline::{Cfg, OutputKind};
+    use concorde_load::TargetSpec;
+
+    #[test]
+    fn backend_uses_gpu_skips_native_ssa_opt_and_non_gpu_outputs_but_keeps_superopt() {
+        let host = Cfg::default();
+        // `-O0` on ARM64 macOS uses GPU stencil codegen when enabled.
+        assert!(backend_uses_gpu_with(true, false, false, false, true, &host));
+        assert!(!backend_uses_gpu_with(false, false, false, false, true, &host));
+        // `-O1`/`-O2`/`-O3`/`-Os`/`-Oz` (native SSA opt, no superopt) never invoke GPU codegen.
+        assert!(!backend_uses_gpu_with(true, false, false, true, true, &host));
+        // `-O4 --superopt` uses Metal GPU superopt even though SSA opt is active.
+        assert!(backend_uses_gpu_with(true, false, true, true, true, &host));
+        // Explicit GPU merge keeps GPU active regardless of SSA opt.
+        assert!(backend_uses_gpu_with(true, true, false, true, false, &host));
+        // Staticlib, in-memory JIT, and ARM64 Linux ELF never use GPU codegen.
+        assert!(!backend_uses_gpu_with(
+            true,
+            false,
+            false,
+            false,
+            true,
+            &Cfg { output_kind: OutputKind::Staticlib, ..Default::default() }
+        ));
+        assert!(!backend_uses_gpu_with(
+            true,
+            false,
+            false,
+            false,
+            true,
+            &Cfg { in_memory: true, ..Default::default() }
+        ));
+        assert!(!backend_uses_gpu_with(
+            true,
+            false,
+            false,
+            false,
+            true,
+            &Cfg { target: TargetSpec::AARCH64_UNKNOWN_LINUX_GNU, ..Default::default() }
+        ));
+    }
 }

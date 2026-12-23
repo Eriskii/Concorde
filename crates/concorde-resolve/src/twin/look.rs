@@ -161,8 +161,12 @@ impl<'a> Tab<'a> {
     }
 
     /// `find_entry`: first entry of `(c, ns, name)`, or `NONE`.
+    #[inline]
     fn find_entry(&self, c: u32, ns: u32, name: u32, m: &mut Meter) -> u32 {
         let s = self.seg[c as usize];
+        if s[0] >= s[1] {
+            return NONE;
+        }
         let key = self.ent_key(c, ns, name);
         let lo = bin_search(s[0], s[1], m, |mid| self.ekey[mid as usize] < key);
         if lo < s[1] && self.ekey[lo as usize] == key { lo } else { NONE }
@@ -349,6 +353,7 @@ impl<'a> Tab<'a> {
     }
 
     /// `prim_of`: the primitive type named `name`, as a Res, or 0.
+    #[inline]
     pub fn prim_of(&self, name: u32) -> u32 {
         if name == NONE {
             return 0;

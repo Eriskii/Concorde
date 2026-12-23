@@ -43,6 +43,7 @@ pub(crate) fn tables_and_sources(
     early: &Early<Pick>,
     pick: impl FnOnce(&concorde_check::facts::Facts, &SWorld) -> Pick + Send,
     side: Side,
+    release_gpu_after_body_paths: bool,
 ) -> Result<Fetched, String> {
     let (mut pre, items) = side;
     if let Some(p) = &pre {
@@ -76,12 +77,19 @@ pub(crate) fn tables_and_sources(
                     prepare_flat_ahead(&w.ex, &refs, src_r, info, defs, threads, None)
                 });
                 let bodies = world.body_paths();
+                if release_gpu_after_body_paths {
+                    concorde_gpu::release_lock_when_idle();
+                }
                 (bodies, h.join().expect("prepare_flat_ahead thread"))
             });
             flat_ahead = flat_res.map(|(f, _)| f);
             bodies
         } else {
-            world.body_paths()
+            let bodies = world.body_paths();
+            if release_gpu_after_body_paths {
+                concorde_gpu::release_lock_when_idle();
+            }
+            bodies
         };
         made_src = Some(made);
         bodies

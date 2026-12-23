@@ -681,7 +681,7 @@ impl Fx<'_, '_, '_> {
                 };
                 let vi = self.cx.variant_of_def(def);
                 let ftys = self.field_tys(t, vi)?;
-                let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+                let fields: &[u32] = self.cx.f.fields.get(&def).map_or(&[], Vec::as_slice);
                 let mut given = vec![false; ftys.len()];
                 // A tuple struct's `..` (`T(a, .., b) = ..`): the parts after it are the last fields.
                 let pos: Vec<Option<u32>> =
@@ -694,7 +694,7 @@ impl Fx<'_, '_, '_> {
                         (pos.iter().position(|&p| p == Some(c)).ok_or("field out of range in an assignee")?, c)
                     } else if self.nk(c) == k::E_FIELD_INIT {
                         let fi = (self.tb.body)
-                            .field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
+                            .field_pos(c, fields, |f| self.cx.w.defs[f as usize].name)
                             .ok_or("unknown field in a struct assignee")?;
                         // A shorthand field (`S { x } = ..`) assigns the place `x` itself.
                         let target = self.kids(c).first().copied().unwrap_or(c);

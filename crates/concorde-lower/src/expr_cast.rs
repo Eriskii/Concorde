@@ -180,10 +180,7 @@ impl Fx<'_, '_, '_> {
         if (derefs && self.cx.tkind(t) != tk::ARRAY) || self.cx.needs_drop(t) || !self.cx.freeze(t) || size == 0 {
             return Ok(None);
         }
-        let args = match self.tb.callee.get(&n).cloned() {
-            Some((_, a)) => a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?,
-            None => vec![],
-        };
+        let args = self.mono_callee(n)?.map_or_else(Vec::new, |(_, a)| a);
         if args.is_empty() && self.cx.w.kind(self.cx.w.parent(def)) == dk::TRAIT {
             return Ok(None);
         }

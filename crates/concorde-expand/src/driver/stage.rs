@@ -71,7 +71,7 @@ pub struct DerivedLexed {
 }
 
 /// Pieces per unit of work in the parallel write.
-const WRITE_BLOCK: usize = 64;
+const WRITE_BLOCK: usize = 32;
 
 /// Threads of the lexer of the derived bodies: 6 threads lex 1.2 MB in ~1.3 ms so lexing finishes completely inside
 /// `plan_deferred_bodies` + `Deferred::start` (~1.75 ms) instead of stalling `bodies: plan + stage`.
@@ -613,7 +613,17 @@ impl Expander {
         let base = self.toks.len();
         let (src, cols) = Cols::spare_with_src(&mut self.toks, total);
         let n_blocks = pieces.len().div_ceil(WRITE_BLOCK);
-        self.par_each(n_blocks, n_blocks, |blk| {
+        // Schedule heaviest token blocks first so large functions never tail-straggle on one core.
+        let mut order: Vec<usize> = (0..n_blocks).collect();
+        if n_blocks >= 4 {
+            order.sort_unstable_by_key(|&blk| {
+                let lo = blk * WRITE_BLOCK;
+                let hi = (lo + WRITE_BLOCK).min(pieces.len());
+                std::cmp::Reverse(at[hi] - at[lo])
+            });
+        }
+        self.par_each(n_blocks, n_blocks, |k| {
+            let blk = order[k];
             for i in blk * WRITE_BLOCK..((blk + 1) * WRITE_BLOCK).min(pieces.len()) {
                 let d = at[i] - base;
                 // SAFETY: piece `i` owns `d..at[i + 1] - base` in `cols`, disjoint from `src` (`0..base`).

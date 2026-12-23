@@ -4,12 +4,12 @@
 use crate::attrs::FnAttrs;
 use crate::ir::{
     AbiReg, BlockId, CallTarget, DomTree, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp,
-    SlotId, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem, VecUnOp,
+    OvfOp, SlotId, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem, VecUnOp,
 };
 use crate::sccp::{apply_val_replacements, fold_fcmp, fold_flt_bin, fold_flt_un, fold_icmp, fold_int_bin, fold_int_un};
 use concorde_cpu::{FxMap, FxSet};
 
-const MAX_GVN_INSTS: usize = 32_768;
+const MAX_GVN_INSTS: usize = 131_072;
 
 /// Unsigned Granlund-Montgomery magic multiplier for `n / d` (`d >= 3`, non-power-of-two).
 #[derive(Clone, Copy, Debug)]
@@ -279,35 +279,238 @@ pub fn run(f: &mut SsaFn, opt_mode: u8) -> bool {
 /// Runs InstCombine + Granlund-Montgomery div/mod + Dominator-tree GVN (with `PURE` call CSE) +
 /// Switch Folding + Diamond If-Conversion + DCE on `f`.
 pub fn run_with_attrs(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -> bool {
-    if f.blocks.is_empty() || f.inst_count() > MAX_GVN_INSTS {
-        return dce(f);
+    if f.blocks.is_empty() {
+        return false;
+    }
+    if f.inst_count() > MAX_GVN_INSTS {
+        // Always run linear O(N) instcombine + DCE even on huge functions so SROA bit-reassembly and dead ops vanish!
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        let (mut ch, _) = instcombine(f, opt_mode, &dom, &preds);
+        ch |= dce(f);
+        return ch;
     }
     let mut changed = false;
-    changed |= instcombine(f, opt_mode);
-    if opt_mode >= 2 && simplify_branch_implied(f) {
-        changed = true;
-        changed |= instcombine(f, opt_mode);
+    let (mut dom, mut preds) = DomTree::compute_with_preds(f);
+    if opt_mode >= 2 {
+        // Run range/branch-fact BCE BEFORE `instcombine` lowers `URem(x, K)` into Granlund-Montgomery magic-mul!
+        let (db0_inst, db0_cfg) = elim_dominated_branches(f, &dom, &preds);
+        if db0_inst || db0_cfg {
+            changed = true;
+            if db0_cfg {
+                crate::sccp::simplify_cfg(f);
+                (dom, preds) = DomTree::compute_with_preds(f);
+            }
+        }
     }
-    let gvn_changed = dom_gvn(f, attrs);
+    let (ic1, cfg1) = instcombine(f, opt_mode, &dom, &preds);
+    changed |= ic1;
+    if cfg1 {
+        (dom, preds) = DomTree::compute_with_preds(f);
+    }
+    if opt_mode >= 2 {
+        if ic1 || cfg1 {
+            let (db_inst, db_cfg) = elim_dominated_branches(f, &dom, &preds);
+            if db_inst || db_cfg {
+                changed = true;
+                if db_cfg {
+                    crate::sccp::simplify_cfg(f);
+                    (dom, preds) = DomTree::compute_with_preds(f);
+                }
+            }
+        }
+        if simplify_branch_implied(f, &dom, &preds) {
+            changed = true;
+            let (ic2, cfg2) = instcombine(f, opt_mode, &dom, &preds);
+            changed |= ic2;
+            if cfg2 {
+                (dom, preds) = DomTree::compute_with_preds(f);
+            }
+        }
+    }
+    let gvn_changed = dom_gvn(f, attrs, &dom, &preds);
     changed |= gvn_changed;
     if opt_mode >= 2 {
-        if fold_switch_chains(f) {
+        if gvn_changed {
+            // Re-run dominated branch/bounds-check CSE after GVN unifies identical index/len computations!
+            let (db_inst, db_cfg) = elim_dominated_branches(f, &dom, &preds);
+            if db_inst || db_cfg {
+                changed = true;
+                if db_cfg {
+                    crate::sccp::simplify_cfg(f);
+                    (dom, preds) = DomTree::compute_with_preds(f);
+                }
+            }
+        }
+        let mut cfg_dirty = false;
+        if fold_switch_chains_with_preds(f, &preds) {
             changed = true;
+            cfg_dirty = true;
         }
         let ic_changed = if_convert_diamonds(f);
         if ic_changed {
             changed = true;
-            changed |= instcombine(f, opt_mode);
+            (dom, preds) = DomTree::compute_with_preds(f);
+            let (ic3, cfg3) = instcombine(f, opt_mode, &dom, &preds);
+            changed |= ic3;
+            if cfg3 {
+                (dom, preds) = DomTree::compute_with_preds(f);
+            }
+            cfg_dirty = false;
         }
-        if (gvn_changed || ic_changed) && simplify_branch_implied(f) {
-            changed = true;
-            changed |= instcombine(f, opt_mode);
+        if gvn_changed || ic_changed {
+            if cfg_dirty {
+                (dom, preds) = DomTree::compute_with_preds(f);
+            }
+            if simplify_branch_implied(f, &dom, &preds) {
+                changed = true;
+                let (ic4, _) = instcombine(f, opt_mode, &dom, &preds);
+                changed |= ic4;
+            }
         }
         if reassociate_late_operand(f) {
             changed = true;
         }
+        if thread_const_phi_jumps(f) {
+            crate::sccp::simplify_cfg(f);
+            changed = true;
+        }
     }
     changed |= dce(f);
+    if opt_mode >= 2 && sink_cold_only_pure_defs(f) {
+        changed = true;
+    }
+    changed
+}
+
+/// Threads constant-condition Phi branches through empty merge blocks (`P -> M -> target`), eliminating
+/// `movz x0, #0; cbnz x0, cold` when `P` passes a known constant into `M`'s sole branch-condition Phi
+/// and `target` has no Phis.
+fn thread_const_phi_jumps(f: &mut SsaFn) -> bool {
+    let nb = f.blocks.len();
+    if nb <= 2 {
+        return false;
+    }
+    let nv = f.val_ty.len();
+    let mut const_val: Vec<Option<(Ty, u64)>> = vec![None; nv];
+    let mut is_lpad = vec![false; nb];
+    let mut phi_use_outside = vec![false; nv];
+    let mut phi_def_blk = vec![u32::MAX; nv];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for phi in &b.phis {
+            phi_def_blk[phi.dst.index()] = bi as u32;
+        }
+        for inst in &b.insts {
+            if let Inst::Const { dst, ty, val } = *inst {
+                const_val[dst.index()] = Some((ty, val & ty.mask_u64()));
+            } else if let Inst::Call(ci) = inst
+                && let Some(lp) = ci.lpad
+            {
+                is_lpad[lp.index()] = true;
+            }
+        }
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let bu = bi as u32;
+        for phi in &b.phis {
+            for &(_, v) in &phi.args {
+                if phi_def_blk[v.index()] != u32::MAX {
+                    phi_use_outside[v.index()] = true;
+                }
+            }
+        }
+        for inst in &b.insts {
+            inst.for_each_use(|v| {
+                let db = phi_def_blk[v.index()];
+                if db != u32::MAX && db != bu {
+                    phi_use_outside[v.index()] = true;
+                }
+            });
+        }
+        b.term.for_each_use(|v| {
+            let db = phi_def_blk[v.index()];
+            if db != u32::MAX && db != bu {
+                phi_use_outside[v.index()] = true;
+            }
+        });
+    }
+
+    let mut changed = false;
+    for mi in 1..nb {
+        if is_lpad[mi] || !f.blocks[mi].insts.is_empty() || f.blocks[mi].phis.len() != 1 {
+            continue;
+        }
+        let m_bb = BlockId(mi as u32);
+        let cond_phi = f.blocks[mi].phis[0].dst;
+        if phi_use_outside[cond_phi.index()] {
+            continue;
+        }
+        // Check if `M`'s terminator is a branch solely on `cond_phi`.
+        let eval_target = |cv: u64, term: &Terminator| -> Option<BlockId> {
+            match *term {
+                Terminator::BrIf { cond, then_bb, else_bb } if cond == cond_phi => {
+                    Some(if cv != 0 { then_bb } else { else_bb })
+                }
+                Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if lhs == cond_phi => {
+                    let take = crate::sccp::fold_icmp(ty, op, cv, imm & ty.mask_u64())? != 0;
+                    Some(if take { then_bb } else { else_bb })
+                }
+                _ => None,
+            }
+        };
+        let term_copy = f.blocks[mi].term.clone();
+        if eval_target(0, &term_copy).is_none() {
+            continue;
+        }
+
+        let mut threaded_preds: Vec<(BlockId, BlockId)> = Vec::new();
+        for &(p_bb, in_v) in &f.blocks[mi].phis[0].args {
+            if p_bb == m_bb {
+                continue;
+            }
+            let Some((_, cv)) = const_val[in_v.index()] else { continue };
+            let Some(target) = eval_target(cv, &term_copy) else { continue };
+            if target == m_bb || !f.blocks[target.index()].phis.is_empty() {
+                continue;
+            }
+            // Retarget `P`'s edges pointing to `m_bb` straight to `target` (safe because `target` has no Phis!).
+            let p_term = &f.blocks[p_bb.index()].term;
+            if matches!(
+                p_term,
+                Terminator::Jump(_) | Terminator::BrIf { .. } | Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. }
+            ) {
+                threaded_preds.push((p_bb, target));
+            }
+        }
+        if threaded_preds.is_empty() {
+            continue;
+        }
+        for (p_bb, target) in threaded_preds {
+            let mut hit = false;
+            match &mut f.blocks[p_bb.index()].term {
+                Terminator::Jump(t) if *t == m_bb => {
+                    *t = target;
+                    hit = true;
+                }
+                Terminator::BrIf { then_bb, else_bb, .. }
+                | Terminator::BrICmp { then_bb, else_bb, .. }
+                | Terminator::BrICmpImm { then_bb, else_bb, .. } => {
+                    if *then_bb == m_bb {
+                        *then_bb = target;
+                        hit = true;
+                    }
+                    if *else_bb == m_bb {
+                        *else_bb = target;
+                        hit = true;
+                    }
+                }
+                _ => {}
+            }
+            if hit {
+                f.blocks[mi].phis[0].args.retain(|&(pb, _)| pb != p_bb);
+                changed = true;
+            }
+        }
+    }
     changed
 }
 
@@ -572,8 +775,12 @@ enum DefInfo {
     Mul(Ty, Val, Val),
     FMul(Ty, Val, Val),
     Neg(Ty, Val),
+    Clz(Ty, Val),
+    Rbit(Ty, Val),
     ZExt(Ty, Val),
     SExt(Ty, Val),
+    Trunc(Ty, Val),
+    Bitcast(Val),
     PtrIdx(Val, Val, u8),
     ICmp(Ty, ICmpOp, Val, Val),
     ICmpImm(Ty, ICmpOp, Val, u64),
@@ -596,8 +803,12 @@ fn record_def(inst: &Inst, defs: &mut [DefInfo]) {
         Inst::IntBin { dst, ty, op: IntBinOp::Mul, lhs, rhs } => defs[dst.index()] = DefInfo::Mul(ty, lhs, rhs),
         Inst::FltBin { dst, ty, op: FltBinOp::FMul, lhs, rhs } => defs[dst.index()] = DefInfo::FMul(ty, lhs, rhs),
         Inst::IntUn { dst, ty, op: IntUnOp::Neg, src } => defs[dst.index()] = DefInfo::Neg(ty, src),
+        Inst::IntUn { dst, ty, op: IntUnOp::Clz, src } => defs[dst.index()] = DefInfo::Clz(ty, src),
+        Inst::IntUn { dst, ty, op: IntUnOp::Rbit, src } => defs[dst.index()] = DefInfo::Rbit(ty, src),
         Inst::ZExt { dst, src_ty, src, .. } => defs[dst.index()] = DefInfo::ZExt(src_ty, src),
         Inst::SExt { dst, src_ty, src, .. } => defs[dst.index()] = DefInfo::SExt(src_ty, src),
+        Inst::Trunc { dst, dst_ty, src, .. } => defs[dst.index()] = DefInfo::Trunc(dst_ty, src),
+        Inst::Bitcast { dst, src, .. } => defs[dst.index()] = DefInfo::Bitcast(src),
         Inst::PtrIdx { dst, base, idx, scale } => defs[dst.index()] = DefInfo::PtrIdx(base, idx, scale),
         Inst::ICmp { dst, ty, op, lhs, rhs } => defs[dst.index()] = DefInfo::ICmp(ty, op, lhs, rhs),
         Inst::ICmpImm { dst, ty, op, lhs, imm } => defs[dst.index()] = DefInfo::ICmpImm(ty, op, lhs, imm),
@@ -606,6 +817,96 @@ fn record_def(inst: &Inst, defs: &mut [DefInfo]) {
         Inst::IntOvf { dst_ovf, .. } => defs[dst_ovf.index()] = DefInfo::Bool01,
         Inst::Select { dst, cond, tval, fval, .. } => defs[dst.index()] = DefInfo::Select(cond, tval, fval),
         _ => {}
+    }
+}
+
+/// Recognizes an SSA expression computing `(base & mask)` for some scalar `base` of the exact same
+/// integer type `dst_ty` (e.g. `ZExt(Trunc(LShr(base, s), sub_ty), dst_ty) << s`, `AndImm(base, m)`, or
+/// nested `Or` of disjoint slices from the same `base` emitted by `sroa::decompose_mixed_width_slots`).
+fn extract_bit_slice(v: Val, dst_ty: Ty, defs: &[DefInfo], val_ty: &[Ty], depth: u8) -> Option<(Val, u64)> {
+    if depth >= 8 || !dst_ty.is_scalar_gpr() {
+        return None;
+    }
+    let full = dst_ty.mask_u64();
+    let bits = dst_ty.bits() as u64;
+    let sh_mask = bits - 1;
+    match defs.get(v.index()).copied().unwrap_or(DefInfo::None) {
+        DefInfo::Or(oty, a, b) if oty == dst_ty => {
+            let (ba, ma) = extract_bit_slice(a, dst_ty, defs, val_ty, depth + 1)?;
+            let (bb, mb) = extract_bit_slice(b, dst_ty, defs, val_ty, depth + 1)?;
+            if ba == bb { Some((ba, (ma | mb) & full)) } else { None }
+        }
+        DefInfo::BinImm(bty, IntBinOp::And, src, imm) if bty == dst_ty => {
+            if let Some((base, m)) = extract_bit_slice(src, dst_ty, defs, val_ty, depth + 1) {
+                Some((base, m & imm & full))
+            } else if val_ty.get(src.index()).copied() == Some(dst_ty) {
+                Some((src, imm & full))
+            } else {
+                None
+            }
+        }
+        DefInfo::ZExt(src_ty, src) if src_ty.is_scalar_gpr() && src_ty.bytes() < dst_ty.bytes() => {
+            let sm = src_ty.mask_u64();
+            match defs.get(src.index()).copied().unwrap_or(DefInfo::None) {
+                DefInfo::Trunc(tty, orig) if tty == src_ty && val_ty.get(orig.index()).copied() == Some(dst_ty) => {
+                    Some((orig, sm))
+                }
+                DefInfo::BinImm(bty, IntBinOp::And, inner, imm) if bty == src_ty => {
+                    if let DefInfo::Trunc(tty, orig) = defs.get(inner.index()).copied().unwrap_or(DefInfo::None)
+                        && tty == src_ty
+                        && val_ty.get(orig.index()).copied() == Some(dst_ty)
+                    {
+                        Some((orig, imm & sm))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        DefInfo::BinImm(sty, IntBinOp::Shl, inner, sh_raw) if sty == dst_ty => {
+            let sh = sh_raw & sh_mask;
+            if sh == 0 || sh >= bits {
+                return None;
+            }
+            match defs.get(inner.index()).copied().unwrap_or(DefInfo::None) {
+                DefInfo::ZExt(src_ty, t) if src_ty.is_scalar_gpr() && src_ty.bytes() < dst_ty.bytes() => {
+                    if let DefInfo::Trunc(tty, lshr_v) = defs.get(t.index()).copied().unwrap_or(DefInfo::None)
+                        && tty == src_ty
+                        && let DefInfo::BinImm(lty, IntBinOp::LShr, orig, sh2) =
+                            defs.get(lshr_v.index()).copied().unwrap_or(DefInfo::None)
+                        && lty == dst_ty
+                        && (sh2 & sh_mask) == sh
+                        && val_ty.get(orig.index()).copied() == Some(dst_ty)
+                    {
+                        Some((orig, (src_ty.mask_u64().wrapping_shl(sh as u32)) & full))
+                    } else {
+                        None
+                    }
+                }
+                DefInfo::BinImm(aty, IntBinOp::And, lshr_v, am) if aty == dst_ty => {
+                    if let DefInfo::BinImm(lty, IntBinOp::LShr, orig, sh2) =
+                        defs.get(lshr_v.index()).copied().unwrap_or(DefInfo::None)
+                        && lty == dst_ty
+                        && (sh2 & sh_mask) == sh
+                        && val_ty.get(orig.index()).copied() == Some(dst_ty)
+                    {
+                        Some((orig, (am.wrapping_shl(sh as u32)) & full))
+                    } else {
+                        None
+                    }
+                }
+                DefInfo::BinImm(lty, IntBinOp::LShr, orig, sh2)
+                    if lty == dst_ty
+                        && (sh2 & sh_mask) == sh
+                        && val_ty.get(orig.index()).copied() == Some(dst_ty) =>
+                {
+                    Some((orig, (full.wrapping_shl(sh as u32)) & full))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -669,6 +970,66 @@ fn unwrap_bool01(v: Val, defs: &[DefInfo]) -> Option<Val> {
     if is_bool01(v, defs, 4) { Some(v) } else { None }
 }
 
+/// True if every set bit in `v` is provably a byte-MSB (`0x80` bit of some byte in `swar_msb`).
+fn is_swar_msb_only(v: Val, swar_msb: u64, defs: &[DefInfo], depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    match defs.get(v.index()).copied().unwrap_or(DefInfo::None) {
+        DefInfo::Const(k) => (k & !swar_msb) == 0,
+        DefInfo::BinImm(_, IntBinOp::And, _, m) => (m & !swar_msb) == 0,
+        DefInfo::And(_, x, y) => {
+            is_swar_msb_only(x, swar_msb, defs, depth - 1) || is_swar_msb_only(y, swar_msb, defs, depth - 1)
+        }
+        DefInfo::Or(_, x, y) => {
+            is_swar_msb_only(x, swar_msb, defs, depth - 1) && is_swar_msb_only(y, swar_msb, defs, depth - 1)
+        }
+        _ => false,
+    }
+}
+
+/// Recognizes SwissTable SWAR byte-mask spread `m = a | (a - (a >> 7))` (either `Or` operand order) where `a` has
+/// only byte-MSB bits (`0x80` per byte) possibly set, returning `Some(a)`.
+/// Every byte of `a` is `0x00` or `0x80` and the corresponding byte of `m` is `0x00` or `0xFF`, so:
+/// - `(m & 0x8080...) == a`
+/// - `(m == 0) <=> (a == 0)` and `(m != 0) <=> (a != 0)`
+/// - `ctz(m) >> 3 == ctz(a) >> 3` (`8k >> 3 == (8k+7) >> 3 == k`, and for `0`: `64 >> 3 == 8`)
+/// - `clz(m) == clz(a)` (highest set bit in highest non-zero byte is `8k + 7` in both).
+fn swar_msb_spread_src(v: Val, ty: Ty, defs: &[DefInfo]) -> Option<Val> {
+    let swar_msb = match ty {
+        Ty::I64 => 0x8080_8080_8080_8080u64,
+        Ty::I32 => 0x8080_8080u64,
+        _ => return None,
+    };
+    let Some(DefInfo::Or(oty, oa, ob)) = defs.get(v.index()).copied() else {
+        return None;
+    };
+    if oty != ty {
+        return None;
+    }
+    let sh_mask = ty.bits() as u64 - 1;
+    let is_sub_lshr7 = |sub_v: Val, a: Val| -> bool {
+        if let Some(DefInfo::Sub(sty, sl, sr)) = defs.get(sub_v.index()).copied()
+            && sty == ty
+            && sl == a
+        {
+            return matches!(
+                defs.get(sr.index()).copied(),
+                Some(DefInfo::BinImm(lty, IntBinOp::LShr, sh_a, sh))
+                    if lty == ty && sh_a == a && (sh & sh_mask) == 7
+            );
+        }
+        false
+    };
+    if is_swar_msb_only(oa, swar_msb, defs, 3) && is_sub_lshr7(ob, oa) {
+        Some(oa)
+    } else if is_swar_msb_only(ob, swar_msb, defs, 3) && is_sub_lshr7(oa, ob) {
+        Some(ob)
+    } else {
+        None
+    }
+}
+
 /// Matches `val & (-zext(cond))` (or `(-zext(cond)) & val`, or `val & (-cond)`) where `cond` is a `0/1` boolean,
 /// returning `Some((val, cond))`.
 fn match_neg_mask(v: Val, defs: &[DefInfo]) -> Option<(Val, Val)> {
@@ -688,47 +1049,67 @@ fn match_neg_mask(v: Val, defs: &[DefInfo]) -> Option<(Val, Val)> {
     check(a, b).or_else(|| check(b, a))
 }
 
-fn is_known_nonzero(v: Val, defs: &[DefInfo], block_nz: &FxSet<u32>, depth: u8) -> bool {
+struct BlockNonZero {
+    global: Vec<bool>,
+    per_block: Vec<Vec<u32>>,
+}
+
+impl BlockNonZero {
+    #[inline]
+    fn contains(&self, bi: usize, v: Val) -> bool {
+        let vi = v.index();
+        (vi < self.global.len() && self.global[vi])
+            || self.per_block.get(bi).is_some_and(|s| s.contains(&v.0))
+    }
+}
+
+fn is_known_nonzero(v: Val, defs: &[DefInfo], block_nz: &BlockNonZero, bi: usize, depth: u8) -> bool {
     if depth == 0 || !v.is_valid() {
         return false;
     }
-    if block_nz.contains(&v.0) {
+    if block_nz.contains(bi, v) {
         return true;
     }
     match defs.get(v.index()).copied().unwrap_or(DefInfo::None) {
         DefInfo::Const(c) => c != 0,
         DefInfo::NonZero => true,
         DefInfo::Or(_, a, b) => {
-            is_known_nonzero(a, defs, block_nz, depth - 1) || is_known_nonzero(b, defs, block_nz, depth - 1)
+            is_known_nonzero(a, defs, block_nz, bi, depth - 1) || is_known_nonzero(b, defs, block_nz, bi, depth - 1)
         }
         DefInfo::BinImm(_, IntBinOp::Or, _, c) => c != 0,
-        DefInfo::ZExt(_, inner) => is_known_nonzero(inner, defs, block_nz, depth - 1),
+        DefInfo::ZExt(_, inner) => is_known_nonzero(inner, defs, block_nz, bi, depth - 1),
         DefInfo::Select(_, a, b) => {
-            is_known_nonzero(a, defs, block_nz, depth - 1) && is_known_nonzero(b, defs, block_nz, depth - 1)
+            is_known_nonzero(a, defs, block_nz, bi, depth - 1) && is_known_nonzero(b, defs, block_nz, bi, depth - 1)
         }
         _ => false,
     }
 }
 
+#[inline]
+fn push_uniq_u32(v: &mut Vec<u32>, x: u32) {
+    if !v.contains(&x) {
+        v.push(x);
+    }
+}
+
 /// Computes per-block SSA values provably non-zero at block entry via dominator-tree propagation of:
-/// - `StackAddr` / `GlobalAddr` / `ParamAddr` / non-zero `Const`,
+/// - SSA-global `StackAddr` / `GlobalAddr` / `ParamAddr` / non-zero `Const` (stored once in `global: Vec<bool>`),
 /// - dominating single-predecessor `BrICmpImm(Ne/Eq, p, 0)` null-check edges (e.g. `Vec::with_capacity` OOM check),
 /// - dominating dereferenced `Load`/`Store` base pointers,
 /// - `Ty::Ptr` loop Phis seeded by proven non-zero pointers and stepped by inbounds `PtrIdx` or small `+1..=64` adds.
-fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
+fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> BlockNonZero {
     let nb = f.blocks.len();
-    let mut nz_out: Vec<FxSet<u32>> = vec![FxSet::default(); nb];
-    let mut nz_in: Vec<FxSet<u32>> = vec![FxSet::default(); nb];
-    let dom = DomTree::compute(f);
-    if dom.rpo.is_empty() {
-        return nz_in;
-    }
-    let preds = f.preds();
     let nv = f.val_ty.len();
+    let mut global = vec![false; nv];
+    let mut nz_in: Vec<Vec<u32>> = vec![Vec::new(); nb];
+    if dom.rpo.is_empty() {
+        return BlockNonZero { global, per_block: nz_in };
+    }
+    let mut nz_out: Vec<Vec<u32>> = vec![Vec::new(); nb];
     let mut is_ptr_step_of: Vec<Option<Val>> = vec![None; nv];
     let mut bool_vals = vec![false; nv];
-    for blk in &f.blocks {
-        for inst in &blk.insts {
+    for &b in &dom.rpo {
+        for inst in &f.blocks[b.index()].insts {
             match *inst {
                 Inst::ICmp { dst, .. } | Inst::ICmpImm { dst, .. } | Inst::FCmp { dst, .. } => {
                     bool_vals[dst.index()] = true;
@@ -756,9 +1137,9 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
         let bi = b.index();
         let mut cur = if bi != BlockId::ENTRY.index() {
             let idom = dom.idom[bi];
-            if idom != u32::MAX { nz_out[idom as usize].clone() } else { FxSet::default() }
+            if idom != u32::MAX { nz_out[idom as usize].clone() } else { Vec::new() }
         } else {
-            FxSet::default()
+            Vec::new()
         };
 
         // Single-predecessor branch edge facts: `BrICmpImm(Ne, p, 0, b, _)` or `BrICmpImm(Eq, p, 0, _, b)`.
@@ -768,8 +1149,10 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
                 Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb }
                     if then_bb != else_bb && (imm & ty.mask_u64()) == 0 =>
                 {
-                    if (op == ICmpOp::Ne && then_bb == b) || (op == ICmpOp::Eq && else_bb == b) {
-                        cur.insert(lhs.0);
+                    if ((op == ICmpOp::Ne && then_bb == b) || (op == ICmpOp::Eq && else_bb == b))
+                        && !global[lhs.index()]
+                    {
+                        push_uniq_u32(&mut cur, lhs.0);
                     }
                 }
                 _ => {}
@@ -791,7 +1174,8 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
                         break;
                     }
                     saw_outside = true;
-                    let edge_nz = cur.contains(&v.0)
+                    let edge_nz = global[v.index()]
+                        || cur.contains(&v.0)
                         || (visited[pr.index()] && nz_out[pr.index()].contains(&v.0))
                         || matches!(
                             f.blocks[pr.index()].term,
@@ -807,39 +1191,58 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
                     }
                 }
                 if saw_outside && all_ok {
-                    cur.insert(phi.dst.0);
+                    // A proven non-zero SSA Phi is globally non-zero at all dominated uses!
+                    global[phi.dst.index()] = true;
                 }
             }
         }
 
-        nz_in[bi] = cur.clone();
+        if !cur.is_empty() {
+            nz_in[bi] = cur.clone();
+        }
 
         for inst in &f.blocks[bi].insts {
             match *inst {
                 Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
-                    cur.insert(dst.0);
+                    global[dst.index()] = true;
                 }
                 Inst::Const { dst, ty, val } if (val & ty.mask_u64()) != 0 => {
-                    cur.insert(dst.0);
+                    global[dst.index()] = true;
                 }
-                Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. } if cur.contains(&src.0) => {
-                    cur.insert(dst.0);
+                Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. } => {
+                    if global[src.index()] {
+                        global[dst.index()] = true;
+                    } else if cur.contains(&src.0) {
+                        push_uniq_u32(&mut cur, dst.0);
+                    }
                 }
-                Inst::IntBinImm { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs, imm }
-                    if (1..=64).contains(&imm) && cur.contains(&lhs.0) =>
-                {
-                    cur.insert(dst.0);
+                Inst::IntBinImm { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs, imm } if (1..=64).contains(&imm) => {
+                    if global[lhs.index()] {
+                        global[dst.index()] = true;
+                    } else if cur.contains(&lhs.0) {
+                        push_uniq_u32(&mut cur, dst.0);
+                    }
                 }
-                Inst::PtrIdx { dst, base, .. }
-                    if is_ptr_step_of[dst.index()] == Some(base) && cur.contains(&base.0) =>
-                {
-                    cur.insert(dst.0);
+                Inst::PtrIdx { dst, base, .. } if is_ptr_step_of[dst.index()] == Some(base) => {
+                    if global[base.index()] {
+                        global[dst.index()] = true;
+                    } else if cur.contains(&base.0) {
+                        push_uniq_u32(&mut cur, dst.0);
+                    }
                 }
-                Inst::Select { dst, tval, fval, .. } if cur.contains(&tval.0) && cur.contains(&fval.0) => {
-                    cur.insert(dst.0);
+                Inst::Select { dst, tval, fval, .. } => {
+                    let t_g = global[tval.index()];
+                    let f_g = global[fval.index()];
+                    if t_g && f_g {
+                        global[dst.index()] = true;
+                    } else if (t_g || cur.contains(&tval.0)) && (f_g || cur.contains(&fval.0)) {
+                        push_uniq_u32(&mut cur, dst.0);
+                    }
                 }
                 Inst::Load { ptr, off: 0, .. } | Inst::Store { ptr, off: 0, .. } => {
-                    cur.insert(ptr.0);
+                    if !global[ptr.index()] {
+                        push_uniq_u32(&mut cur, ptr.0);
+                    }
                 }
                 _ => {}
             }
@@ -849,14 +1252,14 @@ fn compute_block_nonzero(f: &SsaFn) -> Vec<FxSet<u32>> {
         visited[bi] = true;
     }
 
-    nz_in
+    BlockNonZero { global, per_block: nz_in }
 }
 
-fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
-    let rpo = f.rpo();
+fn instcombine(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
+    let rpo = &dom.rpo;
     let nv = f.val_ty.len();
     let mut use_cnt = vec![0u32; nv];
-    for &b in &rpo {
+    for &b in rpo {
         let blk = &f.blocks[b.index()];
         for phi in &blk.phis {
             for &(_, v) in &phi.args {
@@ -869,7 +1272,7 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
         blk.term.for_each_use(|v| use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1));
     }
 
-    let block_nz = compute_block_nonzero(f);
+    let block_nz = compute_block_nonzero(f, dom, preds);
     let mut defs = vec![DefInfo::None; nv];
     let mut repl: Vec<Val> = (0..nv as u32).map(Val).collect();
     let mut changed = false;
@@ -890,7 +1293,21 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
         cur
     };
 
-    for &b in &rpo {
+    let strip_bc64 = |mut v: Val, defs: &[DefInfo], val_ty: &[Ty]| -> Val {
+        for _ in 0..4 {
+            if let Some(DefInfo::Bitcast(inner)) = defs.get(v.index()).copied()
+                && matches!(val_ty.get(v.index()).copied(), Some(Ty::I64 | Ty::Ptr))
+                && matches!(val_ty.get(inner.index()).copied(), Some(Ty::I64 | Ty::Ptr))
+            {
+                v = inner;
+            } else {
+                break;
+            }
+        }
+        v
+    };
+
+    for &b in rpo {
         let bi = b.index();
         let old_insts = std::mem::take(&mut f.blocks[bi].insts);
         let mut out = Vec::with_capacity(old_insts.len());
@@ -967,20 +1384,32 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                         }
                     } else if op == IntBinOp::Add
                         && let Some(DefInfo::Sub(sty, b, a)) = defs.get(rhs.index()).copied()
-                        && sty == ty
-                        && a == lhs
+                        && ((sty == ty && a == lhs)
+                            || (matches!(ty, Ty::I64 | Ty::Ptr)
+                                && matches!(sty, Ty::I64 | Ty::Ptr)
+                                && strip_bc64(a, &defs, &f.val_ty) == strip_bc64(lhs, &defs, &f.val_ty)))
                     {
-                        repl[dst.index()] = b;
+                        if f.val_ty(b) == ty {
+                            repl[dst.index()] = b;
+                            changed = true;
+                            continue;
+                        }
+                        inst = Inst::Bitcast { dst, dst_ty: ty, src: b };
                         changed = true;
-                        continue;
                     } else if op == IntBinOp::Add
                         && let Some(DefInfo::Sub(sty, b, a)) = defs.get(lhs.index()).copied()
-                        && sty == ty
-                        && a == rhs
+                        && ((sty == ty && a == rhs)
+                            || (matches!(ty, Ty::I64 | Ty::Ptr)
+                                && matches!(sty, Ty::I64 | Ty::Ptr)
+                                && strip_bc64(a, &defs, &f.val_ty) == strip_bc64(rhs, &defs, &f.val_ty)))
                     {
-                        repl[dst.index()] = b;
+                        if f.val_ty(b) == ty {
+                            repl[dst.index()] = b;
+                            changed = true;
+                            continue;
+                        }
+                        inst = Inst::Bitcast { dst, dst_ty: ty, src: b };
                         changed = true;
-                        continue;
                     } else if op == IntBinOp::Sub
                         && let Some(DefInfo::Add(aty, a, b)) = defs.get(lhs.index()).copied()
                         && aty == ty
@@ -1028,6 +1457,58 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                                 emitted_multi = true;
                             } else {
                                 inst = Inst::MAdd { dst, ty, lhs: ma, rhs: mb, acc, is_sub: sub };
+                                changed = true;
+                            }
+                        }
+                    } else if op == IntBinOp::Or && ty.is_scalar_gpr() {
+                        // Bit-slice reassembly identity fold: collapses SROA mixed-width `(1B+1B+2B+4B)`
+                        // `(zext(trunc(x)) | (zext(trunc(x>>8))<<8) | ...)` chains back to `x` (0 insns!) or
+                        // a single `AndImm(x, mask)` (1 insn!).
+                        let full = ty.mask_u64();
+                        let l_sl = extract_bit_slice(lhs, ty, &defs, &f.val_ty, 0);
+                        let r_sl = extract_bit_slice(rhs, ty, &defs, &f.val_ty, 0);
+                        if let (Some((bl, ml)), Some((br, mr))) = (l_sl, r_sl)
+                            && bl == br
+                        {
+                            let comb = (ml | mr) & full;
+                            if comb == full {
+                                repl[dst.index()] = bl;
+                                changed = true;
+                                continue;
+                            } else if is_cheap_a64_imm(ty, IntBinOp::And, comb) {
+                                inst = Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs: bl, imm: comb };
+                                changed = true;
+                            }
+                        } else if let (Some(DefInfo::Or(oty, a, b)), Some((br, mr))) =
+                            (defs.get(lhs.index()).copied(), r_sl)
+                            && oty == ty
+                        {
+                            // Collapse partial-update chain `(other | (x & m1)) | (x & m2)` -> `other | (x & (m1|m2))`!
+                            let merged = if let Some((bb, mb)) = extract_bit_slice(b, ty, &defs, &f.val_ty, 0)
+                                && bb == br
+                            {
+                                Some((a, (mb | mr) & full))
+                            } else if let Some((ba, ma)) = extract_bit_slice(a, ty, &defs, &f.val_ty, 0)
+                                && ba == br
+                            {
+                                Some((b, (ma | mr) & full))
+                            } else {
+                                None
+                            };
+                            if let Some((other, comb)) = merged
+                                && comb != full
+                                && is_cheap_a64_imm(ty, IntBinOp::And, comb)
+                            {
+                                let mval = f.new_val(ty);
+                                defs.resize(f.val_ty.len(), DefInfo::None);
+                                use_cnt.resize(f.val_ty.len(), 1);
+                                repl.resize(f.val_ty.len(), Val::INVALID);
+                                repl[mval.index()] = mval;
+                                let mask_inst =
+                                    Inst::IntBinImm { dst: mval, ty, op: IntBinOp::And, lhs: br, imm: comb };
+                                record_def(&mask_inst, &mut defs);
+                                out.push(mask_inst);
+                                inst = Inst::IntBin { dst, ty, op: IntBinOp::Or, lhs: other, rhs: mval };
                                 changed = true;
                             }
                         }
@@ -1083,6 +1564,11 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                         && let Some(c) = fold_int_un(ty, op, a)
                     {
                         inst = Inst::Const { dst, ty, val: c };
+                        changed = true;
+                    } else if op == IntUnOp::Clz
+                        && let Some(a) = swar_msb_spread_src(src, ty, &defs)
+                    {
+                        inst = Inst::IntUn { dst, ty, op: IntUnOp::Clz, src: a };
                         changed = true;
                     }
                 }
@@ -1175,12 +1661,12 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                                 if let Some(DefInfo::Select(cond, tval, fval)) = defs.get(cur_lhs.index()).copied() {
                                     let f_zero = matches!(defs.get(fval.index()).copied(), Some(DefInfo::Const(0)));
                                     let t_zero = matches!(defs.get(tval.index()).copied(), Some(DefInfo::Const(0)));
-                                    if f_zero && is_known_nonzero(tval, &defs, &block_nz[bi], 4) {
+                                    if f_zero && is_known_nonzero(tval, &defs, &block_nz, bi, 4) {
                                         cur_ty = f.val_ty(cond);
                                         cur_lhs = cond;
                                         simplified = true;
                                         continue;
-                                    } else if t_zero && is_known_nonzero(fval, &defs, &block_nz[bi], 4) {
+                                    } else if t_zero && is_known_nonzero(fval, &defs, &block_nz, bi, 4) {
                                         cur_ty = f.val_ty(cond);
                                         cur_op = cur_op.invert();
                                         cur_lhs = cond;
@@ -1189,10 +1675,15 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                                     }
                                 }
                                 if let Some((val, cond)) = match_neg_mask(cur_lhs, &defs)
-                                    && is_known_nonzero(val, &defs, &block_nz[bi], 4)
+                                    && is_known_nonzero(val, &defs, &block_nz, bi, 4)
                                 {
                                     cur_ty = f.val_ty(cond);
                                     cur_lhs = cond;
+                                    simplified = true;
+                                    continue;
+                                }
+                                if let Some(a) = swar_msb_spread_src(cur_lhs, cur_ty, &defs) {
+                                    cur_lhs = a;
                                     simplified = true;
                                     continue;
                                 }
@@ -1274,6 +1765,91 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                             changed = true;
                             sel_skip = true;
                             break;
+                        }
+                        // Eliminate redundant identity selects (`x == K ? K : x` -> `x`, `x != K ? x : K` -> `x`,
+                        // `x == y ? y : x` -> `x`, e.g. `#3 TyCtxt::mk_args` `cmp x0, #0; csel x9, xzr, x0, eq`!).
+                        match defs.get(cur_cond.index()).copied() {
+                            Some(DefInfo::ICmpImm(cty, ICmpOp::Eq, lhs, k))
+                                if cty.bytes() == ty.bytes() && cty.bytes() > 0 =>
+                            {
+                                let lhs_base = match defs.get(lhs.index()).copied() {
+                                    Some(DefInfo::Bitcast(s)) if f.val_ty(s).bytes() == cty.bytes() => s,
+                                    _ => lhs,
+                                };
+                                let km = k & cty.mask_u64();
+                                if (lhs == cur_fval || lhs_base == cur_fval)
+                                    && matches!(
+                                        defs.get(cur_tval.index()).copied(),
+                                        Some(DefInfo::Const(ck)) if (ck & cty.mask_u64()) == km
+                                    )
+                                {
+                                    repl[dst.index()] = cur_fval;
+                                    changed = true;
+                                    sel_skip = true;
+                                    break;
+                                }
+                            }
+                            Some(DefInfo::ICmpImm(cty, ICmpOp::Ne, lhs, k))
+                                if cty.bytes() == ty.bytes() && cty.bytes() > 0 =>
+                            {
+                                let lhs_base = match defs.get(lhs.index()).copied() {
+                                    Some(DefInfo::Bitcast(s)) if f.val_ty(s).bytes() == cty.bytes() => s,
+                                    _ => lhs,
+                                };
+                                let km = k & cty.mask_u64();
+                                if (lhs == cur_tval || lhs_base == cur_tval)
+                                    && matches!(
+                                        defs.get(cur_fval.index()).copied(),
+                                        Some(DefInfo::Const(ck)) if (ck & cty.mask_u64()) == km
+                                    )
+                                {
+                                    repl[dst.index()] = cur_tval;
+                                    changed = true;
+                                    sel_skip = true;
+                                    break;
+                                }
+                            }
+                            Some(DefInfo::ICmp(cty, ICmpOp::Eq, a, b))
+                                if cty.bytes() == ty.bytes() && cty.bytes() > 0 =>
+                            {
+                                let a_base = match defs.get(a.index()).copied() {
+                                    Some(DefInfo::Bitcast(s)) if f.val_ty(s).bytes() == cty.bytes() => s,
+                                    _ => a,
+                                };
+                                let b_base = match defs.get(b.index()).copied() {
+                                    Some(DefInfo::Bitcast(s)) if f.val_ty(s).bytes() == cty.bytes() => s,
+                                    _ => b,
+                                };
+                                if ((cur_tval == a || cur_tval == a_base) && (cur_fval == b || cur_fval == b_base))
+                                    || ((cur_tval == b || cur_tval == b_base) && (cur_fval == a || cur_fval == a_base))
+                                {
+                                    repl[dst.index()] = cur_fval;
+                                    changed = true;
+                                    sel_skip = true;
+                                    break;
+                                }
+                            }
+                            Some(DefInfo::ICmp(cty, ICmpOp::Ne, a, b))
+                                if cty.bytes() == ty.bytes() && cty.bytes() > 0 =>
+                            {
+                                let a_base = match defs.get(a.index()).copied() {
+                                    Some(DefInfo::Bitcast(s)) if f.val_ty(s).bytes() == cty.bytes() => s,
+                                    _ => a,
+                                };
+                                let b_base = match defs.get(b.index()).copied() {
+                                    Some(DefInfo::Bitcast(s)) if f.val_ty(s).bytes() == cty.bytes() => s,
+                                    _ => b,
+                                };
+                                if ((cur_tval == a || cur_tval == a_base) && (cur_fval == b || cur_fval == b_base))
+                                    || ((cur_tval == b || cur_tval == b_base) && (cur_fval == a || cur_fval == a_base))
+                                {
+                                    repl[dst.index()] = cur_tval;
+                                    changed = true;
+                                    sel_skip = true;
+                                    break;
+                                }
+                            }
+                            _ => {}
                         }
                         if let Some(DefInfo::Select(inner_c, ct, cf)) = defs.get(cur_cond.index()).copied()
                             && f.val_ty(inner_c) == Ty::I8
@@ -1361,6 +1937,19 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                     } else if let Some(DefInfo::ZExt(inner_src_ty, inner_src)) = defs.get(src.index()).copied() {
                         inst = Inst::ZExt { dst, dst_ty, src_ty: inner_src_ty, src: inner_src };
                         changed = true;
+                    }
+                }
+                Inst::Bitcast { dst, dst_ty, src } => {
+                    if f.val_ty.get(src.index()).copied() == Some(dst_ty) {
+                        repl[dst.index()] = src;
+                        changed = true;
+                        continue;
+                    } else if let Some(DefInfo::Bitcast(orig)) = defs.get(src.index()).copied()
+                        && f.val_ty.get(orig.index()).copied() == Some(dst_ty)
+                    {
+                        repl[dst.index()] = orig;
+                        changed = true;
+                        continue;
                     }
                 }
                 Inst::SExt { dst, dst_ty, src_ty, src } => {
@@ -1486,6 +2075,31 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                     }
                     if !rewritten && shrunk {
                         inst = Inst::Trunc { dst, dst_ty, src_ty: cur_src_ty, src: cur_src };
+                        changed = true;
+                    }
+                }
+                Inst::PtrIdx { dst, base, idx, scale } => {
+                    if let Some(DefInfo::Const(c)) = defs.get(idx.index()).copied() {
+                        let byte_off = c.wrapping_shl(scale as u32);
+                        if byte_off == 0 {
+                            repl[dst.index()] = base;
+                            changed = true;
+                            continue;
+                        }
+                        inst = Inst::IntBinImm { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs: base, imm: byte_off };
+                        changed = true;
+                    } else if scale == 0
+                        && let Some(DefInfo::Sub(sty, b, a)) = defs.get(idx.index()).copied()
+                        && matches!(sty, Ty::I64 | Ty::Ptr)
+                        && strip_bc64(a, &defs, &f.val_ty) == strip_bc64(base, &defs, &f.val_ty)
+                    {
+                        // `DroplessArena` bump identity: `ptr.byte_offset((aligned as isize) - (ptr as isize)) == aligned`!
+                        if f.val_ty(b) == Ty::Ptr {
+                            repl[dst.index()] = b;
+                            changed = true;
+                            continue;
+                        }
+                        inst = Inst::Bitcast { dst, dst_ty: Ty::Ptr, src: b };
                         changed = true;
                     }
                 }
@@ -1671,6 +2285,70 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                                 {
                                     inst = Inst::ZExt { dst, dst_ty: ty, src_ty: hi_t, src: hi_orig };
                                     changed = true;
+                                } else if sh == 3 {
+                                    // SWAR `ctz(a | (a - (a >> 7))) >> 3 == ctz(a) >> 3` (`ctz(x) = Clz(Rbit(x))`),
+                                    // including optional `Trunc`/`ZExt` wrappers from Rust `trailing_zeros() as usize >> 3`.
+                                    let ctz_of = |v: Val| -> Option<(Ty, Val)> {
+                                        if let Some(DefInfo::Clz(cty, rv)) = defs.get(v.index()).copied()
+                                            && let Some(DefInfo::Rbit(rty, m)) = defs.get(rv.index()).copied()
+                                            && rty == cty
+                                        {
+                                            Some((cty, m))
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    let ctz_chain = if let Some((cty, m)) = ctz_of(lhs)
+                                        && cty == ty
+                                    {
+                                        swar_msb_spread_src(m, cty, &defs).map(|a| (cty, a, None, None))
+                                    } else {
+                                        match defs.get(lhs.index()).copied() {
+                                            Some(DefInfo::Trunc(tty, inner)) if tty == ty => ctz_of(inner)
+                                                .and_then(|(cty, m)| {
+                                                    swar_msb_spread_src(m, cty, &defs)
+                                                        .map(|a| (cty, a, Some(tty), None))
+                                                }),
+                                            Some(DefInfo::ZExt(zty, inner)) => {
+                                                if let Some((cty, m)) = ctz_of(inner)
+                                                    && cty == zty
+                                                {
+                                                    swar_msb_spread_src(m, cty, &defs)
+                                                        .map(|a| (cty, a, None, Some(zty)))
+                                                } else if let Some(DefInfo::Trunc(tty, inner2)) =
+                                                    defs.get(inner.index()).copied()
+                                                    && tty == zty
+                                                {
+                                                    ctz_of(inner2).and_then(|(cty, m)| {
+                                                        swar_msb_spread_src(m, cty, &defs)
+                                                            .map(|a| (cty, a, Some(tty), Some(zty)))
+                                                    })
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some((cty, a, trunc_ty, zext_src_ty)) = ctz_chain {
+                                        let rb = f.new_val(cty);
+                                        out.push(Inst::IntUn { dst: rb, ty: cty, op: IntUnOp::Rbit, src: a });
+                                        let mut cur_v = f.new_val(cty);
+                                        out.push(Inst::IntUn { dst: cur_v, ty: cty, op: IntUnOp::Clz, src: rb });
+                                        if let Some(tty) = trunc_ty {
+                                            let tv = f.new_val(tty);
+                                            out.push(Inst::Trunc { dst: tv, dst_ty: tty, src_ty: cty, src: cur_v });
+                                            cur_v = tv;
+                                        }
+                                        if let Some(zty) = zext_src_ty {
+                                            let zv = f.new_val(ty);
+                                            out.push(Inst::ZExt { dst: zv, dst_ty: ty, src_ty: zty, src: cur_v });
+                                            cur_v = zv;
+                                        }
+                                        out.push(Inst::IntBinImm { dst, ty, op: IntBinOp::LShr, lhs: cur_v, imm: 3 });
+                                        changed = true;
+                                        emitted_multi = true;
+                                    }
                                 }
                             }
                             IntBinOp::Mul if c == 0 => {
@@ -1700,23 +2378,42 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                                 skip = true;
                             }
                             IntBinOp::And => {
-                                let cur = strip_high_or_shl(lhs, c, &defs);
-                                if let Some(DefInfo::ZExt(src_ty, inner)) = defs.get(cur.index()).copied()
-                                    && src_ty.is_scalar_gpr()
+                                // SwissTable SWAR identity: `((a | (a - (a >> 7))) & M) == a` when `M = 0x8080...80`.
+                                let swar_msb = match ty {
+                                    Ty::I64 => 0x8080_8080_8080_8080u64,
+                                    Ty::I32 => 0x8080_8080u64,
+                                    _ => 0,
+                                };
+                                if swar_msb != 0
+                                    && c == swar_msb
+                                    && let Some(a) = swar_msb_spread_src(lhs, ty, &defs)
                                 {
-                                    if (c & src_ty.mask_u64()) == src_ty.mask_u64() {
-                                        repl[dst.index()] = cur;
-                                        changed = true;
-                                        skip = true;
-                                    } else if c <= src_ty.mask_u64() {
-                                        let inner2 = strip_high_or_shl(inner, c, &defs);
-                                        if inner2 != inner
-                                            && let Some(DefInfo::ZExt(s2, x)) = defs.get(inner2.index()).copied()
-                                            && s2.is_scalar_gpr()
-                                            && (c & s2.mask_u64()) == s2.mask_u64()
-                                        {
-                                            inst = Inst::ZExt { dst, dst_ty: ty, src_ty: s2, src: x };
+                                    repl[dst.index()] = a;
+                                    changed = true;
+                                    skip = true;
+                                }
+                                if !skip {
+                                    let cur = strip_high_or_shl(lhs, c, &defs);
+                                    if let Some(DefInfo::ZExt(src_ty, inner)) = defs.get(cur.index()).copied()
+                                        && src_ty.is_scalar_gpr()
+                                    {
+                                        if (c & src_ty.mask_u64()) == src_ty.mask_u64() {
+                                            repl[dst.index()] = cur;
                                             changed = true;
+                                            skip = true;
+                                        } else if c <= src_ty.mask_u64() {
+                                            let inner2 = strip_high_or_shl(inner, c, &defs);
+                                            if inner2 != inner
+                                                && let Some(DefInfo::ZExt(s2, x)) = defs.get(inner2.index()).copied()
+                                                && s2.is_scalar_gpr()
+                                                && (c & s2.mask_u64()) == s2.mask_u64()
+                                            {
+                                                inst = Inst::ZExt { dst, dst_ty: ty, src_ty: s2, src: x };
+                                                changed = true;
+                                            } else if cur != lhs {
+                                                inst = Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs: cur, imm: c };
+                                                changed = true;
+                                            }
                                         } else if cur != lhs {
                                             inst = Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs: cur, imm: c };
                                             changed = true;
@@ -1725,9 +2422,6 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                                         inst = Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs: cur, imm: c };
                                         changed = true;
                                     }
-                                } else if cur != lhs {
-                                    inst = Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs: cur, imm: c };
-                                    changed = true;
                                 }
                             }
                             IntBinOp::Or if c == mask => {
@@ -2010,12 +2704,12 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                     if let Some(DefInfo::Select(cond, tval, fval)) = defs.get(cur_lhs.index()).copied() {
                         let f_zero = matches!(defs.get(fval.index()).copied(), Some(DefInfo::Const(0)));
                         let t_zero = matches!(defs.get(tval.index()).copied(), Some(DefInfo::Const(0)));
-                        if f_zero && is_known_nonzero(tval, &defs, &block_nz[bi], 4) {
+                        if f_zero && is_known_nonzero(tval, &defs, &block_nz, bi, 4) {
                             cur_ty = f.val_ty(cond);
                             cur_lhs = cond;
                             term_changed = true;
                             continue;
-                        } else if t_zero && is_known_nonzero(fval, &defs, &block_nz[bi], 4) {
+                        } else if t_zero && is_known_nonzero(fval, &defs, &block_nz, bi, 4) {
                             cur_ty = f.val_ty(cond);
                             cur_op = cur_op.invert();
                             cur_lhs = cond;
@@ -2024,10 +2718,15 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
                         }
                     }
                     if let Some((val, cond)) = match_neg_mask(cur_lhs, &defs)
-                        && is_known_nonzero(val, &defs, &block_nz[bi], 4)
+                        && is_known_nonzero(val, &defs, &block_nz, bi, 4)
                     {
                         cur_ty = f.val_ty(cond);
                         cur_lhs = cond;
+                        term_changed = true;
+                        continue;
+                    }
+                    if let Some(a) = swar_msb_spread_src(cur_lhs, cur_ty, &defs) {
+                        cur_lhs = a;
                         term_changed = true;
                         continue;
                     }
@@ -2161,7 +2860,1344 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
     if cfg_changed {
         crate::sccp::simplify_cfg(f);
     }
-    changed
+    (changed, cfg_changed)
+}
+
+#[derive(Clone, Copy)]
+enum DomCmpFact {
+    Bin(Ty, ICmpOp, Val, Val),
+    Imm(Ty, ICmpOp, Val, u64),
+}
+
+#[inline]
+fn fact_implies_bin(fact_op: ICmpOp, q_op: ICmpOp) -> Option<bool> {
+    if fact_op == q_op {
+        return Some(true);
+    }
+    if fact_op == q_op.invert() {
+        return Some(false);
+    }
+    match fact_op {
+        ICmpOp::Eq => match q_op {
+            ICmpOp::ULe | ICmpOp::UGe | ICmpOp::SLe | ICmpOp::SGe => Some(true),
+            ICmpOp::ULt | ICmpOp::UGt | ICmpOp::SLt | ICmpOp::SGt | ICmpOp::Ne => Some(false),
+            _ => None,
+        },
+        ICmpOp::ULt => match q_op {
+            ICmpOp::ULe | ICmpOp::Ne => Some(true),
+            ICmpOp::UGe | ICmpOp::UGt | ICmpOp::Eq => Some(false),
+            _ => None,
+        },
+        ICmpOp::UGt => match q_op {
+            ICmpOp::UGe | ICmpOp::Ne => Some(true),
+            ICmpOp::ULe | ICmpOp::ULt | ICmpOp::Eq => Some(false),
+            _ => None,
+        },
+        ICmpOp::SLt => match q_op {
+            ICmpOp::SLe | ICmpOp::Ne => Some(true),
+            ICmpOp::SGe | ICmpOp::SGt | ICmpOp::Eq => Some(false),
+            _ => None,
+        },
+        ICmpOp::SGt => match q_op {
+            ICmpOp::SGe | ICmpOp::Ne => Some(true),
+            ICmpOp::SLe | ICmpOp::SLt | ICmpOp::Eq => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[inline]
+fn fact_implies_imm(ty: Ty, fact_op: ICmpOp, fk: u64, q_op: ICmpOp, qk: u64) -> Option<bool> {
+    if fact_op == ICmpOp::Eq {
+        return fold_icmp(ty, q_op, fk, qk).map(|r| r != 0);
+    }
+    if fk == qk
+        && let Some(r) = fact_implies_bin(fact_op, q_op)
+    {
+        return Some(r);
+    }
+    let mask = ty.mask_u64();
+    match fact_op {
+        ICmpOp::ULt => match q_op {
+            ICmpOp::ULt if qk >= fk => Some(true),
+            ICmpOp::UGe | ICmpOp::Eq if qk >= fk => Some(false),
+            ICmpOp::Ne if qk >= fk => Some(true),
+            ICmpOp::ULe if fk > 0 && qk >= fk - 1 => Some(true),
+            ICmpOp::UGt if fk > 0 && qk >= fk - 1 => Some(false),
+            _ => None,
+        },
+        ICmpOp::ULe => match q_op {
+            ICmpOp::ULe if qk >= fk => Some(true),
+            ICmpOp::UGt if qk >= fk => Some(false),
+            ICmpOp::ULt | ICmpOp::Ne if qk > fk => Some(true),
+            ICmpOp::UGe | ICmpOp::Eq if qk > fk => Some(false),
+            _ => None,
+        },
+        ICmpOp::UGe => match q_op {
+            ICmpOp::UGe if qk <= fk => Some(true),
+            ICmpOp::ULt if qk <= fk => Some(false),
+            ICmpOp::UGt | ICmpOp::Ne if qk < fk => Some(true),
+            ICmpOp::ULe | ICmpOp::Eq if qk < fk => Some(false),
+            _ => None,
+        },
+        ICmpOp::UGt => match q_op {
+            ICmpOp::UGt if qk <= fk => Some(true),
+            ICmpOp::ULe | ICmpOp::Eq if qk <= fk => Some(false),
+            ICmpOp::Ne if qk <= fk => Some(true),
+            ICmpOp::UGe if fk < mask && qk <= fk + 1 => Some(true),
+            ICmpOp::ULt if fk < mask && qk <= fk + 1 => Some(false),
+            _ => None,
+        },
+        ICmpOp::SLt | ICmpOp::SLe | ICmpOp::SGe | ICmpOp::SGt => {
+            let (smin, smax) = signed_ty_bounds(ty);
+            let sf = sext_ty_i64(fk, ty);
+            let sq = sext_ty_i64(qk, ty);
+            match fact_op {
+                ICmpOp::SLt => match q_op {
+                    ICmpOp::SLt if sq >= sf => Some(true),
+                    ICmpOp::SGe | ICmpOp::Eq if sq >= sf => Some(false),
+                    ICmpOp::Ne if sq >= sf => Some(true),
+                    ICmpOp::SLe if sf > smin && sq >= sf - 1 => Some(true),
+                    ICmpOp::SGt if sf > smin && sq >= sf - 1 => Some(false),
+                    _ => None,
+                },
+                ICmpOp::SLe => match q_op {
+                    ICmpOp::SLe if sq >= sf => Some(true),
+                    ICmpOp::SGt if sq >= sf => Some(false),
+                    ICmpOp::SLt | ICmpOp::Ne if sq > sf => Some(true),
+                    ICmpOp::SGe | ICmpOp::Eq if sq > sf => Some(false),
+                    _ => None,
+                },
+                ICmpOp::SGe => match q_op {
+                    ICmpOp::SGe if sq <= sf => Some(true),
+                    ICmpOp::SLt if sq <= sf => Some(false),
+                    ICmpOp::SGt | ICmpOp::Ne if sq < sf => Some(true),
+                    ICmpOp::SLe | ICmpOp::Eq if sq < sf => Some(false),
+                    _ => None,
+                },
+                ICmpOp::SGt => match q_op {
+                    ICmpOp::SGt if sq <= sf => Some(true),
+                    ICmpOp::SLe | ICmpOp::Eq if sq <= sf => Some(false),
+                    ICmpOp::Ne if sq <= sf => Some(true),
+                    ICmpOp::SGe if sf < smax && sq <= sf + 1 => Some(true),
+                    ICmpOp::SLt if sf < smax && sq <= sf + 1 => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn eval_bin_direct(facts: &[DomCmpFact], ty: Ty, q_op: ICmpOp, ql: Val, qr: Val) -> Option<bool> {
+    for &fact in facts.iter().rev() {
+        if let DomCmpFact::Bin(fty, fop, fl, fr) = fact
+            && fty == ty
+        {
+            if fl == ql && fr == qr {
+                if let Some(r) = fact_implies_bin(fop, q_op) {
+                    return Some(r);
+                }
+            } else if fl == qr && fr == ql {
+                if let Some(r) = fact_implies_bin(fop, q_op.swap()) {
+                    return Some(r);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn eval_bin_against_facts(facts: &[DomCmpFact], ty: Ty, q_op: ICmpOp, ql: Val, qr: Val) -> Option<bool> {
+    if let Some(r) = eval_bin_direct(facts, ty, q_op, ql, qr) {
+        return Some(r);
+    }
+    // 1-hop equality substitution (`a == b` -> e.g. `assert_eq!(a.len(), b.len())` unlocks `b[i]` after `i < a.len()`)
+    // and 1-hop unsigned transitivity (`ql <u mid && mid <=u qr` -> `ql <u qr`).
+    for &fact in facts.iter().rev() {
+        let DomCmpFact::Bin(fty, fop, fl, fr) = fact else { continue };
+        if fty != ty {
+            continue;
+        }
+        if fop == ICmpOp::Eq {
+            if fl == ql && fr != ql {
+                if let Some(r) = eval_bin_direct(facts, ty, q_op, fr, qr) {
+                    return Some(r);
+                }
+            } else if fr == ql && fl != ql {
+                if let Some(r) = eval_bin_direct(facts, ty, q_op, fl, qr) {
+                    return Some(r);
+                }
+            } else if fl == qr && fr != qr {
+                if let Some(r) = eval_bin_direct(facts, ty, q_op, ql, fr) {
+                    return Some(r);
+                }
+            } else if fr == qr && fl != qr {
+                if let Some(r) = eval_bin_direct(facts, ty, q_op, ql, fl) {
+                    return Some(r);
+                }
+            }
+        } else if matches!(q_op, ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGe | ICmpOp::UGt | ICmpOp::Eq | ICmpOp::Ne) {
+            let mid = match fop {
+                ICmpOp::ULt if fl == ql => Some(fr),
+                ICmpOp::UGt if fr == ql => Some(fl),
+                _ => None,
+            };
+            if let Some(m) = mid
+                && eval_bin_direct(facts, ty, ICmpOp::ULe, m, qr) == Some(true)
+            {
+                return fact_implies_bin(ICmpOp::ULt, q_op);
+            }
+            let mid_rev = match fop {
+                ICmpOp::ULt if fl == qr => Some(fr),
+                ICmpOp::UGt if fr == qr => Some(fl),
+                _ => None,
+            };
+            if let Some(m) = mid_rev
+                && eval_bin_direct(facts, ty, ICmpOp::ULe, m, ql) == Some(true)
+            {
+                return fact_implies_bin(ICmpOp::UGt, q_op);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn eval_imm_against_facts(facts: &[DomCmpFact], ty: Ty, q_op: ICmpOp, ql: Val, qk: u64) -> Option<bool> {
+    let qk = qk & ty.mask_u64();
+    for &fact in facts.iter().rev() {
+        if let DomCmpFact::Imm(fty, fop, fl, fk) = fact
+            && fty == ty
+            && fl == ql
+            && let Some(r) = fact_implies_imm(ty, fop, fk, q_op, qk)
+        {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Evaluates `ql <q_op> qk` using unsigned known upper bound `max_u[ql]` (sound for all `[0, max_u]` ranges:
+/// `AndImm`, `ZExt(I8/I16/I32)`, `Trunc`, `LShrImm`, `URem`, `ICmp`, `Select`, `Const`).
+#[inline]
+fn eval_imm_against_max_u(max_u: &[u64], ty: Ty, q_op: ICmpOp, ql: Val, qk: u64) -> Option<bool> {
+    let mask = ty.mask_u64();
+    if mask == 0 {
+        return None;
+    }
+    let umax = max_u.get(ql.index()).copied().unwrap_or(mask) & mask;
+    if umax >= mask {
+        return None;
+    }
+    let qk = qk & mask;
+    match q_op {
+        ICmpOp::ULt if umax < qk => Some(true),
+        ICmpOp::UGe if umax < qk => Some(false),
+        ICmpOp::ULe if umax <= qk => Some(true),
+        ICmpOp::UGt if umax <= qk => Some(false),
+        ICmpOp::Eq if umax < qk => Some(false),
+        ICmpOp::Ne if umax < qk => Some(true),
+        ICmpOp::SLt | ICmpOp::SLe | ICmpOp::SGt | ICmpOp::SGe => {
+            let smax = mask >> 1;
+            if umax <= smax {
+                if qk <= smax {
+                    match q_op {
+                        ICmpOp::SLt if umax < qk => Some(true),
+                        ICmpOp::SGe if umax < qk => Some(false),
+                        ICmpOp::SLe if umax <= qk => Some(true),
+                        ICmpOp::SGt if umax <= qk => Some(false),
+                        _ => None,
+                    }
+                } else {
+                    Some(matches!(q_op, ICmpOp::SGt | ICmpOp::SGe))
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Compact inline symbolic unsigned upper bounds for a single SSA value:
+/// - `ubs[..len]`: `(bound_val, strict_lt)` where `strict_lt == true` means `v <u bound_val`, else `v <=u bound_val`.
+/// - `sub1_of`: if valid, `v == sub1_of - 1` (so whenever `sub1_of != 0`, `v <u sub1_of`!).
+#[derive(Clone, Copy)]
+struct SymUb {
+    ubs: [(Val, bool); 2],
+    len: u8,
+    sub1_of: Val,
+}
+
+impl Default for SymUb {
+    #[inline]
+    fn default() -> Self {
+        Self { ubs: [(Val::INVALID, false); 2], len: 0, sub1_of: Val::INVALID }
+    }
+}
+
+impl SymUb {
+    #[inline]
+    fn push(&mut self, bound: Val, strict: bool) {
+        if !bound.is_valid() {
+            return;
+        }
+        let n = self.len as usize;
+        for i in 0..n {
+            if self.ubs[i].0 == bound {
+                self.ubs[i].1 |= strict;
+                return;
+            }
+        }
+        if n < 2 {
+            self.ubs[n] = (bound, strict);
+            self.len += 1;
+        }
+    }
+}
+
+#[inline]
+fn is_nonzero_in_facts(facts: &[DomCmpFact], const_val: &[Option<u64>], ty: Ty, v: Val) -> bool {
+    let mask = ty.mask_u64();
+    if mask == 0 {
+        return false;
+    }
+    if const_val.get(v.index()).copied().flatten().is_some_and(|c| (c & mask) != 0) {
+        return true;
+    }
+    if eval_imm_against_facts(facts, ty, ICmpOp::Ne, v, 0) == Some(true) {
+        return true;
+    }
+    for &fact in facts.iter().rev() {
+        if let DomCmpFact::Bin(fty, fop, fl, fr) = fact
+            && fty == ty
+            && ((fop == ICmpOp::ULt && fr == v) || (fop == ICmpOp::UGt && fl == v))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Proves `ql <u qr` (`Some(ULt)`) or `ql <=u qr` (`Some(ULe)`) via symbolic upper bounds (`And`, `URem`,
+/// `LShr`, `UDiv`, `Sub 1`, `min`-`Select`) and dominating facts (bounded depth `<= 2`).
+fn prove_u_rel(
+    facts: &[DomCmpFact],
+    const_val: &[Option<u64>],
+    defs: &[DefInfo],
+    sym_ub: &[SymUb],
+    ty: Ty,
+    ql: Val,
+    qr: Val,
+    depth: u8,
+) -> Option<ICmpOp> {
+    if eval_bin_against_facts(facts, ty, ICmpOp::ULt, ql, qr) == Some(true) {
+        return Some(ICmpOp::ULt);
+    }
+    let ub = sym_ub.get(ql.index()).copied().unwrap_or_default();
+    if ub.sub1_of == qr && is_nonzero_in_facts(facts, const_val, ty, qr) {
+        return Some(ICmpOp::ULt);
+    }
+    // Also handle `ql == base - 1` with `base <=u qr` and `base != 0` -> `ql <u base <=u qr`!
+    if ub.sub1_of.is_valid()
+        && ub.sub1_of != qr
+        && is_nonzero_in_facts(facts, const_val, ty, ub.sub1_of)
+        && eval_bin_against_facts(facts, ty, ICmpOp::ULe, ub.sub1_of, qr) == Some(true)
+    {
+        return Some(ICmpOp::ULt);
+    }
+    let mut best: Option<ICmpOp> = None;
+    for i in 0..ub.len as usize {
+        let (u, strict) = ub.ubs[i];
+        if u == qr {
+            if strict {
+                return Some(ICmpOp::ULt);
+            }
+            best = Some(ICmpOp::ULe);
+            continue;
+        }
+        if strict {
+            if eval_bin_against_facts(facts, ty, ICmpOp::ULe, u, qr) == Some(true) {
+                return Some(ICmpOp::ULt);
+            }
+            if depth < 2
+                && let Some(ICmpOp::ULt | ICmpOp::ULe) =
+                    prove_u_rel(facts, const_val, defs, sym_ub, ty, u, qr, depth + 1)
+            {
+                return Some(ICmpOp::ULt);
+            }
+        } else {
+            if eval_bin_against_facts(facts, ty, ICmpOp::ULt, u, qr) == Some(true) {
+                return Some(ICmpOp::ULt);
+            }
+            if depth < 2 {
+                match prove_u_rel(facts, const_val, defs, sym_ub, ty, u, qr, depth + 1) {
+                    Some(ICmpOp::ULt) => return Some(ICmpOp::ULt),
+                    Some(ICmpOp::ULe) => best = Some(ICmpOp::ULe),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if best.is_none()
+        && depth == 0
+        && let Some(DefInfo::Select(_, a, b)) = defs.get(ql.index()).copied()
+        && let (Some(ra), Some(rb)) = (
+            prove_u_rel(facts, const_val, defs, sym_ub, ty, a, qr, 1),
+            prove_u_rel(facts, const_val, defs, sym_ub, ty, b, qr, 1),
+        )
+    {
+        return Some(if ra == ICmpOp::ULt && rb == ICmpOp::ULt { ICmpOp::ULt } else { ICmpOp::ULe });
+    }
+    best
+}
+
+/// Evaluates `ql <q_op> qr` using dominating `cmp_facts`, `ZExt` order-preservation, symbolic upper bounds,
+/// constant operands, and `max_u`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_bin_with_ranges(
+    facts: &[DomCmpFact],
+    max_u: &[u64],
+    const_val: &[Option<u64>],
+    zext_src: &[Option<(Ty, Val)>],
+    defs: &[DefInfo],
+    sym_ub: &[SymUb],
+    ty: Ty,
+    q_op: ICmpOp,
+    ql: Val,
+    qr: Val,
+) -> Option<bool> {
+    if let Some(r) = eval_bin_against_facts(facts, ty, q_op, ql, qr) {
+        return Some(r);
+    }
+    let is_unsigned_or_eq = matches!(
+        q_op,
+        ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGt | ICmpOp::UGe | ICmpOp::Eq | ICmpOp::Ne
+    );
+    if is_unsigned_or_eq {
+        let mask = ty.mask_u64();
+        if mask != 0 {
+            // `max_u[ql] <u qr` or `max_u[ql] <=u qr` via dominating immediate bounds on `qr` (e.g. `len >= 16` + `h & 15`).
+            let umax_l = max_u.get(ql.index()).copied().unwrap_or(mask) & mask;
+            if umax_l < mask {
+                if eval_imm_against_facts(facts, ty, ICmpOp::UGt, qr, umax_l) == Some(true)
+                    && let Some(r) = fact_implies_bin(ICmpOp::ULt, q_op)
+                {
+                    return Some(r);
+                }
+                if eval_imm_against_facts(facts, ty, ICmpOp::UGe, qr, umax_l) == Some(true)
+                    && let Some(r) = fact_implies_bin(ICmpOp::ULe, q_op)
+                {
+                    return Some(r);
+                }
+            }
+            let umax_r = max_u.get(qr.index()).copied().unwrap_or(mask) & mask;
+            if umax_r < mask {
+                if eval_imm_against_facts(facts, ty, ICmpOp::UGt, ql, umax_r) == Some(true)
+                    && let Some(r) = fact_implies_bin(ICmpOp::UGt, q_op)
+                {
+                    return Some(r);
+                }
+                if eval_imm_against_facts(facts, ty, ICmpOp::UGe, ql, umax_r) == Some(true)
+                    && let Some(r) = fact_implies_bin(ICmpOp::UGe, q_op)
+                {
+                    return Some(r);
+                }
+            }
+        }
+        // `ZExt` order preservation (same-width pair OR cross-width transitivity: `a <u b` in `I32` + `ZExt(b) <=u qr` in `I64`).
+        let zl = zext_src.get(ql.index()).copied().flatten();
+        let zr = zext_src.get(qr.index()).copied().flatten();
+        if let (Some((st1, al)), Some((st2, ar))) = (zl, zr)
+            && st1 == st2
+        {
+            if al == ar
+                && let Some(r) = fact_implies_bin(ICmpOp::Eq, q_op)
+            {
+                return Some(r);
+            }
+            if let Some(r) = eval_bin_against_facts(facts, st1, q_op, al, ar) {
+                return Some(r);
+            }
+        }
+        if let Some((st, al)) = zl {
+            for &fact in facts.iter().rev() {
+                let DomCmpFact::Bin(fty, fop, fl, fr) = fact else { continue };
+                if fty != ty {
+                    continue;
+                }
+                let (m, rel_m_qr) = if fr == qr {
+                    (fl, fop)
+                } else if fl == qr {
+                    (fr, fop.swap())
+                } else {
+                    continue;
+                };
+                if let Some((stm, am)) = zext_src.get(m.index()).copied().flatten()
+                    && stm == st
+                {
+                    let m_le_qr = fact_implies_bin(rel_m_qr, ICmpOp::ULe) == Some(true);
+                    let m_lt_qr = fact_implies_bin(rel_m_qr, ICmpOp::ULt) == Some(true);
+                    if (m_le_qr && eval_bin_against_facts(facts, st, ICmpOp::ULt, al, am) == Some(true))
+                        || (m_lt_qr
+                            && (al == am || eval_bin_against_facts(facts, st, ICmpOp::ULe, al, am) == Some(true)))
+                    {
+                        if let Some(r) = fact_implies_bin(ICmpOp::ULt, q_op) {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((st, ar)) = zr {
+            for &fact in facts.iter().rev() {
+                let DomCmpFact::Bin(fty, fop, fl, fr) = fact else { continue };
+                if fty != ty {
+                    continue;
+                }
+                let (m, rel_m_ql) = if fr == ql {
+                    (fl, fop)
+                } else if fl == ql {
+                    (fr, fop.swap())
+                } else {
+                    continue;
+                };
+                if let Some((stm, am)) = zext_src.get(m.index()).copied().flatten()
+                    && stm == st
+                {
+                    let m_le_ql = fact_implies_bin(rel_m_ql, ICmpOp::ULe) == Some(true);
+                    let m_lt_ql = fact_implies_bin(rel_m_ql, ICmpOp::ULt) == Some(true);
+                    if (m_le_ql && eval_bin_against_facts(facts, st, ICmpOp::ULt, ar, am) == Some(true))
+                        || (m_lt_ql
+                            && (ar == am || eval_bin_against_facts(facts, st, ICmpOp::ULe, ar, am) == Some(true)))
+                    {
+                        if let Some(r) = fact_implies_bin(ICmpOp::UGt, q_op) {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+        }
+        // Symbolic upper bounds (`x & (len - 1) <u len`, `x % len <u len`, `x & mask <u len`, `x >> k <u len`, `min`).
+        if let Some(rel) = prove_u_rel(facts, const_val, defs, sym_ub, ty, ql, qr, 0)
+            && let Some(r) = fact_implies_bin(rel, q_op)
+        {
+            return Some(r);
+        }
+        if let Some(rel) = prove_u_rel(facts, const_val, defs, sym_ub, ty, qr, ql, 0)
+            && let Some(r) = fact_implies_bin(rel.swap(), q_op)
+        {
+            return Some(r);
+        }
+    }
+    if let Some(qk) = const_val.get(qr.index()).copied().flatten() {
+        if let Some(r) = eval_imm_with_ranges(facts, max_u, zext_src, ty, q_op, ql, qk) {
+            return Some(r);
+        }
+    }
+    if let Some(qk) = const_val.get(ql.index()).copied().flatten() {
+        let sw = q_op.swap();
+        if let Some(r) = eval_imm_with_ranges(facts, max_u, zext_src, ty, sw, qr, qk) {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Evaluates `ql <q_op> qk` using dominating `cmp_facts`, `ZExt` order-preservation, and `max_u` known upper bounds.
+#[inline]
+fn eval_imm_with_ranges(
+    facts: &[DomCmpFact],
+    max_u: &[u64],
+    zext_src: &[Option<(Ty, Val)>],
+    ty: Ty,
+    q_op: ICmpOp,
+    ql: Val,
+    qk: u64,
+) -> Option<bool> {
+    if let Some(r) = eval_imm_against_facts(facts, ty, q_op, ql, qk) {
+        return Some(r);
+    }
+    if let Some(r) = eval_imm_against_max_u(max_u, ty, q_op, ql, qk) {
+        return Some(r);
+    }
+    let is_unsigned_or_eq = matches!(
+        q_op,
+        ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGt | ICmpOp::UGe | ICmpOp::Eq | ICmpOp::Ne
+    );
+    let qkm = qk & ty.mask_u64();
+    if is_unsigned_or_eq
+        && let Some((st, al)) = zext_src.get(ql.index()).copied().flatten()
+        && qkm <= st.mask_u64()
+        && let Some(r) = eval_imm_against_facts(facts, st, q_op, al, qkm)
+    {
+        return Some(r);
+    }
+    None
+}
+
+/// Returns true if `x +u k` (in integer type `ty`) is mathematically guaranteed not to overflow unsigned `ty::MAX`.
+#[inline]
+fn proven_add_u_no_ovf(facts: &[DomCmpFact], max_u: &[u64], ty: Ty, x: Val, k: u64) -> bool {
+    let mask = ty.mask_u64();
+    if mask == 0 {
+        return false;
+    }
+    let k = k & mask;
+    if k == 0 {
+        return true;
+    }
+    let lim = mask - k;
+    if (max_u.get(x.index()).copied().unwrap_or(mask) & mask) <= lim {
+        return true;
+    }
+    if eval_imm_against_facts(facts, ty, ICmpOp::ULe, x, lim) == Some(true) {
+        return true;
+    }
+    // Any unsigned `x <u y` guarantees `x <= mask - 1`, so `x +u 1` can NEVER overflow (`Vec::push`, `0..len`!).
+    if k == 1 {
+        for &fact in facts.iter().rev() {
+            if let DomCmpFact::Bin(fty, fop, fl, fr) = fact
+                && fty == ty
+                && ((fop == ICmpOp::ULt && fl == x) || (fop == ICmpOp::UGt && fr == x))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if `x -u k` (in integer type `ty`) is mathematically guaranteed not to underflow `0`.
+#[inline]
+fn proven_sub_u_no_ovf(facts: &[DomCmpFact], ty: Ty, x: Val, k: u64) -> bool {
+    let mask = ty.mask_u64();
+    if mask == 0 {
+        return false;
+    }
+    let k = k & mask;
+    if k == 0 {
+        return true;
+    }
+    if eval_imm_against_facts(facts, ty, ICmpOp::UGe, x, k) == Some(true) {
+        return true;
+    }
+    if k == 1 {
+        for &fact in facts.iter().rev() {
+            if let DomCmpFact::Bin(fty, fop, fl, fr) = fact
+                && fty == ty
+                && ((fop == ICmpOp::UGt && fl == x) || (fop == ICmpOp::ULt && fr == x))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Single-pass `O(B + I)` dominator-tree branch-fact, range-BCE, and unsigned-overflow elimination:
+/// - Computes unsigned upper bounds (`max_u`) from `Const`/`ZExt`/`Trunc`/`And`/`LShr`/`URem`/`ICmp`/`Select`
+///   to eliminate fixed-table bounds checks (`table[byte as usize]`, `lut[x & 15]`, `arr[x % K]`).
+/// - Propagates proven edge comparisons (`BrICmp`, `BrICmpImm`, `BrIf`, unique `Switch` arms) down single-pred
+///   dominator subtrees to fold redundant dominated bounds checks, duplicate comparisons, and constant switches.
+/// - Folds proven-overflow-free `IntOvf(AddU/SubU, x, k)` (e.g. `len + 1` after `len < cap`, `u32 as usize + 1`,
+///   `n - 1` after `n != 0`) into plain `IntBinImm` + `Const(0)` so the overflow panic branch vanishes!
+fn elim_dominated_branches(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
+    if f.blocks.is_empty() || dom.rpo.is_empty() {
+        return (false, false);
+    }
+    let nv = f.val_ty.len();
+    let mut defs = vec![DefInfo::None; nv];
+    let mut max_u: Vec<u64> = f.val_ty.iter().map(|t| t.mask_u64()).collect();
+    let mut const_val: Vec<Option<u64>> = vec![None; nv];
+    let mut zext_src: Vec<Option<(Ty, Val)>> = vec![None; nv];
+    let mut sym_ub: Vec<SymUb> = vec![SymUb::default(); nv];
+    let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
+    let mut is_lpad = vec![false; f.blocks.len()];
+    for &b in &dom.rpo {
+        for phi in &f.blocks[b.index()].phis {
+            if phi.dst.index() < nv {
+                def_block[phi.dst.index()] = Some(b);
+            }
+        }
+        for inst in &f.blocks[b.index()].insts {
+            inst.for_each_def(|d| {
+                if d.index() < nv {
+                    def_block[d.index()] = Some(b);
+                }
+            });
+            if let Inst::Call(ci) = inst
+                && let Some(lp) = ci.lpad
+            {
+                is_lpad[lp.index()] = true;
+            }
+            record_def(inst, &mut defs);
+            match *inst {
+                Inst::Const { dst, ty, val } => {
+                    let m = val & ty.mask_u64();
+                    max_u[dst.index()] = m;
+                    const_val[dst.index()] = Some(m);
+                }
+                Inst::Copy { dst, src, .. } => {
+                    max_u[dst.index()] = max_u[src.index()];
+                    const_val[dst.index()] = const_val[src.index()];
+                    zext_src[dst.index()] = zext_src[src.index()];
+                    sym_ub[dst.index()] = sym_ub[src.index()];
+                }
+                Inst::Bitcast { dst, dst_ty, src } if dst_ty.bytes() == f.val_ty[src.index()].bytes() => {
+                    max_u[dst.index()] = max_u[src.index()];
+                    const_val[dst.index()] = const_val[src.index()];
+                    zext_src[dst.index()] = zext_src[src.index()];
+                    sym_ub[dst.index()] = sym_ub[src.index()];
+                }
+                Inst::ZExt { dst, src_ty, src, .. } => {
+                    max_u[dst.index()] = max_u[src.index()].min(src_ty.mask_u64());
+                    zext_src[dst.index()] = Some((src_ty, src));
+                }
+                Inst::Trunc { dst, dst_ty, src, .. } => {
+                    max_u[dst.index()] = max_u[src.index()].min(dst_ty.mask_u64());
+                }
+                Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs, imm } => {
+                    max_u[dst.index()] = max_u[lhs.index()].min(imm & ty.mask_u64());
+                    sym_ub[dst.index()].push(lhs, false);
+                }
+                Inst::IntBinImm { dst, ty, op: IntBinOp::LShr, lhs, imm } => {
+                    let bits = ty.bits();
+                    if bits > 0 {
+                        let sh = (imm as u32) & (bits - 1);
+                        max_u[dst.index()] = (max_u[lhs.index()] & ty.mask_u64()) >> sh;
+                    }
+                    sym_ub[dst.index()].push(lhs, false);
+                }
+                Inst::IntBinImm { dst, op: IntBinOp::UDiv, lhs, imm, .. } => {
+                    if imm >= 1 {
+                        sym_ub[dst.index()].push(lhs, false);
+                    }
+                }
+                Inst::IntBinImm { dst, ty, op: IntBinOp::URem, imm, .. } => {
+                    let k = imm & ty.mask_u64();
+                    if k > 0 {
+                        max_u[dst.index()] = k - 1;
+                    }
+                }
+                Inst::IntBinImm { dst, op: IntBinOp::Sub, lhs, imm: 1, .. } => {
+                    sym_ub[dst.index()].sub1_of = lhs;
+                }
+                Inst::IntBin { dst, ty, op: IntBinOp::Sub, lhs, rhs } => {
+                    if const_val[rhs.index()].is_some_and(|c| (c & ty.mask_u64()) == 1) {
+                        sym_ub[dst.index()].sub1_of = lhs;
+                    }
+                }
+                Inst::IntBin { dst, ty, op: IntBinOp::And, lhs, rhs } => {
+                    let mask = ty.mask_u64();
+                    max_u[dst.index()] = (max_u[lhs.index()] & mask).min(max_u[rhs.index()] & mask);
+                    sym_ub[dst.index()].push(lhs, false);
+                    sym_ub[dst.index()].push(rhs, false);
+                }
+                Inst::IntBin { dst, ty, op: IntBinOp::URem, rhs, .. } => {
+                    let rm = max_u[rhs.index()] & ty.mask_u64();
+                    if rm > 0 {
+                        max_u[dst.index()] = rm - 1;
+                    }
+                    sym_ub[dst.index()].push(rhs, true);
+                }
+                Inst::ICmp { dst, .. } | Inst::ICmpImm { dst, .. } | Inst::FCmp { dst, .. } => {
+                    max_u[dst.index()] = 1;
+                }
+                Inst::IntOvf { dst_ovf, .. } => {
+                    max_u[dst_ovf.index()] = 1;
+                }
+                Inst::Select { dst, ty, cond, tval, fval } => {
+                    let mask = ty.mask_u64();
+                    max_u[dst.index()] = (max_u[tval.index()] & mask).max(max_u[fval.index()] & mask);
+                    // Recognize unsigned `min(a, b)` select: `dst <=u a` and `dst <=u b`!
+                    match defs.get(cond.index()).copied() {
+                        Some(DefInfo::ICmp(cty, ICmpOp::ULt | ICmpOp::ULe, a, b))
+                            if cty == ty && tval == a && fval == b =>
+                        {
+                            sym_ub[dst.index()].push(a, false);
+                            sym_ub[dst.index()].push(b, false);
+                        }
+                        Some(DefInfo::ICmp(cty, ICmpOp::UGt | ICmpOp::UGe, a, b))
+                            if cty == ty && tval == b && fval == a =>
+                        {
+                            sym_ub[dst.index()].push(a, false);
+                            sym_ub[dst.index()].push(b, false);
+                        }
+                        Some(DefInfo::ICmpImm(cty, ICmpOp::ULt | ICmpOp::ULe, a, k))
+                            if cty == ty && tval == a && const_val[fval.index()] == Some(k & mask) =>
+                        {
+                            sym_ub[dst.index()].push(a, false);
+                            max_u[dst.index()] = max_u[dst.index()].min(k & mask);
+                        }
+                        Some(DefInfo::ICmpImm(cty, ICmpOp::UGt | ICmpOp::UGe, a, k))
+                            if cty == ty && fval == a && const_val[tval.index()] == Some(k & mask) =>
+                        {
+                            sym_ub[dst.index()].push(a, false);
+                            max_u[dst.index()] = max_u[dst.index()].min(k & mask);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let collect_edge_facts = |blocks: &[crate::ir::Block],
+                              pred: BlockId,
+                              bb: BlockId,
+                              out_cmp: &mut Vec<DomCmpFact>,
+                              mut out_bool: Option<&mut Vec<(Val, bool)>>,
+                              mut out_eq: Option<&mut Vec<(Val, Ty, u64)>>| {
+        match &blocks[pred.index()].term {
+            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if then_bb != else_bb => {
+                let is_then = *then_bb == bb;
+                if is_then || *else_bb == bb {
+                    let eff = if is_then { *op } else { op.invert() };
+                    out_cmp.push(DomCmpFact::Bin(*ty, eff, *lhs, *rhs));
+                    if let Some(k) = const_val.get(rhs.index()).copied().flatten() {
+                        out_cmp.push(DomCmpFact::Imm(*ty, eff, *lhs, k));
+                        if eff == ICmpOp::Eq
+                            && let Some(eqs) = out_eq.as_deref_mut()
+                        {
+                            eqs.push((*lhs, *ty, k));
+                        }
+                    } else if let Some(k) = const_val.get(lhs.index()).copied().flatten() {
+                        let sw = eff.swap();
+                        out_cmp.push(DomCmpFact::Imm(*ty, sw, *rhs, k));
+                        if sw == ICmpOp::Eq
+                            && let Some(eqs) = out_eq.as_deref_mut()
+                        {
+                            eqs.push((*rhs, *ty, k));
+                        }
+                    }
+                }
+            }
+            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if then_bb != else_bb => {
+                let is_then = *then_bb == bb;
+                if is_then || *else_bb == bb {
+                    let eff = if is_then { *op } else { op.invert() };
+                    let k = *imm & ty.mask_u64();
+                    out_cmp.push(DomCmpFact::Imm(*ty, eff, *lhs, k));
+                    if eff == ICmpOp::Eq
+                        && let Some(eqs) = out_eq.as_deref_mut()
+                    {
+                        eqs.push((*lhs, *ty, k));
+                    }
+                    if k <= 1
+                        && let Some(bs) = out_bool.as_deref_mut()
+                        && let Some(b_val) = unwrap_bool01(*lhs, &defs)
+                    {
+                        if (eff == ICmpOp::Ne && k == 0) || (eff == ICmpOp::Eq && k == 1) {
+                            bs.push((b_val, true));
+                        } else if (eff == ICmpOp::Eq && k == 0) || (eff == ICmpOp::Ne && k == 1) {
+                            bs.push((b_val, false));
+                        }
+                    }
+                }
+            }
+            Terminator::BrIf { cond, then_bb, else_bb } if then_bb != else_bb => {
+                let is_then = *then_bb == bb;
+                if is_then || *else_bb == bb {
+                    let c_val = *cond;
+                    if let Some(bs) = out_bool.as_deref_mut() {
+                        bs.push((c_val, is_then));
+                    }
+                    let base_b = unwrap_bool01(c_val, &defs).unwrap_or(c_val);
+                    if base_b != c_val
+                        && let Some(bs) = out_bool.as_deref_mut()
+                    {
+                        bs.push((base_b, is_then));
+                    }
+                    match defs.get(base_b.index()).copied() {
+                        Some(DefInfo::ICmp(ty, op, lhs, rhs)) => {
+                            let eff = if is_then { op } else { op.invert() };
+                            out_cmp.push(DomCmpFact::Bin(ty, eff, lhs, rhs));
+                            if let Some(k) = const_val.get(rhs.index()).copied().flatten() {
+                                out_cmp.push(DomCmpFact::Imm(ty, eff, lhs, k));
+                                if eff == ICmpOp::Eq
+                                    && let Some(eqs) = out_eq.as_deref_mut()
+                                {
+                                    eqs.push((lhs, ty, k));
+                                }
+                            } else if let Some(k) = const_val.get(lhs.index()).copied().flatten() {
+                                let sw = eff.swap();
+                                out_cmp.push(DomCmpFact::Imm(ty, sw, rhs, k));
+                                if sw == ICmpOp::Eq
+                                    && let Some(eqs) = out_eq.as_deref_mut()
+                                {
+                                    eqs.push((rhs, ty, k));
+                                }
+                            }
+                        }
+                        Some(DefInfo::ICmpImm(ty, op, lhs, imm)) => {
+                            let eff = if is_then { op } else { op.invert() };
+                            let k = imm & ty.mask_u64();
+                            out_cmp.push(DomCmpFact::Imm(ty, eff, lhs, k));
+                            if eff == ICmpOp::Eq
+                                && let Some(eqs) = out_eq.as_deref_mut()
+                            {
+                                eqs.push((lhs, ty, k));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Terminator::Switch { ty, val, cases, default } if *default != bb => {
+                let mut matched_k: Option<u64> = None;
+                let mut unique = true;
+                for &(k, target) in cases {
+                    if target == bb {
+                        if matched_k.is_some() {
+                            unique = false;
+                            break;
+                        }
+                        matched_k = Some(k);
+                    }
+                }
+                if unique && let Some(k) = matched_k {
+                    let km = k & ty.mask_u64();
+                    out_cmp.push(DomCmpFact::Imm(*ty, ICmpOp::Eq, *val, km));
+                    if let Some(eqs) = out_eq.as_deref_mut() {
+                        eqs.push((*val, *ty, km));
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+
+    enum Step {
+        Enter(BlockId),
+        Exit(usize, usize, usize),
+    }
+
+    let mut cmp_facts: Vec<DomCmpFact> = Vec::with_capacity(32);
+    let mut bool_facts: Vec<(Val, bool)> = Vec::with_capacity(16);
+    let mut eq_const_facts: Vec<(Val, Ty, u64)> = Vec::with_capacity(16);
+    let mut edge_buf: Vec<DomCmpFact> = Vec::with_capacity(8);
+    let mut edge_all: Vec<Vec<DomCmpFact>> = Vec::with_capacity(8);
+    let mut stack: Vec<Step> = Vec::with_capacity(dom.rpo.len().min(64) * 2);
+    stack.push(Step::Enter(BlockId::ENTRY));
+
+    let mut inst_changed = false;
+    let mut cfg_changed = false;
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit(cb, bb_len, eb) => {
+                cmp_facts.truncate(cb);
+                bool_facts.truncate(bb_len);
+                eq_const_facts.truncate(eb);
+            }
+            Step::Enter(bb) => {
+                let bi = bb.index();
+                let cmp_base = cmp_facts.len();
+                let bool_base = bool_facts.len();
+                let eq_base = eq_const_facts.len();
+
+                // Record edge facts strictly when `bb` is NOT a landing pad (an unwind edge can enter a
+                // landing pad mid-block BEFORE `pred.term` ever executes!).
+                if bi != BlockId::ENTRY.index() && !is_lpad[bi] {
+                    if preds[bi].len() == 1 {
+                        let pred = preds[bi][0];
+                        collect_edge_facts(&f.blocks, pred, bb, &mut cmp_facts, Some(&mut bool_facts), Some(&mut eq_const_facts));
+                    } else if (2..=8).contains(&preds[bi].len()) {
+                        // Multi-predecessor intersection: any fact implied on EVERY incoming edge holds at `bb`!
+                        edge_all.clear();
+                        let mut any_empty = false;
+                        for &pred in &preds[bi] {
+                            edge_buf.clear();
+                            collect_edge_facts(&f.blocks, pred, bb, &mut edge_buf, None, None);
+                            if edge_buf.is_empty() {
+                                any_empty = true;
+                                break;
+                            }
+                            edge_all.push(edge_buf.clone());
+                        }
+                        if !any_empty && !edge_all.is_empty() {
+                            for &cand in &edge_all[0] {
+                                let implied_all = edge_all[1..].iter().all(|pf| match cand {
+                                    DomCmpFact::Bin(ty, op, l, r) => eval_bin_direct(pf, ty, op, l, r) == Some(true),
+                                    DomCmpFact::Imm(ty, op, l, k) => eval_imm_against_facts(pf, ty, op, l, k) == Some(true),
+                                });
+                                if implied_all {
+                                    cmp_facts.push(cand);
+                                }
+                            }
+                            // Multi-pred Phi upper-bound guard propagation (rotated loops & guarded diamonds!):
+                            // if EVERY incoming edge `(pk, ak) -> bb` implies `ak <u bound` where `bound`
+                            // strictly dominates `bb`, then `phi.dst <u bound` holds across `bb`'s subtree!
+                            for phi in &f.blocks[bi].phis {
+                                if !phi.ty.is_scalar_gpr() || phi.args.len() != preds[bi].len() {
+                                    continue;
+                                }
+                                let pty = phi.ty;
+                                // Match each `(pred, edge_facts)` to its corresponding incoming `phi` arg.
+                                let first_arg = phi.args.iter().find(|&&(p, _)| p == preds[bi][0]).map(|&(_, a)| a);
+                                let Some(a0) = first_arg else { continue };
+                                let a0_const = const_val.get(a0.index()).copied().flatten();
+                                let mut cands: [Val; 4] = [Val::INVALID; 4];
+                                let mut nc = 0usize;
+                                for &ef in &edge_all[0] {
+                                    let bnd = match ef {
+                                        DomCmpFact::Bin(fty, ICmpOp::ULt, l, r) if fty == pty && l == a0 => Some(r),
+                                        DomCmpFact::Bin(fty, ICmpOp::UGt, l, r) if fty == pty && r == a0 => Some(l),
+                                        DomCmpFact::Imm(fty, ICmpOp::Ne | ICmpOp::UGt, b, 0)
+                                            if fty == pty && a0_const == Some(0) =>
+                                        {
+                                            Some(b)
+                                        }
+                                        DomCmpFact::Imm(fty, ICmpOp::UGe, b, k)
+                                            if fty == pty && a0_const.is_some_and(|c| c < k) =>
+                                        {
+                                            Some(b)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(b) = bnd
+                                        && nc < 4
+                                        && !cands[..nc].contains(&b)
+                                        && def_block
+                                            .get(b.index())
+                                            .copied()
+                                            .flatten()
+                                            .is_some_and(|db| db != bb && dom.dominates(db, bb))
+                                    {
+                                        cands[nc] = b;
+                                        nc += 1;
+                                    }
+                                }
+                                for &bound in &cands[..nc] {
+                                    let mut all_lt = true;
+                                    for (pi, pf) in edge_all[1..].iter().enumerate() {
+                                        let pred = preds[bi][pi + 1];
+                                        let Some(ak) = phi.args.iter().find(|&&(p, _)| p == pred).map(|&(_, a)| a) else {
+                                            all_lt = false;
+                                            break;
+                                        };
+                                        let ok = eval_bin_direct(pf, pty, ICmpOp::ULt, ak, bound) == Some(true)
+                                            || const_val.get(ak.index()).copied().flatten().is_some_and(|c| {
+                                                eval_imm_against_facts(pf, pty, ICmpOp::UGt, bound, c) == Some(true)
+                                            });
+                                        if !ok {
+                                            all_lt = false;
+                                            break;
+                                        }
+                                    }
+                                    if all_lt {
+                                        cmp_facts.push(DomCmpFact::Bin(pty, ICmpOp::ULt, phi.dst, bound));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fold dominated/range-proven `ICmp`, `ICmpImm`, and overflow-free `IntOvf` instructions.
+                let mut extra_consts: Vec<(usize, Inst)> = Vec::new();
+                for (ii, inst) in f.blocks[bi].insts.iter_mut().enumerate() {
+                    match *inst {
+                        Inst::ICmp { dst, ty, op, lhs, rhs } => {
+                            if let Some(truth) = eval_bin_with_ranges(
+                                &cmp_facts, &max_u, &const_val, &zext_src, &defs, &sym_ub, ty, op, lhs, rhs,
+                            ) {
+                                let dty = f.val_ty[dst.index()];
+                                *inst = Inst::Const { dst, ty: dty, val: u64::from(truth) };
+                                bool_facts.push((dst, truth));
+                                inst_changed = true;
+                            }
+                        }
+                        Inst::ICmpImm { dst, ty, op, lhs, imm } => {
+                            if let Some(truth) = eval_imm_with_ranges(&cmp_facts, &max_u, &zext_src, ty, op, lhs, imm) {
+                                let dty = f.val_ty[dst.index()];
+                                *inst = Inst::Const { dst, ty: dty, val: u64::from(truth) };
+                                bool_facts.push((dst, truth));
+                                inst_changed = true;
+                            }
+                        }
+                        Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => {
+                            let folded = match op {
+                                OvfOp::AddU => {
+                                    if let Some(k) = const_val.get(rhs.index()).copied().flatten()
+                                        && proven_add_u_no_ovf(&cmp_facts, &max_u, ty, lhs, k)
+                                    {
+                                        Some((IntBinOp::Add, lhs, k))
+                                    } else if let Some(k) = const_val.get(lhs.index()).copied().flatten()
+                                        && proven_add_u_no_ovf(&cmp_facts, &max_u, ty, rhs, k)
+                                    {
+                                        Some((IntBinOp::Add, rhs, k))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                OvfOp::SubU => {
+                                    if let Some(k) = const_val.get(rhs.index()).copied().flatten()
+                                        && proven_sub_u_no_ovf(&cmp_facts, ty, lhs, k)
+                                    {
+                                        Some((IntBinOp::Sub, lhs, k))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some((bin_op, x, k)) = folded {
+                                let ovf_ty = f.val_ty[dst_ovf.index()];
+                                *inst = Inst::IntBinImm { dst: dst_val, ty, op: bin_op, lhs: x, imm: k };
+                                extra_consts.push((ii, Inst::Const { dst: dst_ovf, ty: ovf_ty, val: 0 }));
+                                bool_facts.push((dst_ovf, false));
+                                eq_const_facts.push((dst_ovf, ovf_ty, 0));
+                                cmp_facts.push(DomCmpFact::Imm(ovf_ty, ICmpOp::Eq, dst_ovf, 0));
+                                inst_changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !extra_consts.is_empty() {
+                    for (ii, c_inst) in extra_consts.into_iter().rev() {
+                        f.blocks[bi].insts.insert(ii + 1, c_inst);
+                    }
+                }
+
+                // Fold dominated / range-proven conditional branches & switches directly to `Terminator::Jump`!
+                let folded_target = match &f.blocks[bi].term {
+                    Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => eval_bin_with_ranges(
+                        &cmp_facts, &max_u, &const_val, &zext_src, &defs, &sym_ub, *ty, *op, *lhs, *rhs,
+                    )
+                    .map(|t| if t { *then_bb } else { *else_bb }),
+                    Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
+                        eval_imm_with_ranges(&cmp_facts, &max_u, &zext_src, *ty, *op, *lhs, *imm)
+                            .map(|t| if t { *then_bb } else { *else_bb })
+                    }
+                    Terminator::BrIf { cond, then_bb, else_bb } => {
+                        let c_val = *cond;
+                        let mut truth = bool_facts.iter().rev().find(|&&(v, _)| v == c_val).map(|&(_, t)| t);
+                        if truth.is_none()
+                            && let Some(b_val) = unwrap_bool01(c_val, &defs)
+                        {
+                            truth = bool_facts.iter().rev().find(|&&(v, _)| v == b_val).map(|&(_, t)| t);
+                            if truth.is_none() {
+                                truth = match defs.get(b_val.index()).copied() {
+                                    Some(DefInfo::ICmp(ty, op, lhs, rhs)) => eval_bin_with_ranges(
+                                        &cmp_facts, &max_u, &const_val, &zext_src, &defs, &sym_ub, ty, op, lhs, rhs,
+                                    ),
+                                    Some(DefInfo::ICmpImm(ty, op, lhs, imm)) => {
+                                        eval_imm_with_ranges(&cmp_facts, &max_u, &zext_src, ty, op, lhs, imm)
+                                    }
+                                    _ => None,
+                                };
+                            }
+                        }
+                        truth.map(|t| if t { *then_bb } else { *else_bb })
+                    }
+                    Terminator::Switch { ty, val, cases, default } => eq_const_facts
+                        .iter()
+                        .rev()
+                        .find(|&&(v, fty, _)| v == *val && fty == *ty)
+                        .map(|&(_, _, k)| {
+                            let mask = ty.mask_u64();
+                            cases.iter().find(|&&(ck, _)| (ck & mask) == k).map_or(*default, |&(_, tgt)| tgt)
+                        }),
+                    _ => None,
+                };
+                if let Some(target) = folded_target {
+                    f.blocks[bi].term = Terminator::Jump(target);
+                    cfg_changed = true;
+                }
+
+                stack.push(Step::Exit(cmp_base, bool_base, eq_base));
+                for &ch in dom.children[bi].iter().rev() {
+                    stack.push(Step::Enter(ch));
+                }
+            }
+        }
+    }
+
+    (inst_changed, cfg_changed)
+}
+
+/// Sinks pure hot-path defs (especially panic `Location` `GlobalAddr`/`Const`/`StackAddr` + derived offset ops)
+/// whose ONLY uses lie inside a single cold/trap/panic block out of the hot block and into the cold block!
+/// Strips `adrp + add + mov` from the hot fast path before every surviving Rust bounds check & assertion.
+fn sink_cold_only_pure_defs(f: &mut SsaFn) -> bool {
+    let nb = f.blocks.len();
+    if nb <= 1 {
+        return false;
+    }
+    let mut blk_cold = vec![false; nb];
+    let mut any_cold = false;
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if bi != BlockId::ENTRY.index()
+            && (b.is_cold || matches!(b.term, Terminator::Trap | Terminator::Unreachable))
+        {
+            blk_cold[bi] = true;
+            any_cold = true;
+        }
+    }
+    if !any_cold {
+        return false;
+    }
+    // 1-hop propagation for small panic-prep blocks that unconditionally jump into a cold/trap block.
+    for bi in 1..nb {
+        if !blk_cold[bi]
+            && f.blocks[bi].insts.len() <= 16
+            && let Terminator::Jump(tgt) = f.blocks[bi].term
+            && blk_cold[tgt.index()]
+        {
+            blk_cold[bi] = true;
+        }
+    }
+
+    // Track unique CFG predecessor for each block (`u32::MAX` = none, `u32::MAX - 1` = multiple preds).
+    const PRED_NONE: u32 = u32::MAX;
+    const PRED_MULTI: u32 = u32::MAX - 1;
+    let mut unique_pred = vec![PRED_NONE; nb];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let p = bi as u32;
+        for inst in &b.insts {
+            if let Inst::Call(ci) = inst
+                && let Some(lp) = ci.lpad
+            {
+                // Landing pads can be entered mid-block on unwind; disallow operand-bearing sinking into them.
+                unique_pred[lp.index()] = PRED_MULTI;
+            }
+        }
+        b.term.for_each_succ(|s| {
+            let si = s.index();
+            let cur = unique_pred[si];
+            if cur == PRED_NONE {
+                unique_pred[si] = p;
+            } else if cur != p {
+                unique_pred[si] = PRED_MULTI;
+            }
+        });
+    }
+
+    const USE_NONE: u32 = u32::MAX;
+    const USE_MULTI: u32 = u32::MAX - 1;
+    let nv = f.val_ty.len();
+    let mut use_blk = vec![USE_NONE; nv];
+    let mut any_changed = false;
+
+    for _round in 0..2 {
+        use_blk.fill(USE_NONE);
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let bu = bi as u32;
+            for phi in &b.phis {
+                for &(_, v) in &phi.args {
+                    use_blk[v.index()] = USE_MULTI;
+                }
+            }
+            for inst in &b.insts {
+                inst.for_each_use(|v| {
+                    let cur = use_blk[v.index()];
+                    if cur == USE_NONE {
+                        use_blk[v.index()] = bu;
+                    } else if cur != bu {
+                        use_blk[v.index()] = USE_MULTI;
+                    }
+                });
+            }
+            b.term.for_each_use(|v| {
+                let cur = use_blk[v.index()];
+                if cur == USE_NONE {
+                    use_blk[v.index()] = bu;
+                } else if cur != bu {
+                    use_blk[v.index()] = USE_MULTI;
+                }
+            });
+        }
+
+        let mut to_prepend: Vec<Vec<Inst>> = Vec::new();
+        let mut round_changed = false;
+        for bi in 0..nb {
+            if blk_cold[bi] || f.blocks[bi].insts.is_empty() {
+                continue;
+            }
+            let h_depth = f.blocks[bi].loop_depth;
+            let mut keep: Vec<Inst> = Vec::new();
+            let mut sunk_here = false;
+            for idx in 0..f.blocks[bi].insts.len() {
+                let inst = &f.blocks[bi].insts[idx];
+                let (dst, is_zero_op_pure, is_pure_single_def) = match *inst {
+                    Inst::GlobalAddr { dst, .. }
+                    | Inst::Const { dst, .. }
+                    | Inst::Const128 { dst, .. }
+                    | Inst::StackAddr { dst, .. } => (Some(dst), true, true),
+                    Inst::Copy { dst, .. }
+                    | Inst::Bitcast { dst, .. }
+                    | Inst::ZExt { dst, .. }
+                    | Inst::SExt { dst, .. }
+                    | Inst::Trunc { dst, .. }
+                    | Inst::ICmp { dst, .. }
+                    | Inst::ICmpImm { dst, .. } => (Some(dst), false, true),
+                    Inst::IntBinImm { dst, op, .. }
+                        if !matches!(op, IntBinOp::SDiv | IntBinOp::UDiv | IntBinOp::SRem | IntBinOp::URem) =>
+                    {
+                        (Some(dst), false, true)
+                    }
+                    _ => (None, false, false),
+                };
+                let target_cold = if let Some(d) = dst {
+                    let ub = use_blk[d.index()];
+                    if ub < nb as u32
+                        && ub as usize != bi
+                        && blk_cold[ub as usize]
+                        && f.blocks[ub as usize].loop_depth <= h_depth
+                        && (is_zero_op_pure || (is_pure_single_def && unique_pred[ub as usize] == bi as u32))
+                    {
+                        Some(ub as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(ti) = target_cold {
+                    if !sunk_here {
+                        keep = f.blocks[bi].insts[..idx].to_vec();
+                        sunk_here = true;
+                    }
+                    if to_prepend.is_empty() {
+                        to_prepend.resize_with(nb, Vec::new);
+                    }
+                    to_prepend[ti].push(f.blocks[bi].insts[idx].clone());
+                    round_changed = true;
+                } else if sunk_here {
+                    keep.push(f.blocks[bi].insts[idx].clone());
+                }
+            }
+            if sunk_here {
+                f.blocks[bi].insts = keep;
+            }
+        }
+
+        if !round_changed {
+            break;
+        }
+        for (ti, prep) in to_prepend.into_iter().enumerate() {
+            if !prep.is_empty() {
+                // Insert strictly AFTER any leading `Inst::Param` (e.g., landing-pad unwind exception pointer `x0`/`rax`),
+                // so sunk `StackAddr`/`GlobalAddr`/`Const` defs NEVER clobber the live-in exception register!
+                let insert_at = f.blocks[ti].insts.iter().take_while(|i| matches!(i, Inst::Param { .. })).count();
+                f.blocks[ti].insts.splice(insert_at..insert_at, prep);
+            }
+        }
+        any_changed = true;
+    }
+
+    any_changed
 }
 
 /// Propagates branch-implied `0/1` condition facts across single-predecessor edges `H -> S` (`preds[S] == [H]`)
@@ -2174,18 +4210,44 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8) -> bool {
 /// - Replaces `PtrIdx(base, zext(c), scale)` (and `next_back`'s `Sub(end, zext(c) * k)`) used in `S`'s
 ///   dominator subtree or outgoing backedge Phis with constant-step `base + (1 << scale)` / `end - k` at top
 ///   of `S` so the branchless header chain becomes 100% dead!
-fn simplify_branch_implied(f: &mut SsaFn) -> bool {
+fn simplify_branch_implied(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
     let nb = f.blocks.len();
-    let dom = DomTree::compute(f);
-    if dom.rpo.is_empty() {
+    if nb <= 1 || dom.rpo.is_empty() {
         return false;
     }
-    let preds = f.preds();
     let nv = f.val_ty.len();
     let mut defs = vec![DefInfo::None; nv];
-    for blk in &f.blocks {
-        for inst in &blk.insts {
+    let mut blk_has_cand = vec![false; nb];
+    let mut any_cand_in_fn = false;
+    for &b in &dom.rpo {
+        let bi = b.index();
+        for inst in &f.blocks[bi].insts {
             record_def(inst, &mut defs);
+            if matches!(
+                inst,
+                Inst::Select { .. }
+                    | Inst::PtrIdx { .. }
+                    | Inst::IntBin { op: IntBinOp::And | IntBinOp::Sub, .. }
+            ) {
+                blk_has_cand[bi] = true;
+                any_cand_in_fn = true;
+            }
+        }
+    }
+    if !any_cand_in_fn {
+        return false;
+    }
+    // Bottom-up `subtree_has_cand`: avoids O(B^2) subtree walks on branches whose subtrees contain no candidates!
+    let mut subtree_has_cand = blk_has_cand;
+    for &b in dom.rpo.iter().rev() {
+        let bi = b.index();
+        if !subtree_has_cand[bi] {
+            for &ch in &dom.children[bi] {
+                if subtree_has_cand[ch.index()] {
+                    subtree_has_cand[bi] = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -2256,6 +4318,23 @@ fn simplify_branch_implied(f: &mut SsaFn) -> bool {
     };
 
     let mut changed = false;
+    let mut true_conds: FxSet<u32> = FxSet::default();
+    let mut false_conds: FxSet<u32> = FxSet::default();
+    let mut direct_repl: FxMap<u32, Val> = FxMap::default();
+    let mut ptr_step_cands: Vec<(Val, Val, IntBinOp, u64)> = Vec::new();
+    let mut sub_blks: Vec<BlockId> = Vec::new();
+    let mut stack: Vec<BlockId> = Vec::new();
+
+    let mut is_lpad = vec![false; nb];
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Inst::Call(ci) = inst
+                && let Some(lp) = ci.lpad
+            {
+                is_lpad[lp.index()] = true;
+            }
+        }
+    }
 
     for hi in 0..nb {
         if dom.rpo_idx[hi] == u32::MAX {
@@ -2273,21 +4352,19 @@ fn simplify_branch_implied(f: &mut SsaFn) -> bool {
             _ => continue,
         };
 
-        let term = f.blocks[hi].term.clone();
-        let h_insts = f.blocks[hi].insts.clone();
-
         for &(succ, is_then) in &[(then_bb, true), (else_bb, false)] {
             let si = succ.index();
-            if si == hi || preds[si].len() != 1 || preds[si][0] != h_id || dom.rpo_idx[si] == u32::MAX {
+            if si == hi || is_lpad[si] || preds[si].len() != 1 || preds[si][0] != h_id || dom.rpo_idx[si] == u32::MAX {
                 continue;
             }
 
-            let mut true_conds: FxSet<u32> = FxSet::default();
-            let mut false_conds: FxSet<u32> = FxSet::default();
-            let mut direct_repl: FxMap<u32, Val> = FxMap::default();
+            true_conds.clear();
+            false_conds.clear();
+            direct_repl.clear();
+            ptr_step_cands.clear();
             let mut known_cmp: Option<KnownCmp> = None;
 
-            match term {
+            match f.blocks[hi].term {
                 Terminator::BrIf { cond, .. } => {
                     if let Some(b) = unwrap_bool01(cond, &defs) {
                         if is_then {
@@ -2356,124 +4433,132 @@ fn simplify_branch_implied(f: &mut SsaFn) -> bool {
                 _ => continue,
             }
 
-            if let Some(kc) = known_cmp {
-                for inst in &h_insts {
-                    if let Some(truth) = match_known_cmp(inst, kc)
-                        && let Some(dst) = inst.dst()
-                    {
-                        if truth {
-                            true_conds.insert(dst.0);
-                        } else {
-                            false_conds.insert(dst.0);
+            {
+                let h_insts = &f.blocks[hi].insts;
+                if let Some(kc) = known_cmp {
+                    for inst in h_insts {
+                        if let Some(truth) = match_known_cmp(inst, kc)
+                            && let Some(dst) = inst.dst()
+                        {
+                            if truth {
+                                true_conds.insert(dst.0);
+                            } else {
+                                false_conds.insert(dst.0);
+                            }
                         }
                     }
                 }
-            }
 
-            if true_conds.is_empty() && false_conds.is_empty() && direct_repl.is_empty() {
-                continue;
-            }
+                if true_conds.is_empty() && false_conds.is_empty() && direct_repl.is_empty() {
+                    continue;
+                }
 
-            // Multi-pass fixed point over `H` propagating derived bools (`ICmpImm`, `ZExt`, `Select`) and
-            // collapsing branchless `Select`/`Neg+And` webs!
-            for _ in 0..4 {
-                let before = true_conds.len() + false_conds.len() + direct_repl.len();
-                for inst in &h_insts {
+                // Multi-pass fixed point over `H` propagating derived bools (`ICmpImm`, `ZExt`, `Select`) and
+                // collapsing branchless `Select`/`Neg+And` webs!
+                for _ in 0..4 {
+                    let before = true_conds.len() + false_conds.len() + direct_repl.len();
+                    for inst in h_insts {
+                        match *inst {
+                            Inst::ICmpImm { dst, ty, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, imm } => {
+                                if let Some(t) = cond_truth(lhs, &defs, &true_conds, &false_conds)
+                                    && let Some(r) = fold_icmp(ty, op, u64::from(t), imm)
+                                {
+                                    if r != 0 {
+                                        true_conds.insert(dst.0);
+                                    } else {
+                                        false_conds.insert(dst.0);
+                                    }
+                                }
+                            }
+                            Inst::ZExt { dst, src, .. } => {
+                                if let Some(t) = cond_truth(src, &defs, &true_conds, &false_conds) {
+                                    if t {
+                                        true_conds.insert(dst.0);
+                                    } else {
+                                        false_conds.insert(dst.0);
+                                    }
+                                }
+                            }
+                            Inst::IntBin { dst, op: IntBinOp::And, .. } => {
+                                if let Some((val, c)) = match_neg_mask(dst, &defs)
+                                    && true_conds.contains(&c.0)
+                                {
+                                    let r = resolve_direct(val, &direct_repl);
+                                    direct_repl.entry(dst.0).or_insert(r);
+                                }
+                            }
+                            Inst::Select { dst, cond, tval, fval, .. } => {
+                                if let Some(t) = cond_truth(cond, &defs, &true_conds, &false_conds) {
+                                    let chosen = resolve_direct(if t { tval } else { fval }, &direct_repl);
+                                    direct_repl.entry(dst.0).or_insert(chosen);
+                                    if matches!(defs.get(chosen.index()).copied(), Some(DefInfo::Const(1)))
+                                        || true_conds.contains(&chosen.0)
+                                    {
+                                        true_conds.insert(dst.0);
+                                    } else if matches!(defs.get(chosen.index()).copied(), Some(DefInfo::Const(0)))
+                                        || false_conds.contains(&chosen.0)
+                                    {
+                                        false_conds.insert(dst.0);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if true_conds.len() + false_conds.len() + direct_repl.len() == before {
+                        break;
+                    }
+                }
+
+                for inst in h_insts {
                     match *inst {
-                        Inst::ICmpImm { dst, ty, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, imm } => {
-                            if let Some(t) = cond_truth(lhs, &defs, &true_conds, &false_conds)
-                                && let Some(r) = fold_icmp(ty, op, u64::from(t), imm)
+                        Inst::PtrIdx { dst, base, idx, scale } if scale <= 4 => {
+                            if let Some(cb) = unwrap_bool01(idx, &defs)
+                                && true_conds.contains(&cb.0)
                             {
-                                if r != 0 {
-                                    true_conds.insert(dst.0);
-                                } else {
-                                    false_conds.insert(dst.0);
-                                }
+                                ptr_step_cands.push((dst, base, IntBinOp::Add, 1u64 << scale));
                             }
                         }
-                        Inst::ZExt { dst, src, .. } => {
-                            if let Some(t) = cond_truth(src, &defs, &true_conds, &false_conds) {
-                                if t {
-                                    true_conds.insert(dst.0);
-                                } else {
-                                    false_conds.insert(dst.0);
-                                }
-                            }
-                        }
-                        Inst::IntBin { dst, op: IntBinOp::And, .. } => {
-                            if let Some((val, c)) = match_neg_mask(dst, &defs)
-                                && true_conds.contains(&c.0)
+                        Inst::IntBin { dst, ty: Ty::Ptr | Ty::I64, op: IntBinOp::Sub, lhs: base, rhs: step } => {
+                            // `IterMut::next_back`: `end - zext(has_more) * elem_sz` when `has_more == 1` -> `end - elem_sz`.
+                            let step_const = if let Some(cb) = unwrap_bool01(step, &defs)
+                                && true_conds.contains(&cb.0)
                             {
-                                let r = resolve_direct(val, &direct_repl);
-                                direct_repl.entry(dst.0).or_insert(r);
-                            }
-                        }
-                        Inst::Select { dst, cond, tval, fval, .. } => {
-                            if let Some(t) = cond_truth(cond, &defs, &true_conds, &false_conds) {
-                                let chosen = resolve_direct(if t { tval } else { fval }, &direct_repl);
-                                direct_repl.entry(dst.0).or_insert(chosen);
-                                if matches!(defs.get(chosen.index()).copied(), Some(DefInfo::Const(1)))
-                                    || true_conds.contains(&chosen.0)
-                                {
-                                    true_conds.insert(dst.0);
-                                } else if matches!(defs.get(chosen.index()).copied(), Some(DefInfo::Const(0)))
-                                    || false_conds.contains(&chosen.0)
-                                {
-                                    false_conds.insert(dst.0);
-                                }
+                                Some(1u64)
+                            } else if let Some(DefInfo::BinImm(_, IntBinOp::Mul, inner, k)) = defs.get(step.index()).copied()
+                                && let Some(cb) = unwrap_bool01(inner, &defs)
+                                && true_conds.contains(&cb.0)
+                                && (1..=4095).contains(&k)
+                            {
+                                Some(k)
+                            } else if let Some(DefInfo::BinImm(_, IntBinOp::Shl, inner, sh)) = defs.get(step.index()).copied()
+                                && sh <= 11
+                                && let Some(cb) = unwrap_bool01(inner, &defs)
+                                && true_conds.contains(&cb.0)
+                            {
+                                Some(1u64 << sh)
+                            } else {
+                                None
+                            };
+                            if let Some(k) = step_const {
+                                ptr_step_cands.push((dst, base, IntBinOp::Sub, k));
                             }
                         }
                         _ => {}
                     }
                 }
-                if true_conds.len() + false_conds.len() + direct_repl.len() == before {
-                    break;
-                }
             }
 
-            let mut ptr_step_cands: Vec<(Val, Val, IntBinOp, u64)> = Vec::new();
-            for inst in &h_insts {
-                match *inst {
-                    Inst::PtrIdx { dst, base, idx, scale } if scale <= 4 => {
-                        if let Some(cb) = unwrap_bool01(idx, &defs)
-                            && true_conds.contains(&cb.0)
-                        {
-                            ptr_step_cands.push((dst, base, IntBinOp::Add, 1u64 << scale));
-                        }
-                    }
-                    Inst::IntBin { dst, ty: Ty::Ptr | Ty::I64, op: IntBinOp::Sub, lhs: base, rhs: step } => {
-                        // `IterMut::next_back`: `end - zext(has_more) * elem_sz` when `has_more == 1` -> `end - elem_sz`.
-                        let step_const = if let Some(cb) = unwrap_bool01(step, &defs)
-                            && true_conds.contains(&cb.0)
-                        {
-                            Some(1u64)
-                        } else if let Some(DefInfo::BinImm(_, IntBinOp::Mul, inner, k)) = defs.get(step.index()).copied()
-                            && let Some(cb) = unwrap_bool01(inner, &defs)
-                            && true_conds.contains(&cb.0)
-                            && (1..=4095).contains(&k)
-                        {
-                            Some(k)
-                        } else if let Some(DefInfo::BinImm(_, IntBinOp::Shl, inner, sh)) = defs.get(step.index()).copied()
-                            && sh <= 11
-                            && let Some(cb) = unwrap_bool01(inner, &defs)
-                            && true_conds.contains(&cb.0)
-                        {
-                            Some(1u64 << sh)
-                        } else {
-                            None
-                        };
-                        if let Some(k) = step_const {
-                            ptr_step_cands.push((dst, base, IntBinOp::Sub, k));
-                        }
-                    }
-                    _ => {}
-                }
+            // Fast O(1) skip when neither `H` nor `succ`'s dominator subtree has any rewrite candidates!
+            if direct_repl.is_empty() && ptr_step_cands.is_empty() && !subtree_has_cand[si] {
+                continue;
             }
 
             // Collect the ENTIRE dominator subtree rooted at `succ` in pre-order (every block here is ONLY
             // reachable through edge `H -> succ`, so all facts implied by `H -> succ` hold throughout!).
-            let mut sub_blks: Vec<BlockId> = Vec::new();
-            let mut stack = vec![succ];
+            sub_blks.clear();
+            stack.clear();
+            stack.push(succ);
             while let Some(b) = stack.pop() {
                 sub_blks.push(b);
                 for &ch in dom.children[b.index()].iter().rev() {
@@ -2482,63 +4567,65 @@ fn simplify_branch_implied(f: &mut SsaFn) -> bool {
             }
 
             // Also simplify any `Select`/`ICmp`/`ICmpImm`/`ZExt`/`Neg+And` defined INSIDE `succ`'s dominator subtree!
-            for &blk in &sub_blks {
-                for inst in &f.blocks[blk.index()].insts {
-                    if let Some(kc) = known_cmp
-                        && let Some(truth) = match_known_cmp(inst, kc)
-                        && let Some(dst) = inst.dst()
-                    {
-                        if truth {
-                            true_conds.insert(dst.0);
-                        } else {
-                            false_conds.insert(dst.0);
-                        }
-                    }
-                    match *inst {
-                        Inst::ICmpImm { dst, ty, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, imm } => {
-                            if let Some(t) = cond_truth(lhs, &defs, &true_conds, &false_conds)
-                                && let Some(r) = fold_icmp(ty, op, u64::from(t), imm)
-                            {
-                                if r != 0 {
-                                    true_conds.insert(dst.0);
-                                } else {
-                                    false_conds.insert(dst.0);
-                                }
+            if subtree_has_cand[si] {
+                for &blk in &sub_blks {
+                    for inst in &f.blocks[blk.index()].insts {
+                        if let Some(kc) = known_cmp
+                            && let Some(truth) = match_known_cmp(inst, kc)
+                            && let Some(dst) = inst.dst()
+                        {
+                            if truth {
+                                true_conds.insert(dst.0);
+                            } else {
+                                false_conds.insert(dst.0);
                             }
                         }
-                        Inst::ZExt { dst, src, .. } => {
-                            if let Some(t) = cond_truth(src, &defs, &true_conds, &false_conds) {
-                                if t {
-                                    true_conds.insert(dst.0);
-                                } else {
-                                    false_conds.insert(dst.0);
-                                }
-                            }
-                        }
-                        Inst::IntBin { dst, op: IntBinOp::And, .. } => {
-                            if let Some((val, c)) = match_neg_mask(dst, &defs)
-                                && true_conds.contains(&c.0)
-                            {
-                                let r = resolve_direct(val, &direct_repl);
-                                direct_repl.entry(dst.0).or_insert(r);
-                            }
-                        }
-                        Inst::Select { dst, cond, tval, fval, .. } => {
-                            if let Some(t) = cond_truth(cond, &defs, &true_conds, &false_conds) {
-                                let chosen = resolve_direct(if t { tval } else { fval }, &direct_repl);
-                                direct_repl.entry(dst.0).or_insert(chosen);
-                                if matches!(defs.get(chosen.index()).copied(), Some(DefInfo::Const(1)))
-                                    || true_conds.contains(&chosen.0)
+                        match *inst {
+                            Inst::ICmpImm { dst, ty, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, imm } => {
+                                if let Some(t) = cond_truth(lhs, &defs, &true_conds, &false_conds)
+                                    && let Some(r) = fold_icmp(ty, op, u64::from(t), imm)
                                 {
-                                    true_conds.insert(dst.0);
-                                } else if matches!(defs.get(chosen.index()).copied(), Some(DefInfo::Const(0)))
-                                    || false_conds.contains(&chosen.0)
-                                {
-                                    false_conds.insert(dst.0);
+                                    if r != 0 {
+                                        true_conds.insert(dst.0);
+                                    } else {
+                                        false_conds.insert(dst.0);
+                                    }
                                 }
                             }
+                            Inst::ZExt { dst, src, .. } => {
+                                if let Some(t) = cond_truth(src, &defs, &true_conds, &false_conds) {
+                                    if t {
+                                        true_conds.insert(dst.0);
+                                    } else {
+                                        false_conds.insert(dst.0);
+                                    }
+                                }
+                            }
+                            Inst::IntBin { dst, op: IntBinOp::And, .. } => {
+                                if let Some((val, c)) = match_neg_mask(dst, &defs)
+                                    && true_conds.contains(&c.0)
+                                {
+                                    let r = resolve_direct(val, &direct_repl);
+                                    direct_repl.entry(dst.0).or_insert(r);
+                                }
+                            }
+                            Inst::Select { dst, cond, tval, fval, .. } => {
+                                if let Some(t) = cond_truth(cond, &defs, &true_conds, &false_conds) {
+                                    let chosen = resolve_direct(if t { tval } else { fval }, &direct_repl);
+                                    direct_repl.entry(dst.0).or_insert(chosen);
+                                    if matches!(defs.get(chosen.index()).copied(), Some(DefInfo::Const(1)))
+                                        || true_conds.contains(&chosen.0)
+                                    {
+                                        true_conds.insert(dst.0);
+                                    } else if matches!(defs.get(chosen.index()).copied(), Some(DefInfo::Const(0)))
+                                        || false_conds.contains(&chosen.0)
+                                    {
+                                        false_conds.insert(dst.0);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -2578,7 +4665,7 @@ fn simplify_branch_implied(f: &mut SsaFn) -> bool {
 
             // Materialize constant-step `base +/- k` at top of `succ` ONLY for actually-used `ptr_step_cands`.
             let mut prepends: Vec<Inst> = Vec::new();
-            for (dst, base, op, k) in ptr_step_cands {
+            for &(dst, base, op, k) in &ptr_step_cands {
                 if !used_in_sub.contains(&dst.0) {
                     continue;
                 }
@@ -2659,8 +4746,10 @@ struct PureCallKey {
 }
 
 /// Scoped dominator-tree Global Value Numbering (CSE across dominated blocks, including `PURE` direct calls).
-fn dom_gvn(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    let dom = DomTree::compute(f);
+/// Respects mid-block unwinding `Call::lpad` edges: definitions emitted AFTER an unwinding call in block `B`
+/// do NOT dominate `B`'s landing pad(s) or any merge block reachable via unwind, so `table`/`pure_calls` are
+/// unwound back to `pre_lpad_mark` before visiting unwind-reachable children!
+fn dom_gvn(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
     if dom.rpo.is_empty() {
         return false;
     }
@@ -2687,10 +4776,43 @@ fn dom_gvn(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
         cur
     }
 
+    fn unwind_to(
+        table: &mut FxMap<ExprKey, Val>,
+        undo: &mut Vec<(ExprKey, Option<Val>)>,
+        pure_calls: &mut FxMap<PureCallKey, Vec<Val>>,
+        undo_calls: &mut Vec<(PureCallKey, Option<Vec<Val>>)>,
+        mark: usize,
+        mark_calls: usize,
+    ) {
+        while undo.len() > mark {
+            let (k, prev) = undo.pop().unwrap();
+            match prev {
+                Some(v) => {
+                    table.insert(k, v);
+                }
+                None => {
+                    table.remove(&k);
+                }
+            }
+        }
+        while undo_calls.len() > mark_calls {
+            let (k, prev) = undo_calls.pop().unwrap();
+            match prev {
+                Some(v) => {
+                    pure_calls.insert(k, v);
+                }
+                None => {
+                    pure_calls.remove(&k);
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dfs(
         f: &mut SsaFn,
         dom: &DomTree,
+        preds: &[Vec<BlockId>],
         attrs: Option<&[FnAttrs]>,
         b: BlockId,
         repl: &mut [Val],
@@ -2702,6 +4824,8 @@ fn dom_gvn(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     ) {
         let mark = undo.len();
         let mark_calls = undo_calls.len();
+        let mut pre_lpad_mark: Option<(usize, usize)> = None;
+        let mut lpad_targets: Vec<BlockId> = Vec::new();
         let bi = b.index();
         let old = std::mem::take(&mut f.blocks[bi].insts);
         let mut keep = Vec::with_capacity(old.len());
@@ -2713,6 +4837,14 @@ fn dom_gvn(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
                     *changed = true;
                 }
             });
+            if let Inst::Call(ref ci) = inst
+                && let Some(lp) = ci.lpad
+            {
+                if pre_lpad_mark.is_none() {
+                    pre_lpad_mark = Some((undo.len(), undo_calls.len()));
+                }
+                lpad_targets.push(lp);
+            }
             if let Inst::Copy { dst, src, .. } = inst {
                 repl[dst.index()] = src;
                 *changed = true;
@@ -2762,36 +4894,42 @@ fn dom_gvn(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
             }
         });
 
-        for &child in &dom.children[bi] {
-            dfs(f, dom, attrs, child, repl, table, undo, pure_calls, undo_calls, changed);
-        }
-        while undo.len() > mark {
-            let (k, prev) = undo.pop().unwrap();
-            match prev {
-                Some(v) => {
-                    table.insert(k, v);
-                }
-                None => {
-                    table.remove(&k);
-                }
-            }
-        }
-        while undo_calls.len() > mark_calls {
-            let (k, prev) = undo_calls.pop().unwrap();
-            match prev {
-                Some(v) => {
-                    pure_calls.insert(k, v);
-                }
-                None => {
-                    pure_calls.remove(&k);
+        if let Some((lp_undo, lp_calls)) = pre_lpad_mark {
+            // Only children whose SOLE predecessor is `b` via `b.term` (not via `lpad`) are guaranteed to run
+            // AFTER `b`'s post-call instructions! All `lpad` targets and multi-pred merge children see only
+            // the pre-call `table`/`pure_calls` state!
+            let mut post_call_children: Vec<BlockId> = Vec::new();
+            let mut pre_call_children: Vec<BlockId> = Vec::new();
+            for &child in &dom.children[bi] {
+                let ci = child.index();
+                let normal_only = !lpad_targets.contains(&child)
+                    && preds[ci].len() == 1
+                    && preds[ci][0] == b;
+                if normal_only {
+                    post_call_children.push(child);
+                } else {
+                    pre_call_children.push(child);
                 }
             }
+            for child in post_call_children {
+                dfs(f, dom, preds, attrs, child, repl, table, undo, pure_calls, undo_calls, changed);
+            }
+            unwind_to(table, undo, pure_calls, undo_calls, lp_undo, lp_calls);
+            for child in pre_call_children {
+                dfs(f, dom, preds, attrs, child, repl, table, undo, pure_calls, undo_calls, changed);
+            }
+        } else {
+            for &child in &dom.children[bi] {
+                dfs(f, dom, preds, attrs, child, repl, table, undo, pure_calls, undo_calls, changed);
+            }
         }
+        unwind_to(table, undo, pure_calls, undo_calls, mark, mark_calls);
     }
 
     dfs(
         f,
-        &dom,
+        dom,
+        preds,
         attrs,
         BlockId::ENTRY,
         &mut repl,
@@ -3066,11 +5204,18 @@ fn is_dense_jump_table(ty: Ty, cases: &[(u64, BlockId)]) -> bool {
 /// (`emit_bsearch_tree`: `(ULt|SLt) + Eq`), collapsing them into `Terminator::Switch` so `isel.rs` emits
 /// O(1) PC-relative ARM64 jump tables. Sparse trees are left untouched so they stay O(log N).
 pub(crate) fn fold_switch_chains(f: &mut SsaFn) -> bool {
+    if f.blocks.len() < 6 {
+        return false;
+    }
+    let preds = f.preds();
+    fold_switch_chains_with_preds(f, &preds)
+}
+
+fn fold_switch_chains_with_preds(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool {
     let nb = f.blocks.len();
     if nb < 6 {
         return false;
     }
-    let preds = f.preds();
     let nv = f.val_ty.len();
 
     // Precompute SSA value use counts & constant definitions so we can verify internal dispatch blocks are pure
@@ -4128,7 +6273,7 @@ mod tests {
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
 
-        let attrs = vec![FnAttrs(0), FnAttrs(FnAttrs::ALL), FnAttrs(FnAttrs::NO_UNWIND)];
+        let attrs = vec![FnAttrs::from_bits(0), FnAttrs::from_bits(FnAttrs::ALL), FnAttrs::from_bits(FnAttrs::NO_UNWIND)];
         assert!(run_with_attrs(&mut f, 3, Some(&attrs)));
         assert!(f.verify().is_ok());
         let pure_calls = f.blocks[0]
@@ -4812,5 +6957,942 @@ mod tests {
             let want = s.rotate_left(5) ^ ((x / 13).wrapping_add(x % 7)) ^ x.wrapping_mul(k_mul);
             assert_eq!(step(s, i), want, "mismatch for s={s:#x} i={i}");
         }
+    }
+
+    #[test]
+    fn wave76_bit_slice_reassembly_folds_4way_sroa_chain_and_partial_update() {
+        // 1. Full 4-way SROA `(1B + 1B + 2B + 4B)` bit-slice reassembly of `Ptr -> I64 -> Ptr` collapses to 0 ops!
+        let mut f = SsaFn::new(0, "_w76_reassemble_id".into());
+        let b0 = f.new_block();
+        let p = f.new_val(Ty::Ptr);
+        let bc = f.new_val(Ty::I64);
+        let t0 = f.new_val(Ty::I8);
+        let z0 = f.new_val(Ty::I64);
+        let s1 = f.new_val(Ty::I64);
+        let t1 = f.new_val(Ty::I8);
+        let z1 = f.new_val(Ty::I64);
+        let h1 = f.new_val(Ty::I64);
+        let o1 = f.new_val(Ty::I64);
+        let s2 = f.new_val(Ty::I64);
+        let t2 = f.new_val(Ty::I16);
+        let z2 = f.new_val(Ty::I64);
+        let h2 = f.new_val(Ty::I64);
+        let o2 = f.new_val(Ty::I64);
+        let s3 = f.new_val(Ty::I64);
+        let t3 = f.new_val(Ty::I32);
+        let z3 = f.new_val(Ty::I64);
+        let h3 = f.new_val(Ty::I64);
+        let o3 = f.new_val(Ty::I64);
+        let p_out = f.new_val(Ty::Ptr);
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Bitcast { dst: bc, dst_ty: Ty::I64, src: p },
+            Inst::Trunc { dst: t0, dst_ty: Ty::I8, src_ty: Ty::I64, src: bc },
+            Inst::ZExt { dst: z0, dst_ty: Ty::I64, src_ty: Ty::I8, src: t0 },
+            Inst::IntBinImm { dst: s1, ty: Ty::I64, op: IntBinOp::LShr, lhs: bc, imm: 8 },
+            Inst::Trunc { dst: t1, dst_ty: Ty::I8, src_ty: Ty::I64, src: s1 },
+            Inst::ZExt { dst: z1, dst_ty: Ty::I64, src_ty: Ty::I8, src: t1 },
+            Inst::IntBinImm { dst: h1, ty: Ty::I64, op: IntBinOp::Shl, lhs: z1, imm: 8 },
+            Inst::IntBin { dst: o1, ty: Ty::I64, op: IntBinOp::Or, lhs: z0, rhs: h1 },
+            Inst::IntBinImm { dst: s2, ty: Ty::I64, op: IntBinOp::LShr, lhs: bc, imm: 16 },
+            Inst::Trunc { dst: t2, dst_ty: Ty::I16, src_ty: Ty::I64, src: s2 },
+            Inst::ZExt { dst: z2, dst_ty: Ty::I64, src_ty: Ty::I16, src: t2 },
+            Inst::IntBinImm { dst: h2, ty: Ty::I64, op: IntBinOp::Shl, lhs: z2, imm: 16 },
+            Inst::IntBin { dst: o2, ty: Ty::I64, op: IntBinOp::Or, lhs: o1, rhs: h2 },
+            Inst::IntBinImm { dst: s3, ty: Ty::I64, op: IntBinOp::LShr, lhs: bc, imm: 32 },
+            Inst::Trunc { dst: t3, dst_ty: Ty::I32, src_ty: Ty::I64, src: s3 },
+            Inst::ZExt { dst: z3, dst_ty: Ty::I64, src_ty: Ty::I32, src: t3 },
+            Inst::IntBinImm { dst: h3, ty: Ty::I64, op: IntBinOp::Shl, lhs: z3, imm: 32 },
+            Inst::IntBin { dst: o3, ty: Ty::I64, op: IntBinOp::Or, lhs: o2, rhs: h3 },
+            Inst::Bitcast { dst: p_out, dst_ty: Ty::Ptr, src: o3 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p_out)]);
+
+        assert!(run(&mut f, 3));
+        f.verify().expect("valid SSA");
+        assert_eq!(f.blocks[0].insts.len(), 1, "entire 19-op SROA bit-reassembly must collapse to 0 ops: {:?}", f.blocks[0].insts);
+        assert_eq!(f.blocks[0].term, Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]));
+
+        // 2. Partial byte-0 update `((new_tag | h1) | h2) | h3` collapses to `new_tag | (x & ~0xFF)` (2 ops)!
+        let mut f2 = SsaFn::new(1, "_w76_reassemble_partial".into());
+        let b = f2.new_block();
+        let x = f2.new_val(Ty::I64);
+        let tag = f2.new_val(Ty::I64);
+        let s1 = f2.new_val(Ty::I64);
+        let t1 = f2.new_val(Ty::I8);
+        let z1 = f2.new_val(Ty::I64);
+        let h1 = f2.new_val(Ty::I64);
+        let o1 = f2.new_val(Ty::I64);
+        let s2 = f2.new_val(Ty::I64);
+        let t2 = f2.new_val(Ty::I16);
+        let z2 = f2.new_val(Ty::I64);
+        let h2 = f2.new_val(Ty::I64);
+        let o2 = f2.new_val(Ty::I64);
+        let s3 = f2.new_val(Ty::I64);
+        let t3 = f2.new_val(Ty::I32);
+        let z3 = f2.new_val(Ty::I64);
+        let h3 = f2.new_val(Ty::I64);
+        let o3 = f2.new_val(Ty::I64);
+        f2.params.push((AbiReg::Gpr(0), Ty::I64, x));
+        f2.params.push((AbiReg::Gpr(1), Ty::I64, tag));
+        f2.blocks[b.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: s1, ty: Ty::I64, op: IntBinOp::LShr, lhs: x, imm: 8 },
+            Inst::Trunc { dst: t1, dst_ty: Ty::I8, src_ty: Ty::I64, src: s1 },
+            Inst::ZExt { dst: z1, dst_ty: Ty::I64, src_ty: Ty::I8, src: t1 },
+            Inst::IntBinImm { dst: h1, ty: Ty::I64, op: IntBinOp::Shl, lhs: z1, imm: 8 },
+            Inst::IntBin { dst: o1, ty: Ty::I64, op: IntBinOp::Or, lhs: tag, rhs: h1 },
+            Inst::IntBinImm { dst: s2, ty: Ty::I64, op: IntBinOp::LShr, lhs: x, imm: 16 },
+            Inst::Trunc { dst: t2, dst_ty: Ty::I16, src_ty: Ty::I64, src: s2 },
+            Inst::ZExt { dst: z2, dst_ty: Ty::I64, src_ty: Ty::I16, src: t2 },
+            Inst::IntBinImm { dst: h2, ty: Ty::I64, op: IntBinOp::Shl, lhs: z2, imm: 16 },
+            Inst::IntBin { dst: o2, ty: Ty::I64, op: IntBinOp::Or, lhs: o1, rhs: h2 },
+            Inst::IntBinImm { dst: s3, ty: Ty::I64, op: IntBinOp::LShr, lhs: x, imm: 32 },
+            Inst::Trunc { dst: t3, dst_ty: Ty::I32, src_ty: Ty::I64, src: s3 },
+            Inst::ZExt { dst: z3, dst_ty: Ty::I64, src_ty: Ty::I32, src: t3 },
+            Inst::IntBinImm { dst: h3, ty: Ty::I64, op: IntBinOp::Shl, lhs: z3, imm: 32 },
+            Inst::IntBin { dst: o3, ty: Ty::I64, op: IntBinOp::Or, lhs: o2, rhs: h3 },
+        ];
+        f2.blocks[b.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, o3)]);
+
+        assert!(run(&mut f2, 3));
+        f2.verify().expect("valid SSA");
+        // Only 2 Param + 1 AndImm(x, !0xFF) + 1 Or(tag, masked) = 4 insts!
+        assert!(f2.blocks[0].insts.len() <= 4, "partial update must collapse to AndImm + Or: {:?}", f2.blocks[0].insts);
+        assert!(f2.blocks[0].insts.iter().any(|i| matches!(i, Inst::IntBinImm { op: IntBinOp::And, imm: 0xFFFF_FFFF_FFFF_FF00, .. })));
+    }
+
+    #[test]
+    fn wave78_elim_dominated_branches_collapses_4x_bounds_check_tightening_and_switch() {
+        // Reproduces `concorde_cpu::alloc::small_alloc`'s 4 consecutive `c < 36` bounds checks plus
+        // constant-bound tightening (`c < 36` implies `c < 64` and `c != 40`) and unique `Switch` arm fold.
+        let mut f = SsaFn::new(0, "_wave78_bchk".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let b2 = f.new_block();
+        let b3 = f.new_block();
+        let b4 = f.new_block();
+        let b_oob0 = f.new_block();
+        let b_oob1 = f.new_block();
+        let b_oob2 = f.new_block();
+        let b_oob3 = f.new_block();
+        let c = f.new_val(Ty::I64);
+        let p = f.new_val(Ty::Ptr);
+        let v1 = f.new_val(Ty::I64);
+        let v2 = f.new_val(Ty::I64);
+        let sum = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+        f.params.push((AbiReg::Gpr(1), Ty::I64, c));
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: c, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+        ];
+        // Check 1: c < 36 (genuine check — MUST survive!)
+        f.blocks[b0.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: c, imm: 36, then_bb: b1, else_bb: b_oob0 };
+        // Check 2: c < 36 (duplicate — MUST fold!)
+        f.blocks[b1.index()].insts = vec![Inst::LoadIdx { dst: v1, ty: Ty::I64, base: p, idx: c, scale: 3 }];
+        f.blocks[b1.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: c, imm: 36, then_bb: b2, else_bb: b_oob1 };
+        // Check 3: c < 64 (strictly weaker than `c < 36` — MUST fold!)
+        f.blocks[b2.index()].insts = vec![Inst::LoadIdx { dst: v2, ty: Ty::I64, base: p, idx: c, scale: 3 }];
+        f.blocks[b2.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: c, imm: 64, then_bb: b3, else_bb: b_oob2 };
+        // Check 4: c == 40 (impossible when `c < 36` — MUST fold to `b4`!)
+        f.blocks[b3.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: c, imm: 40, then_bb: b_oob3, else_bb: b4 };
+        f.blocks[b4.index()].insts = vec![Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: v1, rhs: v2 }];
+        f.blocks[b4.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        for oob in [b_oob0, b_oob1, b_oob2, b_oob3] {
+            f.blocks[oob.index()].term = Terminator::Trap;
+        }
+
+        assert!(run(&mut f, 3));
+        f.verify().expect("valid SSA");
+        let traps = f.blocks.iter().filter(|b| matches!(b.term, Terminator::Trap)).count();
+        assert_eq!(traps, 1, "4 dominated bounds checks must collapse to exactly 1 Trap: {:?}", f.blocks);
+        let cond_brs = f
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. } | Terminator::BrIf { .. }))
+            .count();
+        assert_eq!(cond_brs, 1, "only the first `c < 36` branch must remain: {:?}", f.blocks);
+    }
+
+    #[test]
+    fn wave79_range_bce_vec_push_ovf_elim_and_cold_location_sinking() {
+        use crate::ir::CallInfo;
+
+        // 1. Unsigned `max_u` range BCE (`ZExt(I8)`, `AndImm`, `LShrImm`, `URem`):
+        let mut f = SsaFn::new(0, "_w79_range_bce".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let b2 = f.new_block();
+        let b3 = f.new_block();
+        let b4 = f.new_block();
+        let b_trap0 = f.new_block();
+        let b_trap1 = f.new_block();
+        let b_trap2 = f.new_block();
+        let b_trap3 = f.new_block();
+        let byte_p = f.new_val(Ty::I8);
+        let x_p = f.new_val(Ty::I64);
+        let z_byte = f.new_val(Ty::I64);
+        let nib = f.new_val(Ty::I64);
+        let masked = f.new_val(Ty::I64);
+        let rem7 = f.new_val(Ty::I64);
+        let s1 = f.new_val(Ty::I64);
+        let s2 = f.new_val(Ty::I64);
+        let s3 = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I8, byte_p));
+        f.params.push((AbiReg::Gpr(1), Ty::I64, x_p));
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: byte_p, ty: Ty::I8, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: x_p, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::ZExt { dst: z_byte, dst_ty: Ty::I64, src_ty: Ty::I8, src: byte_p },
+            Inst::IntBinImm { dst: nib, ty: Ty::I64, op: IntBinOp::LShr, lhs: z_byte, imm: 4 },
+            Inst::IntBinImm { dst: masked, ty: Ty::I64, op: IntBinOp::And, lhs: x_p, imm: 15 },
+            Inst::IntBinImm { dst: rem7, ty: Ty::I64, op: IntBinOp::URem, lhs: x_p, imm: 7 },
+        ];
+        f.blocks[b0.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: z_byte, imm: 256, then_bb: b1, else_bb: b_trap0 };
+        f.blocks[b1.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: nib, imm: 16, then_bb: b2, else_bb: b_trap1 };
+        f.blocks[b2.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: masked, imm: 16, then_bb: b3, else_bb: b_trap2 };
+        f.blocks[b3.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: rem7, imm: 7, then_bb: b4, else_bb: b_trap3 };
+        f.blocks[b4.index()].insts = vec![
+            Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: z_byte, rhs: nib },
+            Inst::IntBin { dst: s2, ty: Ty::I64, op: IntBinOp::Add, lhs: masked, rhs: rem7 },
+            Inst::IntBin { dst: s3, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: s2 },
+        ];
+        f.blocks[b4.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s3)]);
+        for t in [b_trap0, b_trap1, b_trap2, b_trap3] {
+            f.blocks[t.index()].term = Terminator::Trap;
+        }
+        assert!(run(&mut f, 3));
+        f.verify().expect("valid SSA");
+        assert!(
+            !f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "all 4 range-proven bounds checks must vanish: {:?}",
+            f.blocks
+        );
+
+        // 2. `Vec::push` `IntOvf(AddU, len, 1)` after `len < cap` + `IntOvf(SubU, n, 1)` after `n != 0`:
+        let mut f2 = SsaFn::new(1, "_w79_ovf_elim".into());
+        let e0 = f2.new_block();
+        let e1 = f2.new_block();
+        let e2 = f2.new_block();
+        let e_grow = f2.new_block();
+        let e_ovf1 = f2.new_block();
+        let e_ovf2 = f2.new_block();
+        let len = f2.new_val(Ty::I64);
+        let cap = f2.new_val(Ty::I64);
+        let c1 = f2.new_val(Ty::I64);
+        let next_len = f2.new_val(Ty::I64);
+        let ovf1 = f2.new_val(Ty::I8);
+        let prev_cap = f2.new_val(Ty::I64);
+        let ovf2 = f2.new_val(Ty::I8);
+        let out = f2.new_val(Ty::I64);
+        f2.params.push((AbiReg::Gpr(0), Ty::I64, len));
+        f2.params.push((AbiReg::Gpr(1), Ty::I64, cap));
+        f2.blocks[e0.index()].insts = vec![
+            Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: cap, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+        ];
+        f2.blocks[e0.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: len, rhs: cap, then_bb: e1, else_bb: e_grow };
+        f2.blocks[e1.index()].insts = vec![
+            Inst::IntOvf { dst_val: next_len, dst_ovf: ovf1, ty: Ty::I64, op: OvfOp::AddU, lhs: len, rhs: c1 },
+        ];
+        f2.blocks[e1.index()].term = Terminator::BrIf { cond: ovf1, then_bb: e_ovf1, else_bb: e2 };
+        // `cap > len` also proves `cap >= 1`, so `cap - 1` cannot underflow either!
+        f2.blocks[e2.index()].insts = vec![
+            Inst::IntOvf { dst_val: prev_cap, dst_ovf: ovf2, ty: Ty::I64, op: OvfOp::SubU, lhs: cap, rhs: c1 },
+            Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: next_len, rhs: prev_cap },
+        ];
+        f2.blocks[e2.index()].term = Terminator::BrIf { cond: ovf2, then_bb: e_ovf2, else_bb: e_grow };
+        f2.blocks[e_grow.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, len)]);
+        f2.blocks[e_ovf1.index()].term = Terminator::Trap;
+        f2.blocks[e_ovf2.index()].term = Terminator::Trap;
+        assert!(run(&mut f2, 3));
+        f2.verify().expect("valid SSA");
+        assert!(
+            !f2.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IntOvf { .. })),
+            "both len+1 and cap-1 IntOvf checks after len <u cap must vanish: {:?}",
+            f2.blocks
+        );
+        assert!(
+            !f2.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "both overflow panic traps must vanish: {:?}",
+            f2.blocks
+        );
+
+        // 3. Cold panic `Location` (`GlobalAddr` + `AddImm`) sinks out of hot block into panic block!
+        let mut f3 = SsaFn::new(2, "_w79_cold_sink".into());
+        let h0 = f3.new_block();
+        let h_ok = f3.new_block();
+        let h_panic = f3.new_block();
+        let idx = f3.new_val(Ty::I64);
+        let n = f3.new_val(Ty::I64);
+        let loc_base = f3.new_val(Ty::Ptr);
+        let loc_ptr = f3.new_val(Ty::Ptr);
+        let hot_tbl = f3.new_val(Ty::Ptr);
+        let loaded = f3.new_val(Ty::I64);
+        f3.params.push((AbiReg::Gpr(0), Ty::I64, idx));
+        f3.params.push((AbiReg::Gpr(1), Ty::I64, n));
+        f3.blocks[h0.index()].insts = vec![
+            Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::GlobalAddr { dst: loc_base, kind: GlobalKind::Rodata(0x100) },
+            Inst::IntBinImm { dst: loc_ptr, ty: Ty::Ptr, op: IntBinOp::Add, lhs: loc_base, imm: 16 },
+            Inst::GlobalAddr { dst: hot_tbl, kind: GlobalKind::Rodata(0x200) },
+        ];
+        f3.blocks[h0.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, rhs: n, then_bb: h_ok, else_bb: h_panic };
+        f3.blocks[h_ok.index()].insts = vec![Inst::LoadIdx { dst: loaded, ty: Ty::I64, base: hot_tbl, idx, scale: 3 }];
+        f3.blocks[h_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, loaded)]);
+        f3.blocks[h_panic.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(99),
+            args: vec![
+                (AbiReg::Gpr(0), Ty::I64, idx),
+                (AbiReg::Gpr(1), Ty::I64, n),
+                (AbiReg::Gpr(2), Ty::Ptr, loc_ptr),
+            ],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        }))];
+        f3.blocks[h_panic.index()].term = Terminator::Trap;
+
+        assert!(run(&mut f3, 3));
+        f3.verify().expect("valid SSA");
+        assert!(
+            !f3.blocks[h0.index()]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::GlobalAddr { kind: GlobalKind::Rodata(0x100), .. })),
+            "panic Location GlobalAddr must sink OUT of hot block h0: {:?}",
+            f3.blocks[h0.index()].insts
+        );
+        assert!(
+            f3.blocks[h_panic.index()]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::GlobalAddr { kind: GlobalKind::Rodata(0x100), .. })),
+            "panic Location GlobalAddr must land inside cold panic block h_panic: {:?}",
+            f3.blocks[h_panic.index()].insts
+        );
+        assert!(
+            f3.blocks[h0.index()]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::GlobalAddr { kind: GlobalKind::Rodata(0x200), .. })),
+            "hot table GlobalAddr used in non-cold h_ok must stay in h0: {:?}",
+            f3.blocks[h0.index()].insts
+        );
+    }
+
+    #[test]
+    fn wave80_dom_gvn_never_replaces_lpad_def_with_post_call_def() {
+        use crate::ir::CallInfo;
+
+        // Models `#2060` §4 (`Fx::drop_ent`): `b0` defines `p_pre = StackAddr(s, 0x10)` BEFORE an unwinding `Call`
+        // (`lpad = Some(b_lp)`), and `p_post = StackAddr(s, 0x50)` AFTER the unwinding `Call`.
+        // `b_lp` computes BOTH `StackAddr(s, 0x10)` (safe to CSE to `p_pre`) and `StackAddr(s, 0x50)` (MUST NOT CSE
+        // to `p_post`, which has NEVER executed on unwind!). `b_merge` (dominated by `b0`, reachable from `b_lp`)
+        // also computes `StackAddr(s, 0x50)` and MUST NOT CSE to `p_post` either!
+        let mut f = SsaFn::new(0, "_w80_dom_gvn_lpad".into());
+        let b0 = f.new_block();
+        let b_lp = f.new_block();
+        let b_merge = f.new_block();
+        let s = f.new_slot(128, 16, 0);
+        f.slots[s.index()].escaped = true;
+
+        let p_pre = f.new_val(Ty::Ptr);
+        let p_post = f.new_val(Ty::Ptr);
+        let lp_pre = f.new_val(Ty::Ptr);
+        let lp_post = f.new_val(Ty::Ptr);
+        let m_post = f.new_val(Ty::Ptr);
+
+        f.blocks[b0.index()].insts = vec![
+            Inst::StackAddr { dst: p_pre, slot: s, off: 0x10 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_pre)],
+                rets: vec![],
+                lpad: Some(b_lp),
+                lpad_catch: false,
+            })),
+            Inst::StackAddr { dst: p_post, slot: s, off: 0x50 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_post)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b_merge);
+
+        f.blocks[b_lp.index()].insts = vec![
+            Inst::StackAddr { dst: lp_pre, slot: s, off: 0x10 },
+            Inst::StackAddr { dst: lp_post, slot: s, off: 0x50 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(3),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, lp_pre), (AbiReg::Gpr(1), Ty::Ptr, lp_post)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b_lp.index()].term = Terminator::Jump(b_merge);
+
+        f.blocks[b_merge.index()].insts = vec![
+            Inst::StackAddr { dst: m_post, slot: s, off: 0x50 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(4),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, m_post)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b_merge.index()].term = Terminator::Ret(vec![]);
+
+        let (dom, preds) = DomTree::compute_with_preds(&f);
+        dom_gvn(&mut f, None, &dom, &preds);
+        f.verify().expect("valid SSA after dom_gvn");
+
+        // `b_lp`'s call arg 1 MUST NOT be `p_post` (defined after `Call` in `b0`)!
+        let lp_call = f.blocks[b_lp.index()]
+            .insts
+            .iter()
+            .find_map(|i| match i {
+                Inst::Call(ci) => Some(ci),
+                _ => None,
+            })
+            .expect("lp call");
+        assert_eq!(lp_call.args[0].2, p_pre, "pre-call StackAddr(0x10) dominates lpad and may CSE");
+        assert_eq!(
+            lp_call.args[1].2, lp_post,
+            "post-call StackAddr(0x50) does NOT dominate lpad and MUST NEVER replace lp_post!"
+        );
+
+        let m_call = f.blocks[b_merge.index()]
+            .insts
+            .iter()
+            .find_map(|i| match i {
+                Inst::Call(ci) => Some(ci),
+                _ => None,
+            })
+            .expect("merge call");
+        assert_eq!(
+            m_call.args[0].2, m_post,
+            "post-call StackAddr(0x50) does NOT dominate merge block reachable via lpad!"
+        );
+    }
+
+    #[test]
+    fn wave80_zext_equality_and_transitive_bce() {
+        // Tests all 3 Wave 80 BCE extensions:
+        // 1. `ZExt(u32 -> u64)`: `i32 <u32 len32` -> `zext(i32) <u64 zext(len32)` vanishes!
+        // 2. `Eq` substitution: `len1 == len2` + `idx <u len1` -> `idx <u len2` vanishes!
+        // 3. 1-hop transitivity: `len2 <=u cap` + `idx <u len2` -> `idx <u cap` vanishes!
+        let mut f = SsaFn::new(1, "_w80_bce".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let b2 = f.new_block();
+        let b3 = f.new_block();
+        let b4 = f.new_block();
+        let b5 = f.new_block();
+        let b6 = f.new_block();
+        let b_done = f.new_block();
+        let b_trap = f.new_block();
+
+        let i32_v = f.new_val(Ty::I32);
+        let len32_v = f.new_val(Ty::I32);
+        let len2 = f.new_val(Ty::I64);
+        let cap = f.new_val(Ty::I64);
+        let zi = f.new_val(Ty::I64);
+        let zlen1 = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+
+        f.params.extend([
+            (AbiReg::Gpr(0), Ty::I32, i32_v),
+            (AbiReg::Gpr(1), Ty::I32, len32_v),
+            (AbiReg::Gpr(2), Ty::I64, len2),
+            (AbiReg::Gpr(3), Ty::I64, cap),
+        ]);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: i32_v, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: len32_v, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: len2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: cap, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            Inst::ZExt { dst: zi, dst_ty: Ty::I64, src_ty: Ty::I32, src: i32_v },
+            Inst::ZExt { dst: zlen1, dst_ty: Ty::I64, src_ty: Ty::I32, src: len32_v },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+        ];
+        // Guard 1: `i32_v <u32 len32_v`
+        f.blocks[b0.index()].term = Terminator::BrICmp { ty: Ty::I32, op: ICmpOp::ULt, lhs: i32_v, rhs: len32_v, then_bb: b1, else_bb: b_done };
+        // Redundant check 1 (`ZExt`): `zi <u64 zlen1` -> MUST fold to `b6` (ZERO `Trap`!)
+        f.blocks[b1.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: zi, rhs: zlen1, then_bb: b6, else_bb: b_trap };
+        f.blocks[b2.index()].term = Terminator::Trap;
+        f.blocks[b3.index()].term = Terminator::Trap;
+        f.blocks[b4.index()].term = Terminator::Trap;
+        f.blocks[b5.index()].term = Terminator::Trap;
+        f.blocks[b6.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, zi)]);
+        f.blocks[b_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c0)]);
+        f.blocks[b_trap.index()].term = Terminator::Trap;
+
+        assert!(run(&mut f, 3));
+        f.verify().expect("valid SSA");
+        assert!(
+            !f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "ZExt order-preservation `i32 <u32 len32 -> zext(i32) <u64 zext(len32)` must eliminate trap: {:?}",
+            f.blocks
+        );
+
+        // 2. 1-hop `Eq` substitution: `idx <u l1 && l1 == l2 -> idx <u l2` (ZERO `Trap`!).
+        let mut f2 = SsaFn::new(2, "_w80_eq_bce".into());
+        let e0 = f2.new_block();
+        let e1 = f2.new_block();
+        let e2 = f2.new_block();
+        let e_done = f2.new_block();
+        let e_trap = f2.new_block();
+        let idx = f2.new_val(Ty::I64);
+        let l1 = f2.new_val(Ty::I64);
+        let l2 = f2.new_val(Ty::I64);
+        f2.params.extend([
+            (AbiReg::Gpr(0), Ty::I64, idx),
+            (AbiReg::Gpr(1), Ty::I64, l1),
+            (AbiReg::Gpr(2), Ty::I64, l2),
+        ]);
+        f2.blocks[e0.index()].insts = vec![
+            Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: l1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: l2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+        ];
+        f2.blocks[e0.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, rhs: l1, then_bb: e1, else_bb: e_done };
+        f2.blocks[e1.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: l1, rhs: l2, then_bb: e2, else_bb: e_done };
+        f2.blocks[e2.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, rhs: l2, then_bb: e_done, else_bb: e_trap };
+        f2.blocks[e_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, idx)]);
+        f2.blocks[e_trap.index()].term = Terminator::Trap;
+
+        // 3. Direct 1-hop transitivity: `ti <u tn && tn <=u tc -> ti <u tc` (ZERO `Trap`!).
+        let mut f3 = SsaFn::new(3, "_w80_trans_bce".into());
+        let t0 = f3.new_block();
+        let t1 = f3.new_block();
+        let t2 = f3.new_block();
+        let t_done = f3.new_block();
+        let t_trap = f3.new_block();
+        let ti = f3.new_val(Ty::I64);
+        let tn = f3.new_val(Ty::I64);
+        let tc = f3.new_val(Ty::I64);
+        f3.params.extend([(AbiReg::Gpr(0), Ty::I64, ti), (AbiReg::Gpr(1), Ty::I64, tn), (AbiReg::Gpr(2), Ty::I64, tc)]);
+        f3.blocks[t0.index()].insts = vec![
+            Inst::Param { dst: ti, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: tn, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: tc, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+        ];
+        f3.blocks[t0.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: ti, rhs: tn, then_bb: t1, else_bb: t_done };
+        f3.blocks[t1.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULe, lhs: tn, rhs: tc, then_bb: t2, else_bb: t_done };
+        f3.blocks[t2.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: ti, rhs: tc, then_bb: t_done, else_bb: t_trap };
+        f3.blocks[t_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ti)]);
+        f3.blocks[t_trap.index()].term = Terminator::Trap;
+
+        assert!(run(&mut f2, 3));
+        f2.verify().expect("valid SSA");
+        assert!(
+            !f2.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "1-hop Eq substitution `idx <u l1 && l1 == l2 -> idx <u l2` must eliminate trap: {:?}",
+            f2.blocks
+        );
+        assert!(run(&mut f3, 3));
+        f3.verify().expect("valid SSA");
+        assert!(
+            !f3.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "transitive `i <u n && n <=u cap -> i <u cap` must eliminate trap: {:?}",
+            f3.blocks
+        );
+    }
+
+    #[test]
+    fn wave81_lpad_cold_sink_never_clobbers_live_in_exc_ptr_arm64_and_x64() {
+        // Reproduces `#2071` §4 (`Fx::result_dst` Stage-2 landing-pad clobber):
+        // A hot block defines `StackAddr(s0)` whose ONLY use is inside a cold landing pad
+        // (`drop_glue(&s0); _Unwind_Resume(exc)`). `sink_cold_only_pure_defs` MUST sink `StackAddr`
+        // strictly AFTER `Inst::Param(Gpr(0))`, and BOTH ARM64 (`isel -> regalloc -> peep_a64 -> sched_a64`)
+        // AND x86_64 (`x64::isel -> x64::regalloc -> x64::peep`) MUST save live-in `x0`/`RAX` before
+        // any instruction writes `x0`/`RAX`!
+        let mut f = SsaFn::new(0, "_w81_lpad_sink_exc".into());
+        let s0 = f.new_slot(8, 8, 0);
+        let b0 = f.new_block();
+        let b_lp = f.new_block();
+        f.blocks[b_lp.index()].is_cold = true;
+
+        let x = f.new_val(Ty::I64);
+        let addr_s0 = f.new_val(Ty::Ptr);
+        let exc = f.new_val(Ty::Ptr);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, x));
+
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::SlotStore { slot: s0, off: 0, ty: Ty::I64, val: x },
+            // Only used in cold landing pad `b_lp` -> `sink_cold_only_pure_defs` sinks it into `b_lp`!
+            Inst::StackAddr { dst: addr_s0, slot: s0, off: 0 },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(1), // may unwind to `b_lp`
+                args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+                rets: vec![],
+                lpad: Some(b_lp),
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, x)]);
+
+        f.blocks[b_lp.index()].insts = vec![
+            Inst::Param { dst: exc, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(2), // drop_glue(&s0)
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, addr_s0)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Ext(0), // _Unwind_Resume(exc)
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, exc)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b_lp.index()].term = Terminator::Trap;
+
+        assert!(run(&mut f, 3));
+        f.verify().expect("valid SSA");
+        assert!(
+            matches!(f.blocks[b_lp.index()].insts.first(), Some(Inst::Param { dst, reg: AbiReg::Gpr(0), .. }) if *dst == exc),
+            "landing pad MUST keep `Inst::Param(Gpr(0))` at index 0 after cold sinking: {:?}",
+            f.blocks[b_lp.index()].insts
+        );
+
+        // 1. ARM64 full backend (`isel -> regalloc -> peep_a64 -> sched_a64`):
+        let mut mf = crate::isel::select_fn(&f).expect("arm64 isel");
+        crate::regalloc::allocate(&mut mf);
+        crate::peep_a64::run(&mut mf);
+        crate::sched_a64::schedule_func(&mut mf);
+        let lp_a64 = &mf.blocks[b_lp.index()].insts;
+        let first_a64 = lp_a64.first().expect("non-empty ARM64 lpad");
+        assert!(
+            matches!(*first_a64, crate::isel::MInst::Mov { dst, src, class: crate::isel::RegClass::Gpr }
+                if src == crate::isel::VReg::phys(0) && dst != crate::isel::VReg::phys(0)),
+            "ARM64 landing pad MUST save live-in x0 before clobbering x0 (e.g. with SlotAddr): {lp_a64:?}"
+        );
+
+        // 2. x86_64 full backend (`x64::isel -> x64::regalloc -> x64::peep`):
+        let mut xf = crate::x64::isel::select_fn(&f).expect("x64 isel");
+        crate::x64::regalloc::allocate(&mut xf);
+        crate::x64::peep::run(&mut xf);
+        let lp_x64 = &xf.blocks[b_lp.index()].insts;
+        let first_x64 = lp_x64.first().expect("non-empty x64 lpad");
+        assert!(
+            matches!(*first_x64, crate::x64::mir::X64Inst::Mov { dst, src, class: crate::x64::mir::X64RegClass::Gpr }
+                if src == crate::x64::mir::X64Reg::phys(crate::x64::mir::RAX)
+                    && dst != crate::x64::mir::X64Reg::phys(crate::x64::mir::RAX)),
+            "x86_64 landing pad MUST save live-in RAX before clobbering RAX: {lp_x64:?}"
+        );
+    }
+
+    #[test]
+    fn wave81_dropless_arena_ptridx_add_sub_cancel_and_const_phi_thread() {
+        // 1. DroplessArena bump identity: `ptr.byte_offset((aligned as isize) - (ptr as isize)) == aligned`!
+        let mut f = SsaFn::new(0, "_w81_arena_bump".into());
+        let b0 = f.new_block();
+        let ptr = f.new_val(Ty::Ptr);
+        let p_int = f.new_val(Ty::I64);
+        let sub56 = f.new_val(Ty::I64);
+        let aligned = f.new_val(Ty::I64);
+        let diff = f.new_val(Ty::I64);
+        let out_ptr = f.new_val(Ty::Ptr);
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, ptr));
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Bitcast { dst: p_int, dst_ty: Ty::I64, src: ptr },
+            Inst::IntBinImm { dst: sub56, ty: Ty::I64, op: IntBinOp::Sub, lhs: p_int, imm: 56 },
+            Inst::IntBinImm { dst: aligned, ty: Ty::I64, op: IntBinOp::And, lhs: sub56, imm: !7u64 },
+            Inst::IntBin { dst: diff, ty: Ty::I64, op: IntBinOp::Sub, lhs: aligned, rhs: p_int },
+            Inst::PtrIdx { dst: out_ptr, base: ptr, idx: diff, scale: 0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, out_ptr)]);
+
+        assert!(run(&mut f, 3));
+        f.verify().expect("valid SSA");
+        assert!(
+            !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::PtrIdx { .. } | Inst::IntBin { op: IntBinOp::Sub, .. })),
+            "DroplessArena `ptr + (aligned - ptr)` MUST collapse directly to `aligned` with 0 Sub/PtrIdx: {:?}",
+            f.blocks[0].insts
+        );
+
+        // 2. Constant-Phi jump threading: `P0 -> M(phi=0) -> ok` threads straight past `M`'s `BrIf(phi, cold, ok)`!
+        let mut f2 = SsaFn::new(1, "_w81_const_phi_thread".into());
+        let e0 = f2.new_block();
+        let e_fast = f2.new_block();
+        let e_slow = f2.new_block();
+        let e_m = f2.new_block();
+        let e_ok = f2.new_block();
+        let e_cold = f2.new_block();
+        let x = f2.new_val(Ty::I64);
+        let c0 = f2.new_val(Ty::I8);
+        let flag = f2.new_val(Ty::I8);
+        let tag_phi = f2.new_val(Ty::I8);
+        f2.params.push((AbiReg::Gpr(0), Ty::I64, x));
+        f2.blocks[e0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: c0, ty: Ty::I8, val: 0 },
+        ];
+        f2.blocks[e0.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: x, imm: 0, then_bb: e_fast, else_bb: e_slow };
+        f2.blocks[e_fast.index()].term = Terminator::Jump(e_m);
+        f2.blocks[e_slow.index()].insts = vec![Inst::Trunc { dst: flag, dst_ty: Ty::I8, src_ty: Ty::I64, src: x }];
+        f2.blocks[e_slow.index()].term = Terminator::Jump(e_m);
+        f2.blocks[e_m.index()].phis = vec![crate::ir::Phi { dst: tag_phi, ty: Ty::I8, args: vec![(e_fast, c0), (e_slow, flag)] }];
+        f2.blocks[e_m.index()].term = Terminator::BrIf { cond: tag_phi, then_bb: e_cold, else_bb: e_ok };
+        f2.blocks[e_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, x)]);
+        f2.blocks[e_cold.index()].term = Terminator::Trap;
+
+        assert!(run(&mut f2, 3));
+        f2.verify().expect("valid SSA");
+        assert!(
+            f2.blocks.iter().all(|b| b.phis.is_empty()),
+            "constant-0 incoming Phi edge must thread straight to `e_ok`, collapsing `e_m`'s Phi: {:?}",
+            f2.blocks
+        );
+    }
+
+    #[test]
+    fn wave83_symbolic_bce_swisstable_swar_identity_select_and_multipred_phi_guard() {
+        // 1. SwissTable SWAR `((a | (a - (a >> 7))) & 0x8080..) == a` + `Select(p == 0, 0, p) == p` (`#3 mk_args`).
+        let mut f1 = SsaFn::new(0, "_w83_swar_and_sel".into());
+        let b0 = f1.new_block();
+        let x = f1.new_val(Ty::I64);
+        let p = f1.new_val(Ty::Ptr);
+        let m = 0x8080_8080_8080_8080u64;
+        let a = f1.new_val(Ty::I64);
+        let sh = f1.new_val(Ty::I64);
+        let sub = f1.new_val(Ty::I64);
+        let orv = f1.new_val(Ty::I64);
+        let swar_out = f1.new_val(Ty::I64);
+        let c0p = f1.new_val(Ty::Ptr);
+        let cmp0 = f1.new_val(Ty::I8);
+        let sel = f1.new_val(Ty::Ptr);
+        let sel_i = f1.new_val(Ty::I64);
+        let res = f1.new_val(Ty::I64);
+        f1.params = vec![(AbiReg::Gpr(0), Ty::I64, x), (AbiReg::Gpr(1), Ty::Ptr, p)];
+        f1.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: a, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: m },
+            Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: a, imm: 7 },
+            Inst::IntBin { dst: sub, ty: Ty::I64, op: IntBinOp::Sub, lhs: a, rhs: sh },
+            Inst::IntBin { dst: orv, ty: Ty::I64, op: IntBinOp::Or, lhs: a, rhs: sub },
+            Inst::IntBinImm { dst: swar_out, ty: Ty::I64, op: IntBinOp::And, lhs: orv, imm: m },
+            Inst::Const { dst: c0p, ty: Ty::Ptr, val: 0 },
+            Inst::ICmpImm { dst: cmp0, ty: Ty::Ptr, op: ICmpOp::Eq, lhs: p, imm: 0 },
+            Inst::Select { dst: sel, ty: Ty::Ptr, cond: cmp0, tval: c0p, fval: p },
+            Inst::Bitcast { dst: sel_i, dst_ty: Ty::I64, src: sel },
+            Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: swar_out, rhs: sel_i },
+        ];
+        f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+        assert!(run(&mut f1, 3));
+        f1.verify().expect("valid SSA");
+        assert!(
+            !f1.blocks[0].insts.iter().any(|i| matches!(
+                i,
+                Inst::IntBinImm { op: IntBinOp::LShr, .. }
+                    | Inst::IntBin { op: IntBinOp::Sub | IntBinOp::Or, .. }
+                    | Inst::Select { .. }
+            )),
+            "SwissTable SWAR tail + identity Select must collapse completely: {:?}",
+            f1.blocks[0].insts
+        );
+
+        // 2. Symbolic BCE: `h & (len - 1) <u len` (guarded by `len != 0`), `h % len <u len`,
+        //    `len >= 16` + `(h & 15) <u len`, and cross-width `ZExt` (`a_u32 <u b_u32` + `ZExt(b_u32) <=u len`).
+        let mut f2 = SsaFn::new(1, "_w83_symbolic_bce".into());
+        let s0 = f2.new_block();
+        let s1 = f2.new_block();
+        let s2 = f2.new_block();
+        let s3 = f2.new_block();
+        let s4 = f2.new_block();
+        let s5 = f2.new_block();
+        let s6 = f2.new_block();
+        let s_ok = f2.new_block();
+        let s_trap = f2.new_block();
+        let h = f2.new_val(Ty::I64);
+        let len = f2.new_val(Ty::I64);
+        let au32 = f2.new_val(Ty::I32);
+        let bu32 = f2.new_val(Ty::I32);
+        let mask = f2.new_val(Ty::I64);
+        let idx_pow2 = f2.new_val(Ty::I64);
+        let idx_rem = f2.new_val(Ty::I64);
+        let idx_15 = f2.new_val(Ty::I64);
+        let za = f2.new_val(Ty::I64);
+        let zb = f2.new_val(Ty::I64);
+        f2.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, h),
+            (AbiReg::Gpr(1), Ty::I64, len),
+            (AbiReg::Gpr(2), Ty::I32, au32),
+            (AbiReg::Gpr(3), Ty::I32, bu32),
+        ];
+        f2.blocks[s0.index()].insts = vec![
+            Inst::Param { dst: h, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: au32, ty: Ty::I32, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: bu32, ty: Ty::I32, reg: AbiReg::Gpr(3) },
+        ];
+        // Guard: `len >= 16` (also proves `len != 0`!).
+        f2.blocks[s0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::UGe, lhs: len, imm: 16, then_bb: s1, else_bb: s_ok };
+        // Check 1: `(h & (len - 1)) <u len`
+        f2.blocks[s1.index()].insts = vec![
+            Inst::IntBinImm { dst: mask, ty: Ty::I64, op: IntBinOp::Sub, lhs: len, imm: 1 },
+            Inst::IntBin { dst: idx_pow2, ty: Ty::I64, op: IntBinOp::And, lhs: h, rhs: mask },
+        ];
+        f2.blocks[s1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx_pow2, rhs: len, then_bb: s2, else_bb: s_trap };
+        // Check 2: `(h % len) <u len`
+        f2.blocks[s2.index()].insts = vec![
+            Inst::IntBin { dst: idx_rem, ty: Ty::I64, op: IntBinOp::URem, lhs: h, rhs: len },
+        ];
+        f2.blocks[s2.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx_rem, rhs: len, then_bb: s3, else_bb: s_trap };
+        // Check 3: `(h & 15) <u len` via `max_u[idx_15] == 15 <u 16 <=u len`
+        f2.blocks[s3.index()].insts = vec![
+            Inst::IntBinImm { dst: idx_15, ty: Ty::I64, op: IntBinOp::And, lhs: h, imm: 15 },
+        ];
+        f2.blocks[s3.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx_15, rhs: len, then_bb: s4, else_bb: s_trap };
+        // Guard `au32 <u bu32`, then `ZExt(bu32) <=u len`, then Check 4: `ZExt(au32) <u len`!
+        f2.blocks[s4.index()].term =
+            Terminator::BrICmp { ty: Ty::I32, op: ICmpOp::ULt, lhs: au32, rhs: bu32, then_bb: s5, else_bb: s_ok };
+        f2.blocks[s5.index()].insts = vec![
+            Inst::ZExt { dst: zb, dst_ty: Ty::I64, src_ty: Ty::I32, src: bu32 },
+        ];
+        f2.blocks[s5.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULe, lhs: zb, rhs: len, then_bb: s6, else_bb: s_ok };
+        f2.blocks[s6.index()].insts = vec![
+            Inst::ZExt { dst: za, dst_ty: Ty::I64, src_ty: Ty::I32, src: au32 },
+        ];
+        f2.blocks[s6.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: za, rhs: len, then_bb: s_ok, else_bb: s_trap };
+        f2.blocks[s_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, h)]);
+        f2.blocks[s_trap.index()].term = Terminator::Trap;
+
+        assert!(run(&mut f2, 3));
+        f2.verify().expect("valid SSA");
+        assert!(
+            !f2.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "all 4 symbolic/masked/URem/max_u/ZExt bounds checks must collapse cleanly: {:?}",
+            f2.blocks
+        );
+
+        // 3. Multi-pred rotated-loop Phi guard: `pre` checks `n != 0 -> body`, `latch` checks `next <u n -> body`,
+        //    `body` has `iv = Phi(pre: 0, latch: next)` -> `iv <u n` bounds check inside `body` vanishes!
+        let mut f3 = SsaFn::new(2, "_w83_rotated_phi_guard".into());
+        let r_pre = f3.new_block();
+        let r_body = f3.new_block();
+        let r_ok = f3.new_block();
+        let r_trap = f3.new_block();
+        let r_exit = f3.new_block();
+        let rn = f3.new_val(Ty::I64);
+        let rc0 = f3.new_val(Ty::I64);
+        let riv = f3.new_val(Ty::I64);
+        let rnext = f3.new_val(Ty::I64);
+        f3.params.push((AbiReg::Gpr(0), Ty::I64, rn));
+        f3.blocks[r_pre.index()].insts = vec![
+            Inst::Param { dst: rn, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: rc0, ty: Ty::I64, val: 0 },
+        ];
+        f3.blocks[r_pre.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: rn, imm: 0, then_bb: r_body, else_bb: r_exit };
+        f3.blocks[r_body.index()].phis = vec![
+            crate::ir::Phi { dst: riv, ty: Ty::I64, args: vec![(r_pre, rc0), (r_ok, rnext)] },
+        ];
+        f3.blocks[r_body.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: riv, rhs: rn, then_bb: r_ok, else_bb: r_trap };
+        f3.blocks[r_ok.index()].insts = vec![
+            Inst::IntBinImm { dst: rnext, ty: Ty::I64, op: IntBinOp::Add, lhs: riv, imm: 1 },
+        ];
+        f3.blocks[r_ok.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: rnext, rhs: rn, then_bb: r_body, else_bb: r_exit };
+        f3.blocks[r_trap.index()].term = Terminator::Trap;
+        f3.blocks[r_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rn)]);
+
+        assert!(run(&mut f3, 3));
+        f3.verify().expect("valid SSA");
+        assert!(
+            !f3.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "rotated-loop multi-pred Phi guard must eliminate `iv <u n` bounds check: {:?}",
+            f3.blocks
+        );
+    }
+
+    #[test]
+    fn wave84_swar_msb_spread_collapses_cbz_ctz_shift3_and_clz() {
+        // SwissTable SWAR spread `m = a | (a - (a >> 7))` where `a = x & 0x8080...80` feeds:
+        // 1. `BrICmpImm(Eq, m, 0)` (probe loop empty check),
+        // 2. `LShr(ZExt(I64, Trunc(I32, Clz(Rbit(m)))), 3)` (`BitMask::lowest_set_bit`),
+        // 3. `Clz(m)`!
+        // All 3 must rewrite directly to `a`, and DCE must eliminate `LShr(_, 7)`, `Sub`, and `Or` completely!
+        let mut f = SsaFn::new(0, "_w84_swar_spread".into());
+        let b0 = f.new_block();
+        let b_nz = f.new_block();
+        let b_z = f.new_block();
+        let x = f.new_val(Ty::I64);
+        let a = f.new_val(Ty::I64);
+        let sh7 = f.new_val(Ty::I64);
+        let diff = f.new_val(Ty::I64);
+        let m = f.new_val(Ty::I64);
+        let rb = f.new_val(Ty::I64);
+        let ctz = f.new_val(Ty::I64);
+        let ctz32 = f.new_val(Ty::I32);
+        let ctz64 = f.new_val(Ty::I64);
+        let lane = f.new_val(Ty::I64);
+        let hi = f.new_val(Ty::I64);
+        let sum = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, x));
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::IntBinImm { dst: a, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: 0x8080_8080_8080_8080 },
+            Inst::IntBinImm { dst: sh7, ty: Ty::I64, op: IntBinOp::LShr, lhs: a, imm: 7 },
+            Inst::IntBin { dst: diff, ty: Ty::I64, op: IntBinOp::Sub, lhs: a, rhs: sh7 },
+            Inst::IntBin { dst: m, ty: Ty::I64, op: IntBinOp::Or, lhs: a, rhs: diff },
+        ];
+        f.blocks[b0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: m, imm: 0, then_bb: b_z, else_bb: b_nz };
+        f.blocks[b_nz.index()].insts = vec![
+            Inst::IntUn { dst: rb, ty: Ty::I64, op: IntUnOp::Rbit, src: m },
+            Inst::IntUn { dst: ctz, ty: Ty::I64, op: IntUnOp::Clz, src: rb },
+            Inst::Trunc { dst: ctz32, dst_ty: Ty::I32, src_ty: Ty::I64, src: ctz },
+            Inst::ZExt { dst: ctz64, dst_ty: Ty::I64, src_ty: Ty::I32, src: ctz32 },
+            Inst::IntBinImm { dst: lane, ty: Ty::I64, op: IntBinOp::LShr, lhs: ctz64, imm: 3 },
+            Inst::IntUn { dst: hi, ty: Ty::I64, op: IntUnOp::Clz, src: m },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: lane, rhs: hi },
+        ];
+        f.blocks[b_nz.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        f.blocks[b_z.index()].insts = vec![Inst::Const { dst: c0, ty: Ty::I64, val: 0 }];
+        f.blocks[b_z.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c0)]);
+
+        assert!(run(&mut f, 3));
+        f.verify().expect("valid SSA");
+        assert!(
+            !f.blocks[b0.index()].insts.iter().any(|i| matches!(
+                i,
+                Inst::IntBinImm { op: IntBinOp::LShr, imm: 7, .. }
+                    | Inst::IntBin { op: IntBinOp::Sub | IntBinOp::Or, .. }
+            )),
+            "SWAR `a | (a - (a >> 7))` must vanish completely from b0: {:?}",
+            f.blocks[b0.index()].insts
+        );
+        assert!(
+            matches!(f.blocks[b0.index()].term, Terminator::BrICmpImm { lhs, .. } if lhs == a),
+            "BrICmpImm must test `a` directly: {:?}",
+            f.blocks[b0.index()].term
+        );
     }
 }

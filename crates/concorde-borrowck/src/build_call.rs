@@ -68,64 +68,79 @@ impl B<'_, '_> {
         let n_live = inputs.iter().filter(|&&v| v != NONE).count();
         let may_flow = (n_live >= 1 && r != NONE) || n_live >= 2;
         if n_live >= 1 && let Some(d) = def {
-            let wk = self.shared.well_known(self.cx);
-            let kids = self.kids(n);
-            let is_method = self.kind(n) == k::E_METHOD;
-            let recv_ty = if is_method && !kids.is_empty() { self.nty(kids[0]) } else { 0 };
-            let recv_is_split_val = !inputs.is_empty() && self.has_val_flag(inputs[0], VF_SPLIT_ITER);
-            let recv_is_split_future_iter = !inputs.is_empty() && self.has_val_flag(inputs[0], VF_SPLIT_FUTURE_ITER);
-            let recv_is_multi_adt = recv_ty != 0 && self.is_multi_region_adt(recv_ty);
-            let is_vec_push = is_method && WellKnown::eq(wk.vec_push, d);
-            let recv_is_ref_vec = is_vec_push && recv_ty != 0 && self.is_ref_elem_seq_ty(recv_ty);
-            let recv_is_split_future_vec =
-                is_vec_push && inputs.len() == 2 && inputs[1] != NONE && self.has_val_flag(inputs[1], VF_SPLIT_FUTURE);
-            let is_option_map_ref = is_method && r != NONE && inputs.len() == 2 && inputs[0] == NONE
-                && WellKnown::eq(wk.option_map, d) && self.is_single_ref_wrapper_ty(ty);
-            let all_flag = |f: u8| {
-                !inputs.is_empty()
-                    && inputs.iter().any(|&v| self.has_val_flag(v, f))
-                    && inputs.iter().all(|&v| v == NONE || self.has_val_flag(v, f))
-            };
-            let (inputs_all_split_future, inputs_all_split_future_iter) =
-                (all_flag(VF_SPLIT_FUTURE), all_flag(VF_SPLIT_FUTURE_ITER));
-            let is_poll_fn_summarized =
-                r != NONE && inputs.len() == 1 && self.has_val_flag(inputs[0], VF_SUMMARIZED) && self.is_fn_mut_future(ty);
-            let ret_is_output_only_future =
-                r != NONE && inputs_all_split_future_iter && self.shared.future_adt_output_only_assoc(self.cx, ty);
-            let single_split_fut_ref = (r != NONE && inputs.len() == 1).then(|| self.split_fut_ref_val(inputs[0])).flatten();
-            let pin_as_mut_split_fut = (r != NONE && is_method && WellKnown::has(&wk.pin_as_ref, d))
-                .then(|| kids.first().and_then(|&k0| self.local_val_of_path(k0)).and_then(|lv| self.split_fut_ref_val(lv)))
-                .flatten();
-            let ed = self.fn_edition(d);
-            let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
-            if r != NONE {
-                let mut flags = (u8::from(sig.self_ref_in_ref_only) * VF_REF_ONLY_TOP)
-                    | (u8::from(sig.returns_split_iter) * VF_SPLIT_ITER)
-                    | (u8::from(sig.returns_split_out) * VF_SPLIT_OUT);
-                if sig.returns_split_future
-                    || (sig.is_passthrough
-                        && (inputs_all_split_future || is_poll_fn_summarized || ret_is_output_only_future))
-                {
-                    flags |= VF_SPLIT_FUTURE;
-                } else if sig.is_passthrough && inputs_all_split_future_iter {
-                    flags |= VF_SPLIT_FUTURE_ITER;
-                }
-                if let Some(fv) = pin_as_mut_split_fut.or_else(|| sig.is_passthrough.then_some(single_split_fut_ref).flatten()) {
-                    self.k.split_fut_refs.push((r, fv));
-                }
-                set_flag(&mut self.k.val_flags, r, flags);
-                if sig.tuple_inner_only_mask != 0 {
-                    self.k.tuple_inner_only_vals.push((r, sig.tuple_inner_only_mask));
-                }
-            }
-            if sig.static_inputs != 0 {
-                for (i, &src) in inputs.iter().enumerate().take(32) {
-                    if (sig.static_inputs & (1u32 << i)) != 0 && src != NONE {
-                        self.ir.param_vals.push(src);
+            if !may_flow {
+                // `r == NONE` and `n_live == 1`: no loans can flow between values; only `'static` bounds can matter.
+                let ed = self.fn_edition(d);
+                let static_inputs = self.sigs.get_shared_ref(self.shared, self.cx, d, ed).static_inputs;
+                if static_inputs != 0 {
+                    for (i, &src) in inputs.iter().enumerate().take(32) {
+                        if (static_inputs & (1u32 << i)) != 0 && src != NONE {
+                            self.ir.param_vals.push(src);
+                        }
                     }
                 }
-            }
-            if may_flow {
+            } else {
+                let wk = self.shared.well_known(self.cx);
+                let kids = self.kids(n);
+                let is_method = self.kind(n) == k::E_METHOD;
+                let recv_ty = if is_method && !kids.is_empty() { self.nty(kids[0]) } else { 0 };
+                let recv_is_split_val = !inputs.is_empty() && self.has_val_flag(inputs[0], VF_SPLIT_ITER);
+                let recv_is_split_future_iter = !inputs.is_empty() && self.has_val_flag(inputs[0], VF_SPLIT_FUTURE_ITER);
+                let is_vec_push = is_method && WellKnown::eq(wk.vec_push, d);
+                let recv_is_ref_vec = is_vec_push && recv_ty != 0 && self.is_ref_elem_seq_ty(recv_ty);
+                let recv_is_split_future_vec =
+                    is_vec_push && inputs.len() == 2 && inputs[1] != NONE && self.has_val_flag(inputs[1], VF_SPLIT_FUTURE);
+                let is_option_map_ref = is_method && r != NONE && inputs.len() == 2 && inputs[0] == NONE
+                    && WellKnown::eq(wk.option_map, d) && self.is_single_ref_wrapper_ty(ty);
+                let all_flag = |f: u8| {
+                    !inputs.is_empty()
+                        && inputs.iter().any(|&v| self.has_val_flag(v, f))
+                        && inputs.iter().all(|&v| v == NONE || self.has_val_flag(v, f))
+                };
+                let (inputs_all_split_future, inputs_all_split_future_iter) =
+                    if r != NONE { (all_flag(VF_SPLIT_FUTURE), all_flag(VF_SPLIT_FUTURE_ITER)) } else { (false, false) };
+                let is_poll_fn_summarized = r != NONE
+                    && inputs.len() == 1
+                    && self.has_val_flag(inputs[0], VF_SUMMARIZED)
+                    && self.is_fn_mut_future(ty);
+                let single_split_fut_ref =
+                    (r != NONE && inputs.len() == 1).then(|| self.split_fut_ref_val(inputs[0])).flatten();
+                let pin_as_mut_split_fut = (r != NONE && is_method && WellKnown::has(&wk.pin_as_ref, d))
+                    .then(|| kids.first().and_then(|&k0| self.local_val_of_path(k0)).and_then(|lv| self.split_fut_ref_val(lv)))
+                    .flatten();
+                let ed = self.fn_edition(d);
+                let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
+                let ret_is_output_only_future = r != NONE
+                    && inputs_all_split_future_iter
+                    && (sig.is_passthrough || (is_method && inputs.len() == 1 && WellKnown::eq(wk.val_item_consumers[0], d)))
+                    && self.shared.future_adt_output_only_assoc(self.cx, ty);
+                if r != NONE {
+                    let mut flags = (u8::from(sig.self_ref_in_ref_only) * VF_REF_ONLY_TOP)
+                        | (u8::from(sig.returns_split_iter) * VF_SPLIT_ITER)
+                        | (u8::from(sig.returns_split_out) * VF_SPLIT_OUT);
+                    if sig.returns_split_future
+                        || (sig.is_passthrough
+                            && (inputs_all_split_future || is_poll_fn_summarized || ret_is_output_only_future))
+                    {
+                        flags |= VF_SPLIT_FUTURE;
+                    } else if sig.is_passthrough && inputs_all_split_future_iter {
+                        flags |= VF_SPLIT_FUTURE_ITER;
+                    }
+                    if let Some(fv) = pin_as_mut_split_fut.or_else(|| sig.is_passthrough.then_some(single_split_fut_ref).flatten()) {
+                        self.k.split_fut_refs.push((r, fv));
+                    }
+                    set_flag(&mut self.k.val_flags, r, flags);
+                    if sig.tuple_inner_only_mask != 0 {
+                        self.k.tuple_inner_only_vals.push((r, sig.tuple_inner_only_mask));
+                    }
+                }
+                if sig.static_inputs != 0 {
+                    for (i, &src) in inputs.iter().enumerate().take(32) {
+                        if (sig.static_inputs & (1u32 << i)) != 0 && src != NONE {
+                            self.ir.param_vals.push(src);
+                        }
+                    }
+                }
                 // Interior-mutability `&self` write-back (`Cell::{set, replace, swap}`, `RefCell::{replace, swap}`, `OnceCell::set`).
                 if inputs.len() >= 2 && inputs[0] != NONE && inputs[1] != NONE {
                     if WellKnown::has(&wk.cell_set_methods, d) {
@@ -256,7 +271,9 @@ impl B<'_, '_> {
                             push_flow_same(edges, inputs[0], r);
                         } else if !recv_is_split_future_iter
                             && (cx.tys.kind(inner_iter_ty) == tk::REF_MUT
-                                || ((param_mask & (1 | 2)) == 0 && recv_is_multi_adt))
+                                || ((param_mask & (1 | 2)) == 0
+                                    && recv_ty != 0
+                                    && shared.is_multi_region_adt_cached(cx, recv_ty, self.carry_memo)))
                         {
                             push_flow_swap(edges, inputs[0], r);
                         } else {
@@ -283,7 +300,7 @@ impl B<'_, '_> {
                             .find(|&&(x, _)| x == inputs[0])
                             .map(|&(_, tv)| tv)
                             .or_else(|| {
-                                recv_is_multi_adt
+                                (recv_ty != 0 && shared.is_multi_region_adt_cached(cx, recv_ty, self.carry_memo))
                                     .then(|| kids.first().copied().and_then(local_val).filter(|&lv| lv != NONE))
                                     .flatten()
                             })

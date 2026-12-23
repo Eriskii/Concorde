@@ -92,6 +92,9 @@ pub struct World {
     /// and def -> index into `envs`. Every `Solver::new` starts with them, so `env_of_def` only looks them up.
     pub envs: Vec<Vec<super::goal::Clause>>,
     pub env_of: FxMap<u32, u32>,
+    /// Cached `(envs.len(), hash_env_table(&envs))` populated by [`World::set_envs`] so `Solver::new` avoids
+    /// re-hashing every clause in `w.envs` per worker/shard/crate.
+    pub(crate) envs_tag: (usize, u64),
     /// Enums with a `repr(int)`: def -> the integer type id of `<E as DiscriminantKind>::Discriminant` (others have
     /// `isize`).
     pub discr_ty: FxMap<u32, u32>,
@@ -124,6 +127,33 @@ pub const NS_TYPE: u32 = 0;
 pub const NS_VALUE: u32 = 1 << 31;
 
 impl World {
+    /// Installs ahead-of-time param envs and precomputes their content fingerprint once so every subsequent
+    /// `Solver::new` shares it in O(1).
+    pub fn set_envs(&mut self, envs: Vec<Vec<super::goal::Clause>>, env_of: FxMap<u32, u32>) {
+        self.set_envs_with_tag(envs, env_of, 0);
+    }
+
+    /// Like [`World::set_envs`], reusing a precomputed [`super::solver::hash_env_table`] fingerprint (`tag != 0`) so
+    /// installing an already-fingerprinted `EnvTable` avoids re-hashing every clause serially.
+    pub fn set_envs_with_tag(&mut self, envs: Vec<Vec<super::goal::Clause>>, env_of: FxMap<u32, u32>, tag: u64) {
+        let tag = if envs.is_empty() {
+            0
+        } else if tag != 0 {
+            debug_assert_eq!(tag, super::solver::hash_env_table(&envs));
+            tag
+        } else {
+            super::solver::hash_env_table(&envs)
+        };
+        self.envs_tag = (envs.len(), tag);
+        self.envs = envs;
+        self.env_of = env_of;
+    }
+
+    #[inline]
+    pub(crate) fn cached_envs_tag(&self) -> u64 {
+        if self.envs_tag.1 != 0 && self.envs_tag.0 == self.envs.len() { self.envs_tag.1 } else { 0 }
+    }
+
     /// Kind of a def (0 for stand-in defs beyond the table, such as closures of the oracle harness).
     pub fn kind(&self, d: u32) -> u32 {
         self.defs.get(d as usize).map_or(0, |x| x.kind)

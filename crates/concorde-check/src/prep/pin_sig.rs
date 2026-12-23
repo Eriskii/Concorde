@@ -40,15 +40,11 @@ fn pinned(dump: &Dump<'_>, tcx: &mut Tcx, pin: u32, n: u32, t: u32, depth: u32) 
     }
 }
 
-pub fn synth_pin(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx) {
+pub(super) fn synth_pin_with(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx, pin: u32) {
     let crates: Vec<u32> = (0..f.crate_features.len() as u32)
         .filter(|&c| f.crate_features[c as usize].iter().any(|x| x == "pin_ergonomics"))
         .collect();
-    if crates.is_empty() {
-        return;
-    }
-    let pin = f.lookup("core::pin::Pin");
-    if pin == NONE {
+    if crates.is_empty() || pin == NONE {
         return;
     }
     for def in &dump.defs {

@@ -8,26 +8,75 @@ use concorde_ty::solve_cpu::goal::Clause;
 use concorde_ty::solve_cpu::tcx::FxMap;
 
 /// Zero-copy shared snapshot of the interner's two tables (`ents` and `pool`), indexed by type ids of typed bodies.
-/// Backed by a frozen `Tcx::clone()` whose `base_ents` and `base_pool` are contiguous `Arc` slices with empty `own_*`.
-pub struct Snapshot(concorde_ty::solve_cpu::Tcx);
+/// Backed directly by `Arc` slices from `Tcx::frozen_tables()` so borrowck never deep-clones interner hash maps or
+/// allocates a `SharedGoalCache`, and copies 0 bytes when `tcx` is frozen.
+pub struct Snapshot {
+    ents: std::sync::Arc<[[u32; 4]]>,
+    pool: std::sync::Arc<[u32]>,
+}
 
 impl Snapshot {
-    /// Zero-copy snapshot of `tcx` via `Tcx::clone()` (shares frozen `Arc` base tables in O(1), copying 0 bytes when
-    /// frozen and caching the frozen `Arc` on `tcx` for downstream lowering shards).
+    /// Zero-copy snapshot of `tcx` via `Tcx::frozen_tables()` (O(1) `Arc::clone` when frozen; never clones hash maps).
     pub fn from_tcx(tcx: &concorde_ty::solve_cpu::Tcx) -> Snapshot {
-        let cloned = tcx.clone();
-        debug_assert!(cloned.view().own_ents.is_empty() && cloned.view().own_pool.is_empty());
-        Snapshot(cloned)
+        let (ents, pool) = tcx.frozen_tables();
+        Snapshot { ents, pool }
     }
 
     #[inline]
     pub fn ents(&self) -> &[[u32; 4]] {
-        self.0.view().base_ents
+        &self.ents
     }
 
     #[inline]
     pub fn pool(&self) -> &[u32] {
-        self.0.view().base_pool
+        &self.pool
+    }
+}
+
+/// Compact map from ADT def to its `Copy` impl indices (`World::impls`): stores the common single-impl case inline
+/// (bit 31 clear) with zero per-ADT heap allocation, spilling only multi-impl ADTs into `overflow`.
+#[derive(Default)]
+pub struct CopyImpls {
+    map: FxMap<u32, u32>,
+    overflow: Vec<Vec<u32>>,
+}
+
+impl CopyImpls {
+    const OVERFLOW_BIT: u32 = 1 << 31;
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { map: FxMap::with_capacity_and_hasher(cap, Default::default()), overflow: Vec::new() }
+    }
+
+    #[inline]
+    pub fn push(&mut self, adt: u32, idx: u32) {
+        use std::collections::hash_map::Entry;
+        match self.map.entry(adt) {
+            Entry::Vacant(v) => {
+                v.insert(idx);
+            }
+            Entry::Occupied(mut o) => {
+                let cur = *o.get();
+                if cur & Self::OVERFLOW_BIT != 0 {
+                    self.overflow[(cur & !Self::OVERFLOW_BIT) as usize].push(idx);
+                } else {
+                    let oi = self.overflow.len() as u32;
+                    self.overflow.push(vec![cur, idx]);
+                    *o.get_mut() = Self::OVERFLOW_BIT | oi;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get<'a>(&'a self, adt: u32, one: &'a mut [u32; 1]) -> Option<&'a [u32]> {
+        let &v = self.map.get(&adt)?;
+        if v & Self::OVERFLOW_BIT != 0 {
+            Some(&self.overflow[(v & !Self::OVERFLOW_BIT) as usize])
+        } else {
+            one[0] = v;
+            Some(&one[..])
+        }
     }
 }
 
@@ -42,7 +91,7 @@ pub struct Tys<'a> {
     pub boxed: u32,
     pub copy_trait: u32,
     /// ADT def -> the `Copy` impls whose self type names it (index into `World::impls`).
-    pub copy_impls: &'a FxMap<u32, Vec<u32>>,
+    pub copy_impls: &'a CopyImpls,
     /// ADTs with a `Drop` impl of their own and lifetime parameters: dropping one uses its regions (`drop_uses`).
     pub drop_adts: &'a FxMap<u32, ()>,
 }
@@ -77,10 +126,23 @@ fn for_trait_adt_impls(w: &World, ents: &[[u32; 4]], lk: u32, mut f: impl FnMut(
     }
 }
 
+/// Expected impl count for lang-item trait `lk` from `w.tseg` (for `FxMap` pre-sizing).
+fn trait_impl_hint(w: &World, lk: u32) -> usize {
+    let tr = w.lang_def[lk as usize - 1];
+    if tr == 0 || tr == u32::MAX {
+        return 0;
+    }
+    w.tseg
+        .get(tr as usize)
+        .filter(|seg| seg[0] < seg[2] && (seg[2] as usize) <= w.tent.len())
+        .map_or(0, |seg| (seg[2] - seg[0]) as usize)
+}
+
 /// The ADTs with lifetime parameters that have a `Drop` impl: dropping a value of one uses what it borrows (rustc's
 /// drop-liveness; std's containers mark their `Drop` `#[may_dangle]` and have no lifetime parameters of their own).
 pub fn drop_adts(w: &World, ents: &[[u32; 4]], lifetimes: &FxMap<u32, u8>) -> FxMap<u32, ()> {
-    let mut m: FxMap<u32, ()> = FxMap::default();
+    let cap = trait_impl_hint(w, concorde_ty::solve_cpu::consts::lk::DROP).min(lifetimes.len());
+    let mut m: FxMap<u32, ()> = FxMap::with_capacity_and_hasher(cap, Default::default());
     for_trait_adt_impls(w, ents, concorde_ty::solve_cpu::consts::lk::DROP, |adt, _| {
         if lifetimes.contains_key(&adt) {
             m.insert(adt, ());
@@ -92,7 +154,8 @@ pub fn drop_adts(w: &World, ents: &[[u32; 4]], lifetimes: &FxMap<u32, u8>) -> Fx
 /// All ADTs with a `Drop` impl (excluding `boxed` = `Box<T, A>`, whose contents may be moved out): moving a projection
 /// out of a value of one of these is `E0509`, and values of these types are not implicitly rvalue-promoted.
 pub fn all_drop_adts(w: &World, ents: &[[u32; 4]], boxed: u32) -> FxMap<u32, ()> {
-    let mut m: FxMap<u32, ()> = FxMap::default();
+    let cap = trait_impl_hint(w, concorde_ty::solve_cpu::consts::lk::DROP);
+    let mut m: FxMap<u32, ()> = FxMap::with_capacity_and_hasher(cap, Default::default());
     for_trait_adt_impls(w, ents, concorde_ty::solve_cpu::consts::lk::DROP, |adt, _| {
         if adt != boxed {
             m.insert(adt, ());
@@ -102,10 +165,11 @@ pub fn all_drop_adts(w: &World, ents: &[[u32; 4]], boxed: u32) -> FxMap<u32, ()>
 }
 
 /// The `Copy` impls of `w` by the ADT their self type names.
-pub fn copy_impls(w: &World, ents: &[[u32; 4]]) -> FxMap<u32, Vec<u32>> {
-    let mut m: FxMap<u32, Vec<u32>> = FxMap::default();
+pub fn copy_impls(w: &World, ents: &[[u32; 4]]) -> CopyImpls {
+    let cap = trait_impl_hint(w, concorde_ty::solve_cpu::consts::lk::COPY);
+    let mut m = CopyImpls::with_capacity(cap);
     for_trait_adt_impls(w, ents, concorde_ty::solve_cpu::consts::lk::COPY, |adt, idx| {
-        m.entry(adt).or_default().push(idx);
+        m.push(adt, idx);
     });
     m
 }
@@ -202,10 +266,16 @@ impl Tys<'_> {
     /// `Copy` impls (a derive's `T: Copy` bounds on the type's arguments); whatever is not decided that way (aliases,
     /// unusual impls) counts as `Copy`, so a move is missed rather than reported falsely.
     pub fn copy(&self, t: u32, env: &[Clause], memo: &mut FxMap<u32, Copyness>) -> Copyness {
-        self.copy_d(t, env, memo, 0)
+        self.copy_d(t, &|x| self.env_has_copy(x, env), memo, 0)
     }
 
-    fn copy_d(&self, t: u32, env: &[Clause], memo: &mut FxMap<u32, Copyness>, depth: u32) -> Copyness {
+    /// Like [`Tys::copy`], using the pre-extracted slice of `T`s with `T: Copy` in the current param env (avoids
+    /// scanning all non-`Copy` clauses + `list(args)` on every recursive type node).
+    pub(crate) fn copy_with_env_tys(&self, t: u32, env_copy_tys: &[u32], memo: &mut FxMap<u32, Copyness>) -> Copyness {
+        self.copy_d(t, &|x| !env_copy_tys.is_empty() && env_copy_tys.contains(&x), memo, 0)
+    }
+
+    fn copy_d(&self, t: u32, env_copy: &impl Fn(u32) -> bool, memo: &mut FxMap<u32, Copyness>, depth: u32) -> Copyness {
         use Copyness::*;
         if !self.ok(t) || depth > 32 {
             return Yes;
@@ -219,21 +289,21 @@ impl Tys<'_> {
                     return c;
                 }
                 memo.insert(t, Yes);
-                let c = if self.env_has_copy(t, env) {
+                let c = if env_copy(t) {
                     Yes
                 } else {
                     match e[0] {
-                        tk::TUPLE => self.all_copy(self.list(e[1]), env, memo, depth),
-                        tk::ARRAY => self.copy_d(e[1], env, memo, depth + 1),
+                        tk::TUPLE => self.all_copy(self.list(e[1]), env_copy, memo, depth),
+                        tk::ARRAY => self.copy_d(e[1], env_copy, memo, depth + 1),
                         tk::CLOSURE => {
                             // A coroutine (its kind argument is a marker, not an integer kind) is never `Copy` here.
                             match self.list(e[2]).last() {
-                                Some(&u) => self.copy_d(u, env, memo, depth + 1),
+                                Some(&u) => self.copy_d(u, env_copy, memo, depth + 1),
                                 None => Yes,
                             }
                         }
                         tk::PARAM => No,
-                        _ => self.adt_copy(e[1], e[2], env, memo, depth),
+                        _ => self.adt_copy(e[1], e[2], env_copy, memo, depth),
                     }
                 };
                 memo.insert(t, c);
@@ -243,9 +313,9 @@ impl Tys<'_> {
         }
     }
 
-    fn all_copy(&self, l: &[u32], env: &[Clause], memo: &mut FxMap<u32, Copyness>, depth: u32) -> Copyness {
+    fn all_copy(&self, l: &[u32], env_copy: &impl Fn(u32) -> bool, memo: &mut FxMap<u32, Copyness>, depth: u32) -> Copyness {
         for &x in l {
-            if x & CONST_TAG == 0 && self.copy_d(x, env, memo, depth + 1) == Copyness::No {
+            if x & CONST_TAG == 0 && self.copy_d(x, env_copy, memo, depth + 1) == Copyness::No {
                 return Copyness::No;
             }
         }
@@ -261,8 +331,16 @@ impl Tys<'_> {
         })
     }
 
-    fn adt_copy(&self, def: u32, args: u32, env: &[Clause], memo: &mut FxMap<u32, Copyness>, depth: u32) -> Copyness {
-        let Some(impls) = self.copy_impls.get(&def) else { return Copyness::No };
+    fn adt_copy(
+        &self,
+        def: u32,
+        args: u32,
+        env_copy: &impl Fn(u32) -> bool,
+        memo: &mut FxMap<u32, Copyness>,
+        depth: u32,
+    ) -> Copyness {
+        let mut one = [0u32; 1];
+        let Some(impls) = self.copy_impls.get(def, &mut one) else { return Copyness::No };
         let args = self.list(args);
         for &i in impls {
             let r = &self.w.impls[i as usize];
@@ -325,7 +403,7 @@ impl Tys<'_> {
                 if let Some(j) = pos
                     && let Some(&a) = args.get(j)
                     && a & CONST_TAG == 0
-                    && self.copy_d(a, env, memo, depth + 1) == Copyness::No
+                    && self.copy_d(a, env_copy, memo, depth + 1) == Copyness::No
                 {
                     holds = false;
                     break;
@@ -383,7 +461,7 @@ mod tests {
         let snap = Snapshot::from_tcx(&tcx);
         let w = World::default();
         let empty_u8: FxMap<u32, u8> = FxMap::default();
-        let empty_impls: FxMap<u32, Vec<u32>> = FxMap::default();
+        let empty_impls = CopyImpls::default();
         let empty_drop: FxMap<u32, ()> = FxMap::default();
         let copy_trait = 42;
         let tys = Tys {
@@ -413,5 +491,18 @@ mod tests {
         assert_eq!(tys.copy(arr_ty, &env, &mut FxMap::default()), Copyness::Yes);
         // Unrelated unconstrained param `Ui` remains non-Copy.
         assert_eq!(tys.copy(p_ui, &env, &mut FxMap::default()), Copyness::No);
+    }
+
+    #[test]
+    fn copy_impls_inline_and_overflow_preserve_order() {
+        let mut ci = CopyImpls::with_capacity(4);
+        ci.push(10, 100);
+        ci.push(20, 200);
+        ci.push(20, 201);
+        ci.push(20, 202);
+        let mut one = [0u32; 1];
+        assert_eq!(ci.get(99, &mut one), None);
+        assert_eq!(ci.get(10, &mut one), Some(&[100][..]));
+        assert_eq!(ci.get(20, &mut one), Some(&[200, 201, 202][..]));
     }
 }

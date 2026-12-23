@@ -149,6 +149,8 @@ pub struct FxScratch {
     pub part_flags: FxMap<Slot, Vec<(Vec<u32>, Slot)>>,
     pub pads: FxMap<Vec<u32>, Block>,
     pub pending_pads: Vec<(Block, Vec<DropEnt>)>,
+    pub pad_live_buf: Vec<(u32, DropEnt)>,
+    pub pad_key_buf: Vec<u32>,
     pub arg_ents: Vec<DropEnt>,
     pub or_alias: FxMap<u32, u32>,
     pub level_stack: Vec<Option<u32>>,
@@ -160,7 +162,7 @@ macro_rules! for_scratch_fields {
         $m!(
             locals, lflag, temps, or_sel, or_force, guard_ptrs, guard_aliased, guard_refs, cap_ents,
             loops, flags, panics, far_ops, far_objs, huge_ops, tmemo, temp_moved, box_temps, fields_only,
-            open_temps, dropping, part_flags, pads, pending_pads, arg_ents, or_alias, level_stack,
+            open_temps, dropping, part_flags, pads, pending_pads, pad_live_buf, pad_key_buf, arg_ents, or_alias, level_stack,
             built_args
         )
     };
@@ -220,6 +222,8 @@ pub struct Fx<'c, 'a, 'm> {
     pub flags: Vec<Slot>,
     pub init_blk: Block,
     pub body_blk: Block,
+    /// Op index of `begin_body`'s `OP_BR init_blk` (patched to `OP_NOP` in `finish` when `flags` is empty).
+    pub init_br_op: usize,
     pub panics: Vec<crate::panic::PanicSite>,
     pub caller_loc: Option<Slot>,
     pub site: u32,
@@ -246,6 +250,8 @@ pub struct Fx<'c, 'a, 'm> {
     pub ent_seq: u32,
     pub pads: FxMap<Vec<u32>, Block>,
     pub pending_pads: Vec<(Block, Vec<DropEnt>)>,
+    pub pad_live_buf: Vec<(u32, DropEnt)>,
+    pub pad_key_buf: Vec<u32>,
     pub unwind_override: Option<u32>,
     pub arg_ents: Vec<DropEnt>,
     pub become_call: Option<u32>,
@@ -350,6 +356,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             flags: sc.flags,
             init_blk,
             body_blk,
+            init_br_op: 0,
             panics: sc.panics,
             caller_loc: None,
             site: u32::MAX,
@@ -376,6 +383,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             ent_seq: 0,
             pads: sc.pads,
             pending_pads: sc.pending_pads,
+            pad_live_buf: sc.pad_live_buf,
+            pad_key_buf: sc.pad_key_buf,
             unwind_override: None,
             arg_ents: sc.arg_ents,
             become_call: None,
@@ -404,9 +413,15 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
     }
 
-    fn rollback_mod(m: &mut ModuleBuf, saved: (usize, usize, u64)) {
+    fn rollback_mod(m: &mut ModuleBuf, saved: (usize, usize, u64, usize), fid: Option<FuncId>) {
         m.block_first_op.as_mut_slice()[saved.1..m.n_blocks].fill(0);
-        (m.n_ops, m.n_blocks, m.bound_words) = saved;
+        (m.n_ops, m.n_blocks, m.bound_words) = (saved.0, saved.1, saved.2);
+        m.frame_objs.truncate(saved.3);
+        if let Some(f) = fid
+            && let Some(slot) = m.func_frame_objs.get_mut(f.0 as usize)
+        {
+            *slot = (0, 0, 0);
+        }
     }
 
     /// Lowers instance `key` into function `fid`; retries with colouring (`colour.rs`) if `far >= COLOUR_MIN`.
@@ -417,7 +432,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 self.0.far_peak = self.1;
             }
         }
-        let saved = (m.n_ops, m.n_blocks, m.bound_words);
+        let saved = (m.n_ops, m.n_blocks, m.bound_words, m.frame_objs.len());
         let (r, far) = {
             let far0 = std::mem::take(&mut cx.far_peak);
             let g = FarPeakGuard(cx, far0);
@@ -431,7 +446,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         {
             return r;
         }
-        Self::rollback_mod(m, saved);
+        Self::rollback_mod(m, saved, Some(fid));
         cx.colour_retry = true;
         let rc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key, fid))
@@ -440,7 +455,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         match rc {
             Ok(Ok(())) => Ok(()),
             _ => {
-                Self::rollback_mod(m, saved);
+                Self::rollback_mod(m, saved, Some(fid));
                 Self::with_far_retry(cx, m, |cx, m| Self::lower_key_once(cx, m, key, fid))
             }
         }
@@ -452,7 +467,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         m: &mut ModuleBuf,
         mut f: impl FnMut(&mut Cx<'a>, &mut ModuleBuf) -> R<()>,
     ) -> R<()> {
-        let saved = (m.n_ops, m.n_blocks, m.bound_words);
+        let saved = (m.n_ops, m.n_blocks, m.bound_words, m.frame_objs.len());
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, m))) {
             Ok(r) => r,
             Err(p) => {
@@ -464,12 +479,23 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 if !out_of_reach || cx.small_reserve > 0 {
                     std::panic::resume_unwind(p);
                 }
-                Self::rollback_mod(m, saved);
+                Self::rollback_mod(m, saved, None);
+                // Size `small_reserve` right up to the 4 KiB byte-reach ceiling for the active target ABI
+                // (`3648 B` on ARM64 with `OUT_ARGS = 192`, `3328 B` on x86_64 with `OUT_ARGS_X86 = 512`).
                 // Must not outlive the retry even on panic.
-                cx.small_reserve = 3584 - concorde_codegen::far::SCRATCH;
+                let out_args = out_args_for(cx.target.arch == concorde_load::Arch::X86_64);
+                cx.small_reserve = (4096 - out_args).saturating_sub(concorde_codegen::far::SCRATCH);
+                cx.did_far_frame_objs = None;
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, m)));
                 cx.small_reserve = 0;
-                r.unwrap_or_else(|p| std::panic::resume_unwind(p))
+                let stashed = cx.did_far_frame_objs.take();
+                let res = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
+                if res.is_ok()
+                    && let Some((fid, fn_start, objs)) = stashed
+                {
+                    commit_did_far_frame_objs(m, fid, fn_start, &objs);
+                }
+                res
             }
         }
     }
@@ -562,14 +588,16 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 
     /// Starts the real body: `Br init` ends the entry run (prologue and parameters; the init block, emitted by
-    /// `finish`, zeroes the drop flags and jumps to the body), then the body block begins.
+    /// `finish`, zeroes the drop flags and jumps to the body — elided to `OP_NOP` when `flags` is empty), then the
+    /// body block begins.
     pub fn begin_body(&mut self) {
+        self.init_br_op = self.b.m.n_ops;
         self.b.br(self.init_blk);
         self.b.place(self.body_blk);
     }
 
     /// Ends the function: the panic blocks of checks, the landing pads, then the zeroing of drop flags in the init
-    /// block, which jumps back to the body.
+    /// block, which jumps back to the body (elided completely when no drop flags exist on non-coro functions).
     pub fn finish(mut self) -> R<()> {
         self.b.trap();
         self.b.block();
@@ -578,19 +606,25 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         }
         self.emit_panics()?;
         self.emit_pads()?;
-        self.b.place(self.init_blk);
-        if let Some(c) = self.coro.as_mut() {
-            c.flag_slots = self.flags.clone();
-        }
-        if !self.flags.is_empty() {
-            let z = self.b.konst_new(TY_I8, 0);
-            for i in 0..self.flags.len() {
-                let f = self.flags[i];
-                self.b.copy(TY_I8, f, z);
+        if self.flags.is_empty() && self.coro.is_none() && self.init_br_op != 0 {
+            self.b.m.ops.as_mut_slice()[self.init_br_op] =
+                concorde_codegen::ir::Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
+            self.b.place(self.init_blk);
+        } else {
+            self.b.place(self.init_blk);
+            if let Some(c) = self.coro.as_mut() {
+                c.flag_slots = self.flags.clone();
             }
+            if !self.flags.is_empty() {
+                let z = self.b.konst_new(TY_I8, 0);
+                for i in 0..self.flags.len() {
+                    let f = self.flags[i];
+                    self.b.copy(TY_I8, f, z);
+                }
+            }
+            self.b.br(self.body_blk);
+            self.b.block();
         }
-        self.b.br(self.body_blk);
-        self.b.block();
         self.cx.far_peak = self.cx.far_peak.max(self.far_size);
         let far_base = if self.far_size > 0 {
             let base = self.b.slot_bytes_untracked(self.far_size.max(32), self.far_align);
@@ -598,7 +632,10 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 self.b.m.ops.as_mut_slice()[i].a += base;
             }
             if self.b.is_recording_frame_objs() {
+                let mut prev_hi = 0u32;
                 for &(o, sz) in &self.far_objs {
+                    debug_assert!(o >= prev_hi && o.saturating_add(sz) <= self.far_size);
+                    prev_hi = o.saturating_add(sz);
                     self.b.push_frame_obj(base + o, sz);
                 }
             }
@@ -620,31 +657,46 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         } else if self.coro.is_some() {
             self.b.discard_frame_objs();
             self.coro_finish()?;
-        } else if !self.cx.ceval.mode && !self.b.needs_far() {
-            let policy = self.cx.opt_policy();
-            if policy.peephole {
-                let fn_start = self.b.first_op();
-                if policy.peephole_unlimited
-                    || self.b.m.n_ops.saturating_sub(fn_start) <= crate::peephole::NORMAL_MAX_OPS
-                {
-                    // Defer peephole to parallel post-reachability (`worklist/names.rs` -> `optimize_and_prune_reachable`)
-                    // after `self.b.finish()` so dead unreached functions pay 0 ms and `x19..x22` pinning sees final frames.
-                    // `d = 2` certifies zero `Base::Far`/`Base::Huge` objects; `d = 0x8000_0000 | (align_log2 << 24) | far_base`
-                    // certifies a contiguous `Base::Far` block at `[far_base, frame)` that can slide down after scalar compaction.
-                    let tag = if self.huge_size > 0 {
-                        1
-                    } else if self.far_size == 0 {
-                        2
-                    } else if far_base > 0
-                        && far_base < 65536
-                        && self.far_align <= 64
-                        && self.far_align.is_power_of_two()
+        } else if !self.cx.ceval.mode {
+            let needs_far = self.b.needs_far();
+            if !needs_far {
+                let policy = self.cx.opt_policy();
+                if policy.peephole {
+                    let fn_start = self.b.first_op();
+                    if policy.peephole_unlimited
+                        || self.b.m.n_ops.saturating_sub(fn_start) <= crate::peephole::NORMAL_MAX_OPS
                     {
-                        crate::peephole::COMPACT_FAR_BIT | ((self.far_align.trailing_zeros() & 7) << 24) | far_base
-                    } else {
-                        1
-                    };
-                    self.b.m.ops.as_mut_slice()[fn_start].d = tag;
+                        // Defer peephole to parallel post-reachability (`worklist/names.rs` -> `optimize_and_prune_reachable`)
+                        // after `self.b.finish()` so dead unreached functions pay 0 ms and `x19..x22` pinning sees final frames.
+                        // `d = 2` certifies zero `Base::Far`/`Base::Huge` objects; `d = 0x8000_0000 | (align_log2 << 24) | far_base`
+                        // certifies a contiguous `Base::Far` block at `[far_base, frame)` that can slide down after scalar compaction.
+                        let tag = if self.huge_size > 0 {
+                            1
+                        } else if self.far_size == 0 {
+                            2
+                        } else if far_base > 0
+                            && far_base < 65536
+                            && self.far_align <= 64
+                            && self.far_align.is_power_of_two()
+                        {
+                            crate::peephole::COMPACT_FAR_BIT | ((self.far_align.trailing_zeros() & 7) << 24) | far_base
+                        } else {
+                            1
+                        };
+                        self.b.m.ops.as_mut_slice()[fn_start].d = tag;
+                    }
+                }
+            } else if self.b.is_recording_frame_objs() && self.huge_size == 0 {
+                let fn_start = self.b.first_op();
+                let end = self.b.m.n_ops;
+                if end > fn_start + 1 {
+                    let objs = build_did_far_frame_objs(
+                        self.b.recorded_frame_objs(),
+                        &self.b.m.ops.as_slice()[fn_start + 1..end],
+                    );
+                    if !objs.is_empty() {
+                        self.cx.did_far_frame_objs = Some((self.b.id.0, fn_start, objs));
+                    }
                 }
             }
         }
@@ -707,8 +759,15 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         if let Some(last) = self.scopes.last()
             && !last.is_empty()
         {
-            let ents = last.clone();
-            self.drop_in_order(ents.iter().rev().copied())?;
+            let len = last.len();
+            if len <= 8 {
+                let mut buf = [last[0]; 8];
+                buf[..len].copy_from_slice(last);
+                self.drop_in_order(buf[..len].iter().rev().copied())?;
+            } else {
+                let ents = last.clone();
+                self.drop_in_order(ents.iter().rev().copied())?;
+            }
         }
         self.pop_scope_quiet();
         Ok(())
@@ -770,6 +829,107 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 }
 
+/// Reconstructs exact, strictly pairwise-disjoint `(offset, size)` frame objects for a `did_far == true` function
+/// right before `FuncBuilder::finish` runs `far::legalize`.
+///
+/// `recorded_objs` (`FuncBuilder::recorded_frame_objs()`) carries every `slot`, `slot_bytes`, `pair_slot`, and
+/// `push_frame_obj` (`Base::Far`) allocation so multi-word objects written field-by-field (such as `TY_I128`
+/// `&str`/`&[T]` params/retvals split into two `TY_I64` ops, or `format_args!` `[Argument; N]` arrays) stay
+/// intact as single objects instead of shattering into 8-byte pieces. Merging `recorded_objs` with pre-legalize
+/// `pre_ops` (`OP_COPYN` and `op_accesses`) on strict overlap (`lo < cur_hi`) keeps adjacent distinct locals
+/// separate while ensuring every far operand legalized by `far::legalize` into `OP_FRAMEADDR` is covered.
+pub(crate) fn build_did_far_frame_objs(
+    recorded_objs: &[(u32, u32)],
+    pre_ops: &[concorde_codegen::ir::Op],
+) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(recorded_objs.len() + pre_ops.len().min(512));
+    for &(o, sz) in recorded_objs {
+        if sz > 0
+            && let Some(hi) = o.checked_add(sz)
+        {
+            ranges.push((o, hi));
+        }
+    }
+    for op in pre_ops {
+        if op.code == OP_COPYN {
+            if op.b > 0 {
+                if let Some(hi) = op.d.checked_add(op.b) {
+                    ranges.push((op.d, hi));
+                }
+                if let Some(hi) = op.a.checked_add(op.b) {
+                    ranges.push((op.a, hi));
+                }
+            }
+            continue;
+        }
+        let (accs, n) = crate::peephole::classify::op_accesses(op);
+        for acc in &accs[..n] {
+            if acc.size == 0 {
+                continue;
+            }
+            let off = match acc.field {
+                0 => op.d,
+                1 => op.a,
+                _ => op.b,
+            };
+            if let Some(hi) = off.checked_add(acc.size as u32) {
+                ranges.push((off, hi));
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    let (mut cur_lo, mut cur_hi) = ranges[0];
+    for &(lo, hi) in &ranges[1..] {
+        if lo < cur_hi {
+            if hi > cur_hi {
+                cur_hi = hi;
+            }
+        } else {
+            out.push((cur_lo, cur_hi - cur_lo));
+            cur_lo = lo;
+            cur_hi = hi;
+        }
+    }
+    out.push((cur_lo, cur_hi - cur_lo));
+    out
+}
+
+/// Validates `objs` against the final post-`FuncBuilder::finish` prologue frame size and installs them on `m`.
+fn commit_did_far_frame_objs(m: &mut ModuleBuf, fid: u32, fn_start: usize, objs: &[(u32, u32)]) {
+    let Some(pro) = m.ops.as_slice().get(fn_start).copied() else {
+        return;
+    };
+    if pro.code != OP_PROLOGUE || pro.ty != TY_I64 {
+        return;
+    }
+    let pro_sub = (pro.flags & 7) as u8;
+    let rec_frame: u64 = match pro_sub {
+        0 => pro.a as u64,
+        1 => (pro.a as u64) | ((pro.b as u64) << 32),
+        _ => return,
+    };
+    if rec_frame == 0 || rec_frame >= (1 << 24) {
+        return;
+    }
+    if m.func_frame_objs.get(fid as usize).is_some_and(|x| x.1 > 0) {
+        return;
+    }
+    let mut prev_hi = 0u64;
+    for &(o, sz) in objs {
+        let lo = o as u64;
+        let hi = lo + sz as u64;
+        if sz == 0 || lo < prev_hi || hi > rec_frame {
+            return;
+        }
+        prev_hi = hi;
+    }
+    m.set_func_frame_objs(fid, objs, rec_frame as u32);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +968,8 @@ mod tests {
         sc.part_flags.insert(8, vec![(vec![0], 9)]);
         sc.pads.insert(vec![1], Block(2));
         sc.pending_pads.push((Block(2), vec![de]));
+        sc.pad_live_buf.push((0, de));
+        sc.pad_key_buf.push(1);
         sc.arg_ents.push(de);
         sc.or_alias.insert(12, 13);
         sc.level_stack.push(Some(1));
@@ -826,10 +988,117 @@ mod tests {
         assert!(sc.temp_moved.is_empty() && sc.box_temps.is_empty() && sc.fields_only.is_empty());
         assert!(sc.open_temps.is_empty() && sc.dropping.is_empty() && sc.part_flags.is_empty());
         assert!(sc.pads.is_empty() && sc.pending_pads.is_empty() && sc.arg_ents.is_empty());
+        assert!(sc.pad_live_buf.is_empty() && sc.pad_key_buf.is_empty());
         assert!(sc.or_alias.is_empty() && sc.level_stack.is_empty() && sc.built_args.is_empty());
         assert_eq!(sc.scopes.len(), 1);
         assert!(sc.scopes[0].is_empty());
         assert_eq!(sc.free_scopes.len(), 2, "extra inner scopes must recycle into free_scopes");
         assert!(sc.free_scopes.iter().all(|v| v.is_empty()));
+    }
+
+    #[test]
+    fn did_far_frame_objs_reconstructs_disjoint_objects_and_commits_exact_rec_frame() {
+        use concorde_codegen::ir::{Caps, Op};
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+        m.record_frame_objs = true;
+        let fid = m.declare_func();
+        let mut b = FuncBuilder::new(&mut m, fid, OUT_ARGS);
+        let small_reserve = (4096 - OUT_ARGS).saturating_sub(concorde_codegen::far::SCRATCH);
+        assert_eq!(small_reserve, 3648);
+        b.allow_far();
+        b.reserve_small(small_reserve);
+
+        // `TY_I128` param (split into two 8 B `OP_PARAM(TY_I64)` ops — e.g. `&str` passed to `format_args!`),
+        // direct 32 B `slot_bytes` written field-by-field (`off+0, +8, +16, +24`), two adjacent 16 B structs,
+        // a far scalar, a far `pair_slot` overflow pair, and two adjacent `Base::Far` structs.
+        let str_param = b.params(&[TY_I128])[0];
+        let fmt_args = b.slot_bytes(32, 8);
+        let s1 = b.slot_bytes(16, 8);
+        let s2 = b.slot_bytes(16, 8);
+        assert_eq!(s2, s1 + 16, "s1 and s2 must be adjacent in frame");
+        let _pad = b.slot_bytes_untracked(8192, 16);
+        let far_byte = b.slot_bytes(1, 1);
+        let far_ovf = b.pair_slot(TY_I64);
+        let far_val = b.slot(TY_I64);
+        let ptr_slot = b.slot(TY_PTR);
+        let far_base = b.slot_bytes_untracked(128, 16);
+        b.push_frame_obj(far_base, 64);
+        b.push_frame_obj(far_base + 64, 64);
+
+        // Emit field-by-field writes into `fmt_args` (32 B) & `s1`, escaping `OP_FRAMEADDR` of `str_param` /
+        // `fmt_args` / `s1`, far `OP_COPYN`, far `OP_ADDOVF`, and far `OP_JMPNZ`.
+        let tgt = b.new_block();
+        b.frame_addr(ptr_slot, str_param);
+        b.frame_addr(ptr_slot, fmt_args);
+        b.copy(TY_I64, fmt_args, far_val);
+        b.copy(TY_I64, fmt_args + 8, far_val);
+        b.copy(TY_I64, fmt_args + 16, far_val);
+        b.copy(TY_I64, fmt_args + 24, far_val);
+        b.frame_addr(ptr_slot, s1);
+        b.copy(TY_I64, s1, far_val);
+        b.copy(TY_I64, s1 + 8, far_val);
+        b.op(OP_COPYN, TY_I8, 0, far_base, s2, 16);
+        b.op(OP_ADDOVF_U, TY_I64, 0, far_ovf, far_val, far_val);
+        b.jmp_nz(far_ovf + 8, tgt);
+        b.jmp_nz(far_byte, tgt);
+        b.place(tgt);
+        b.ret();
+
+        assert!(b.needs_far(), "far OP_JMPNZ / OP_ADDOVF / OP_COPYN must trigger far::legalize");
+        let fn_start = b.first_op();
+        let end = b.m.n_ops;
+        let objs = build_did_far_frame_objs(
+            b.recorded_frame_objs(),
+            &b.m.ops.as_slice()[fn_start + 1..end],
+        );
+        b.finish();
+
+        // `FuncBuilder::finish` skips `set_func_frame_objs` when `did_far == true`; verify our commit populates it.
+        assert!(m.func_frame_objs.get(fid.0 as usize).is_none_or(|x| x.1 == 0));
+        commit_did_far_frame_objs(&mut m, fid.0, fn_start, &objs);
+
+        let (st, ln, rec_frame) = m.func_frame_objs[fid.0 as usize];
+        assert!(ln > 0);
+        let pro = m.ops.as_slice()[fn_start];
+        let pro_frame = if (pro.flags & 7) == 1 {
+            (pro.a as u64) | ((pro.b as u64) << 32)
+        } else {
+            pro.a as u64
+        };
+        assert_eq!(rec_frame as u64, pro_frame, "rec_frame must match final OP_PROLOGUE exactly");
+        let stored = &m.frame_objs[st as usize..(st + ln) as usize];
+        assert!(
+            stored.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0),
+            "stored did_far frame_objs must be strictly pairwise disjoint: {stored:?}"
+        );
+        // `TY_I128` param (`&str`) & 32 B `slot_bytes` written field-by-field MUST stay single intact objects!
+        assert!(
+            stored.contains(&(str_param, 16)),
+            "TY_I128 param split into two TY_I64 OP_PARAMs must stay one 16 B object: {stored:?}"
+        );
+        assert!(
+            stored.contains(&(fmt_args, 32)),
+            "32 B slot_bytes written field-by-field must stay one 32 B object: {stored:?}"
+        );
+        // Adjacent structs stay separate (`s1` absorbed its 8 B sub-field copies without merging into `s2`).
+        assert!(stored.contains(&(s1, 16)), "s1 must remain an isolated 16 B object: {stored:?}");
+        assert!(stored.contains(&(s2, 16)), "s2 must remain separate from adjacent s1: {stored:?}");
+        // Far overflow pair absorbs its value (`far_ovf..+8`) + flag (`far_ovf+8..+9`) into one 9 B range.
+        assert!(stored.contains(&(far_ovf, 9)), "far OP_ADDOVF pair must merge into 9 B range: {stored:?}");
+        // Adjacent `Base::Far` objects stay separate (and `OP_COPYN` of 16 B into `far_base` stayed inside `(far_base, 64)`).
+        assert!(stored.contains(&(far_base, 64)), "far_objs[0] must stay 64 B: {stored:?}");
+        assert!(stored.contains(&(far_base + 64, 64)), "far_objs[1] must stay 64 B: {stored:?}");
+        // Every post-legalize `OP_FRAMEADDR` target must lie inside one recorded object.
+        let post_ops: &[Op] = &m.ops.as_slice()[fn_start + 1..m.n_ops];
+        for op in post_ops.iter().filter(|o| o.code == OP_FRAMEADDR) {
+            assert!(
+                stored.iter().any(|&(o, sz)| op.a >= o && op.a < o + sz),
+                "post-legalize OP_FRAMEADDR({}) uncovered by {stored:?}",
+                op.a
+            );
+        }
     }
 }

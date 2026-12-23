@@ -206,12 +206,17 @@ impl Cx<'_> {
         opaque_in_body_in(w, facts, self.tcx(), f, tb, op)
     }
 
-    /// Field types that hold an opaque type (only a type alias `impl Trait` can: `Inner::Captured(LazyLock<Capture,
-    /// LazyResolve>)` in `std::backtrace`) get its hidden type in the ADT table, which the layout reads without the
-    /// typed bodies. Before the lowering shards share the table.
-    pub fn reveal_field_opaques(&mut self) -> R<()> {
-        let mut todo: Vec<(u32, usize, usize, u32)> = vec![];
+    /// Single-pass ADT table preparation: reveals field opaques (`reveal_field_opaques`) and evaluates const-eval
+    /// enum discriminants (`fix_discriminants`) in ONE scan over `table().adts` before the lowering shards share it.
+    pub fn prepare_adt_table(&mut self) -> R<()> {
+        let mut op_todo: Vec<(u32, usize, usize, u32)> = vec![];
+        let mut discr_todo: Vec<u32> = vec![];
         for (&def, info) in self.lc.tcx.table().adts.iter() {
+            if info.kind == concorde_layout::AdtKind::Enum
+                && matches!(&info.discrs, Err(e) if e == "discriminant needs const evaluation")
+            {
+                discr_todo.push(def);
+            }
             for (vi, v) in info.variants.iter().enumerate() {
                 for (fi, f) in v.iter().enumerate() {
                     if let concorde_layout::Field::Ty(t) = *f
@@ -219,24 +224,40 @@ impl Cx<'_> {
                         && t & CONST_TAG == 0
                         && self.lc.tcx.solver.tcx.arg_flags(t) & tf::HAS_OPAQUE != 0
                     {
-                        todo.push((def, vi, fi, t));
+                        op_todo.push((def, vi, fi, t));
                     }
                 }
             }
         }
-        // In def order: the types the reveal interns do not depend on the table's hash order.
-        todo.sort_unstable();
-        let mut done = vec![];
-        for (def, vi, fi, t) in todo {
-            // A field whose defining body does not check keeps the opaque (its layout fails as before).
+        if op_todo.is_empty() && discr_todo.is_empty() {
+            return Ok(());
+        }
+        op_todo.sort_unstable();
+        let mut op_done = Vec::with_capacity(op_todo.len());
+        for (def, vi, fi, t) in op_todo {
             if let Ok(r) = self.reveal(t) {
-                done.push((def, vi, fi, r));
+                op_done.push((def, vi, fi, r));
             }
         }
+        discr_todo.sort_unstable();
+        let mut discr_done = Vec::with_capacity(discr_todo.len());
+        for def in discr_todo {
+            if let Ok(v) = self.discriminants(def) {
+                discr_done.push((def, v));
+            }
+        }
+        if op_done.is_empty() && discr_done.is_empty() {
+            return Ok(());
+        }
         let Some(table) = self.lc.tcx.table_mut() else { return Err("the ADT table is shared already".into()) };
-        for (def, vi, fi, r) in done {
+        for (def, vi, fi, r) in op_done {
             if let Some(f) = table.adts.get_mut(&def).and_then(|a| a.variants.get_mut(vi)).and_then(|v| v.get_mut(fi)) {
                 *f = concorde_layout::Field::Ty(r);
+            }
+        }
+        for (def, v) in discr_done {
+            if let Some(a) = table.adts.get_mut(&def) {
+                a.discrs = Ok(v);
             }
         }
         Ok(())
@@ -261,40 +282,7 @@ impl Cx<'_> {
         terms.into_iter().find_map(|t| self.opaque_at(t, ret, op))
     }
 
-    /// Enum discriminants the ADT table could not take from their tokens (`Bar = { let x = 1; 3 }`, `Boo = *[&FOO;
-    /// 4][3]`) are evaluated as the anonymous consts the checker made of them (`prep::anon`, keyed by variant and
-    /// `DISCR` node), a variant without one being the previous plus one. Before the lowering shards share the table;
-    /// an enum whose discriminants do not all evaluate keeps its error (its layout fails as before).
-    pub fn fix_discriminants(&mut self) -> R<()> {
-        let mut todo: Vec<u32> = self
-            .lc
-            .tcx
-            .table()
-            .adts
-            .iter()
-            .filter(|(_, a)| {
-                a.kind == concorde_layout::AdtKind::Enum
-                    && matches!(&a.discrs, Err(e) if e == "discriminant needs const evaluation")
-            })
-            .map(|(&d, _)| d)
-            .collect();
-        todo.sort_unstable();
-        let mut done = vec![];
-        for def in todo {
-            if let Ok(v) = self.discriminants(def) {
-                done.push((def, v));
-            }
-        }
-        let Some(table) = self.lc.tcx.table_mut() else { return Err("the ADT table is shared already".into()) };
-        for (def, v) in done {
-            if let Some(a) = table.adts.get_mut(&def) {
-                a.discrs = Ok(v);
-            }
-        }
-        Ok(())
-    }
-
-    /// The discriminant bits of each variant of enum `def` (`fix_discriminants`).
+    /// The discriminant bits of each variant of enum `def` (`prepare_adt_table`).
     fn discriminants(&mut self, def: u32) -> R<Vec<u128>> {
         let it = self.lc.tcx.table().adts.get(&def).ok_or("no ADT")?.repr.discr_type();
         let bits = it.integer().size() * 8;
@@ -307,12 +295,12 @@ impl Cx<'_> {
             Integer::I128 => 4,
         };
         let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
-        let vars = self.f.variants.get(&def).cloned().ok_or("enum without variants")?;
+        let vars: &[u32] = self.f.variants.get(&def).ok_or("enum without variants")?;
         let prov = self.need_prov("enum_discrs")?;
         let dump = prov.dump;
         let mut out = Vec::with_capacity(vars.len());
         let mut next: u128 = 0;
-        for v in vars {
+        for &v in vars {
             let node = self.w.defs[v as usize].node;
             let discr = dump.children(node).into_iter().find(|&c| dump.kind(c) == concorde_syntax::ast::DISCR);
             if let Some(dn) = discr {
@@ -793,22 +781,9 @@ impl Cx<'_> {
                 return Ok(self.cache_tl(t, l));
             }
         }
-        if compound {
-            self.fix_shapes(t)?;
-            self.measure_coros(t)?;
-        }
-        // `&[]` whose element type the checker left open (`[_; 0]`): zero bytes, strictest alignment.
-        if k == tk::ARRAY {
-            let e = self.ent(t);
-            let len = self.list(e[2]);
-            if self.tkind(e[1]) == tk::INFER && len.len() >= 3 && len[0] == concorde_ty::consts::ck::VALUE && len[2] == 0 {
-                let z = self.tcx().mk(tk::ARRAY, ty::UINT0 + 4, e[2]);
-                let x = self.tl(z)?;
-                self.tls.insert(t, x.clone());
-                return Ok(x);
-            }
-        }
-        // 64-stripe canonical layout cache strictly for shard-local monomorphized ADTs (`t >= shared_below`).
+        // 64-stripe canonical layout cache strictly for clean shard-local monomorphized ADTs (`t >= shared_below`):
+        // only ADTs with zero fixed shapes and zero reachable coroutines are cached here, so a hit skips both
+        // `prepare_compound_layout` and `layout_of` and marks `shapes_seen` + `coro.seen` so outer ADTs stop here too.
         let mut canon_ok = false;
         if k == tk::ADT
             && self.coro.placeholders.is_empty()
@@ -821,8 +796,27 @@ impl Cx<'_> {
             canon_ok = crate::canon::canon_ty_into(&self.lc.tcx.solver.tcx, p, t, &mut buf, &mut again);
             (self.canon_buf, self.canon_again) = (buf, again);
             if canon_ok && let Some(l) = self.sh.canon_layouts.get(&self.canon_buf) {
+                self.shapes_seen.insert(t);
+                self.coro.seen.insert(t, ());
                 self.lc.insert_cached(t, l.clone());
                 return Ok(self.cache_tl(t, l));
+            }
+        }
+        let (any_fixed, any_coro) = if compound { self.prepare_compound_layout(t)? } else { (false, false) };
+        // `&[]` whose element type the checker left open (`[_; 0]`): zero bytes, strictest alignment.
+        if k == tk::ARRAY {
+            let e = self.ent(t);
+            if self.tkind(e[1]) == tk::INFER {
+                let is_zero_len = {
+                    let len = self.tcx().list(e[2]);
+                    len.len() >= 3 && len[0] == concorde_ty::consts::ck::VALUE && len[2] == 0
+                };
+                if is_zero_len {
+                    let z = self.tcx().mk(tk::ARRAY, ty::UINT0 + 4, e[2]);
+                    let x = self.tl(z)?;
+                    self.tls.insert(t, x.clone());
+                    return Ok(x);
+                }
             }
         }
         let l = match self.lc.layout_of(t) {
@@ -836,7 +830,7 @@ impl Cx<'_> {
                 }
             }
         };
-        if canon_ok && self.coro.placeholders.is_empty() {
+        if canon_ok && !any_fixed && !any_coro && self.coro.placeholders.is_empty() {
             self.sh.canon_layouts.put(&self.canon_buf, l.clone());
         }
         if !self.coro.placeholders.is_empty() {
@@ -855,10 +849,14 @@ impl Cx<'_> {
 
     /// The pointee of a `Box<T, A>`.
     pub fn box_inner(&mut self, t: u32) -> Option<u32> {
-        if self.tkind(t) != tk::ADT || self.ent(t)[1] != self.sess.lang.boxed {
+        if self.tkind(t) != tk::ADT {
             return None;
         }
-        self.targs(t).first().copied()
+        let e = self.ent(t);
+        if e[1] != self.sess.lang.boxed {
+            return None;
+        }
+        self.tcx().list(e[2]).first().copied()
     }
 
     /// Whether pointers to `t` carry metadata (slices, `str`, `dyn`; `extern type` tails have thin pointers).

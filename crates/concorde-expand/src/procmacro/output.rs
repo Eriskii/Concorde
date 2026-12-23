@@ -195,20 +195,21 @@ fn pm_stage_text(
     (lo, hi)
 }
 
-/// Fast 64-slot direct-mapped hash for L1 symbol caching across repetitive proc-macro outputs.
+/// Fast 256-slot direct-mapped hash for L1 symbol caching across repetitive proc-macro outputs (`TyEncodable`,
+/// `HashStable`, `serde`, `bevy_reflect`).
 #[inline(always)]
 fn sym_cache_slot(b: &[u8]) -> usize {
     let n = b.len();
     if n == 0 {
         return 0;
     }
-    let h = (b[0] as usize)
-        .wrapping_mul(31)
-        .wrapping_add(b[n - 1] as usize)
-        .wrapping_mul(17)
-        .wrapping_add(b[n >> 1] as usize)
-        .wrapping_add(n.wrapping_mul(13));
-    h & 63
+    let h = ((b[0] as usize)
+        .wrapping_mul(0x9E37_79B1)
+        ^ (b[n - 1] as usize).wrapping_mul(0x85EB_CA6B)
+        ^ (b[n >> 1] as usize).wrapping_mul(0xC2B2_AE35)
+        ^ n.wrapping_mul(0x27D4_EB2D))
+        >> 16;
+    h & 255
 }
 
 impl Expander {
@@ -278,7 +279,7 @@ impl Expander {
         let src = &self.src;
         let pm = self.pm.as_deref();
         let syms = &self.syms;
-        let mut sym_cache: [(&'a [u8], u32); 64] = [(&[], NO_SYM); 64];
+        let mut sym_cache: [(&'a [u8], u32); 256] = [(&[], NO_SYM); 256];
         let mut push_sym = |tok_off: usize, bytes: &'a [u8]| -> u32 {
             let slot = sym_cache_slot(bytes);
             let cached = sym_cache[slot];
@@ -628,7 +629,7 @@ impl Expander {
         let mut open: Vec<(u8, bool)> = Vec::with_capacity(16);
         let mut scratch = String::with_capacity(64);
         let mut last_ext: (u32, Option<PmSpan>) = (u32::MAX, None);
-        let mut sym_cache: [(&'a [u8], u32); 64] = [(&[], NO_SYM); 64];
+        let mut sym_cache: [(&'a [u8], u32); 256] = [(&[], NO_SYM); 256];
         let mut intern_sym = |syms: &mut Symbols, src: &mut Source, _j: usize, bytes: &'a [u8]| -> u32 {
             let slot = sym_cache_slot(bytes);
             let cached = sym_cache[slot];

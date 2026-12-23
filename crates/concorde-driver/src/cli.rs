@@ -585,6 +585,17 @@ pub(crate) fn parse_target(args: &[String]) -> Result<concorde_load::TargetSpec,
 /// The build settings of a command line (`concorde build`'s or rustc's), with `edition` when it names none: the user
 /// crate's edition and extra `--cfg`s (`name` or `name="value"`), its codegen options, libraries and names.
 pub(crate) fn cfg_of(args: &[String], edition: u16, target: concorde_load::TargetSpec) -> pipeline::Cfg {
+    cfg_of_with_mode(args, edition, target, true)
+}
+
+/// Like [`cfg_of`], skipping hardware capability / thread-pool / superopt-budget discovery when `for_compile` is
+/// `false` (non-compiled `--crate-type=lib` manifests & `--print` probes that never spawn worker threads).
+pub(crate) fn cfg_of_with_mode(
+    args: &[String],
+    edition: u16,
+    target: concorde_load::TargetSpec,
+    for_compile: bool,
+) -> pipeline::Cfg {
     let edition = match long_values(args, "--edition").last() {
         Some(e) => e.parse().unwrap_or_else(|_| usage()),
         None => edition,
@@ -613,15 +624,19 @@ pub(crate) fn cfg_of(args: &[String], edition: u16, target: concorde_load::Targe
     });
     let (lib_dirs, framework_dirs) = parse_lib_search(args);
     let (libs, frameworks) = parse_link_libs(args);
-    let build_script = is_cargo_build_script(args);
-    let threads = explicit_threads(args).unwrap_or_else(|| {
-        let caps = concorde_cpu::Capabilities::global();
-        if build_script && !caps.pinned {
-            build_script_threads(caps.cpu_threads)
-        } else {
-            default_threads()
-        }
-    });
+    let build_script = for_compile && is_cargo_build_script(args);
+    let threads = if for_compile {
+        explicit_threads(args).unwrap_or_else(|| {
+            let caps = concorde_cpu::Capabilities::global();
+            if build_script && !caps.pinned {
+                build_script_threads(caps.cpu_threads)
+            } else {
+                default_threads()
+            }
+        })
+    } else {
+        1
+    };
     let opt_mode = cg.effective_opt_mode(build_script);
     let panic_abort = match cg.last("panic") {
         Some(Some("abort")) => true,
@@ -640,39 +655,49 @@ pub(crate) fn cfg_of(args: &[String], edition: u16, target: concorde_load::Targe
             }
         }
     }
-    let under_cargo = std::env::var_os("CARGO_MAKEFLAGS").is_some() || std::env::var_os("CARGO_PKG_NAME").is_some();
-    let incremental = parse_incremental_dir(args, &cg, under_cargo);
-    let mut incremental_explicit = false;
-    for a in args {
-        if a == "--" {
-            break;
+    let (incremental, incremental_explicit) = if for_compile {
+        let under_cargo = std::env::var_os("CARGO_MAKEFLAGS").is_some() || std::env::var_os("CARGO_PKG_NAME").is_some();
+        let incremental = parse_incremental_dir(args, &cg, under_cargo);
+        let mut incremental_explicit = false;
+        for a in args {
+            if a == "--" {
+                break;
+            }
+            if a == "--incremental" || a.starts_with("--incremental=") {
+                incremental_explicit = true;
+            } else if a == "--no-incremental" {
+                incremental_explicit = false;
+            }
         }
-        if a == "--incremental" || a.starts_with("--incremental=") {
-            incremental_explicit = true;
-        } else if a == "--no-incremental" {
-            incremental_explicit = false;
-        }
-    }
-    let superopt_budget_arg = long_values(args, "--superopt-budget").pop();
-    let superopt_budget = superopt_budget_arg
-        .as_deref()
-        .or_else(|| cg.superopt_budget_raw())
-        .and_then(|raw| concorde_superopt::parse_budget_spec(raw).ok())
-        .or_else(|| {
-            std::env::var("CONCORDE_SUPEROPT_BUDGET")
-                .ok()
-                .and_then(|raw| concorde_superopt::parse_budget_spec(&raw).ok())
-        });
-    let superopt_cache = long_values(args, "--superopt-cache").pop().map(std::path::PathBuf::from);
-    let no_superopt_cache = args.iter().any(|a| a == "--no-superopt-cache");
-    let superopt_oracle = args.iter().any(|a| a == "--superopt-oracle");
-    let superopt_progress = args.iter().any(|a| a == "--superopt-progress");
-    let superopt = args.iter().any(|a| a == "--superopt")
-        || matches!(opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250)
-        || superopt_budget_arg.is_some()
-        || superopt_cache.is_some()
-        || superopt_oracle
-        || superopt_progress;
+        (incremental, incremental_explicit)
+    } else {
+        (None, false)
+    };
+    let (superopt_budget, superopt_cache, no_superopt_cache, superopt_oracle, superopt_progress, superopt) = if for_compile {
+        let superopt_budget_arg = long_values(args, "--superopt-budget").pop();
+        let superopt_budget = superopt_budget_arg
+            .as_deref()
+            .or_else(|| cg.superopt_budget_raw())
+            .and_then(|raw| concorde_superopt::parse_budget_spec(raw).ok())
+            .or_else(|| {
+                std::env::var("CONCORDE_SUPEROPT_BUDGET")
+                    .ok()
+                    .and_then(|raw| concorde_superopt::parse_budget_spec(&raw).ok())
+            });
+        let superopt_cache = long_values(args, "--superopt-cache").pop().map(std::path::PathBuf::from);
+        let no_superopt_cache = args.iter().any(|a| a == "--no-superopt-cache");
+        let superopt_oracle = args.iter().any(|a| a == "--superopt-oracle");
+        let superopt_progress = args.iter().any(|a| a == "--superopt-progress");
+        let superopt = args.iter().any(|a| a == "--superopt")
+            || matches!(opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250)
+            || superopt_budget_arg.is_some()
+            || superopt_cache.is_some()
+            || superopt_oracle
+            || superopt_progress;
+        (superopt_budget, superopt_cache, no_superopt_cache, superopt_oracle, superopt_progress, superopt)
+    } else {
+        (None, None, false, false, false, false)
+    };
     let merge_rodata = args.iter().any(|a| a == "--merge-rodata")
         || matches!(opt_mode, concorde_lower::opt_mode::OS | concorde_lower::opt_mode::OZ);
     let compact_eh = args.iter().any(|a| a == "--compact-eh") || opt_mode == concorde_lower::opt_mode::OZ;

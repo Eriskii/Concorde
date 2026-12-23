@@ -128,6 +128,9 @@ pub struct Merged {
     pub head_cap: usize,
     /// New node of the definition of every `macro` (2.0, opaque) macro that was emitted (`inputs::ctx_tables`).
     pub opaque_defs: FxMap<u32, u32>,
+    /// Expander definition nodes of every `macro_rules!` declared inside a body (reused by `inputs::ctx_tables`
+    /// instead of re-walking `ex.macros`).
+    pub local_rules: Vec<u32>,
     /// New node of the definition of every `macro_rules!` declared inside a body that was emitted (`local_rules`;
     /// `inputs::ctx_tables`: where such a macro's body sees the locals).
     pub local_rules_defs: FxMap<u32, u32>,

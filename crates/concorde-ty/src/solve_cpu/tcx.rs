@@ -165,19 +165,25 @@ pub struct Tcx {
     infer_ids: Vec<[u32; 3]>,
     /// Build-wide 64-stripe goal cache shared across frozen clones (check workers + lowering shards).
     pub(crate) shared_goals: Arc<super::shared_cache::SharedGoalCache>,
+    /// Whether any frozen layer in `layers` holds a `tk::INFER` entry (false on normal header-lowered bases,
+    /// letting `mk(tk::INFER, ..)` skip probing the large frozen `layers` maps).
+    layers_have_infer: bool,
+    /// Whether `own_ents` holds a `tk::INFER` entry (folded into `layers_have_infer` on `freeze`/`clone`).
+    own_has_infer: bool,
 }
 
 impl Clone for Tcx {
     /// Shares this interner's frozen tables and hash maps via `Arc` (0-byte copy when frozen), starting with empty
     /// `own_*` extensions.
     fn clone(&self) -> Tcx {
-        let (base_ents, base_pool, layers, shared_goals) =
+        let (base_ents, base_pool, layers, shared_goals, layers_have_infer) =
             if self.own_ents.is_empty() && self.own_pool.is_empty() && self.own.is_empty() {
                 (
                     Arc::clone(&self.base_ents),
                     Arc::clone(&self.base_pool),
                     self.layers.clone(),
                     Arc::clone(&self.shared_goals),
+                    self.layers_have_infer,
                 )
             } else {
                 let (n_ents, pool_len) = (self.n_ents(), self.pool_len());
@@ -209,6 +215,7 @@ impl Clone for Tcx {
                     Arc::clone(&snap.pool),
                     layers,
                     Arc::new(super::shared_cache::SharedGoalCache::new()),
+                    self.layers_have_infer || self.own_has_infer,
                 )
             };
         Tcx {
@@ -222,6 +229,8 @@ impl Clone for Tcx {
             scratch: Default::default(),
             infer_ids: self.infer_ids.clone(),
             shared_goals,
+            layers_have_infer,
+            own_has_infer: false,
         }
     }
 }
@@ -230,21 +239,34 @@ impl Tcx {
     /// Copies the GPU interner into frozen shared `Arc` base tables. Flags are recomputed so that consts count (a const
     /// parameter is `HAS_PARAM`).
     pub fn from_view(v: TyView<'_>, pool_words: usize) -> Tcx {
-        let n = v.n_types;
-        let src_ents = &v.ents[..n];
-        let base_pool: Arc<[u32]> = Arc::from(&v.pool[..pool_words.max(1)]);
+        Self::from_slices(&v.ents[..v.n_types], &v.pool[..pool_words.max(1)], true)
+    }
+
+    /// Builds a frozen `Tcx` from already-validated tables whose `e[3]` flags are already computed (e.g. `CheckedPack`
+    /// deserialization), skipping the redundant `compute_all_flags` pass while building `tmap`/`lmap` in parallel.
+    pub fn from_frozen_tables(ents: &[[u32; 4]], pool: &[u32]) -> Tcx {
+        Self::from_slices(ents, if pool.is_empty() { &[0] } else { pool }, false)
+    }
+
+    fn from_slices(src_ents: &[[u32; 4]], src_pool: &[u32], recompute_flags: bool) -> Tcx {
+        let n = src_ents.len();
+        let base_pool: Arc<[u32]> = Arc::from(src_pool);
         let build_tmap = |ents: &[[u32; 4]]| {
             let mut tmap = FxMap::default();
             tmap.reserve(ents.len());
+            let mut has_infer = false;
             for (id, e) in ents.iter().enumerate().skip(1) {
+                if e[0] == tk::INFER {
+                    has_infer = true;
+                }
                 tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
             }
-            tmap
+            (tmap, has_infer)
         };
         let build_lmap = |pool: &[u32]| {
             let mut lmap: FxMap<u64, u32> = FxMap::default();
             let mut lmore: FxMap<u64, Vec<u32>> = FxMap::default();
-            lmap.reserve((pool.len() / 4).max(16));
+            lmap.reserve((pool.len() / 3).max(16));
             let mut p = 0usize;
             while p < pool.len() {
                 let len = pool[p] as usize;
@@ -280,21 +302,24 @@ impl Tcx {
         let build_ents = |src: &[[u32; 4]], pool: &[u32]| {
             // Single allocation: copy once into `Arc` and fill `e[3]` (flags) in place without a second copy.
             let mut ents: Arc<[[u32; 4]]> = Arc::from(src);
-            if let Some(s) = Arc::get_mut(&mut ents) {
+            if recompute_flags
+                && let Some(s) = Arc::get_mut(&mut ents)
+            {
                 compute_all_flags(s, pool);
             }
             ents
         };
-        let (base_ents, tmap, (lmap, lmore)) = if n >= 4096 {
-            std::thread::scope(|sc| {
-                let h_l = sc.spawn(|| build_lmap(&base_pool));
-                let h_t = sc.spawn(|| build_tmap(src_ents));
-                let be = build_ents(src_ents, &base_pool);
-                (be, h_t.join().unwrap(), h_l.join().unwrap())
-            })
-        } else {
-            (build_ents(src_ents, &base_pool), build_tmap(src_ents), build_lmap(&base_pool))
-        };
+        let (base_ents, (tmap, layers_have_infer), (lmap, lmore)) =
+            if n >= 4096 && concorde_cpu::Capabilities::global().cpu_threads >= 3 {
+                std::thread::scope(|sc| {
+                    let h_l = sc.spawn(|| build_lmap(&base_pool));
+                    let h_t = sc.spawn(|| build_tmap(src_ents));
+                    let be = build_ents(src_ents, &base_pool);
+                    (be, h_t.join().unwrap(), h_l.join().unwrap())
+                })
+            } else {
+                (build_ents(src_ents, &base_pool), build_tmap(src_ents), build_lmap(&base_pool))
+            };
         Tcx {
             base_ents,
             own_ents: Vec::new(),
@@ -310,6 +335,8 @@ impl Tcx {
             scratch: Default::default(),
             infer_ids: Vec::new(),
             shared_goals: Arc::new(super::shared_cache::SharedGoalCache::new()),
+            layers_have_infer,
+            own_has_infer: false,
         }
     }
 
@@ -331,6 +358,28 @@ impl Tcx {
     #[inline]
     pub fn pool_len(&self) -> usize {
         self.base_pool.len() + self.own_pool.len()
+    }
+
+    /// True when all entries, list-pool words, and interner maps live in shared frozen `Arc` storage (`clone()` is O(1)).
+    #[inline]
+    pub fn is_frozen(&self) -> bool {
+        self.own_ents.is_empty() && self.own_pool.is_empty() && self.own.is_empty()
+    }
+
+    /// Returns shared contiguous `(ents, pool)` table snapshots for read-only consumers (e.g. borrowck) without cloning
+    /// hash maps or allocating a `SharedGoalCache`: O(1) `Arc::clone` when `own_ents`/`own_pool` are empty.
+    pub fn frozen_tables(&self) -> (Arc<[[u32; 4]]>, Arc<[u32]>) {
+        let ents = if self.own_ents.is_empty() {
+            Arc::clone(&self.base_ents)
+        } else {
+            Arc::from(self.to_ents_vec())
+        };
+        let pool = if self.own_pool.is_empty() {
+            Arc::clone(&self.base_pool)
+        } else {
+            Arc::from(self.to_pool_vec())
+        };
+        (ents, pool)
     }
 
     /// Whether type (or tagged const) `t` lives strictly inside the immutable frozen base tables (valid across every
@@ -415,18 +464,66 @@ impl Tcx {
     }
 
     pub fn intern_list(&mut self, elems: &[u32]) -> u32 {
+        self.intern_list_with(elems, false)
+    }
+
+    /// Interns an argument list (types and tagged consts): skips probing frozen `layers` whenever any element was
+    /// created after freezing (`>= base_ents.len()` or const `> base_pool.len()`).
+    pub(crate) fn intern_args_list(&mut self, elems: &[u32]) -> u32 {
+        let base_ents = self.base_ents.len();
+        let base_pool = self.base_pool.len();
+        let own_only = elems.iter().any(|&e| {
+            if e == UNSET {
+                false
+            } else if e & CONST_TAG != 0 {
+                ((e & !CONST_TAG) as usize) > base_pool
+            } else {
+                (e as usize) >= base_ents
+            }
+        });
+        self.intern_list_with(elems, own_only)
+    }
+
+    fn intern_list_with(&mut self, elems: &[u32], skip_layers: bool) -> u32 {
         if elems.is_empty() {
             return EMPTY_LIST;
         }
         let h = list_hash(elems);
-        if let Some(id) = self.find_list(h, elems) {
-            return id;
+        if !skip_layers {
+            for l in &self.layers {
+                if let Some(id) = self.find_list_in(&l.maps, h, elems) {
+                    return id;
+                }
+            }
         }
-        self.own_pool.push(elems.len() as u32);
-        let id = self.pool_len() as u32;
-        self.own_pool.extend_from_slice(elems);
-        self.add_list(h, id);
-        id
+        let base_pool = &self.base_pool;
+        let own_pool = &mut self.own_pool;
+        match self.own.lmap.entry(h) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                own_pool.push(elems.len() as u32);
+                let id = (base_pool.len() + own_pool.len()) as u32;
+                own_pool.extend_from_slice(elems);
+                slot.insert(id);
+                id
+            }
+            std::collections::hash_map::Entry::Occupied(occ) => {
+                let first = *occ.get();
+                if list_in(base_pool, own_pool, first) == elems {
+                    return first;
+                }
+                let more = self.own.lmore.entry(h).or_default();
+                for &m in more.iter() {
+                    if list_in(base_pool, own_pool, m) == elems {
+                        return m;
+                    }
+                }
+                own_pool.push(elems.len() as u32);
+                let id = (base_pool.len() + own_pool.len()) as u32;
+                own_pool.extend_from_slice(elems);
+                more.push(id);
+                id
+            }
+        }
     }
 
     /// The list equal to `elems`, if interned (`EMPTY_LIST` for none).
@@ -458,22 +555,6 @@ impl Tcx {
         m.lmore.get(&h)?.iter().copied().find(|&id| self.list(id) == elems)
     }
 
-    /// Records list `id` (not interned before) under its hash `h`.
-    fn add_list(&mut self, h: u64, id: u32) {
-        self.own.add_list(h, id);
-    }
-
-    /// The type `(kind, a, b)`, if interned.
-    #[inline]
-    fn find_ty(&self, key: (u32, u32, u32)) -> Option<u32> {
-        for l in &self.layers {
-            if let Some(&id) = l.maps.tmap.get(&key) {
-                return Some(id);
-            }
-        }
-        self.own.tmap.get(&key).copied()
-    }
-
     /// Freezes this interner's own tables and maps into shared `Arc` storage so subsequent `clone`s copy 0 bytes of
     /// entries/pool/maps. When uniquely owning `layers[0]`, merges all extra layers and `own` in-place so `layers.len()`
     /// collapses to 1 (avoiding multi-layer hash probes on every miss across check, import, and lower).
@@ -481,6 +562,8 @@ impl Tcx {
         let grew = !self.own_ents.is_empty() || !self.own_pool.is_empty();
         merge_arc(&mut self.base_ents, &mut self.own_ents);
         merge_arc(&mut self.base_pool, &mut self.own_pool);
+        self.layers_have_infer |= self.own_has_infer;
+        self.own_has_infer = false;
         if !self.layers.is_empty() && Arc::strong_count(&self.layers[0]) == 1 {
             let extra: Vec<Arc<Layer>> = self.layers.drain(1..).collect();
             let own = std::mem::take(&mut self.own);
@@ -518,89 +601,61 @@ impl Tcx {
     /// Flags of an argument: a type's flags, or those of a const.
     #[inline]
     pub fn arg_flags(&self, e: u32) -> u32 {
-        if e == UNSET || e == 0 {
-            0
-        } else if e & CONST_TAG != 0 {
-            self.const_flags(e & !CONST_TAG)
-        } else {
-            self.ent(e)[3]
-        }
+        arg_flags_in(&self.base_ents, &self.own_ents, &self.base_pool, &self.own_pool, e)
     }
 
     pub fn const_flags(&self, c: u32) -> u32 {
-        let l = self.list(c);
-        // The empty list is the error const (id 0, an argument the header lowering could not make).
-        let Some(&kind) = l.first() else { return tf::HAS_ERROR };
-        match kind {
-            ck::PARAM => tf::HAS_PARAM,
-            ck::INFER => tf::HAS_INFER,
-            ck::UNEVAL => {
-                let mut f = 0;
-                if l[2] != 0 && l[2] != UNSET {
-                    for &e in self.list(l[2]) {
-                        f |= self.arg_flags(e);
-                    }
-                }
-                f
-            }
-            _ => 0,
-        }
+        const_flags_in(&self.base_ents, &self.own_ents, &self.base_pool, &self.own_pool, c)
     }
 
-    fn flags_for(&self, kind: u32, a: u32, b: u32) -> u32 {
-        let mut f = own_flags(kind);
-        let mut or_list = |l: u32, skip: usize| {
-            if l != 0 && l != UNSET {
-                for &e in &self.list(l)[skip..] {
-                    f |= self.arg_flags(e);
-                }
-            }
-        };
-        match kind {
-            tk::TUPLE => or_list(a, 0),
-            tk::FN_PTR => or_list(a, 1),
+    /// Finds or creates the type `(kind, a, b)`.
+    pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
+        let key = (kind, a, b);
+        let bl = self.base_ents.len();
+        let bp = self.base_pool.len();
+        let own_only = match kind {
+            tk::INFER => !self.layers_have_infer,
+            tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => a != UNSET && (a as usize) >= bl,
+            tk::ARRAY => (a != UNSET && (a as usize) >= bl) || (b != UNSET && (b as usize) > bp),
+            tk::TUPLE => a != UNSET && (a as usize) > bp,
+            tk::FN_PTR | tk::DYN => (a != UNSET && (a as usize) > bp) || (b != UNSET && (b as usize) > bp),
             tk::FN_DEF
             | tk::CLOSURE
             | tk::ADT
             | tk::ALIAS_PROJ
             | tk::ALIAS_OPAQUE
             | tk::ALIAS_INHERENT
-            | tk::ALIAS_FREE => or_list(b, 0),
-            tk::ARRAY | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
-                f |= self.arg_flags(a);
-                if kind == tk::ARRAY && b != 0 {
-                    f |= self.const_flags(b);
+            | tk::ALIAS_FREE => b != UNSET && (b as usize) > bp,
+            _ => false,
+        };
+        if !own_only {
+            for l in &self.layers {
+                if let Some(&id) = l.maps.tmap.get(&key) {
+                    return id;
                 }
             }
-            tk::DYN => {
-                let l = self.list(a);
-                let p = dyn_parts(l);
-                for &e in &l[p.args] {
-                    f |= self.arg_flags(e);
+        }
+        let base_ents = &self.base_ents;
+        let own_ents = &mut self.own_ents;
+        let base_pool = &self.base_pool;
+        let own_pool = &self.own_pool;
+        match self.own.tmap.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let f = flags_for_in(base_ents, own_ents, base_pool, own_pool, kind, a, b);
+                let id = (base_ents.len() + own_ents.len()) as u32;
+                own_ents.push([kind, a, b, f]);
+                slot.insert(id);
+                if kind == tk::INFER {
+                    self.own_has_infer = true;
                 }
-                for pair in l[p.binds].chunks(2) {
-                    f |= self.arg_flags(pair[1]);
-                }
+                id
             }
-            _ => {}
         }
-        f
-    }
-
-    /// Finds or creates the type `(kind, a, b)`.
-    pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
-        if let Some(id) = self.find_ty((kind, a, b)) {
-            return id;
-        }
-        let f = self.flags_for(kind, a, b);
-        let id = self.n_ents() as u32;
-        self.own_ents.push([kind, a, b, f]);
-        self.own.tmap.insert((kind, a, b), id);
-        id
     }
 
     pub fn mk_list_ty(&mut self, kind: u32, a: u32, elems: &[u32]) -> u32 {
-        let l = self.intern_list(elems);
+        let l = self.intern_args_list(elems);
         self.mk(kind, a, l)
     }
 
@@ -612,7 +667,7 @@ impl Tcx {
         if elems.is_empty() {
             return crate::consts::ty::UNIT;
         }
-        let l = self.intern_list(elems);
+        let l = self.intern_args_list(elems);
         self.mk(tk::TUPLE, l, 0)
     }
 
@@ -735,10 +790,105 @@ impl Tcx {
         (1..self.n_ents())
             .filter(|&i| {
                 let e = self.ent(i as u32);
-                e[3] != self.flags_for(e[0], e[1], e[2])
+                e[3] != flags_for_in(&self.base_ents, &self.own_ents, &self.base_pool, &self.own_pool, e[0], e[1], e[2])
             })
             .count()
     }
+}
+
+#[inline]
+fn list_in<'a>(base_pool: &'a [u32], own_pool: &'a [u32], id: u32) -> &'a [u32] {
+    let i = id as usize;
+    let bl = base_pool.len();
+    if i <= bl {
+        let len = base_pool[i - 1] as usize;
+        &base_pool[i..i + len]
+    } else {
+        let o = i - bl;
+        let len = own_pool[o - 1] as usize;
+        &own_pool[o..o + len]
+    }
+}
+
+#[inline]
+fn arg_flags_in(base_ents: &[[u32; 4]], own_ents: &[[u32; 4]], base_pool: &[u32], own_pool: &[u32], e: u32) -> u32 {
+    if e == UNSET || e == 0 {
+        0
+    } else if e & CONST_TAG != 0 {
+        const_flags_in(base_ents, own_ents, base_pool, own_pool, e & !CONST_TAG)
+    } else {
+        let i = e as usize;
+        let bl = base_ents.len();
+        if i < bl { base_ents[i][3] } else { own_ents[i - bl][3] }
+    }
+}
+
+fn const_flags_in(base_ents: &[[u32; 4]], own_ents: &[[u32; 4]], base_pool: &[u32], own_pool: &[u32], c: u32) -> u32 {
+    let l = list_in(base_pool, own_pool, c);
+    // The empty list is the error const (id 0, an argument the header lowering could not make).
+    let Some(&kind) = l.first() else { return tf::HAS_ERROR };
+    match kind {
+        ck::PARAM => tf::HAS_PARAM,
+        ck::INFER => tf::HAS_INFER,
+        ck::UNEVAL => {
+            let mut f = 0;
+            if l[2] != 0 && l[2] != UNSET {
+                for &e in list_in(base_pool, own_pool, l[2]) {
+                    f |= arg_flags_in(base_ents, own_ents, base_pool, own_pool, e);
+                }
+            }
+            f
+        }
+        _ => 0,
+    }
+}
+
+fn flags_for_in(
+    base_ents: &[[u32; 4]],
+    own_ents: &[[u32; 4]],
+    base_pool: &[u32],
+    own_pool: &[u32],
+    kind: u32,
+    a: u32,
+    b: u32,
+) -> u32 {
+    let mut f = own_flags(kind);
+    let mut or_list = |l: u32, skip: usize| {
+        if l != 0 && l != UNSET {
+            for &e in &list_in(base_pool, own_pool, l)[skip..] {
+                f |= arg_flags_in(base_ents, own_ents, base_pool, own_pool, e);
+            }
+        }
+    };
+    match kind {
+        tk::TUPLE => or_list(a, 0),
+        tk::FN_PTR => or_list(a, 1),
+        tk::FN_DEF
+        | tk::CLOSURE
+        | tk::ADT
+        | tk::ALIAS_PROJ
+        | tk::ALIAS_OPAQUE
+        | tk::ALIAS_INHERENT
+        | tk::ALIAS_FREE => or_list(b, 0),
+        tk::ARRAY | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
+            f |= arg_flags_in(base_ents, own_ents, base_pool, own_pool, a);
+            if kind == tk::ARRAY && b != 0 {
+                f |= const_flags_in(base_ents, own_ents, base_pool, own_pool, b);
+            }
+        }
+        tk::DYN => {
+            let l = list_in(base_pool, own_pool, a);
+            let p = dyn_parts(l);
+            for &e in &l[p.args] {
+                f |= arg_flags_in(base_ents, own_ents, base_pool, own_pool, e);
+            }
+            for pair in l[p.binds].chunks(2) {
+                f |= arg_flags_in(base_ents, own_ents, base_pool, own_pool, pair[1]);
+            }
+        }
+        _ => {}
+    }
+    f
 }
 
 fn pool_slice(pool: &[u32], id: u32) -> &[u32] {
@@ -902,5 +1052,42 @@ mod tests {
         assert_eq!(owned.mk(tk::STR, 0, 0), extra_ty);
         assert_eq!(owned.mk(tk::NEVER, 0, 0), third_ty);
         assert_eq!(owned.intern_list(&[a, extra_ty]), extra_list);
+    }
+
+    #[test]
+    fn own_only_intern_and_from_frozen_tables_dedup_correctly() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let u32_ty = t.mk(tk::UINT, 32, 0);
+        let base_ref = t.mk(tk::REF, u32_ty, 0);
+        t.freeze();
+        assert!(!t.layers_have_infer);
+
+        // Fresh infer + compound types skip frozen layers yet still deduplicate in `own`.
+        let inf0 = t.infer(0, 0);
+        let inf0_dup = t.mk(tk::INFER, 0, 0);
+        assert_eq!(inf0, inf0_dup);
+        let adt_a = t.adt(7, &[u32_ty, inf0]);
+        let adt_b = t.adt(7, &[u32_ty, inf0]);
+        assert_eq!(adt_a, adt_b);
+        let ref_a = t.mk(tk::REF, adt_a, 0);
+        let ref_b = t.mk(tk::REF, adt_b, 0);
+        assert_eq!(ref_a, ref_b);
+        assert_eq!(t.mk(tk::REF, u32_ty, 0), base_ref);
+
+        // Freezing propagates `layers_have_infer` so subsequent clones find frozen `tk::INFER` entries.
+        t.freeze();
+        assert!(t.layers_have_infer);
+        let mut cloned = t.clone();
+        assert_eq!(cloned.mk(tk::INFER, 0, 0), inf0);
+        assert_eq!(cloned.adt(7, &[u32_ty, inf0]), adt_a);
+
+        // `from_frozen_tables` preserves flags, dedup, and `layers_have_infer`.
+        let ents = t.to_ents_vec();
+        let pool = t.to_pool_vec();
+        let mut rebuilt = Tcx::from_frozen_tables(&ents, &pool);
+        assert!(rebuilt.layers_have_infer);
+        assert_eq!(rebuilt.flag_fixups_left(), 0);
+        assert_eq!(rebuilt.mk(tk::INFER, 0, 0), inf0);
+        assert_eq!(rebuilt.adt(7, &[u32_ty, inf0]), adt_a);
     }
 }

@@ -1413,6 +1413,7 @@ pub fn lower_dirty_fns_pack_only<'a>(
         prior: Some(on_prior),
         ..Cx::new_pack_only(env.facts, env.sworld, sess, hcx, sh)
     };
+    cx.init_krate_table();
     lower_dirty_fns_with_cx(&mut cx, on_prior, base_mod, targets, opt_mode, env.target)
 }
 
@@ -1478,6 +1479,7 @@ pub fn lower_dirty_fns<'a>(
         prior: Some(on_prior),
         ..Cx::new(env.facts, env.sworld, sess, prov, hcx)
     };
+    cx.init_krate_table();
     lower_dirty_fns_with_cx(&mut cx, on_prior, base_mod, targets, opt_mode, target)
 }
 
@@ -1528,8 +1530,7 @@ fn lower_dirty_fns_with_cx<'a>(
         }
     }
     if cx.prov.is_some() {
-        cx.reveal_field_opaques()?;
-        cx.fix_discriminants()?;
+        cx.prepare_adt_table()?;
     }
     cx.dirty_locs = reconstruct_dirty_locs(cx, base_mod);
 

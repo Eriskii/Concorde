@@ -43,17 +43,31 @@ pub struct Cx<'a> {
 }
 
 impl Cx<'_> {
-    /// The defs of `Fn*` and `AsyncFn*` call methods.
+    /// The defs of `Fn*` and `AsyncFn*` call methods (resolved in a single pass via `Facts::lookups_many`).
     pub fn fn_calls(f: &Facts) -> [u32; 6] {
-        [
+        let d = f.lookups_many(&[
             "core::ops::function::Fn::call",
             "core::ops::function::FnMut::call_mut",
             "core::ops::function::FnOnce::call_once",
             "core::ops::async_function::AsyncFn::async_call",
             "core::ops::async_function::AsyncFnMut::async_call_mut",
             "core::ops::async_function::AsyncFnOnce::async_call_once",
-        ]
-        .map(|p| f.def(p).unwrap_or(u32::MAX))
+        ]);
+        [d[0], d[1], d[2], d[3], d[4], d[5]]
+    }
+
+    /// Resolves both [`Self::fn_calls`] and `alloc::boxed::Box` in one single `DefPaths` scan.
+    pub fn fn_calls_and_boxed(f: &Facts) -> ([u32; 6], u32) {
+        let d = f.lookups_many(&[
+            "core::ops::function::Fn::call",
+            "core::ops::function::FnMut::call_mut",
+            "core::ops::function::FnOnce::call_once",
+            "core::ops::async_function::AsyncFn::async_call",
+            "core::ops::async_function::AsyncFnMut::async_call_mut",
+            "core::ops::async_function::AsyncFnOnce::async_call_once",
+            "alloc::boxed::Box",
+        ]);
+        ([d[0], d[1], d[2], d[3], d[4], d[5]], d[6])
     }
 }
 

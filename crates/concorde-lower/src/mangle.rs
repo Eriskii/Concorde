@@ -24,6 +24,8 @@ pub struct Cache {
     /// `core::ptr::drop_glue` (`drop_in_place` before it), `std::panicking::catch_unwind`.
     drop_in_place: Option<u32>,
     catch_unwind: Option<u32>,
+    /// Cached `krate -> disambiguator` slice built once per `Cx` instead of allocating per `sym_cx` call.
+    crate_dis: Option<Arc<[u64]>>,
     /// The mangler's tables, kept between symbols for their memory.
     scratch: Scratch,
 }
@@ -116,7 +118,11 @@ impl Cx<'_> {
             self.sess.on_demand.clone(),
         );
         let prov = *self.prov_ref();
-        let crate_dis = build_crate_dis(&self.libs, prov.refs.corpus.specs.len());
+        let crate_dis = Arc::clone(
+            self.mangle
+                .crate_dis
+                .get_or_insert_with(|| build_crate_dis(&self.libs, prov.refs.corpus.specs.len()).into()),
+        );
         let sh = self.sh.clone();
         let sym_prefix = self.sym_prefix();
         let mut s = SymCx {

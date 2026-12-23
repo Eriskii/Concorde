@@ -175,19 +175,20 @@ impl Solver<'_> {
                         tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
                     let cls = super::solver::env_clauses(self.table.envs, &self.envs, env);
                     let win_args = match cls.get(sel.rec as usize) {
-                        Some(&Clause::Trait { args: wa, .. }) => Some(self.tcx.list(wa).to_vec()),
+                        Some(&Clause::Trait { args: wa, .. }) => Some(self.tcx.list(wa)),
                         _ => None,
                     };
+                    let mut st = UState::new(0);
                     let mut found = None;
-                    for c in cls.to_vec() {
+                    for &c in cls {
                         if let Clause::Proj { item: it, args: a, term } = c
                             && it == item
                         {
                             let al = self.tcx.list(a);
-                            let mut st = UState::new(0);
+                            st.reset(0);
                             if clause_matches(&self.tcx, al, &args, &mut st) {
                                 if st.deferred.is_empty()
-                                    || win_args.as_ref().is_some_and(|wa| {
+                                    || win_args.is_some_and(|wa| {
                                         al.len() >= ntr && al[..ntr] == wa[..] && al[ntr..] == args[ntr..]
                                     })
                                 {
@@ -275,9 +276,9 @@ impl Solver<'_> {
         let term = self.apply_revealed_opaques(term);
         let ok = |term| Answer { status: Status::Ok, term, binds: sel.binds, ..Default::default() };
         if term & CONST_TAG == 0 && self.tcx.flags(term) & tf::HAS_PROJ != 0 {
-            let (canon, vars) = self.tcx.canonicalize(&[term]);
-            let cenv = self.child_env(env, &canon);
-            match self.child(g, Key([op::NORM << 24, canon[0], cenv, 0]), &mut pw.last[1]) {
+            let (canon, vars) = self.tcx.canonicalize_one(term);
+            let cenv = self.child_env(env, &[canon]);
+            match self.child(g, Key([op::NORM << 24, canon, cenv, 0]), &mut pw.last[1]) {
                 None => {
                     self.nodes[g as usize].work = Work::Proj(pw);
                     return Step::Wait;
@@ -361,10 +362,21 @@ impl Solver<'_> {
             let a2 = if nw.map.is_empty() {
                 a
             } else {
-                self.tcx.fold(a, &mut Replace { map: &nw.map.clone(), mask: tf::HAS_PROJ })
+                self.tcx.fold(a, &mut Replace { map: &nw.map, mask: tf::HAS_PROJ })
             };
             let e = self.tcx.ent(a2);
-            let elems = self.tcx.list(e[2]).to_vec();
+            let mut elems_stack = [0u32; 8];
+            let elems_heap: Vec<u32>;
+            let elems: &[u32] = {
+                let l = self.tcx.list(e[2]);
+                if l.len() <= 8 {
+                    elems_stack[..l.len()].copy_from_slice(l);
+                    &elems_stack[..l.len()]
+                } else {
+                    elems_heap = l.to_vec();
+                    &elems_heap
+                }
+            };
             if e[0] != tk::ALIAS_PROJ || self.tcx.kind(elems[0]) == tk::INFER {
                 nw.map.insert(a, a2);
                 nw.idx += 1;
@@ -377,7 +389,7 @@ impl Solver<'_> {
                 nw.idx += 1;
                 continue;
             }
-            let (canon, vars) = self.tcx.canonicalize(&elems);
+            let (canon, vars) = self.tcx.canonicalize_cow(elems);
             let l = self.tcx.intern_list(&canon);
             let cenv = self.child_env(env, &canon);
             match self.child(g, Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, l, cenv, 0]), &mut nw.last) {
@@ -418,7 +430,7 @@ impl Solver<'_> {
         let term = if nw.map.is_empty() {
             ty
         } else {
-            self.tcx.fold(ty, &mut Replace { map: &nw.map.clone(), mask: tf::HAS_PROJ })
+            self.tcx.fold(ty, &mut Replace { map: &nw.map, mask: tf::HAS_PROJ })
         };
         let term = self.apply_revealed_opaques(term);
         Step::Done(Answer { status: Status::Ok, term, ..Default::default() })

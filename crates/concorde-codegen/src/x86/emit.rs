@@ -662,7 +662,14 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
             db.store_idx(ra, rb, rd, sub, ty_bytes(ty));
             return Some(st);
         }
-        OP_PTRIDX if ty == TY_PTR && sub <= 3 && ra != 0xFF && rb != 0xFF && rd != 0xFF && op.d <= 0x7FFF_FFFF => {
+        OP_PTRIDX
+            if matches!(ty, TY_I64 | TY_PTR)
+                && sub <= 3
+                && ra != 0xFF
+                && rb != 0xFF
+                && rd != 0xFF
+                && op.d <= 0x7FFF_FFFF =>
+        {
             db.rex(true, rd, rb, ra, false);
             db.put(0x8D);
             db.mem_idx(rd, ra, rb, sub);
@@ -742,10 +749,11 @@ fn try_direct(ctx: Option<&X86EmitCtx<'_>>, op: &Op, pc0: u64, db: &mut DBuf) ->
         {
             let sz = ty_bytes(ty);
             let w64 = sz == 8;
-            if op.code == OP_ADDI && op.b != 0 && rd != ra {
+            if op.b != 0 && rd != ra {
+                let disp = if op.code == OP_ADDI { op.b as i32 } else { -(op.b as i32) };
                 db.rex(w64, rd, 0, ra, false);
                 db.put(0x8D);
-                db.mem_disp(rd, ra, op.b as i32);
+                db.mem_disp(rd, ra, disp);
             } else {
                 db.mov_copy(rd, ra, sz);
                 if op.b != 0 {
@@ -1086,4 +1094,54 @@ pub fn emit_op(ctx: &X86EmitCtx<'_>, op: &Op, out: &mut [u8], pc0: u64) -> X86Op
     }
     debug_assert_eq!(pos, out.len());
     st
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x86_direct_ptridx_i64_and_subi_emit_compact_lea() {
+        let t = X86Tables::global();
+        // `OP_PTRIDX(TY_I64, sh=3)` with `ra = r8 (tag 1)`, `rb = r9 (tag 2)`, `rd = r10 (tag 3)`, `FLAG_REG_ONLY_D`:
+        // emits single 4-byte `lea r10, [r8 + r9*8]` (`4F 8D 14 C8`) instead of 28-byte stack stencil.
+        let ptridx = Op {
+            code: OP_PTRIDX,
+            ty: TY_I64,
+            flags: 3 | pack_ca(1) | pack_cb(2) | pack_fd(3) | FLAG_REG_ONLY_D,
+            d: 32,
+            a: 16,
+            b: 24,
+        };
+        assert_eq!(measure_op(t, &ptridx), 4);
+        let layout = [0u64; N_LAYOUT];
+        let ctx = X86EmitCtx {
+            t,
+            op_byte_off: &[0],
+            block_first: &[],
+            func_first: &[],
+            layout: &layout,
+            func_byte_off: None,
+        };
+        let mut out = [0u8; 4];
+        let st = emit_op(&ctx, &ptridx, &mut out, 0x1000);
+        assert!(!st.bad && !st.bad_id);
+        assert_eq!(out, [0x4F, 0x8D, 0x14, 0xC8]);
+
+        // `OP_SUBI(TY_I64, b=1)` with `ra = r8 (tag 1)`, `rd = r9 (tag 2)`, `FLAG_REG_ONLY_D`:
+        // emits single 4-byte `lea r9, [r8 - 1]` (`4D 8D 48 FF`) instead of 7-byte `mov + sub`.
+        let subi = Op {
+            code: OP_SUBI,
+            ty: TY_I64,
+            flags: pack_ca(1) | pack_fd(2) | FLAG_REG_ONLY_D,
+            d: 24,
+            a: 16,
+            b: 1,
+        };
+        assert_eq!(measure_op(t, &subi), 4);
+        let mut out2 = [0u8; 4];
+        let st2 = emit_op(&ctx, &subi, &mut out2, 0x1000);
+        assert!(!st2.bad && !st2.bad_id);
+        assert_eq!(out2, [0x4D, 0x8D, 0x48, 0xFF]);
+    }
 }

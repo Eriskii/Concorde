@@ -166,9 +166,9 @@ impl Solver<'_> {
                 NormSelf::Done(Answer::of(Status::Ambig))
             };
         }
-        let (cme, mvars) = self.tcx.canonicalize(&[me]);
-        let nenv = self.child_env(env, &cme);
-        let nkey = Key([op::NORM << 24, cme[0], nenv, 0]);
+        let (cme, mvars) = self.tcx.canonicalize_one(me);
+        let nenv = self.child_env(env, &[cme]);
+        let nkey = Key([op::NORM << 24, cme, nenv, 0]);
         let Some((_, na)) = self.child(g, nkey, &mut norm_last[0]) else {
             return NormSelf::Wait;
         };
@@ -188,7 +188,7 @@ impl Solver<'_> {
         }
         let mut ngo = goal.to_vec();
         ngo[0] = norm_me;
-        let (canon2, vars2) = self.tcx.canonicalize(&ngo);
+        let (canon2, vars2) = self.tcx.canonicalize_cow(&ngo);
         let l2 = self.tcx.intern_list(&canon2);
         let env2 = self.child_env(env, &canon2);
         let dkey = Key([op_code << 24 | tr & 0xFF_FFFF, l2, env2, 0]);
@@ -205,7 +205,18 @@ impl Solver<'_> {
     pub(crate) fn step_trait(&mut self, g: u32) -> Step {
         let key = self.nodes[g as usize].key;
         let (tr, env) = (key.def(), key.0[2]);
-        let goal = self.tcx.list(key.0[1]).to_vec();
+        let mut goal_stack = [0u32; 8];
+        let goal_heap: Vec<u32>;
+        let goal: &[u32] = {
+            let l = self.tcx.list(key.0[1]);
+            if l.len() <= 8 {
+                goal_stack[..l.len()].copy_from_slice(l);
+                &goal_stack[..l.len()]
+            } else {
+                goal_heap = l.to_vec();
+                &goal_heap
+            }
+        };
         let mut tw = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
             Work::Trait(mut t) if !t.norm_done => {
                 match self.try_norm_self_goal(g, op::TRAIT, tr, &goal, env, &mut t.norm_last) {
@@ -375,8 +386,19 @@ impl Solver<'_> {
             }),
         };
         if !tw.norm_done {
-            let goal = self.tcx.list(key.0[1]).to_vec();
-            match self.try_norm_self_goal(g, op::EVAL, tr, &goal, env, &mut tw.norm_last) {
+            let mut goal_stack = [0u32; 8];
+            let goal_heap: Vec<u32>;
+            let goal: &[u32] = {
+                let l = self.tcx.list(key.0[1]);
+                if l.len() <= 8 {
+                    goal_stack[..l.len()].copy_from_slice(l);
+                    &goal_stack[..l.len()]
+                } else {
+                    goal_heap = l.to_vec();
+                    &goal_heap
+                }
+            };
+            match self.try_norm_self_goal(g, op::EVAL, tr, goal, env, &mut tw.norm_last) {
                 NormSelf::Wait => {
                     self.nodes[g as usize].work = Work::Trait(tw);
                     return Step::Wait;

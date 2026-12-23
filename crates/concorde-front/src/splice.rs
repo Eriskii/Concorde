@@ -302,7 +302,8 @@ pub fn splice(
     // Pass 1 (~3.5 ms of overlap), so Pass 2 never stalls waiting on page faults or contends on XNU's `vm_map` lock.
     let mut old = Vec::<u32>::with_capacity(n_old);
     let (order, want, opaque, local, dirty, rank, by_size, walked) = std::thread::scope(|s| {
-        if n_old >= (1 << 18) && !concorde_cpu::is_beside() {
+        let caps = concorde_cpu::Capabilities::global();
+        if n_old >= (1 << 18) && !concorde_cpu::is_beside() && !(caps.pinned && caps.cpu_threads <= 2) {
             let old_addr = old.as_mut_ptr() as usize;
             let touch_len = if limit.is_some() { n_old * 2 / 3 } else { n_old * 7 / 8 };
             s.spawn(move || {
@@ -524,6 +525,7 @@ pub fn splice(
         head_leaves,
         head_cap: head_cap.into_inner(),
         opaque_defs,
+        local_rules: local,
         local_rules_defs,
         bg_drop,
     };

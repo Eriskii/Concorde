@@ -112,7 +112,7 @@ fn reg_cache_x12_x15_stamps_fd_reg_only_ca_cb_and_resets_on_clobbers() {
 fn reg_cache_pins_reg_only_values_against_eviction_and_guards_block_heads() {
     let mut sc = Scratch::default();
     let mut ops = vec![
-        pro(128), kn(TY_I64, 16, 10), kn(TY_I64, 24, 20), kn(TY_I64, 32, 30), kn(TY_I64, 40, 40),
+        pro(128), prm(0, TY_PTR, 16), prm(1, TY_I64, 24), prm(2, TY_I64, 32), prm(3, TY_I64, 40),
         op(OP_LOAD, TY_I64, 48, 16, 0), op(OP_MUL, TY_I64, 56, 24, 32), op(OP_MUL, TY_I64, 64, 40, 48),
         op(OP_MUL, TY_I64, 72, 16, 24), op(OP_MUL, TY_I64, 80, 32, 40), op(OP_ADD, TY_I64, 88, 56, 64),
         op(OP_ADD, TY_I64, 96, 72, 80), op(OP_ADD, TY_I64, 104, 88, 96), op(OP_ADD, TY_I64, 112, 104, 48),
@@ -831,4 +831,225 @@ fn frameless_leaf_refuses_cached_ca_forward_b_mov_mismatch_and_matches_tables_ca
             );
         }
     }
+}
+
+#[test]
+fn skip_stencil_regalloc_keeps_ir_passes_and_omits_stencil_register_tags() {
+    let mut ops = vec![
+        Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 128, b: 0 },
+        Op { code: OP_PARAM, ty: TY_PTR, flags: 0, d: 16, a: 0, b: 0 },
+        Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
+        Op { code: OP_PTRIDX, ty: TY_I64, flags: 0, d: 32, a: 16, b: 24 },
+        Op { code: OP_LOAD, ty: TY_I64, flags: 0, d: 40, a: 32, b: 0 },
+        Op { code: OP_COPY, ty: TY_I64, flags: 0, d: 48, a: 40, b: 0 },
+        Op { code: OP_RETI, ty: TY_I64, flags: 0, d: 0, a: 48, b: 0 },
+    ];
+    let mut bops = vec![];
+    let mut sc = Scratch::default();
+    let new_len = super::regalloc::optimize_ops_inner(
+        &mut sc,
+        &mut ops,
+        &mut bops,
+        0,
+        true,
+        true,
+        false,
+        Some((0, 16)),
+        None,
+        None,
+        true,
+    );
+    // Passes A-D fused `OP_PTRIDX + OP_LOAD -> OP_LOAD_IDX` and eliminated the dead copy.
+    assert!(new_len < ops.len());
+    assert!(ops[1..new_len].iter().any(|o| o.code == OP_LOAD_IDX));
+    // Passes D2-G were skipped: no `FLAG_DEAD_D`, no `FLAG_REG_ONLY_D`, no frameless `OP_PROLOGUE sub=4`.
+    assert_eq!(ops[0].flags & 7, 0);
+    assert!(ops[1..new_len].iter().all(|o| (o.flags & !7) == 0));
+}
+
+#[test]
+fn skip_stencil_regalloc_preserves_oversized_frame_size_for_frame_objs() {
+    // Regression for `run_unit` (`>= 4 KiB` frames): under `-O1+` (`skip_stencil_regalloc == true`), Pass D1.5
+    // (`compact_clean_scalar_slots`) MUST NOT shrink `ops[0].a` or remap offsets, or `concorde-opt/src/lift.rs:621`
+    // (`pre_pin == rec_frame`) rejects `func_frame_objs` and collapses the entire frame into one escaped `slot 0`.
+    let orig_frame = 4352u32;
+    let template = vec![
+        Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: orig_frame, b: 0 },
+        Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 4200, a: 0, b: 0 },
+        Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 4208, a: 200, b: 0 },
+        Op { code: OP_STORE, ty: TY_I64, flags: 0, d: 4208, a: 4200, b: 0 },
+        Op { code: OP_ADDI, ty: TY_I64, flags: 0, d: 4216, a: 4200, b: 1 },
+        Op { code: OP_RETI, ty: TY_I64, flags: 0, d: 0, a: 4216, b: 0 },
+    ];
+
+    let mut sc = Scratch::default();
+    let mut ops_ssa = template.clone();
+    let mut bops = vec![];
+    let n_ssa = super::regalloc::optimize_ops_inner(
+        &mut sc,
+        &mut ops_ssa,
+        &mut bops,
+        0,
+        true,
+        true,
+        false,
+        Some((0, 16)),
+        None,
+        None,
+        true,
+    );
+    assert_eq!(ops_ssa[0].a, orig_frame, "SSA mode must preserve `ops[0].a == rec_frame` for `lift.rs`");
+    assert_eq!(ops_ssa[1].d, 4200, "SSA mode must not remap scalar offsets out from under `frame_objs`");
+    assert!(n_ssa <= template.len());
+
+    let mut ops_stencil = template;
+    let _ = super::regalloc::optimize_ops_inner(
+        &mut sc,
+        &mut ops_stencil,
+        &mut bops,
+        0,
+        true,
+        true,
+        false,
+        Some((0, 16)),
+        None,
+        None,
+        false,
+    );
+    assert!(ops_stencil[0].a < orig_frame, "stencil mode must still compact oversized frames: {}", ops_stencil[0].a);
+}
+
+#[test]
+fn o0_normal_mode_pins_and_caches_large_fn_and_prioritizes_backedge_loop_vars() {
+    // 1. Verify `!unlimited` (`-O0` DEFAULT) runs BOTH Pass D2 (`x19..x26`) and Pass F (`x12..x15`) on a `> 1024`-op
+    //    function (`<= NORMAL_MAX_OPS = 4096`) and a `> 128`-op basic block (`<= 512`), and prioritizes a loop-carried
+    //    variable via O(L) back-edge loop-depth detection (`loop_depth == None`) over 9 cold outside-loop slots that
+    //    have MORE static references!
+    let mut ops = vec![Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 512, b: 0 }];
+    let mut bops = vec![0u32; 3]; // blk 0 = cold_setup_join, blk 1 = loop_hdr, blk 2 = exit
+    // Init 9 cold slots (`192..=256`, step 8) + 1 loop var (`264`) + 1 scratch-cached slot (`272`).
+    for k in 0..9u32 {
+        ops.push(Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 192 + k * 8, a: 0, b: 0 });
+    }
+    ops.push(Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 264, a: 0, b: 0 });
+    ops.push(Op { code: OP_PARAM, ty: TY_I64, flags: 2, d: 272, a: 0, b: 0 });
+    ops.push(Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 });
+
+    // blk 0: > 160-op straight-line BB touching each of the 9 cold slots 8x (`cached = 8`, score = 16 outside loop)
+    //        and repeating a scratch-cacheable intra-BB sequence to push total fn length > 1100 ops.
+    bops[0] = ops.len() as u32;
+    for k in 0..9u32 {
+        let s = 192 + k * 8;
+        for _ in 0..8 {
+            ops.push(Op { code: OP_ARG, ty: TY_I64, flags: 0, d: 0, a: s, b: 0 });
+        }
+    }
+    // Intra-BB scratch-cacheable slot `280` read multiple times in a > 160-op BB.
+    ops.push(Op { code: OP_MUL, ty: TY_I64, flags: 0, d: 280, a: 272, b: 272 });
+    for _ in 0..160 {
+        ops.push(Op { code: OP_ADDI, ty: TY_I64, flags: 0, d: 288, a: 280, b: 1 });
+        ops.push(Op { code: OP_ARG, ty: TY_I64, flags: 1, d: 0, a: 288, b: 0 });
+    }
+    // Pad with benign multi-BB call blocks so total ops > 1100 (exceeding old 1024 cap, within 4096).
+    for _ in 0..380 {
+        ops.push(Op { code: OP_CALL, ty: TY_I8, flags: 0, d: 0, a: 1, b: 0 });
+        ops.push(Op { code: OP_ARG, ty: TY_I64, flags: 0, d: 0, a: 272, b: 0 });
+    }
+
+    // blk 1: loop body with a backward branch (`OP_JMP_ULT` -> blk 1) touching loop var `264` only 2x!
+    bops[1] = ops.len() as u32;
+    ops.push(Op { code: OP_ADDI, ty: TY_I64, flags: 0, d: 264, a: 264, b: 1 });
+    ops.push(Op { code: OP_JMP_ULT, ty: TY_I64, flags: 1, d: 1, a: 264, b: 100 });
+
+    // blk 2: exit
+    bops[2] = ops.len() as u32;
+    ops.push(Op { code: OP_RETI, ty: TY_I64, flags: 0, d: 0, a: 264, b: 0 });
+
+    assert!(ops.len() > 1024 && ops.len() <= super::NORMAL_MAX_OPS);
+    let mut sc = Scratch::default();
+    let new_len = super::regalloc::optimize_ops_inner(
+        &mut sc,
+        &mut ops,
+        &mut bops,
+        0,
+        false, // `-O0` normal mode (`!unlimited`)
+        true,
+        false,
+        None,
+        None,
+        None,  // `loop_depth == None` (no `mid_opt`)
+        false,
+    );
+    // Pass D2 ran on the > 1024-op fn and upgraded `OP_PROLOGUE` to callee-saved frame.
+    assert_ne!(ops[0].flags & 7, 0, "Pass D2 must pin callee-saved slots on 1025..=4096-op `-O0` fns");
+    // Loop var `264` (only 3 reads, loop-weighted `10x` -> score 80) must outrank ALL 9 cold slots (8 reads each ->
+    // score 17) and win `x20` (`PIN_TAGS[1] == 5`) right behind the 381-read slot `272` (`x19`, `PIN_TAGS[0] == 4`)!
+    let loop_op = ops[1..new_len].iter().find(|o| o.code == OP_ADDI && o.d == 264 && o.a == 264).unwrap();
+    assert_eq!(
+        unpack_fd(loop_op.flags),
+        super::PIN_TAGS[1] as u32,
+        "back-edge loop var `264` must win callee-saved slot `x20` over all 9 cold slots at `-O0`"
+    );
+    assert_ne!(loop_op.flags & FLAG_REG_ONLY_D, 0, "loop var `264` must get FLAG_REG_ONLY_D");
+    // At least 2 of the 9 cold slots (`192..=256`) were evicted from the 8 callee-saved regs by `272` + loop var `264`.
+    let cold_unpinned = (0..9u32)
+        .filter(|&k| {
+            let s = 192 + k * 8;
+            ops[1..new_len].iter().any(|o| o.code == OP_PARAM && o.d == s && unpack_fd(o.flags) == 0)
+        })
+        .count();
+    assert!(cold_unpinned >= 2, "expected >= 2 cold slots displaced by loop var `264`, got {cold_unpinned}");
+    // Pass F ran on the > 128-op BB and cached slot `280` into a scratch register (`SCRATCH_TAGS`).
+    let scratch_def = ops[1..new_len].iter().find(|o| o.code == OP_MUL && o.d == 280).unwrap();
+    assert!(
+        super::is_scratch_tag(unpack_fd(scratch_def.flags)),
+        "Pass F must cache slot `280` in a > 128-op BB inside a > 1024-op `-O0` fn"
+    );
+}
+
+#[test]
+fn wave85_pass_b_folds_const_arith_zext_sext_ptridx_and_zero_identities() {
+    let mut sc = Scratch::default();
+    // 1. Constant-index `OP_PTRIDX(base, const 3, sh=3)` + chained `OP_ADDI(..., 8)` + `OP_LOAD(..., 0)`
+    //    folds straight into `OP_LOAD(base, 32)` with zero `OP_CONST` / `OP_PTRIDX` / `OP_ADDI` remaining!
+    let mut ops = vec![
+        pro(128),
+        prm(0, TY_PTR, 16),
+        op(OP_ADDI, TY_PTR, 24, 16, 0),            // identity `base + 0` -> copy-propagated away
+        op(OP_CONST, TY_I8, 32, 0xFE, 0),          // -2i8
+        opf(OP_SEXT, TY_I64, TY_I8 as u16, 40, 32, 0), // -> -2i64
+        op(OP_ADDI, TY_I64, 48, 40, 5),            // -2 + 5 = 3
+        opf(OP_PTRIDX, TY_I64, 3, 56, 24, 48),     // base + (3 << 3) = base + 24
+        op(OP_ADDI, TY_PTR, 64, 56, 8),            // chained -> base + 32
+        op(OP_LOAD, TY_I64, 72, 64, 0),            // folded -> OP_LOAD(16, 32)
+        reti(TY_I64, 72),
+    ];
+    let n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, false, None);
+    let body = &ops[1..n];
+    assert!(
+        body.iter().any(|o| o.code == OP_LOAD && o.a == 16 && o.b == 32),
+        "expected folded OP_LOAD(base=16, off=32), got: {body:?}"
+    );
+    assert!(
+        !body.iter().any(|o| matches!(o.code, OP_CONST | OP_SEXT | OP_PTRIDX | OP_ADDI)),
+        "all dead const/sext/ptridx/addi intermediates must be folded & DCE'd, got: {body:?}"
+    );
+    assert_eq!(ops[0].flags & 7, 4, "folded 3-op leaf must promote to frameless leaf");
+
+    // 2. Two-constant arithmetic + `OP_ZEXT` + `OP_NEG` folds down to a single constant return!
+    let mut ops2 = vec![
+        pro(96),
+        op(OP_CONST, TY_I8, 16, 0xAB, 0),
+        opf(OP_ZEXT, TY_I32, TY_I8 as u16, 20, 16, 0), // 0xABu32
+        op(OP_CONST, TY_I32, 24, 0x10, 0),
+        op(OP_ADD, TY_I32, 28, 20, 24),                // 0xBB
+        op(OP_NEG, TY_I32, 32, 28, 0),                 // (-0xBBi32) as u32
+        reti(TY_I32, 32),
+    ];
+    let n2 = optimize_ops(&mut sc, &mut ops2, &mut [], 0, false, true, false, None);
+    let body2 = &ops2[1..n2];
+    let expected = 0u32.wrapping_sub(0xBB);
+    assert_eq!(body2.len(), 2, "expected single OP_CONST + OP_RETI, got: {body2:?}");
+    assert_eq!(body2[0].code, OP_CONST);
+    assert_eq!(body2[0].a, expected);
 }

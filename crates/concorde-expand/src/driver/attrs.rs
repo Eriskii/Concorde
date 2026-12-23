@@ -87,7 +87,7 @@ impl Expander {
         &self,
         n: usize,
         sym: u32,
-        mut memo: Option<&mut super::scope::ResolveCtxMemo>,
+        mut memo: Option<&mut super::scope::ResolveCtxMemo<'_>>,
     ) -> bool {
         let Some(pm) = self.pm.as_ref() else { return false };
         if !pm.helper_names.contains(&sym) {
@@ -164,7 +164,7 @@ impl Expander {
     pub(crate) fn attr_macro_of_with(
         &self,
         n: usize,
-        mut memo: Option<&mut super::scope::ResolveCtxMemo>,
+        mut memo: Option<&mut super::scope::ResolveCtxMemo<'_>>,
     ) -> Option<(u32, Custom, (usize, usize))> {
         let a = &self.arena;
         if a.size[n] <= 1 {
@@ -251,53 +251,59 @@ impl Expander {
         if chunks.is_empty() {
             return;
         }
-        let scan_one = |(lo, hi): (usize, usize), use_memo: bool| -> (Vec<u32>, Vec<u32>) {
-            let (mut found, mut targets) = (vec![], vec![]);
-            let pm_attrs = self.pm.as_ref().filter(|p| !p.attr_names.is_empty()).map(|p| &p.attr_names);
-            let a = &self.arena;
-            let mut memo = super::scope::ResolveCtxMemo::default();
-            // Scan `a.head[lo..hi]` linearly first and only touch `self.dead[n]` on the ~4% of nodes that are items or
-            // `k::ATTR`, avoiding a second cache-line fetch on expression/path/type nodes.
-            for (off, &h) in a.head[lo..hi].iter().enumerate() {
-                let kd = (h & 0xFFFF) as u16;
-                if is_item_kind(kd) {
-                    let n = lo + off;
-                    // Outer `k::ATTR` children are strictly first on every item node (`AST.md`), so items without a
-                    // leading `ATTR` child cannot carry an attribute macro.
-                    if n + 1 >= a.len() || a.kind(n + 1) != k::ATTR || self.dead[n] != 0 {
-                        continue;
-                    }
-                    let m = if use_memo {
-                        self.attr_macro_of_with(n, Some(&mut memo))
-                    } else {
-                        self.attr_macro_of_with(n, None)
-                    };
-                    if m.is_some() {
-                        found.push(n as u32);
-                    }
-                } else if kd == k::ATTR
-                    && let Some(attr_names) = pm_attrs
-                {
-                    let n = lo + off;
-                    if self.dead[n] == 0
-                        && self.attr_maybe_matches(n, |s| attr_names.contains(&s))
-                        && let Some(t) = self.pm_attr_target(n)
-                        && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
-                    {
-                        // An attribute proc macro on a statement or an expression: the body rounds run it with the
-                        // macro calls, first (`calls.rs`).
-                        targets.push(t);
-                    }
-                }
-            }
-            (found, targets)
-        };
-        let slots = if chunks.len() >= 4 {
+        if chunks.len() >= 4 {
             self.prescan_uses();
-            self.par_map_blocks(chunks.len(), 1, chunks.len() * 16, |c| scan_one(chunks[c], true))
-        } else {
-            chunks.into_iter().map(|ch| scan_one(ch, false)).collect()
-        };
+        }
+        let slots = self.with_renames_read(|ren| {
+            let scan_one =
+                |memo: &mut super::scope::ResolveCtxMemo<'_>, (lo, hi): (usize, usize)| -> (Vec<u32>, Vec<u32>) {
+                    let (mut found, mut targets) = (vec![], vec![]);
+                    let pm_attrs = self.pm.as_ref().filter(|p| !p.attr_names.is_empty()).map(|p| &p.attr_names);
+                    let a = &self.arena;
+                    // Scan `a.head[lo..hi]` linearly first and only touch `self.dead[n]` on the ~4% of nodes that are
+                    // items or `k::ATTR`, avoiding a second cache-line fetch on expression/path/type nodes.
+                    for (off, &h) in a.head[lo..hi].iter().enumerate() {
+                        let kd = (h & 0xFFFF) as u16;
+                        if is_item_kind(kd) {
+                            let n = lo + off;
+                            // Outer `k::ATTR` children are strictly first on every item node (`AST.md`), so items
+                            // without a leading `ATTR` child cannot carry an attribute macro.
+                            if n + 1 >= a.len() || a.kind(n + 1) != k::ATTR || self.dead[n] != 0 {
+                                continue;
+                            }
+                            if self.attr_macro_of_with(n, Some(memo)).is_some() {
+                                found.push(n as u32);
+                            }
+                        } else if kd == k::ATTR
+                            && let Some(attr_names) = pm_attrs
+                        {
+                            let n = lo + off;
+                            if self.dead[n] == 0
+                                && self.attr_maybe_matches(n, |s| attr_names.contains(&s))
+                                && let Some(t) = self.pm_attr_target(n)
+                                && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
+                            {
+                                // An attribute proc macro on a statement or an expression: the body rounds run it with
+                                // the macro calls, first (`calls.rs`).
+                                targets.push(t);
+                            }
+                        }
+                    }
+                    (found, targets)
+                };
+            if chunks.len() >= 4 {
+                self.par_map_blocks_with(
+                    chunks.len(),
+                    1,
+                    chunks.len() * 16,
+                    || super::scope::ResolveCtxMemo::with_renames(ren),
+                    |memo, c| scan_one(memo, chunks[c]),
+                )
+            } else {
+                let mut memo = super::scope::ResolveCtxMemo::with_renames(ren);
+                chunks.into_iter().map(|ch| scan_one(&mut memo, ch)).collect()
+            }
+        });
         let (mut found, mut targets) = (vec![], vec![]);
         for (f, t) in slots {
             found.extend(f);
@@ -339,30 +345,27 @@ impl Expander {
         if item_cands.is_empty() && body_cands.is_empty() {
             return;
         }
-        let use_memo = item_cands.len() + body_cands.len() >= 4;
-        if use_memo {
+        if item_cands.len() + body_cands.len() >= 4 {
             self.prescan_uses();
         }
-        let mut memo = super::scope::ResolveCtxMemo::default();
-        let mut found: Vec<u32> = vec![];
-        for n in item_cands {
-            let m = if use_memo {
-                self.attr_macro_of_with(n as usize, Some(&mut memo))
-            } else {
-                self.attr_macro_of_with(n as usize, None)
-            };
-            if m.is_some() {
-                found.push(n);
+        let (found, targets) = self.with_renames_read(|ren| {
+            let mut memo = super::scope::ResolveCtxMemo::with_renames(ren);
+            let mut found: Vec<u32> = vec![];
+            for n in item_cands {
+                if self.attr_macro_of_with(n as usize, Some(&mut memo)).is_some() {
+                    found.push(n);
+                }
             }
-        }
-        let mut targets: Vec<u32> = vec![];
-        for c in body_cands {
-            if let Some(t) = self.pm_attr_target(c as usize)
-                && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == c)
-            {
-                targets.push(t);
+            let mut targets: Vec<u32> = vec![];
+            for c in body_cands {
+                if let Some(t) = self.pm_attr_target(c as usize)
+                    && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == c)
+                {
+                    targets.push(t);
+                }
             }
-        }
+            (found, targets)
+        });
         self.commit_attr_scan(found, targets);
     }
 
@@ -584,16 +587,7 @@ impl Expander {
     pub(crate) fn custom_derives_of_with(
         &self,
         item: usize,
-        memo: Option<&mut super::scope::ResolveCtxMemo>,
-    ) -> Vec<(u32, Custom, u32)> {
-        self.custom_derives_of_in(item, memo, None)
-    }
-
-    fn custom_derives_of_in(
-        &self,
-        item: usize,
-        mut memo: Option<&mut super::scope::ResolveCtxMemo>,
-        aliases: Option<&concorde_cpu::FxSet<u32>>,
+        mut memo: Option<&mut super::scope::ResolveCtxMemo<'_>>,
     ) -> Vec<(u32, Custom, u32)> {
         if !self.any_derive_names() {
             return vec![];
@@ -621,10 +615,10 @@ impl Expander {
                     };
                     if let Some(&(last, _)) = segs.last()
                         && (self.derive_name(last)
-                            || match aliases {
-                                Some(al) => al.contains(&last),
-                                None => self.is_use_alias(last),
-                            })
+                            || memo
+                                .as_deref()
+                                .and_then(|m| m.is_use_alias(last))
+                                .unwrap_or_else(|| self.is_use_alias(last)))
                         && let Some(m) = (match memo.as_deref_mut() {
                             Some(m) => self.resolve_path_memo(item as u32, &segs, global, m),
                             None => self.resolve_path(item as u32, &segs, global),
@@ -667,31 +661,30 @@ impl Expander {
             return (items, vec![], vec![]);
         }
         self.prescan_uses();
-        // Snapshot `alias_names` once per batch (typically a few hundred symbols) so workers never acquire
-        // `self.renames.read()` per derive token while resolving paths.
-        let aliases = self.with_use_aliases(|al| al.clone());
-        let classify = |item: u32, memo: Option<&mut super::scope::ResolveCtxMemo>| -> u8 {
-            let cs = self.custom_derives_of_in(item as usize, memo, Some(&aliases));
-            if cs.is_empty() {
-                0
-            } else if cs.iter().any(|d| matches!(d.1, Custom::Pm(_))) {
-                2
+        let tags: Vec<u8> = self.with_renames_read(|ren| {
+            let classify = |item: u32, memo: Option<&mut super::scope::ResolveCtxMemo<'_>>| -> u8 {
+                let cs = self.custom_derives_of_with(item as usize, memo);
+                if cs.is_empty() {
+                    0
+                } else if cs.iter().any(|d| matches!(d.1, Custom::Pm(_))) {
+                    2
+                } else {
+                    1
+                }
+            };
+            if items.len() >= 128 {
+                self.par_map_blocks_with(
+                    items.len(),
+                    64,
+                    items.len() / 16,
+                    || super::scope::ResolveCtxMemo::with_renames(ren),
+                    |memo, i| classify(items[i], Some(memo)),
+                )
             } else {
-                1
+                let mut memo = super::scope::ResolveCtxMemo::with_renames(ren);
+                items.iter().map(|&it| classify(it, Some(&mut memo))).collect()
             }
-        };
-        let tags: Vec<u8> = if items.len() >= 128 {
-            self.par_map_blocks_with(
-                items.len(),
-                64,
-                items.len() / 16,
-                super::scope::ResolveCtxMemo::default,
-                |memo, i| classify(items[i], Some(memo)),
-            )
-        } else {
-            let mut memo = super::scope::ResolveCtxMemo::default();
-            items.iter().map(|&it| classify(it, Some(&mut memo))).collect()
-        };
+        });
         let (mut builtin, mut rules, mut pm) = (vec![], vec![], vec![]);
         for (it, tag) in items.into_iter().zip(tags) {
             match tag {

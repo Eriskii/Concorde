@@ -2,9 +2,9 @@
 
 use crate::arena::NONE;
 
-const CACHE_SHARDS: usize = 16;
-const MEMO_BARE_SLOTS: usize = 32;
-const MEMO_QUAL_SLOTS: usize = 16;
+const CACHE_SHARDS: usize = 32;
+const MEMO_BARE_SLOTS: usize = 64;
+const MEMO_QUAL_SLOTS: usize = 32;
 
 /// Stack-backed small vector (zero heap allocations up to `N` elements).
 pub(super) struct SmallBuf<T: Copy + Default, const N: usize> {
@@ -204,11 +204,12 @@ struct QualSlot {
     val: u32,
 }
 
-/// Per-worker memo of the most recent enclosing `E_BLOCK | MOD | FILE` ancestor's resolution context and a small
-/// lock-free direct-mapped bare/qualified cache during a read-only parallel resolution batch (`prescan_uses` has
-/// already ensured `renames` is caught up).
+/// Per-worker memo of the most recent enclosing `MOD | FILE | use-bearing E_BLOCK` ancestor's resolution context and
+/// a small lock-free direct-mapped bare/qualified cache during a read-only parallel resolution batch (`prescan_uses` /
+/// `with_renames_read` has already ensured `renames` is caught up).
 #[derive(Clone, Copy)]
-pub(crate) struct ResolveCtxMemo {
+pub(crate) struct ResolveCtxMemo<'a> {
+    pub(super) renames: Option<&'a super::Renames>,
     pub(super) anchor: u32,
     pub(super) ctx: ((usize, u64), u16, u32, u32),
     cache_epoch: Option<(usize, u64)>,
@@ -216,9 +217,10 @@ pub(crate) struct ResolveCtxMemo {
     qual: [QualSlot; MEMO_QUAL_SLOTS],
 }
 
-impl Default for ResolveCtxMemo {
+impl Default for ResolveCtxMemo<'_> {
     fn default() -> Self {
         ResolveCtxMemo {
+            renames: None,
             anchor: NONE,
             ctx: ((0, 0), 0, NONE, NONE),
             cache_epoch: None,
@@ -228,7 +230,16 @@ impl Default for ResolveCtxMemo {
     }
 }
 
-impl ResolveCtxMemo {
+impl<'a> ResolveCtxMemo<'a> {
+    #[inline]
+    pub(crate) fn with_renames(renames: &'a super::Renames) -> Self {
+        ResolveCtxMemo { renames: Some(renames), ..Self::default() }
+    }
+
+    #[inline]
+    pub(crate) fn is_use_alias(&self, sym: u32) -> Option<bool> {
+        self.renames.map(|r| r.alias_names.contains(&sym))
+    }
     #[inline]
     fn sync_epoch(&mut self, epoch: (usize, u64)) {
         match self.cache_epoch {

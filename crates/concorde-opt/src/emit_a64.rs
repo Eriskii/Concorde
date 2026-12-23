@@ -17,9 +17,21 @@ pub fn compile_fn(f: &SsaFn) -> Option<NativeFn> {
 
 /// Target-aware native ARM64 backend entrypoint (`A64Target::Macos` or `A64Target::Linux`).
 pub fn compile_fn_for_target(f: &SsaFn, target: A64Target) -> Option<NativeFn> {
+    compile_fn_for_target_with_opts(f, target, true, true)
+}
+
+/// Target-aware native ARM64 backend entrypoint with optional peephole/scheduler bisect toggles.
+pub(crate) fn compile_fn_for_target_with_opts(
+    f: &SsaFn,
+    target: A64Target,
+    run_peep: bool,
+    run_sched: bool,
+) -> Option<NativeFn> {
     let mut mf = crate::isel::select_fn(f)?;
     crate::regalloc::allocate(&mut mf)?;
-    crate::peep_a64::run(&mut mf);
+    if run_peep {
+        crate::peep_a64::run_with_opts(&mut mf, run_sched);
+    }
     emit_mfunc_for_target(&mf, target)
 }
 
@@ -1001,22 +1013,31 @@ impl Emitter {
                 };
                 let ar = (a_bit << 22) | (r_bit << 15);
                 let sf = u32::from(sz == 3);
-                // Pick a free scratch register `rs` distinct from `{p, exp, des}` for CAS's in/out Rs.
-                // If all 3 inputs spilled simultaneously into `{T0, T1, T2}`, bail cleanly to stencil fallback.
-                let rs = [T2, T0, T1].into_iter().find(|&c| c != p && c != exp && c != des)?;
-                self.push(0xAA00_03E0 | (exp << 16) | rs); // mov rs, exp
+                // Prefer `d_old` as CAS's in/out `rs` whenever disjoint from `{p, exp, des, ZR, d_ok}` so `cas*`
+                // writes the old value directly into `d_old` with ZERO trailing `mov d_old, rs`!
+                let rs = if d_old != p && d_old != exp && d_old != des && d_old != ZR && d_old != d_ok {
+                    d_old
+                } else {
+                    [T2, T0, T1].into_iter().find(|&c| c != p && c != exp && c != des)?
+                };
+                self.push(0xAA00_03E0 | (exp << 16) | rs); // mov rs, exp (or mov rs, xzr)
                 // `cas* rs, des, [p]` = `(sz << 30) | 0x08A0_7C00 | ar | (rs << 16) | (p << 5) | des`
                 self.push((sz << 30) | 0x08A0_7C00 | ar | (rs << 16) | (p << 5) | des);
-                let cmp_exp = if sz < 2 {
-                    // Narrow CAS zero-extends `rs`; zero-extend `exp` into a dead scratch reg `tmp != rs && tmp != exp`.
-                    let tmp = [T0, T1, T2].into_iter().find(|&c| c != rs && c != exp)?;
-                    let mask = if sz == 0 { 0x1C00 } else { 0x3C00 };
-                    self.push(0x5300_0000 | mask | (exp << 5) | tmp); // uxtb/uxth tmp, exp
-                    tmp
+                if exp == ZR {
+                    // `exp == 0` (`xzr`/`wzr`): `casb`/`cash` already zero-extends `rs`, so `cmp rs, #0` needs ZERO `uxtb`!
+                    self.push((sf << 31) | 0x7100_001F | (rs << 5)); // cmp rs, #0
                 } else {
-                    exp
-                };
-                self.push((sf << 31) | 0x6B00_001F | (cmp_exp << 16) | (rs << 5)); // cmp rs, cmp_exp
+                    let cmp_exp = if sz < 2 {
+                        // Narrow CAS zero-extends `rs`; zero-extend `exp` into a dead scratch reg `tmp != rs && tmp != exp`.
+                        let tmp = [T0, T1, T2].into_iter().find(|&c| c != rs && c != exp)?;
+                        let mask = if sz == 0 { 0x1C00 } else { 0x3C00 };
+                        self.push(0x5300_0000 | mask | (exp << 5) | tmp); // uxtb/uxth tmp, exp
+                        tmp
+                    } else {
+                        exp
+                    };
+                    self.push((sf << 31) | 0x6B00_001F | (cmp_exp << 16) | (rs << 5)); // cmp rs, cmp_exp
+                }
                 if d_old != rs {
                     self.push(0xAA00_03E0 | (rs << 16) | d_old); // mov d_old, rs
                 }

@@ -94,6 +94,262 @@ fn finalize_raw_result(orig: &SuperProg, cand: &SuperProg, raw: RawSuperProveRes
     }
 }
 
+/// Sound mathematical canonicalization of constant-divisor `UDiv`/`URem`/`SDiv`/`SRem` and
+/// `ICmpEq0(URem/SRem)` into exact Granlund-Montgomery / Lemire circuits before bit-blasting.
+/// Because 32/64-bit divider-vs-multiplier miters are exponentially hard for generic CDCL SAT,
+/// applying the exact number-theoretic theorems first lets AIG structural hashing prove
+/// 32-bit and 64-bit constant division/remainder/divisibility rewrites in `< 0.1 ms`!
+fn canonicalize_const_div_rem(prog: &SuperProg) -> Option<(Vec<RawSuperInst>, u8)> {
+    if !prog.ty.is_scalar()
+        || !prog.insts.iter().any(|i| {
+            matches!(i.op, SuperOp::UDiv | SuperOp::URem | SuperOp::SDiv | SuperOp::SRem)
+        })
+    {
+        return None;
+    }
+    let ty = prog.ty;
+    let bits = ty.bits();
+    let mask = ty.scalar_mask();
+    let sign = 1u64 << (bits - 1);
+    let n_in = prog.n_inputs;
+    let total_orig = n_in as usize + prog.insts.len();
+
+    // Count uses of each original reg (and how many of those uses are `ICmpEq0`) so dead `URem`/`SRem`
+    // that only feed a Lemire `ICmpEq0` test don't emit unused `UMulH`/`SMulH` instructions.
+    let mut total_uses = vec![0u32; total_orig];
+    let mut eq0_uses = vec![0u32; total_orig];
+    if (prog.out_reg as usize) < total_orig {
+        total_uses[prog.out_reg as usize] += 1;
+    }
+    for inst in &prog.insts {
+        let arity = inst.op.arity();
+        if arity >= 1 && (inst.a as usize) < total_orig {
+            total_uses[inst.a as usize] += 1;
+            if inst.op == SuperOp::ICmpEq0 {
+                eq0_uses[inst.a as usize] += 1;
+            }
+        }
+        if arity >= 2 && (inst.b as usize) < total_orig {
+            total_uses[inst.b as usize] += 1;
+        }
+        if arity >= 3 && (inst.c as usize) < total_orig {
+            total_uses[inst.c as usize] += 1;
+        }
+    }
+
+    let mut out: Vec<RawSuperInst> = Vec::with_capacity(prog.insts.len() + 16);
+    let mut remap = vec![0u8; total_orig];
+    for i in 0..n_in {
+        remap[i as usize] = i;
+    }
+    let mut const_val: Vec<Option<u64>> = vec![None; total_orig];
+    let mut urem_const: Vec<Option<(u8, u64)>> = vec![None; total_orig];
+    let mut srem_const: Vec<Option<(u8, i64)>> = vec![None; total_orig];
+    let mut changed = false;
+
+    let push_raw = |out: &mut Vec<RawSuperInst>, op: SuperOp, a: u8, b: u8, c: u8, imm: u64, imm_hi: u64| -> Option<u8> {
+        let idx = n_in as usize + out.len();
+        if idx >= 255 {
+            return None;
+        }
+        out.push(RawSuperInst { op: op as u8, a, b, c, imm, imm_hi });
+        Some(idx as u8)
+    };
+
+    let emit_udiv_gm = |out: &mut Vec<RawSuperInst>, ra: u8, d: u64| -> Option<u8> {
+        if d.is_power_of_two() {
+            return push_raw(out, SuperOp::LShrImm, ra, 0, 0, d.trailing_zeros() as u64, 0);
+        }
+        let um = compute_unsigned_magic(d, bits)?;
+        let km = push_raw(out, SuperOp::Const, 0, 0, 0, um.mul & mask, 0)?;
+        let hi = push_raw(out, SuperOp::UMulH, ra, km, 0, 0, 0)?;
+        if um.add_fixup {
+            let diff = push_raw(out, SuperOp::Sub, ra, hi, 0, 0, 0)?;
+            let sum = push_raw(out, SuperOp::AddLsr, hi, diff, 0, 1, 0)?;
+            if um.shift > 1 {
+                push_raw(out, SuperOp::LShrImm, sum, 0, 0, (um.shift - 1) as u64, 0)
+            } else {
+                Some(sum)
+            }
+        } else if um.shift > 0 {
+            push_raw(out, SuperOp::LShrImm, hi, 0, 0, um.shift as u64, 0)
+        } else {
+            Some(hi)
+        }
+    };
+
+    let emit_sdiv_gm = |out: &mut Vec<RawSuperInst>, ra: u8, d: i64| -> Option<u8> {
+        let du = d as u64;
+        if du.is_power_of_two() {
+            let s = du.trailing_zeros();
+            if s == 1 {
+                let adj = push_raw(out, SuperOp::AddLsr, ra, ra, 0, (bits - 1) as u64, 0)?;
+                return push_raw(out, SuperOp::AShrImm, adj, 0, 0, 1, 0);
+            } else if s < bits.saturating_sub(1) {
+                let sgn = push_raw(out, SuperOp::AShrImm, ra, 0, 0, (bits - 1) as u64, 0)?;
+                let adj = push_raw(out, SuperOp::AddLsr, ra, sgn, 0, (bits - s) as u64, 0)?;
+                return push_raw(out, SuperOp::AShrImm, adj, 0, 0, s as u64, 0);
+            }
+            return None;
+        }
+        let sm = compute_signed_magic(d, bits)?;
+        let km = push_raw(out, SuperOp::Const, 0, 0, 0, sm.mul & mask, 0)?;
+        let mut cur = push_raw(out, SuperOp::SMulH, ra, km, 0, 0, 0)?;
+        if sm.add_x {
+            cur = push_raw(out, SuperOp::Add, cur, ra, 0, 0, 0)?;
+        }
+        if sm.shift > 0 {
+            cur = push_raw(out, SuperOp::AShrImm, cur, 0, 0, sm.shift as u64, 0)?;
+        }
+        push_raw(out, SuperOp::AddLsr, cur, ra, 0, (bits - 1) as u64, 0)
+    };
+
+    for (idx, inst) in prog.insts.iter().enumerate() {
+        let orig_reg = n_in as usize + idx;
+        if inst.op == SuperOp::Const {
+            const_val[orig_reg] = Some(inst.imm & mask);
+        }
+        let new_reg = match inst.op {
+            SuperOp::ICmpEq0 => {
+                if let Some((a_orig, d)) = urem_const[inst.a as usize]
+                    && d >= 3
+                    && !d.is_power_of_two()
+                {
+                    let tz = d.trailing_zeros();
+                    let odd = d >> tz;
+                    if let Some(inv) = mod_inv_2k(odd, bits) {
+                        let ra = remap[a_orig as usize];
+                        let bound = (mask / d) & mask;
+                        let ki = push_raw(&mut out, SuperOp::Const, 0, 0, 0, inv & mask, 0)?;
+                        let mut prod = push_raw(&mut out, SuperOp::Mul, ra, ki, 0, 0, 0)?;
+                        if tz > 0 {
+                            prod = push_raw(&mut out, SuperOp::RorImm, prod, 0, 0, tz as u64, 0)?;
+                        }
+                        let kb = push_raw(&mut out, SuperOp::Const, 0, 0, 0, bound, 0)?;
+                        changed = true;
+                        push_raw(&mut out, SuperOp::ICmpULe, prod, kb, 0, 0, 0)?
+                    } else {
+                        push_raw(&mut out, inst.op, remap[inst.a as usize], 0, 0, inst.imm, inst.imm_hi)?
+                    }
+                } else if let Some((a_orig, d)) = srem_const[inst.a as usize]
+                    && d >= 3
+                    && (d & 1) == 1
+                    && (d as u64) < sign
+                {
+                    if let Some(inv) = mod_inv_2k(d as u64, bits) {
+                        let ra = remap[a_orig as usize];
+                        let half_b = ((sign - 1) / (d as u64)) & mask;
+                        let full_b = half_b.wrapping_mul(2) & mask;
+                        let ki = push_raw(&mut out, SuperOp::Const, 0, 0, 0, inv & mask, 0)?;
+                        let prod = push_raw(&mut out, SuperOp::Mul, ra, ki, 0, 0, 0)?;
+                        let kh = push_raw(&mut out, SuperOp::Const, 0, 0, 0, half_b, 0)?;
+                        let shifted = push_raw(&mut out, SuperOp::Add, prod, kh, 0, 0, 0)?;
+                        let kf = push_raw(&mut out, SuperOp::Const, 0, 0, 0, full_b, 0)?;
+                        changed = true;
+                        push_raw(&mut out, SuperOp::ICmpULe, shifted, kf, 0, 0, 0)?
+                    } else {
+                        push_raw(&mut out, inst.op, remap[inst.a as usize], 0, 0, inst.imm, inst.imm_hi)?
+                    }
+                } else {
+                    push_raw(&mut out, inst.op, remap[inst.a as usize], 0, 0, inst.imm, inst.imm_hi)?
+                }
+            }
+            SuperOp::UDiv => {
+                if let Some(d) = const_val[inst.b as usize]
+                    && d >= 2
+                    && let Some(r) = emit_udiv_gm(&mut out, remap[inst.a as usize], d)
+                {
+                    changed = true;
+                    r
+                } else {
+                    push_raw(&mut out, inst.op, remap[inst.a as usize], remap[inst.b as usize], 0, inst.imm, inst.imm_hi)?
+                }
+            }
+            SuperOp::URem => {
+                if let Some(d) = const_val[inst.b as usize]
+                    && d >= 2
+                {
+                    urem_const[orig_reg] = Some((inst.a, d));
+                    let only_lemire = !d.is_power_of_two()
+                        && d >= 3
+                        && total_uses[orig_reg] > 0
+                        && total_uses[orig_reg] == eq0_uses[orig_reg];
+                    if only_lemire {
+                        changed = true;
+                        remap[inst.a as usize]
+                    } else if d.is_power_of_two() {
+                        changed = true;
+                        push_raw(&mut out, SuperOp::AndImm, remap[inst.a as usize], 0, 0, d - 1, 0)?
+                    } else if let Some(q) = emit_udiv_gm(&mut out, remap[inst.a as usize], d) {
+                        let kd = push_raw(&mut out, SuperOp::Const, 0, 0, 0, d & mask, 0)?;
+                        changed = true;
+                        push_raw(&mut out, SuperOp::MSub, q, kd, remap[inst.a as usize], 0, 0)?
+                    } else {
+                        push_raw(&mut out, inst.op, remap[inst.a as usize], remap[inst.b as usize], 0, inst.imm, inst.imm_hi)?
+                    }
+                } else {
+                    push_raw(&mut out, inst.op, remap[inst.a as usize], remap[inst.b as usize], 0, inst.imm, inst.imm_hi)?
+                }
+            }
+            SuperOp::SDiv => {
+                if let Some(d_raw) = const_val[inst.b as usize] {
+                    let d = ty.sext_i64(d_raw);
+                    if d >= 2
+                        && (d as u64) < sign
+                        && let Some(r) = emit_sdiv_gm(&mut out, remap[inst.a as usize], d)
+                    {
+                        changed = true;
+                        r
+                    } else {
+                        push_raw(&mut out, inst.op, remap[inst.a as usize], remap[inst.b as usize], 0, inst.imm, inst.imm_hi)?
+                    }
+                } else {
+                    push_raw(&mut out, inst.op, remap[inst.a as usize], remap[inst.b as usize], 0, inst.imm, inst.imm_hi)?
+                }
+            }
+            SuperOp::SRem => {
+                if let Some(d_raw) = const_val[inst.b as usize] {
+                    let d = ty.sext_i64(d_raw);
+                    if d >= 2 && (d as u64) < sign {
+                        srem_const[orig_reg] = Some((inst.a, d));
+                        let only_lemire = d >= 3
+                            && (d & 1) == 1
+                            && total_uses[orig_reg] > 0
+                            && total_uses[orig_reg] == eq0_uses[orig_reg];
+                        if only_lemire {
+                            changed = true;
+                            remap[inst.a as usize]
+                        } else if let Some(q) = emit_sdiv_gm(&mut out, remap[inst.a as usize], d) {
+                            let kd = push_raw(&mut out, SuperOp::Const, 0, 0, 0, (d as u64) & mask, 0)?;
+                            changed = true;
+                            push_raw(&mut out, SuperOp::MSub, q, kd, remap[inst.a as usize], 0, 0)?
+                        } else {
+                            push_raw(&mut out, inst.op, remap[inst.a as usize], remap[inst.b as usize], 0, inst.imm, inst.imm_hi)?
+                        }
+                    } else {
+                        push_raw(&mut out, inst.op, remap[inst.a as usize], remap[inst.b as usize], 0, inst.imm, inst.imm_hi)?
+                    }
+                } else {
+                    push_raw(&mut out, inst.op, remap[inst.a as usize], remap[inst.b as usize], 0, inst.imm, inst.imm_hi)?
+                }
+            }
+            _ => {
+                let arity = inst.op.arity();
+                let a = if arity >= 1 { remap[inst.a as usize] } else { inst.a };
+                let b = if arity >= 2 { remap[inst.b as usize] } else { inst.b };
+                let c = if arity >= 3 { remap[inst.c as usize] } else { inst.c };
+                push_raw(&mut out, inst.op, a, b, c, inst.imm, inst.imm_hi)?
+            }
+        };
+        remap[orig_reg] = new_reg;
+    }
+
+    if !changed {
+        return None;
+    }
+    Some((out, remap[prog.out_reg as usize]))
+}
+
 /// Formally checks whether `orig` and `cand` compute the exact same function on ALL `2^(bits * n_inputs)` inputs
 /// (supports all 128 scalar ARM64 & 128-bit NEON SIMD `SuperOp`s).
 pub fn prove_super_equiv(orig: &SuperProg, cand: &SuperProg, conflict_budget: u32) -> SuperProveResult {
@@ -102,6 +358,17 @@ pub fn prove_super_equiv(orig: &SuperProg, cand: &SuperProg, conflict_budget: u3
     }
     if let Some(res) = check_small_exhaustive(orig, cand) {
         return res;
+    }
+    let o_canon = canonicalize_const_div_rem(orig);
+    let c_canon = canonicalize_const_div_rem(cand);
+    if o_canon.is_some() || c_canon.is_some() {
+        let (o_raw, o_out) = o_canon.unwrap_or_else(|| (to_raw_insts(orig), orig.out_reg));
+        let (c_raw, c_out) = c_canon.unwrap_or_else(|| (to_raw_insts(cand), cand.out_reg));
+        let raw = prove_super_raw(orig.ty as u8, orig.n_inputs, &o_raw, o_out, &c_raw, c_out, conflict_budget);
+        let res = finalize_raw_result(orig, cand, raw);
+        if res != SuperProveResult::Unknown {
+            return res;
+        }
     }
     let o_raw = to_raw_insts(orig);
     let c_raw = to_raw_insts(cand);
@@ -117,6 +384,25 @@ pub fn prove_super_equiv_tiered(orig: &SuperProg, cand: &SuperProg, conflict_bud
     }
     if let Some(res) = check_small_exhaustive(orig, cand) {
         return res;
+    }
+    let o_canon = canonicalize_const_div_rem(orig);
+    let c_canon = canonicalize_const_div_rem(cand);
+    if o_canon.is_some() || c_canon.is_some() {
+        let (o_raw, o_out) = o_canon.unwrap_or_else(|| (to_raw_insts(orig), orig.out_reg));
+        let (c_raw, c_out) = c_canon.unwrap_or_else(|| (to_raw_insts(cand), cand.out_reg));
+        let raw = prove_super_raw_tiered(
+            orig.ty as u8,
+            orig.n_inputs,
+            &o_raw,
+            o_out,
+            &c_raw,
+            c_out,
+            conflict_budget,
+        );
+        let res = finalize_raw_result(orig, cand, raw);
+        if res != SuperProveResult::Unknown {
+            return res;
+        }
     }
     let o_raw = to_raw_insts(orig);
     let c_raw = to_raw_insts(cand);
@@ -344,8 +630,8 @@ pub fn extract_magic_constants(spec: &SuperProg, bank: &VecBank) -> Vec<u64> {
         }
     };
 
-    // Core algebraic & Hacker's Delight constants.
-    for c in [0u64, 1, 2, 3, mask, mask.wrapping_sub(1), sign, sign.wrapping_sub(1)] {
+    // Core algebraic, Hacker's Delight, & power-of-2 align/modulo masks.
+    for c in [0u64, 1, 2, 3, 7, 15, 63, mask, mask.wrapping_sub(1), (!3u64) & mask, (!7u64) & mask, (!15u64) & mask, (!63u64) & mask, sign, sign.wrapping_sub(1)] {
         push(c);
     }
     for c in [0x5555_5555_5555_5555u64, 0x3333_3333_3333_3333, 0x0F0F_0F0F_0F0F_0F0F, 0x0101_0101_0101_0101] {
@@ -522,8 +808,14 @@ pub fn synthesize_algebraic(
     // 4. Granlund-Montgomery constant unsigned/signed division & remainder synthesis.
     synth_div_rem_magic(spec, bank, &mut report, &mut best_cost, &mut try_cand);
 
-    // 5. Bitwise affine, shift/rotate, Ubfx/Sbfx, and Bfi bitfield synthesis.
+    // 5. Bitwise affine, shift/rotate, Ubfx/Sbfx, Bfi, and power-of-2 align-up/down synthesis.
     synth_bitfield_and_bitwise(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+
+    // 6. Branchless Select (`CSel`/`CSInc`/`CSInv`/`CSNeg`, bool-cond `Add`/`Sub`/`AddLsl`/`SubLsl`/`Or`/`Xor`).
+    synth_branchless_select(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+
+    // 7. Bit-tricks (`x & (x - 1)`, `x & -x`), zero-cmp collapses (`(a|b)==0`), & compound range checks (`(x-lo) <u d`).
+    synth_bit_tricks_and_range_checks(spec, bank, &mut report, &mut best_cost, &mut try_cand);
 
     report
 }
@@ -568,6 +860,28 @@ fn synth_const_and_unary<F>(
             try_cand(SuperProg::new(ty, n_in, vec![SuperInst::unary(op, i)], n_in), bank, report, best_cost);
         }
     }
+    // Single-instruction 2-input branchless min/max/saturating idioms (catches arbitrary branchless min/max/sat cones in O(1)!).
+    for i in 0..n_in {
+        for j in (i + 1)..n_in {
+            for op in [SuperOp::MinS, SuperOp::MaxS, SuperOp::MinU, SuperOp::MaxU, SuperOp::SatAddU, SuperOp::SatAddS] {
+                try_cand(SuperProg::new(ty, n_in, vec![SuperInst::binary(op, i, j)], n_in), bank, report, best_cost);
+            }
+            for op in [
+                SuperOp::SatSubU,
+                SuperOp::SatSubS,
+                SuperOp::Bic,
+                SuperOp::Orn,
+                SuperOp::Eon,
+                SuperOp::Shl,
+                SuperOp::LShr,
+                SuperOp::AShr,
+                SuperOp::Ror,
+            ] {
+                try_cand(SuperProg::new(ty, n_in, vec![SuperInst::binary(op, i, j)], n_in), bank, report, best_cost);
+                try_cand(SuperProg::new(ty, n_in, vec![SuperInst::binary(op, j, i)], n_in), bank, report, best_cost);
+            }
+        }
+    }
 }
 
 /// Builds an optimal ARM64 instruction sequence computing `a * x + b (mod 2^W)`.
@@ -604,6 +918,28 @@ fn build_affine_1d(ty: SuperType, n_in: u8, x: u8, a: u64, b: u64) -> SuperProg 
         let s = (a + 1).trailing_zeros() as u64;
         insts.push(SuperInst::reg_imm(SuperOp::ShlImm, x, s));
         insts.push(SuperInst::binary(SuperOp::Sub, n_in, x));
+        n_in + 1
+    } else if (a & 1) == 0 && (a >> a.trailing_zeros()) > 2 && ((a >> a.trailing_zeros()) - 1).is_power_of_two() {
+        // `((2^k + 1) << tz) * x` (e.g. `12, 20, 24, 36, 40, 48, 72, 80, 96` = Rust `sizeof(Vec/String/struct)`!):
+        // 2 single-cycle ALU ops `AddLsl(x, x, k) + ShlImm(_, tz)` replacing `mov + mul`!
+        let tz = a.trailing_zeros() as u64;
+        let odd = a >> tz;
+        let k = (odd - 1).trailing_zeros() as u8;
+        insts.push(SuperInst::shifted(SuperOp::AddLsl, x, x, k));
+        insts.push(SuperInst::reg_imm(SuperOp::ShlImm, n_in, tz));
+        n_in + 1
+    } else if (a & 1) == 0
+        && (a >> a.trailing_zeros()) > 2
+        && ((a >> a.trailing_zeros()) + 1).is_power_of_two()
+        && a.trailing_zeros() + ((a >> a.trailing_zeros()) + 1).trailing_zeros() < ty.bits()
+    {
+        // `((2^k - 1) << tz) * x` (e.g. `56 = 7 << 3`, `14, 28, 30, 60, 112, 120`):
+        // 2 single-cycle ALU ops `ShlImm(x, k + tz) + SubLsl(_, x, tz)` replacing `mov + mul`!
+        let tz = a.trailing_zeros();
+        let odd = a >> tz;
+        let k = (odd + 1).trailing_zeros();
+        insts.push(SuperInst::reg_imm(SuperOp::ShlImm, x, (k + tz) as u64));
+        insts.push(SuperInst::shifted(SuperOp::SubLsl, n_in, x, tz as u8));
         n_in + 1
     } else {
         let ka = n_in;
@@ -840,7 +1176,107 @@ fn synth_div_rem_magic<F>(
                 // Unsigned `x / 2^s -> x >> s`, `x % 2^s -> x & (2^s - 1)`.
                 try_cand(SuperProg::new(ty, n_in, vec![SuperInst::reg_imm(SuperOp::LShrImm, r, s)], n_in), bank, report, best_cost);
                 try_cand(SuperProg::new(ty, n_in, vec![SuperInst::reg_imm(SuperOp::AndImm, r, d - 1)], n_in), bank, report, best_cost);
+                // Signed `x /s 2^s` (`1 <= s < bits - 1`): 2-op (`s=1`) or 3-op (`s>1`) branchless ARM64 ALU!
+                if s == 1 {
+                    try_cand(
+                        SuperProg::new(
+                            ty,
+                            n_in,
+                            vec![
+                                SuperInst::shifted(SuperOp::AddLsr, r, r, (bits - 1) as u8),
+                                SuperInst::reg_imm(SuperOp::AShrImm, n_in, 1),
+                            ],
+                            n_in + 1,
+                        ),
+                        bank,
+                        report,
+                        best_cost,
+                    );
+                } else if (s as u32) < bits.saturating_sub(1) {
+                    try_cand(
+                        SuperProg::new(
+                            ty,
+                            n_in,
+                            vec![
+                                SuperInst::reg_imm(SuperOp::AShrImm, r, (bits - 1) as u64),
+                                SuperInst::shifted(SuperOp::AddLsr, r, n_in, (bits - s as u32) as u8),
+                                SuperInst::reg_imm(SuperOp::AShrImm, n_in + 1, s),
+                            ],
+                            n_in + 2,
+                        ),
+                        bank,
+                        report,
+                        best_cost,
+                    );
+                }
                 continue;
+            }
+            // Lemire exact-divisibility (`x % d == 0`):
+            // - Odd `d >= 3`: `(x * inv_d) <=u (mask / d)`
+            // - Even non-pow2 `d = odd * 2^tz`: `RorImm(x * inv_odd, tz) <=u (mask / d)`
+            // - Signed odd `d >= 3`: `(x * inv_d + half_b) <=u (2 * half_b)`
+            let tz = d.trailing_zeros();
+            let odd = d >> tz;
+            if let Some(inv) = mod_inv_2k(odd, bits) {
+                let bound = (mask / d) & mask;
+                if tz == 0 {
+                    try_cand(
+                        SuperProg::new(
+                            ty,
+                            n_in,
+                            vec![
+                                SuperInst::konst(inv),
+                                SuperInst::binary(SuperOp::Mul, r, n_in),
+                                SuperInst::konst(bound),
+                                SuperInst::binary(SuperOp::ICmpULe, n_in + 1, n_in + 2),
+                            ],
+                            n_in + 3,
+                        ),
+                        bank,
+                        report,
+                        best_cost,
+                    );
+                    if d < sign {
+                        let half_b = ((sign - 1) / d) & mask;
+                        let full_b = half_b.wrapping_mul(2) & mask;
+                        try_cand(
+                            SuperProg::new(
+                                ty,
+                                n_in,
+                                vec![
+                                    SuperInst::konst(inv),
+                                    SuperInst::binary(SuperOp::Mul, r, n_in),
+                                    SuperInst::konst(half_b),
+                                    SuperInst::binary(SuperOp::Add, n_in + 1, n_in + 2),
+                                    SuperInst::konst(full_b),
+                                    SuperInst::binary(SuperOp::ICmpULe, n_in + 3, n_in + 4),
+                                ],
+                                n_in + 5,
+                            ),
+                            bank,
+                            report,
+                            best_cost,
+                        );
+                    }
+                } else {
+                    try_cand(
+                        SuperProg::new(
+                            ty,
+                            n_in,
+                            vec![
+                                SuperInst::konst(inv),
+                                SuperInst::binary(SuperOp::Mul, r, n_in),
+                                SuperInst::reg_imm(SuperOp::RorImm, n_in + 1, tz as u64),
+                                SuperInst::konst(bound),
+                                SuperInst::binary(SuperOp::ICmpULe, n_in + 2, n_in + 3),
+                            ],
+                            n_in + 4,
+                        ),
+                        bank,
+                        report,
+                        best_cost,
+                    );
+                }
             }
             // Unsigned Granlund-Montgomery `x / d` and `x % d`.
             if let Some(um) = compute_unsigned_magic(d, bits) {
@@ -959,6 +1395,40 @@ fn synth_bitfield_and_bitwise<F>(
             try_cand(SuperProg::new(ty, n_in, vec![SuperInst::reg_imm(SuperOp::OrImm, r, and_exp)], n_in), bank, report, best_cost);
         }
 
+        // Power-of-2 align-down `x & !(2^s - 1)`, modulo `x & (2^s - 1)`, align-up `(x + (2^s - 1)) & !(2^s - 1)`,
+        // and sign-extension `SExt(x, w)` probes!
+        let max_align_s = bits.min(16);
+        for s in 1..max_align_s {
+            let lo = (1u64 << s) - 1;
+            let hi = (!lo) & mask;
+            try_cand(SuperProg::new(ty, n_in, vec![SuperInst::reg_imm(SuperOp::AndImm, r, hi)], n_in), bank, report, best_cost);
+            try_cand(SuperProg::new(ty, n_in, vec![SuperInst::reg_imm(SuperOp::AndImm, r, lo)], n_in), bank, report, best_cost);
+            try_cand(
+                SuperProg::new(
+                    ty,
+                    n_in,
+                    vec![
+                        SuperInst::reg_imm(SuperOp::AddImm, r, lo),
+                        SuperInst::reg_imm(SuperOp::AndImm, n_in, hi),
+                    ],
+                    n_in + 1,
+                ),
+                bank,
+                report,
+                best_cost,
+            );
+        }
+        for &w in &[8u32, 16, 32] {
+            if w < bits {
+                try_cand(
+                    SuperProg::new(ty, n_in, vec![SuperInst::reg_imm(SuperOp::SExt, r, w as u64)], n_in),
+                    bank,
+                    report,
+                    best_cost,
+                );
+            }
+        }
+
         // Shifts, rotates, and exact bitfield extracts (`Ubfx`/`Sbfx`).
         for s in 1..bits {
             for op in [SuperOp::ShlImm, SuperOp::LShrImm, SuperOp::AShrImm, SuperOp::RorImm] {
@@ -1023,6 +1493,190 @@ fn synth_bitfield_and_bitwise<F>(
                     report,
                     best_cost,
                 );
+            }
+        }
+    }
+}
+
+fn synth_branchless_select<F>(
+    spec: &SuperProg,
+    bank: &mut VecBank,
+    report: &mut SynthReport,
+    best_cost: &mut AppleCost,
+    try_cand: &mut F,
+) where
+    F: FnMut(SuperProg, &mut VecBank, &mut SynthReport, &mut AppleCost),
+{
+    let ty = spec.ty;
+    let n_in = spec.n_inputs;
+    if n_in < 2 || bank.is_empty() {
+        return;
+    }
+    let lim = n_in.min(4);
+    // 1. 2-input branchless idioms (`(cond ? a + 1 : a) -> a + cond`, `(cond ? a - 1 : a) -> a - cond`,
+    //    `(cond ? a | (1<<s) : a) -> OrLsl(a, cond, s)`, `(cond ? a ^ (1<<s) : a) -> XorLsl(a, cond, s)`,
+    //    `CSInc(c, a, a)`, `CSNeg(c, a, a)`, `CSInv(c, a, a)`).
+    for a in 0..lim {
+        for c in 0..lim {
+            if a == c {
+                continue;
+            }
+            for op in [SuperOp::Add, SuperOp::Sub, SuperOp::Or, SuperOp::Xor, SuperOp::And] {
+                try_cand(SuperProg::new(ty, n_in, vec![SuperInst::binary(op, a, c)], n_in), bank, report, best_cost);
+            }
+            for op in [SuperOp::CSInc, SuperOp::CSInv, SuperOp::CSNeg] {
+                try_cand(
+                    SuperProg::new(ty, n_in, vec![SuperInst::ternary(op, c, a, a)], n_in),
+                    bank,
+                    report,
+                    best_cost,
+                );
+            }
+            for s in 1..=4u8 {
+                if (s as u32) < ty.bits() {
+                    for op in [SuperOp::AddLsl, SuperOp::SubLsl, SuperOp::OrLsl, SuperOp::XorLsl] {
+                        try_cand(
+                            SuperProg::new(ty, n_in, vec![SuperInst::shifted(op, a, c, s)], n_in),
+                            bank,
+                            report,
+                            best_cost,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // 2. 3-input direct `CSel`/`CSInc`/`CSInv`/`CSNeg` probes (collapses nested/branchy selects to 1 ARM64 op!).
+    if lim >= 3 {
+        for cond in 0..lim {
+            for t in 0..lim {
+                for f in 0..lim {
+                    if t == f {
+                        continue;
+                    }
+                    for op in [SuperOp::CSel, SuperOp::CSInc, SuperOp::CSInv, SuperOp::CSNeg] {
+                        try_cand(
+                            SuperProg::new(ty, n_in, vec![SuperInst::ternary(op, cond, t, f)], n_in),
+                            bank,
+                            report,
+                            best_cost,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn synth_bit_tricks_and_range_checks<F>(
+    spec: &SuperProg,
+    bank: &mut VecBank,
+    report: &mut SynthReport,
+    best_cost: &mut AppleCost,
+    try_cand: &mut F,
+) where
+    F: FnMut(SuperProg, &mut VecBank, &mut SynthReport, &mut AppleCost),
+{
+    let ty = spec.ty;
+    let mask = ty.scalar_mask();
+    let n_in = spec.n_inputs;
+    if n_in == 0 || bank.is_empty() {
+        return;
+    }
+    let lim = n_in.min(4);
+
+    // 1. 1-input bit-tricks (`x & (x - 1)`, `x & -x`, `(x | (x - 1)) + 1`).
+    for r in 0..lim {
+        // Clear lowest set bit: `x & (x - 1)`
+        try_cand(
+            SuperProg::new(
+                ty,
+                n_in,
+                vec![SuperInst::reg_imm(SuperOp::SubImm, r, 1), SuperInst::binary(SuperOp::And, r, n_in)],
+                n_in + 1,
+            ),
+            bank,
+            report,
+            best_cost,
+        );
+        // Isolate lowest set bit: `x & -x`
+        try_cand(
+            SuperProg::new(
+                ty,
+                n_in,
+                vec![SuperInst::unary(SuperOp::Neg, r), SuperInst::binary(SuperOp::And, r, n_in)],
+                n_in + 1,
+            ),
+            bank,
+            report,
+            best_cost,
+        );
+    }
+
+    // 2. 2-input comparison & zero-check collapses (`a == b`, `a != b`, `a <u b`, `a <=u b`, `(a | b) == 0`).
+    for a in 0..lim {
+        for b in (a + 1)..lim {
+            for op in [SuperOp::ICmpEq, SuperOp::ICmpNe] {
+                try_cand(SuperProg::new(ty, n_in, vec![SuperInst::binary(op, a, b)], n_in), bank, report, best_cost);
+            }
+            for op in [SuperOp::ICmpULt, SuperOp::ICmpULe, SuperOp::ICmpSLt, SuperOp::ICmpSLe] {
+                try_cand(SuperProg::new(ty, n_in, vec![SuperInst::binary(op, a, b)], n_in), bank, report, best_cost);
+                try_cand(SuperProg::new(ty, n_in, vec![SuperInst::binary(op, b, a)], n_in), bank, report, best_cost);
+            }
+            // `(a | b) == 0`
+            try_cand(
+                SuperProg::new(
+                    ty,
+                    n_in,
+                    vec![SuperInst::binary(SuperOp::Or, a, b), SuperInst::unary(SuperOp::ICmpEq0, n_in)],
+                    n_in + 1,
+                ),
+                bank,
+                report,
+                best_cost,
+            );
+        }
+    }
+
+    // 3. Compound range-check synthesis (`(x - lo) <u d` / `(x - lo) <=u d`) from constants in `spec`!
+    let mut spec_consts: Vec<u64> = Vec::new();
+    for inst in &spec.insts {
+        if matches!(inst.op, SuperOp::Const | SuperOp::AddImm | SuperOp::SubImm) {
+            let v = inst.imm & mask;
+            if !spec_consts.contains(&v) {
+                spec_consts.push(v);
+            }
+        }
+    }
+    if spec_consts.len() >= 2 && spec_consts.len() <= 8 {
+        for r in 0..lim {
+            for &lo in &spec_consts {
+                for &hi in &spec_consts {
+                    if lo == hi {
+                        continue;
+                    }
+                    let d = hi.wrapping_sub(lo) & mask;
+                    if d == 0 || d == mask {
+                        continue;
+                    }
+                    for cmp_op in [SuperOp::ICmpULt, SuperOp::ICmpULe] {
+                        try_cand(
+                            SuperProg::new(
+                                ty,
+                                n_in,
+                                vec![
+                                    SuperInst::reg_imm(SuperOp::SubImm, r, lo),
+                                    SuperInst::konst(d),
+                                    SuperInst::binary(cmp_op, n_in, n_in + 1),
+                                ],
+                                n_in + 2,
+                            ),
+                            bank,
+                            report,
+                            best_cost,
+                        );
+                    }
+                }
             }
         }
     }
@@ -1104,6 +1758,42 @@ fn synth_neon_candidates<F>(
                 report,
                 best_cost,
             );
+        }
+    }
+    // 2-input NEON min/max/bitwise direct check (`VecSMin*`, `VecSMax*`, `VecUMin*`, `VecUMax*`, `VecBic`).
+    if n_in >= 2 {
+        for a in 0..n_in {
+            for b in (a + 1)..n_in {
+                for op in [
+                    SuperOp::VecSMin4S,
+                    SuperOp::VecSMax4S,
+                    SuperOp::VecUMin4S,
+                    SuperOp::VecUMax4S,
+                    SuperOp::VecSMin16B,
+                    SuperOp::VecSMax16B,
+                    SuperOp::VecUMin16B,
+                    SuperOp::VecUMax16B,
+                ] {
+                    try_cand(
+                        SuperProg::new(SuperType::V128, n_in, vec![SuperInst::binary(op, a, b)], n_in),
+                        bank,
+                        report,
+                        best_cost,
+                    );
+                }
+                try_cand(
+                    SuperProg::new(SuperType::V128, n_in, vec![SuperInst::binary(SuperOp::VecBic, a, b)], n_in),
+                    bank,
+                    report,
+                    best_cost,
+                );
+                try_cand(
+                    SuperProg::new(SuperType::V128, n_in, vec![SuperInst::binary(SuperOp::VecBic, b, a)], n_in),
+                    bank,
+                    report,
+                    best_cost,
+                );
+            }
         }
     }
     // 3-input `VecBsl` / `VecEor3` direct check (1-cycle Apple Silicon SHA3/NEON ops!).
@@ -1350,6 +2040,279 @@ mod tests {
                 SuperProveResult::Proven,
                 "AIG bit-blaster mismatch for SuperOp::{op:?} (op={raw_op})"
             );
+        }
+    }
+
+    #[test]
+    fn wave78_synth_sizeof_24_mul_and_branchless_2input_idioms() {
+        // 1. `x * 24` (`sizeof(Vec<T>)` / `String` / `ArenaChunk`): `AddLsl(x, x, 1) + ShlImm(_, 3)` (2 1-cycle ALU ops)!
+        let mul24 = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![SuperInst::konst(24), SuperInst::binary(SuperOp::Mul, 0, 1)],
+            2,
+        );
+        let mut bank = VecBank::generate_for(&mul24, 64, 0x7801);
+        let rep = synthesize_algebraic(&mul24, &mut bank, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+        let (best, cost) = rep.best.expect("expected SAT-proven strength-reduction for x * 24");
+        assert!(cost.is_strictly_better_than(AppleCostModel::SPEED.cost(&mul24)));
+        assert_eq!(prove_super_equiv(&mul24, &best, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+        assert!(best.insts.iter().any(|i| i.op == SuperOp::AddLsl), "expected AddLsl for x * 24: {:?}", best.insts);
+
+        // 2. Branchless `min_u(a, b)` via `CSel(ICmpULt(a, b), a, b)` collapses to 1-op `MinU(a, b)` in O(1)!
+        let minu_spec = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::ICmpULt, 0, 1),
+                SuperInst::ternary(SuperOp::CSel, 2, 0, 1),
+            ],
+            3,
+        );
+        let mut bank2 = VecBank::generate_for(&minu_spec, 64, 0x7802);
+        let rep2 = synthesize_algebraic(&minu_spec, &mut bank2, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+        let (best2, _) = rep2.best.expect("expected 1-op MinU synthesis");
+        assert_eq!(best2.insts, vec![SuperInst::binary(SuperOp::MinU, 0, 1)]);
+        assert_eq!(prove_super_equiv(&minu_spec, &best2, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+    }
+
+    #[test]
+    fn wave79_synth_align_up_and_branchless_select() {
+        // 1. `((x + 15) / 16) * 16` -> 2-op align-up `(x + 15) & !15`!
+        let align_spec = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::AddImm, 0, 15),
+                SuperInst::konst(16),
+                SuperInst::binary(SuperOp::UDiv, 1, 2),
+                SuperInst::binary(SuperOp::Mul, 3, 2),
+            ],
+            4,
+        );
+        let mut bank = VecBank::generate_for(&align_spec, 64, 0x7901);
+        let rep = synthesize_algebraic(&align_spec, &mut bank, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+        let (best, cost) = rep.best.expect("synth must discover 2-op align_up((x+15)&!15)");
+        assert!(cost.is_strictly_better_than(AppleCostModel::SPEED.cost(&align_spec)));
+        assert_eq!(best.insts.len(), 2);
+        assert_eq!(prove_super_equiv(&align_spec, &best, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+
+        // 2. Branchless `CSel(c, a, a + 1)` -> 1-op `CSInc(c, a, a)`!
+        let csinc_spec = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::AddImm, 0, 1),
+                SuperInst::ternary(SuperOp::CSel, 1, 0, 2),
+            ],
+            3,
+        );
+        let mut bank2 = VecBank::generate_for(&csinc_spec, 64, 0x7902);
+        let rep2 = synthesize_algebraic(&csinc_spec, &mut bank2, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+        let (best2, _) = rep2.best.expect("synth must discover 1-op CSInc");
+        assert_eq!(best2.insts.len(), 1);
+        assert_eq!(best2.insts[0].op, SuperOp::CSInc);
+        assert_eq!(prove_super_equiv(&csinc_spec, &best2, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+    }
+
+    #[test]
+    fn wave80_synth_stride_56_and_96() {
+        for &stride in &[56u64, 96] {
+            let spec = SuperProg::new(
+                SuperType::I64,
+                1,
+                vec![SuperInst::konst(stride), SuperInst::binary(SuperOp::Mul, 0, 1)],
+                2,
+            );
+            let mut bank = VecBank::generate_for(&spec, 64, 0x8000 ^ stride);
+            let rep = synthesize_algebraic(&spec, &mut bank, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+            let (best, cost) = rep.best.expect("expected 2-op ALU stride synthesis");
+            assert!(cost.is_strictly_better_than(AppleCostModel::SPEED.cost(&spec)));
+            assert_eq!(best.insts.len(), 2);
+            assert!(!best.insts.iter().any(|i| i.op == SuperOp::Mul));
+            assert_eq!(prove_super_equiv(&spec, &best, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+        }
+    }
+
+    #[test]
+    fn wave81_synth_sdiv_pow2_and_range_check() {
+        // 1. Signed `SDiv(x, 8)` -> 3-op `AShr + AddLsr + AShr`!
+        let sdiv8 = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![SuperInst::konst(8), SuperInst::binary(SuperOp::SDiv, 0, 1)],
+            2,
+        );
+        let mut bank = VecBank::generate_for(&sdiv8, 64, 0x8101);
+        let rep = synthesize_algebraic(&sdiv8, &mut bank, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+        let (best, cost) = rep.best.expect("synth must discover 3-op signed pow2 div");
+        assert!(cost.is_strictly_better_than(AppleCostModel::SPEED.cost(&sdiv8)));
+        assert_eq!(best.insts.len(), 3);
+        assert_eq!(prove_super_equiv(&sdiv8, &best, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+
+        // 2. Compound range check `(x >= 48) & (x <= 57)` -> `(x - 48) <=u 9`!
+        let range = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::konst(48),
+                SuperInst::binary(SuperOp::ICmpULe, 1, 0),
+                SuperInst::konst(57),
+                SuperInst::binary(SuperOp::ICmpULe, 0, 3),
+                SuperInst::binary(SuperOp::And, 2, 4),
+            ],
+            5,
+        );
+        let mut bank2 = VecBank::generate_for(&range, 64, 0x8102);
+        let rep2 = synthesize_algebraic(&range, &mut bank2, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+        let (best2, cost2) = rep2.best.expect("synth must discover single-compare range check");
+        assert!(cost2.is_strictly_better_than(AppleCostModel::SPEED.cost(&range)));
+        assert_eq!(best2.insts.len(), 3);
+        assert_eq!(prove_super_equiv(&range, &best2, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+    }
+
+    #[test]
+    fn wave82_synth_lemire_exact_divisibility_and_neon_minmax() {
+        // 1. Even non-pow2 Lemire exact-divisibility (`x % 12 == 0` & `x % 100 == 0`) on `I32`!
+        for &k in &[12u64, 100] {
+            let spec = SuperProg::new(
+                SuperType::I32,
+                1,
+                vec![
+                    SuperInst::konst(k),
+                    SuperInst::binary(SuperOp::URem, 0, 1),
+                    SuperInst::unary(SuperOp::ICmpEq0, 2),
+                ],
+                3,
+            );
+            let mut bank = VecBank::generate_for(&spec, 64, 0x8200 ^ k);
+            let rep = synthesize_algebraic(&spec, &mut bank, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+            let (best, cost) = rep.best.unwrap_or_else(|| panic!("synth must discover Lemire div-by-{k}"));
+            assert!(cost.is_strictly_better_than(AppleCostModel::SPEED.cost(&spec)));
+            assert!(best.insts.iter().all(|i| i.op != SuperOp::URem && i.op != SuperOp::UDiv));
+            assert_eq!(prove_super_equiv(&spec, &best, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+        }
+
+        // 2. Signed odd Lemire exact-divisibility (`x %s 5 == 0`) on `I32`!
+        let sspec = SuperProg::new(
+            SuperType::I32,
+            1,
+            vec![
+                SuperInst::konst(5),
+                SuperInst::binary(SuperOp::SRem, 0, 1),
+                SuperInst::unary(SuperOp::ICmpEq0, 2),
+            ],
+            3,
+        );
+        let mut sbank = VecBank::generate_for(&sspec, 64, 0x8205);
+        let srep = synthesize_algebraic(&sspec, &mut sbank, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+        let (sbest, scost) = srep.best.expect("synth must discover signed Lemire div-by-5");
+        assert!(scost.is_strictly_better_than(AppleCostModel::SPEED.cost(&sspec)));
+        assert!(sbest.insts.iter().all(|i| i.op != SuperOp::SRem && i.op != SuperOp::SDiv));
+        assert_eq!(prove_super_equiv(&sspec, &sbest, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+
+        // 3. 128-bit NEON `VecBsl(VecCmGt4S(a, b), a, b) -> VecSMax4S(a, b)`!
+        let neon_max = SuperProg::new(
+            SuperType::V128,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::VecCmGt4S, 0, 1),
+                SuperInst::ternary(SuperOp::VecBsl, 2, 0, 1),
+            ],
+            3,
+        );
+        let mut vbank = VecBank::generate_for(&neon_max, 64, 0x8210);
+        let vrep = synthesize_algebraic(&neon_max, &mut vbank, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+        let (vbest, vcost) = vrep.best.expect("synth must discover VecSMax4S");
+        assert!(vcost.is_strictly_better_than(AppleCostModel::SPEED.cost(&neon_max)));
+        assert_eq!(vbest.insts, vec![SuperInst::binary(SuperOp::VecSMax4S, 0, 1)]);
+        assert_eq!(prove_super_equiv(&neon_max, &vbest, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+
+        // 4. Formal `I64` proof of GM `SDiv`/`SRem` and Lemire `URem == 0` via `canonicalize_const_div_rem`!
+        for &d in &[3u64, 7, 10, 12, 100] {
+            let sdiv64 = SuperProg::new(
+                SuperType::I64,
+                1,
+                vec![SuperInst::konst(d), SuperInst::binary(SuperOp::SDiv, 0, 1)],
+                2,
+            );
+            let mut b64 = VecBank::generate_for(&sdiv64, 64, 0x8264 ^ d);
+            let r64 = synthesize_algebraic(&sdiv64, &mut b64, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+            let (best64, _) = r64.best.unwrap_or_else(|| panic!("must formally prove I64 SDiv by {d}"));
+            assert!(best64.insts.iter().all(|i| i.op != SuperOp::SDiv));
+            assert_eq!(prove_super_equiv(&sdiv64, &best64, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+
+            let udiv_z64 = SuperProg::new(
+                SuperType::I64,
+                1,
+                vec![
+                    SuperInst::konst(d),
+                    SuperInst::binary(SuperOp::URem, 0, 1),
+                    SuperInst::unary(SuperOp::ICmpEq0, 2),
+                ],
+                3,
+            );
+            let mut bz64 = VecBank::generate_for(&udiv_z64, 64, 0x8274 ^ d);
+            let rz64 = synthesize_algebraic(&udiv_z64, &mut bz64, AppleCostModel::SPEED, DEFAULT_CONFLICT_BUDGET);
+            let (bestz64, _) = rz64.best.unwrap_or_else(|| panic!("must formally prove I64 Lemire by {d}"));
+            assert!(bestz64.insts.iter().all(|i| i.op != SuperOp::URem && i.op != SuperOp::UDiv));
+            assert_eq!(prove_super_equiv(&udiv_z64, &bestz64, DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+        }
+
+        // 5. Exhaustive `I8` soundness sweep over ALL divisors (`2..=255` unsigned, `2..=127` signed)
+        // verifying `canonicalize_const_div_rem` matches `eval_prog_cpu` on EVERY input `0..=255`!
+        let eval_raw = |ty: SuperType, raw: &[RawSuperInst], out_reg: u8, x: u64| -> u64 {
+            let insts: Vec<SuperInst> = raw
+                .iter()
+                .map(|r| SuperInst {
+                    op: SuperOp::from_u8(r.op).unwrap(),
+                    a: r.a,
+                    b: r.b,
+                    c: r.c,
+                    imm: r.imm,
+                    imm_hi: r.imm_hi,
+                })
+                .collect();
+            let p = SuperProg::new(ty, 1, insts, out_reg);
+            eval_prog_cpu(&p, &[Val128::from_u64(x)]).lo & ty.scalar_mask()
+        };
+        for d in 2u64..=255 {
+            let udiv = SuperProg::new(SuperType::I8, 1, vec![SuperInst::konst(d), SuperInst::binary(SuperOp::UDiv, 0, 1)], 2);
+            let (raw, out) = canonicalize_const_div_rem(&udiv).expect("must canonicalize I8 UDiv");
+            for x in 0..=255u64 {
+                assert_eq!(eval_prog_cpu(&udiv, &[Val128::from_u64(x)]).lo, eval_raw(SuperType::I8, &raw, out, x), "I8 UDiv d={d} x={x}");
+            }
+            if !d.is_power_of_two() {
+                let ueq0 = SuperProg::new(
+                    SuperType::I8,
+                    1,
+                    vec![SuperInst::konst(d), SuperInst::binary(SuperOp::URem, 0, 1), SuperInst::unary(SuperOp::ICmpEq0, 2)],
+                    3,
+                );
+                let (raw_z, out_z) = canonicalize_const_div_rem(&ueq0).expect("must canonicalize I8 Lemire URem==0");
+                for x in 0..=255u64 {
+                    assert_eq!(eval_prog_cpu(&ueq0, &[Val128::from_u64(x)]).lo, eval_raw(SuperType::I8, &raw_z, out_z, x), "I8 Lemire URem d={d} x={x}");
+                }
+            }
+        }
+        for d in 2u64..=127 {
+            let sdiv = SuperProg::new(SuperType::I8, 1, vec![SuperInst::konst(d), SuperInst::binary(SuperOp::SDiv, 0, 1)], 2);
+            let (raw, out) = canonicalize_const_div_rem(&sdiv).expect("must canonicalize I8 SDiv");
+            for x in 0..=255u64 {
+                assert_eq!(eval_prog_cpu(&sdiv, &[Val128::from_u64(x)]).lo, eval_raw(SuperType::I8, &raw, out, x), "I8 SDiv d={d} x={x}");
+            }
+            if (d & 1) == 1 {
+                let seq0 = SuperProg::new(
+                    SuperType::I8,
+                    1,
+                    vec![SuperInst::konst(d), SuperInst::binary(SuperOp::SRem, 0, 1), SuperInst::unary(SuperOp::ICmpEq0, 2)],
+                    3,
+                );
+                let (raw_z, out_z) = canonicalize_const_div_rem(&seq0).expect("must canonicalize I8 Lemire SRem==0");
+                for x in 0..=255u64 {
+                    assert_eq!(eval_prog_cpu(&seq0, &[Val128::from_u64(x)]).lo, eval_raw(SuperType::I8, &raw_z, out_z, x), "I8 Lemire SRem d={d} x={x}");
+                }
+            }
         }
     }
 }

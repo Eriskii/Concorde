@@ -26,6 +26,16 @@ impl UState {
         UState { pbind: vec![UNSET; nparams], ivar: Vec::new(), ipat: Vec::new(), deferred: Vec::new() }
     }
 
+    /// Resets all bindings for a new unification with `nparams` pattern parameters while keeping allocated capacity.
+    #[inline]
+    pub fn reset(&mut self, nparams: usize) {
+        self.pbind.clear();
+        self.pbind.resize(nparams, UNSET);
+        self.ivar.clear();
+        self.ipat.clear();
+        self.deferred.clear();
+    }
+
     pub fn var(&self, v: u32) -> u32 {
         self.ivar.get(v as usize).copied().unwrap_or(UNSET)
     }
@@ -59,6 +69,7 @@ struct Scratch {
     stack: Vec<(u32, u32, Mode)>,
     kp: Vec<u32>,
     kt: Vec<u32>,
+    occ: Vec<u32>,
 }
 
 thread_local! {
@@ -84,18 +95,37 @@ fn shallow(tcx: &Tcx, st: &UState, mut t: u32) -> u32 {
     t
 }
 
-fn occurs(tcx: &Tcx, st: &UState, v: u32, t: u32) -> bool {
-    let mut stack = vec![t];
-    let mut kids = Vec::new();
-    let mut n = 0;
-    while let Some(x) = stack.pop() {
+#[inline]
+fn occurs(tcx: &Tcx, st: &UState, v: u32, t: u32, occ: &mut Vec<u32>) -> bool {
+    if t == UNSET || t == 0 {
+        return false;
+    }
+    if t & CONST_TAG == 0 {
+        if tcx.flags(t) & tf::HAS_INFER == 0 {
+            return false;
+        }
+        let x = shallow(tcx, st, t);
+        if x == UNSET || x == 0 || tcx.flags(x) & tf::HAS_INFER == 0 {
+            return false;
+        }
+        if let Some((w, _)) = tcx.as_infer(x) {
+            return w == v;
+        }
+        occ.clear();
+        tcx.kids(x, occ);
+    } else {
+        occ.clear();
+        occ.push(t);
+    }
+    let mut n = 0u32;
+    while let Some(x) = occ.pop() {
         n += 1;
         if n > 4096 {
             return true;
         }
         // A const: the arguments of an `UNEVAL` (a generic signature's anonymous const) may hold the variable.
         if x & CONST_TAG != 0 {
-            stack.extend(tcx.uneval_args(x));
+            occ.extend(tcx.uneval_args(x));
             continue;
         }
         let x = shallow(tcx, st, x);
@@ -108,9 +138,7 @@ fn occurs(tcx: &Tcx, st: &UState, v: u32, t: u32) -> bool {
             }
             continue;
         }
-        kids.clear();
-        tcx.kids(x, &mut kids);
-        stack.extend_from_slice(&kids);
+        tcx.kids(x, occ);
     }
     false
 }
@@ -249,8 +277,19 @@ pub fn unify_tgt(tcx: &Tcx, a: u32, b: u32, st: &mut UState) -> bool {
 /// Unifies the pairs on `sc.stack` (it is left empty unless a pair fails).
 fn run(tcx: &Tcx, sc: &mut Scratch, st: &mut UState) -> bool {
     let mut fuel = 200_000u32;
-    let Scratch { stack, kp, kt } = sc;
-    run_fuel(tcx, stack, kp, kt, st, &mut fuel)
+    let Scratch { stack, kp, kt, occ } = sc;
+    run_fuel(tcx, stack, kp, kt, occ, st, &mut fuel)
+}
+
+#[inline]
+fn push_list_pairs(stack: &mut Vec<(u32, u32, Mode)>, lp: &[u32], lt: &[u32], mode: Mode) -> bool {
+    if lp.len() != lt.len() {
+        return false;
+    }
+    for i in (0..lp.len()).rev() {
+        stack.push((lp[i], lt[i], mode));
+    }
+    true
 }
 
 fn run_fuel(
@@ -258,6 +297,7 @@ fn run_fuel(
     stack: &mut Vec<(u32, u32, Mode)>,
     kp: &mut Vec<u32>,
     kt: &mut Vec<u32>,
+    occ: &mut Vec<u32>,
     st: &mut UState,
     fuel: &mut u32,
 ) -> bool {
@@ -359,7 +399,7 @@ fn run_fuel(
                     continue;
                 }
                 let from_pat = mode == Mode::Pat && pe[0] != tk::INFER;
-                if !class_ok(tcx, v[2], other) || occurs(tcx, st, v[1], other) {
+                if !class_ok(tcx, v[2], other) || occurs(tcx, st, v[1], other, occ) {
                     return false;
                 }
                 st.set_var(v[1], other, from_pat);
@@ -378,14 +418,41 @@ fn run_fuel(
             tk::PARAM => return false,
             tk::ERROR => continue,
             tk::FOREIGN | tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::STR | tk::NEVER => return false,
-            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE
-                if pe[1] != te[1] =>
-            {
-                return false;
+            tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
+                stack.push((pe[1], te[1], mode));
+                continue;
+            }
+            tk::ARRAY => {
+                stack.push((CONST_TAG | pe[2], CONST_TAG | te[2], mode));
+                stack.push((pe[1], te[1], mode));
+                continue;
+            }
+            tk::TUPLE => {
+                if !push_list_pairs(stack, tcx.list(pe[1]), tcx.list(te[1]), mode) {
+                    return false;
+                }
+                continue;
+            }
+            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
+                if pe[1] != te[1] {
+                    return false;
+                }
+                let lp = if pe[2] != 0 && pe[2] != UNSET { tcx.list(pe[2]) } else { &[] };
+                let lt = if te[2] != 0 && te[2] != UNSET { tcx.list(te[2]) } else { &[] };
+                if !push_list_pairs(stack, lp, lt, mode) {
+                    return false;
+                }
+                continue;
             }
             // Higher-ranked types match only with the same binder signature (`binder.rs`): rustc's leak check
             // keeps `impl Tr for fn(&'static u8)` from `for<'a> fn(&'a u8)` and the other way round.
-            tk::FN_PTR if tcx.list(pe[1])[0] != tcx.list(te[1])[0] || pe[2] != te[2] => return false,
+            tk::FN_PTR => {
+                let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));
+                if lp[0] != lt[0] || pe[2] != te[2] || !push_list_pairs(stack, &lp[1..], &lt[1..], mode) {
+                    return false;
+                }
+                continue;
+            }
             tk::DYN if pe[2] != te[2] => return false,
             tk::DYN => {
                 let (lp, lt) = (tcx.list(pe[1]), tcx.list(te[1]));

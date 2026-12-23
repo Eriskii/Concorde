@@ -24,9 +24,26 @@ pub const BOX_STEP: u32 = u32::MAX;
 pub const VAR_STEP: u32 = 0x8000_0000;
 
 impl Fx<'_, '_, '_> {
+    /// Quick O(1) syntactic filter for nodes that could possibly start a local `move_path`.
+    #[inline]
+    fn may_be_move_path(&self, n: u32) -> bool {
+        match self.nk(n) {
+            k::E_FIELD | k::E_TUPLE_FIELD | k::E_PAREN => true,
+            k::E_UNARY => self.fl(n) & 3 == k::U_DEREF,
+            k::E_PATH => res::class(self.tb.body.res[n as usize]) == res::LOCAL,
+            k::E_FIELD_INIT => {
+                self.kids(n).is_empty() && res::class(self.tb.body.res[n as usize]) == res::LOCAL
+            }
+            _ => false,
+        }
+    }
+
     /// The local (its binding root) and the path of place expression `n`, when `n` names a part of a local through
     /// fields of structs and tuples and box contents only (a move out of it leaves the rest of the local).
     pub fn move_path(&mut self, n: u32) -> Option<(u32, Vec<u32>)> {
+        if !self.may_be_move_path(n) {
+            return None;
+        }
         let mut rev: Vec<u32> = vec![];
         let mut c = n;
         for _ in 0..64 {
@@ -45,18 +62,24 @@ impl Fx<'_, '_, '_> {
                     }
                     rev.push(self.field_index(c, bt).ok()? as u32);
                     // The base's adjustments come first (autoderef through boxes only), so they go on after the field.
-                    let mut t = self.nty(base).ok()?;
-                    let mut steps = vec![];
-                    for a in self.tb.adj.get(&base).cloned().unwrap_or_default() {
-                        match a {
-                            Adj::Deref { overloaded: false } => {
-                                t = self.cx.box_inner(t)?;
-                                steps.push(BOX_STEP);
+                    if let Some(adjs) = self.tb.adj.get(&base)
+                        && !adjs.is_empty()
+                    {
+                        let tb = std::sync::Arc::clone(&self.tb);
+                        let adjs = tb.adj.get(&base).unwrap();
+                        let mut t = self.nty(base).ok()?;
+                        let mut n_box = 0usize;
+                        for a in adjs {
+                            match a {
+                                Adj::Deref { overloaded: false } => {
+                                    t = self.cx.box_inner(t)?;
+                                    n_box += 1;
+                                }
+                                _ => return None,
                             }
-                            _ => return None,
                         }
+                        rev.extend(std::iter::repeat_n(BOX_STEP, n_box));
                     }
-                    rev.extend(steps.into_iter().rev());
                     c = base;
                 }
                 k::E_UNARY if self.fl(c) & 3 == k::U_DEREF => {
@@ -115,104 +138,130 @@ impl Fx<'_, '_, '_> {
             }
         };
         let n_nodes = self.tb.body.kind.len() as u32;
+        // Single linear pass over `0..n_nodes` covering field/deref/box-call moves, struct-update bases, and pattern
+        // bindings (fast-rejecting non-place nodes before type queries or `Vec` allocations).
         for n in 0..n_nodes {
             let kd = self.nk(n);
-            let is_deref = kd == k::E_UNARY && self.fl(n) & 3 == k::U_DEREF;
-            if !(kd == k::E_FIELD || kd == k::E_TUPLE_FIELD || is_deref || kd == k::E_CALL) {
-                continue;
-            }
-            let adjs = self.tb.adj.get(&n);
-            if adjs.is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Borrow { .. }))) {
-                continue;
-            }
-            let p = self.tb.body.parent[n as usize];
-            if p != concorde_check::ast::NONE {
-                let first = self.kids(p).first() == Some(&n);
-                match self.nk(p) {
-                    k::E_REF => continue,
-                    k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_ASSIGN | k::E_ASSIGN_OP if first => continue,
-                    k::E_METHOD
-                        if first && adjs.is_some_and(|a| a.iter().any(|x| !matches!(x, Adj::Deref { overloaded: false }))) =>
-                    {
+            match kd {
+                k::E_FIELD | k::E_TUPLE_FIELD | k::E_UNARY | k::E_CALL => {
+                    if kd == k::E_UNARY && self.fl(n) & 3 != k::U_DEREF {
                         continue;
                     }
-                    k::E_UNARY if self.fl(p) & 3 == k::U_DEREF => continue,
-                    _ => {}
+                    let adjs = self.tb.adj.get(&n);
+                    if adjs.is_some_and(|a| a.iter().any(|x| matches!(x, Adj::Borrow { .. }))) {
+                        continue;
+                    }
+                    let p = self.tb.body.parent[n as usize];
+                    if p != concorde_check::ast::NONE {
+                        let first = self.kids(p).first() == Some(&n);
+                        match self.nk(p) {
+                            k::E_REF => continue,
+                            k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_ASSIGN | k::E_ASSIGN_OP if first => {
+                                continue;
+                            }
+                            k::E_METHOD
+                                if first
+                                    && adjs.is_some_and(|a| {
+                                        a.iter().any(|x| !matches!(x, Adj::Deref { overloaded: false }))
+                                    }) =>
+                            {
+                                continue;
+                            }
+                            k::E_UNARY if self.fl(p) & 3 == k::U_DEREF => continue,
+                            _ => {}
+                        }
+                    }
+                    if kd == k::E_CALL {
+                        let callee = self.kids(n)[0];
+                        if self.may_be_move_path(callee)
+                            && let Ok(ct) = self.nty(callee)
+                            && self.cx.box_inner(ct).is_some()
+                            && let Some((v, mut path)) = self.move_path(callee)
+                        {
+                            path.push(BOX_STEP);
+                            push_path(&mut out, v, path);
+                        }
+                        continue;
+                    }
+                    let Ok(t) = self.nty(n) else { continue };
+                    if self.cx.needs_drop(t)
+                        && let Some((v, path)) = self.move_path_adj(n)
+                    {
+                        push_path(&mut out, v, path);
+                    }
                 }
-            }
-            if kd == k::E_CALL {
-                let callee = self.kids(n)[0];
-                if let Ok(ct) = self.nty(callee)
-                    && self.cx.box_inner(ct).is_some()
-                    && let Some((v, mut path)) = self.move_path(callee)
-                {
-                    path.push(BOX_STEP);
-                    push_path(&mut out, v, path);
+                k::E_STRUCT if self.fl(n) & k::F_HAS_BASE != 0 => {
+                    // Struct update syntax: fields taken from a local base (`S { a, ..s }`).
+                    let kids = self.kids(n);
+                    let b = *kids.last().unwrap();
+                    let Some((v, prefix)) = self.move_path(b) else { continue };
+                    let Ok(t) = self.nty(n) else { continue };
+                    let Kind::Adt(a) = self.cx.kind_of(t) else { continue };
+                    if a.variants.len() != 1 {
+                        continue;
+                    }
+                    let fields = self.cx.f.fields.get(&self.cx.ent(t)[1]).cloned().unwrap_or_default();
+                    let given: Vec<usize> = kids[1..]
+                        .iter()
+                        .filter(|&&c| c != b && self.nk(c) == k::E_FIELD_INIT)
+                        .filter_map(|&c| self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name))
+                        .collect();
+                    for fi in 0..fields.len() {
+                        let ft = a.variants[0].get(fi).copied().unwrap_or(0);
+                        if given.contains(&fi) || ft == 0 || !self.cx.needs_drop(ft) {
+                            continue;
+                        }
+                        let mut p = prefix.clone();
+                        p.push(fi as u32);
+                        push_path(&mut out, v, p);
+                    }
                 }
-                continue;
-            }
-            let Ok(t) = self.nty(n) else { continue };
-            if self.cx.needs_drop(t)
-                && let Some((v, path)) = self.move_path_adj(n)
-            {
-                push_path(&mut out, v, path);
-            }
-        }
-        // Struct update syntax: fields taken from a local base (`S { a, ..s }`).
-        for n in 0..n_nodes {
-            if self.nk(n) != k::E_STRUCT || self.fl(n) & k::F_HAS_BASE == 0 {
-                continue;
-            }
-            let kids = self.kids(n);
-            let b = *kids.last().unwrap();
-            let Some((v, prefix)) = self.move_path(b) else { continue };
-            let Ok(t) = self.nty(n) else { continue };
-            let Kind::Adt(a) = self.cx.kind_of(t) else { continue };
-            if a.variants.len() != 1 { continue; }
-            let fields = self.cx.f.fields.get(&self.cx.ent(t)[1]).cloned().unwrap_or_default();
-            let given: Vec<usize> = kids[1..]
-                .iter()
-                .filter(|&&c| c != b && self.nk(c) == k::E_FIELD_INIT)
-                .filter_map(|&c| self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name))
-                .collect();
-            for fi in 0..fields.len() {
-                let ft = a.variants[0].get(fi).copied().unwrap_or(0);
-                if given.contains(&fi) || ft == 0 || !self.cx.needs_drop(ft) { continue; }
-                let mut p = prefix.clone();
-                p.push(fi as u32);
-                push_path(&mut out, v, p);
+                k::STMT_LET | k::E_LET | k::E_MATCH => {
+                    // By-value pattern bindings out of a local place.
+                    if kd == k::STMT_LET && self.fl(n) & k::F_LET_INIT == 0 {
+                        continue;
+                    }
+                    let kids = self.kids(n);
+                    let scr = match kd {
+                        k::STMT_LET => kids[if self.fl(n) & k::F_HAS_TY != 0 { 2 } else { 1 }],
+                        k::E_LET => kids[1],
+                        _ => kids[0],
+                    };
+                    let Some((v, prefix)) = self.move_path(scr) else { continue };
+                    let (Ok(t), Ok(vt)) = (self.ety(scr), self.nty(v)) else { continue };
+                    let mut scan_one = |this: &mut Self, p: u32| {
+                        let (mut path, mut found) = (prefix.clone(), vec![]);
+                        this.scan_pat(p, t, &mut path, &mut found);
+                        for mut f in found {
+                            f.truncate(this.whole_len(vt, &f));
+                            push_path(&mut out, v, f);
+                        }
+                    };
+                    if kd == k::E_MATCH {
+                        for &a in &kids[1..] {
+                            if self.nk(a) == k::ARM {
+                                scan_one(self, self.kids(a)[0]);
+                            }
+                        }
+                    } else {
+                        scan_one(self, kids[0]);
+                    }
+                }
+                _ => {}
             }
         }
         // Disjoint value captures (`move || s.a`).
-        let tb = self.tb.clone();
-        for cl in &tb.closures {
-            for cap in cl.caps.iter().filter(|c| c.kind == concorde_check::capture_place::VALUE && !c.projs.is_empty()) {
-                if self.mono(cap.place_ty).is_ok_and(|pt| self.cx.needs_drop(pt))
-                    && let Some(p) = self.cap_path(cap.var, &cap.projs)
+        if !self.tb.closures.is_empty() {
+            let tb = self.tb.clone();
+            for cl in &tb.closures {
+                for cap in
+                    cl.caps.iter().filter(|c| c.kind == concorde_check::capture_place::VALUE && !c.projs.is_empty())
                 {
-                    push_path(&mut out, self.binding_root(cap.var), p);
-                }
-            }
-        }
-        // By-value pattern bindings out of a local place.
-        for n in 0..n_nodes {
-            let kids = self.kids(n);
-            let (pats, scr): (Vec<u32>, u32) = match self.nk(n) {
-                k::STMT_LET if self.fl(n) & k::F_LET_INIT != 0 => {
-                    (vec![kids[0]], kids[if self.fl(n) & k::F_HAS_TY != 0 { 2 } else { 1 }])
-                }
-                k::E_LET => (vec![kids[0]], kids[1]),
-                k::E_MATCH => (kids[1..].iter().filter(|&&a| self.nk(a) == k::ARM).map(|&a| self.kids(a)[0]).collect(), kids[0]),
-                _ => continue,
-            };
-            let Some((v, prefix)) = self.move_path(scr) else { continue };
-            let (Ok(t), Ok(vt)) = (self.ety(scr), self.nty(v)) else { continue };
-            for p in pats {
-                let (mut path, mut found) = (prefix.clone(), vec![]);
-                self.scan_pat(p, t, &mut path, &mut found);
-                for mut f in found {
-                    f.truncate(self.whole_len(vt, &f));
-                    push_path(&mut out, v, f);
+                    if self.mono(cap.place_ty).is_ok_and(|pt| self.cx.needs_drop(pt))
+                        && let Some(p) = self.cap_path(cap.var, &cap.projs)
+                    {
+                        push_path(&mut out, self.binding_root(cap.var), p);
+                    }
                 }
             }
         }
@@ -326,8 +375,9 @@ impl Fx<'_, '_, '_> {
                 let fields: Vec<(u32, usize, bool)> = if self.nk(pat) == k::PAT_STRUCT {
                     self.pat_struct_fields(pat, def)
                 } else {
-                    let pats = self.sub_pats(pat);
-                    self.positional(&pats, tys.len()).into_iter().map(|(p, fi)| (p, fi, false)).collect()
+                    let kids = self.kids(pat);
+                    let pats = self.sub_pats_slice(&kids);
+                    self.positional(pats, tys.len()).map(|(p, fi)| (p, fi, false)).collect()
                 };
                 let enum_ = self.is_enum(ty);
                 if enum_ {

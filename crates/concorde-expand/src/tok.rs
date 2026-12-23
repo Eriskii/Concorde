@@ -268,6 +268,20 @@ fn text_hash(b: &[u8]) -> u32 {
     (h ^ (h >> 32)) as u32
 }
 
+/// Byte slice of symbol `id` from raw `(lo, hi, base, ext)` tables.
+#[inline]
+fn sym_slice<'a>(lo: &[u32], hi: &[u32], base: &'a [u8], ext: &'a [u8], id: u32) -> &'a [u8] {
+    let i = id as usize;
+    let l = lo[i];
+    if l == u32::MAX {
+        concorde_lex::sym::PRESEEDED.get(i).map_or(&b""[..], |s| s.as_bytes())
+    } else if l >= EXT_BASE {
+        &ext[(l - EXT_BASE) as usize..(hi[i] - EXT_BASE) as usize]
+    } else {
+        &base[l as usize..hi[i] as usize]
+    }
+}
+
 /// Inserts `id` into `ix` unless a symbol with the same text is there (`text` gives a symbol's text).
 #[inline]
 fn insert_with<'a>(text: impl Fn(u32) -> &'a [u8], ix: &mut SymIndex, id: u32) {
@@ -360,15 +374,141 @@ impl Symbols {
     /// be built before the source exists (`concorde-front` builds it while the loader's columns are copied). Every
     /// symbol's text must be in `base` or pre-seeded.
     pub fn prepare_over(&mut self, base: &[u8]) {
+        self.prepare_over_slices(base, &[]);
+    }
+    /// Parallel version of [`prepare_over`](Self::prepare_over) across `pool`.
+    pub fn prepare_over_par(&mut self, base: &[u8], pool: &concorde_cpu::Pool) {
+        self.prepare_over_slices_par(base, &[], pool);
+    }
+    /// Builds the text index from raw `(base, ext)` byte slices (supporting pre-seeded symbols at `u32::MAX`,
+    /// synthesized symbols at `>= EXT_BASE` in `ext`, and loaded symbols in `base`), so a snapshot unpacker can build
+    /// the index in parallel with copying `base`/`ext`.
+    pub fn prepare_over_slices(&mut self, base: &[u8], ext: &[u8]) {
         let (lo, hi) = (&self.lo, &self.hi);
-        self.index = Some(self.build_with(|id| {
-            let i = id as usize;
-            if lo[i] == u32::MAX {
-                concorde_lex::sym::PRESEEDED.get(i).map_or(&b""[..], |s| s.as_bytes())
-            } else {
-                &base[lo[i] as usize..hi[i] as usize]
+        self.index = Some(self.build_with(|id| sym_slice(lo, hi, base, ext, id)));
+    }
+    /// Parallel hash-partitioned version of [`prepare_over_slices`](Self::prepare_over_slices) across `pool`.
+    ///
+    /// Partitions the power-of-two slot array into 16 contiguous hash ranges, hashes symbols in parallel chunks in
+    /// ascending `id` order, fills and inserts each partition independently on `pool` (preserving exact first-id-wins
+    /// semantics since identical texts hash to the same partition), and finishes the few partition-boundary overflows
+    /// serially in ascending `id` order.
+    pub fn prepare_over_slices_par(&mut self, base: &[u8], ext: &[u8], pool: &concorde_cpu::Pool) {
+        const PARTS: usize = 16;
+        const PAR_MIN_SYMS: usize = 4096;
+        let n = self.lo.len();
+        if n < PAR_MIN_SYMS || pool.threads() <= 1 {
+            self.prepare_over_slices(base, ext);
+            return;
+        }
+        let (lo, hi) = (&self.lo, &self.hi);
+        let cap = (n * 2 + 4096).next_power_of_two();
+        debug_assert!(cap >= PARTS && cap % PARTS == 0);
+        let mask = cap - 1;
+        let part_size = cap / PARTS;
+        let part_shift = part_size.trailing_zeros();
+
+        // Phase 1: hash all symbols in ascending contiguous chunks across `pool` and bucket by partition.
+        let n_chunks = (pool.threads() * 2).min(n.div_ceil(1024)).max(1);
+        let chunk_len = n.div_ceil(n_chunks);
+        let mut chunk_buckets: Vec<[Vec<(u32, u32)>; PARTS]> =
+            (0..n_chunks).map(|_| std::array::from_fn(|_| Vec::new())).collect();
+        let cb_ptr = chunk_buckets.as_mut_ptr() as usize;
+        pool.for_each_claimed(n_chunks, 0, |c| {
+            let a = c * chunk_len;
+            let b = (a + chunk_len).min(n);
+            if a >= b {
+                return;
             }
-        }));
+            let est = ((b - a) / PARTS).max(8);
+            let mut local: [Vec<(u32, u32)>; PARTS] = std::array::from_fn(|_| Vec::with_capacity(est));
+            for id in a as u32..b as u32 {
+                let h = text_hash(sym_slice(lo, hi, base, ext, id));
+                let p = ((h as usize) & mask) >> part_shift;
+                local[p].push((id, h));
+            }
+            // SAFETY: chunk `c` is claimed once and exclusively owns `chunk_buckets[c]`.
+            unsafe { *(cb_ptr as *mut [Vec<(u32, u32)>; PARTS]).add(c) = local };
+        });
+
+        // Phase 2: allocate uninitialized `slots`, then each partition fills its slice with `EMPTY_SLOT` and inserts
+        // its entries in strictly ascending `id` order across `pool`, recording only rare boundary wraparounds.
+        let mut slots: Vec<u64> = Vec::with_capacity(cap);
+        let slots_raw = concorde_cpu::RawSlice::new(slots.as_mut_ptr(), cap);
+        let mut part_n = [0usize; PARTS];
+        let mut overflows: [Vec<(u32, u32)>; PARTS] = std::array::from_fn(|_| Vec::new());
+        let pn_ptr = part_n.as_mut_ptr() as usize;
+        let ov_ptr = overflows.as_mut_ptr() as usize;
+        let cb_ref = &chunk_buckets;
+        pool.for_each_claimed(PARTS, 0, |p| {
+            let p_lo = p * part_size;
+            let p_hi = p_lo + part_size;
+            // SAFETY: partition `p` exclusively owns `slots[p_lo..p_hi]`, `part_n[p]`, and `overflows[p]`.
+            let slice = unsafe { slots_raw.slice_mut(p_lo, p_hi) };
+            slice.fill(EMPTY_SLOT);
+            let mut local_n = 0usize;
+            let mut ov = Vec::new();
+            for chunk in cb_ref {
+                for &(id, h) in &chunk[p] {
+                    let tag = (h as u64) << 32;
+                    let mut idx = ((h as usize) & mask) - p_lo;
+                    let mut inserted_or_dup = false;
+                    while idx < part_size {
+                        let slot = slice[idx];
+                        if slot == EMPTY_SLOT {
+                            slice[idx] = tag | (id as u64);
+                            local_n += 1;
+                            inserted_or_dup = true;
+                            break;
+                        }
+                        if (slot & 0xFFFF_FFFF_0000_0000) == tag
+                            && sym_slice(lo, hi, base, ext, slot as u32) == sym_slice(lo, hi, base, ext, id)
+                        {
+                            inserted_or_dup = true;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    if !inserted_or_dup {
+                        ov.push((id, h));
+                    }
+                }
+            }
+            unsafe {
+                *(pn_ptr as *mut usize).add(p) = local_n;
+                *(ov_ptr as *mut Vec<(u32, u32)>).add(p) = ov;
+            }
+        });
+        // SAFETY: all `PARTS` contiguous slices covering `0..cap` were initialized above.
+        unsafe { slots.set_len(cap) };
+        let mut ix = SymIndex { slots, mask, n: part_n.iter().sum() };
+
+        // Phase 3: finish any partition-boundary wraparounds serially in ascending `id` order.
+        let mut all_ov: Vec<(u32, u32)> = Vec::new();
+        for ov in overflows {
+            all_ov.extend(ov);
+        }
+        if !all_ov.is_empty() {
+            all_ov.sort_unstable_by_key(|&(id, _)| id);
+            for (id, h) in all_ov {
+                let t = sym_slice(lo, hi, base, ext, id);
+                let tag = (h as u64) << 32;
+                let mut i = (h as usize) & ix.mask;
+                loop {
+                    let slot = ix.slots[i];
+                    if slot == EMPTY_SLOT {
+                        ix.slots[i] = tag | (id as u64);
+                        ix.n += 1;
+                        break;
+                    }
+                    if (slot & 0xFFFF_FFFF_0000_0000) == tag && sym_slice(lo, hi, base, ext, slot as u32) == t {
+                        break;
+                    }
+                    i = (i + 1) & ix.mask;
+                }
+            }
+        }
+        self.index = Some(ix);
     }
     pub(crate) fn ensure_index(&mut self, src: &Source) {
         if self.index.is_none() {
@@ -552,6 +692,66 @@ mod tests {
                     assert_eq!(group_end(&v, pos, end), group_end_scalar(&v, pos, end), "pos={pos} end={end}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn prepare_over_slices_matches_prepare() {
+        let mut src = Source::new(b"alpha beta ".to_vec());
+        let (ext_lo, ext_hi) = src.add(b"gamma_synth");
+        let n_pre = concorde_lex::sym::PRESEEDED.len();
+        let mut lo = vec![u32::MAX; n_pre];
+        let mut hi = vec![u32::MAX; n_pre];
+        lo.extend_from_slice(&[0, 6, ext_lo]);
+        hi.extend_from_slice(&[5, 10, ext_hi]);
+
+        let mut a = Symbols::new(lo.clone(), hi.clone());
+        a.prepare(&src);
+        let mut b = Symbols::new(lo, hi);
+        b.prepare_over_slices(&src.base, &src.ext);
+
+        for probe in [b"fn".as_slice(), b"alpha", b"beta", b"gamma_synth", b"missing_sym"] {
+            assert_eq!(b.peek(&src, probe), a.peek(&src, probe), "probe {:?}", std::str::from_utf8(probe));
+        }
+    }
+
+    #[test]
+    fn prepare_over_slices_par_matches_serial_with_dups() {
+        let mut base = Vec::new();
+        let mut lo = vec![u32::MAX; concorde_lex::sym::PRESEEDED.len()];
+        let mut hi = vec![u32::MAX; concorde_lex::sym::PRESEEDED.len()];
+        let mut names = Vec::new();
+        for i in 0..6000u32 {
+            let s = format!("sym_{i:05}");
+            let a = base.len() as u32;
+            base.extend_from_slice(s.as_bytes());
+            lo.push(a);
+            hi.push(base.len() as u32);
+            names.push(s.into_bytes());
+        }
+        // Append duplicate copies of earlier symbols + preseeded `"fn"` to verify exact first-id-wins semantics.
+        for dup in [b"fn".as_slice(), b"sym_00000", b"sym_03000", b"sym_05999"] {
+            let a = base.len() as u32;
+            base.extend_from_slice(dup);
+            lo.push(a);
+            hi.push(base.len() as u32);
+        }
+        let mut src = Source::new(base);
+        let (ext_lo, ext_hi) = src.add(b"ext_symbol_tail");
+        lo.push(ext_lo);
+        hi.push(ext_hi);
+
+        let mut serial = Symbols::new(lo.clone(), hi.clone());
+        serial.prepare_over_slices(&src.base, &src.ext);
+        let mut par = Symbols::new(lo, hi);
+        par.prepare_over_slices_par(&src.base, &src.ext, concorde_cpu::shared_pool());
+
+        assert_eq!(par.index.as_ref().unwrap().n, serial.index.as_ref().unwrap().n);
+        for name in &names {
+            assert_eq!(par.peek(&src, name), serial.peek(&src, name));
+        }
+        for probe in [b"fn".as_slice(), b"ext_symbol_tail", b"not_present"] {
+            assert_eq!(par.peek(&src, probe), serial.peek(&src, probe));
         }
     }
 }

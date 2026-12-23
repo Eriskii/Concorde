@@ -18,13 +18,17 @@ pub struct Eii {
 
 impl Cx<'_> {
     /// The implementation of `def` when `def` is an implemented EII declaration.
+    #[inline]
     pub fn eii_impl(&mut self, def: u32) -> Option<u32> {
-        self.eii_table().imp.get(&def).copied()
+        let imp = &self.eii_table().imp;
+        if imp.is_empty() { None } else { imp.get(&def).copied() }
     }
 
     /// The declaration `def` implements, when it is an EII implementation.
+    #[inline]
     pub fn eii_decl(&mut self, def: u32) -> Option<u32> {
-        self.eii_table().decl.get(&def).copied()
+        let decl = &self.eii_table().decl;
+        if decl.is_empty() { None } else { decl.get(&def).copied() }
     }
 
     /// The table, made once per build (`shared.rs`).

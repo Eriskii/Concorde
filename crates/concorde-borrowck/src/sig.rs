@@ -984,10 +984,11 @@ pub(crate) fn read_with_future_syms(
             i += 1;
         }
         if always {
-            c.clear();
+            c = Vec::new();
+        } else {
+            c.sort_unstable();
+            c.dedup();
         }
-        c.sort_unstable();
-        c.dedup();
         if cb_only && flows.len() < 64 {
             cb_arg_flows |= 1u64 << flows.len();
         }

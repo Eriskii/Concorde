@@ -103,7 +103,7 @@ impl Expander {
                     dp.copy_from_slice(&seg.payload[lo..hi]);
                 } else {
                     for ((&h, &pl), d) in seg.head[lo..hi].iter().zip(&seg.payload[lo..hi]).zip(dp.iter_mut()) {
-                        *d = if Arena::payload_is_token_of(h, pl) { pl.wrapping_add(tok_base) } else { pl };
+                        *d = pl.wrapping_add(if Arena::payload_is_token_of(h, pl) { tok_base } else { 0 });
                     }
                 }
                 if collect_roots {
@@ -118,7 +118,16 @@ impl Expander {
                 v.set_len(base + n);
             }
         }
-        let roots = if collect_roots { chunk_roots.into_iter().flatten().collect() } else { vec![] };
+        let roots = if collect_roots {
+            let total_roots: usize = chunk_roots.iter().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(total_roots);
+            for v in chunk_roots {
+                out.extend_from_slice(&v);
+            }
+            out
+        } else {
+            vec![]
+        };
         (base, roots)
     }
 
@@ -155,8 +164,21 @@ impl Expander {
                 self.par_map_blocks(n, 1, 256, |c| self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses, check_attrs))
             };
             let mut any_kills = false;
-            let mut evs: Vec<(u32, Ev)> = vec![];
-            let mut uses: Vec<u32> = vec![];
+            let (mut n_evs, mut n_uses, mut n_ac) = (0usize, 0usize, 0usize);
+            for (_, _, es, us, ac) in &results {
+                n_evs += es.len();
+                if collect_uses {
+                    n_uses += us.len();
+                }
+                if check_attrs {
+                    n_ac += ac.len();
+                }
+            }
+            let mut evs: Vec<(u32, Ev)> = Vec::with_capacity(n_evs);
+            let mut uses: Vec<u32> = Vec::with_capacity(n_uses);
+            if check_attrs && n_ac > 0 {
+                attr_cands.reserve(n_ac);
+            }
             for (ks, ds, es, us, ac) in results {
                 if !ks.is_empty() {
                     any_kills = true;
@@ -306,10 +328,16 @@ impl Expander {
                 self.crate_of(i as u32) as usize
             }
         };
-        // Scan `a.head[lo..hi]` linearly first and only touch `self.dead[i]` on the ~2% of nodes with interesting
-        // kinds, avoiding a second cache-line fetch on the ~98% of expression/path/type nodes.
+        // Scan `a.head[lo..hi]` linearly first with a 256-bit kind bitmask so ~96% of expression/path/type nodes
+        // skip out before entering the `match` or touching `self.dead[i]`.
+        const MASK_BASE: [u64; 4] = scan_kind_mask(false);
+        const MASK_USES: [u64; 4] = scan_kind_mask(true);
+        let mask = if collect_uses { &MASK_USES } else { &MASK_BASE };
         for (off, &h) in a.head[lo..hi].iter().enumerate() {
             let kd = (h & 0xFFFF) as u16;
+            if kd >= 256 || (mask[(kd >> 6) as usize] & (1u64 << (kd & 63))) == 0 {
+                continue;
+            }
             match kd {
                 k::ATTR => {
                     let i = lo + off;
@@ -327,11 +355,12 @@ impl Expander {
                     let p = a.payload[i];
                     if p == self.names.doc && self.is_desugared_doc(self.attr_content(i).0) {
                         kills.push((i as u32, (i + a.size[i] as usize) as u32));
-                    } else if (p == concorde_lex::sym::S_TEST
-                        || (self.names.bench != NONE && p == self.names.bench)
-                        || p == self.names.cfg_attr
-                        || matches!(a.tok_hi[i].saturating_sub(a.tok_lo[i]), 13 | 15))
-                        && self.test_attr_strips(i)
+                    } else if a.flags(i) & 1 == 0
+                        && (p == concorde_lex::sym::S_TEST
+                            || (self.names.bench != NONE && p == self.names.bench)
+                            || p == self.names.cfg_attr
+                            || matches!(a.tok_hi[i].saturating_sub(a.tok_lo[i]), 13 | 15))
+                        && self.test_attr_strips(i, crate_of_cached(i))
                     {
                         // Outside `cfg(test)`, `#[test]` and `#[bench]` remove their fn (rustc's `expand_test_or_bench`
                         // returns nothing unless the crate is built with `--test`): num-bigint's `#[test] fn
@@ -430,4 +459,39 @@ impl Expander {
             s.starts_with(b"///") || s.starts_with(b"//!") || s.starts_with(b"/**") || s.starts_with(b"/*!")
         }
     }
+}
+
+const fn scan_kind_mask(collect_uses: bool) -> [u64; 4] {
+    const BASE: &[u16] = &[
+        k::ATTR,
+        k::MACRO_RULES,
+        k::MACRO2,
+        k::MACRO_CALL,
+        k::E_MACRO,
+        k::STMT_MACRO,
+        k::PAT_MACRO,
+        k::TY_MACRO,
+        k::STRUCT,
+        k::ENUM,
+        k::UNION,
+        k::MOD,
+        k::E_PAREN,
+        k::TY_PAREN,
+    ];
+    let mut m = [0u64; 4];
+    let mut i = 0;
+    while i < BASE.len() {
+        let kd = BASE[i] as usize;
+        assert!(kd < 256);
+        m[kd >> 6] |= 1u64 << (kd & 63);
+        i += 1;
+    }
+    if collect_uses {
+        let ex = k::EXTERN_CRATE as usize;
+        let ut = super::scope::USE_TREE as usize;
+        assert!(ex < 256 && ut < 256);
+        m[ex >> 6] |= 1u64 << (ex & 63);
+        m[ut >> 6] |= 1u64 << (ut & 63);
+    }
+    m
 }

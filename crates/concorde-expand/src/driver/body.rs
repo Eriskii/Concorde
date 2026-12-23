@@ -201,11 +201,11 @@ impl Expander {
                     let bytes = text.into_bytes();
                     let cap = bytes.len() + 1;
                     let mut local = Toks {
-                        kind: vec![0; cap],
-                        flags: vec![0; cap],
-                        lo: vec![0; cap],
-                        hi: vec![0; cap],
-                        aux: vec![0; cap],
+                        kind: Vec::with_capacity(cap),
+                        flags: Vec::with_capacity(cap),
+                        lo: Vec::with_capacity(cap),
+                        hi: Vec::with_capacity(cap),
+                        aux: Vec::with_capacity(cap),
                         ctx: Vec::new(),
                     };
                     let n = DERIVE_LEX.with(|cell| {
@@ -220,6 +220,14 @@ impl Expander {
                             n: 0,
                         };
                         let n = lex_file_into(&mut w, &bytes, 0, bytes.len(), &mut out);
+                        // SAFETY: `lex_file_into` initialized `0..n` in each buffer (`n <= cap <= capacity`).
+                        unsafe {
+                            local.kind.set_len(n);
+                            local.flags.set_len(n);
+                            local.lo.set_len(n);
+                            local.hi.set_len(n);
+                            local.aux.set_len(n);
+                        }
                         let mut map = vec![0u32; w.tab.keys.len()];
                         let mut next_synth = 0u32;
                         let crate_marker_bytes = crate_marker.as_bytes();
@@ -245,11 +253,6 @@ impl Expander {
                         }
                         n
                     });
-                    local.kind.truncate(n);
-                    local.flags.truncate(n);
-                    local.lo.truncate(n);
-                    local.hi.truncate(n);
-                    local.aux.truncate(n);
                     local.ctx = vec![e.ctx_base; n];
                     let ed = self.crates.get(self.crate_of(item) as usize).map_or(2024, |c| c.edition);
                     concorde_lex::mark_edition(&local.kind, &mut local.flags, &local.aux, ed);

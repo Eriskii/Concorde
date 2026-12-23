@@ -11,7 +11,6 @@
 //! form while its ops are copied, on one thread per shard.
 
 use crate::merge_data::Maps;
-use concorde_codegen::cpu::StencilCheck;
 use concorde_codegen::ir::{LPAD_CATCH, Measured, MeasuredFn, ModuleBuf, Op, REF_DATA, REF_TLV};
 use concorde_codegen::opcodes::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
@@ -429,9 +428,11 @@ fn merge_inner<T: Send>(
         let extra: usize = shards.iter().map(|sh| sh.m.frame_objs.len()).sum();
         out.frame_objs.reserve(extra);
         for (sh, pl) in shards.iter().zip(&place) {
-            if sh.m.func_frame_objs.is_empty() {
+            if sh.m.func_frame_objs.is_empty() || sh.m.frame_objs.is_empty() {
                 continue;
             }
+            let base_off = out.frame_objs.len() as u32;
+            out.frame_objs.extend_from_slice(&sh.m.frame_objs);
             for (rec, &(mf, _, _)) in sh.funcs.iter().zip(pl) {
                 if mf == u32::MAX {
                     continue;
@@ -439,10 +440,7 @@ fn merge_inner<T: Send>(
                 if let Some(&(st, ln, fr)) = sh.m.func_frame_objs.get(rec.fid as usize)
                     && ln > 0
                 {
-                    let dst_st = out.frame_objs.len() as u32;
-                    let src_st = st as usize;
-                    out.frame_objs.extend_from_slice(&sh.m.frame_objs[src_st..src_st + ln as usize]);
-                    out.func_frame_objs[mf as usize] = (dst_st, ln, fr);
+                    out.func_frame_objs[mf as usize] = (base_off + st, ln, fr);
                 }
             }
         }
@@ -496,7 +494,7 @@ fn cpu_copy_and_point<'a>(
 #[allow(clippy::too_many_arguments)]
 fn cpu_copy_raw<'a>(
     (ops, funcs, blocks): (*mut Op, *mut u32, *mut u32),
-    is_x86: bool,
+    _is_x86: bool,
     lo: u32,
     hi_op: u32,
     n_placed: u32,
@@ -510,7 +508,6 @@ fn cpu_copy_raw<'a>(
     on_wait: impl FnOnce(),
 ) -> (usize, Vec<u32>, Measured) {
     let mut measured = Measured { lo, hi: hi_op, funcs: Vec::with_capacity(n_placed as usize), refs: vec![] };
-    let stencils = StencilCheck::for_arch(is_x86);
     let cols = Cols { ops, funcs, blocks, measured: measured.funcs.as_mut_ptr() };
     let srcs: Vec<(Src, &[u32])> = shards
         .iter()
@@ -526,7 +523,7 @@ fn cpu_copy_raw<'a>(
         let sp = concorde_cpu::trace::span("merge: copy ops");
         let ctx = CopyCx {
             base, funcs: fns[s], pl: &place[s], sf: &shifts[s], imports: &imports[s],
-            src: &srcs[s].0, ffo: srcs[s].1, stencils: &stencils, seq: &seq[s][..], shard: s as u32,
+            src: &srcs[s].0, ffo: srcs[s].1, seq: &seq[s][..], shard: s as u32,
         };
         let mut c = copy_ops(cols, &ctx);
         drop(sp);
@@ -590,7 +587,7 @@ unsafe impl Sync for Cols {}
 type Src<'s> = (&'s [Op], &'s [u32]);
 
 /// What `copy_ops` works on: one shard's functions (`funcs`) and their places (`pl`, and `seq`: their positions in op
-/// order), the shard's function map and imports, its source columns, and the stencil table that measures the ops.
+/// order), the shard's function map and imports, and its source columns.
 struct CopyCx<'a> {
     base: &'a Base,
     funcs: &'a [FnRec],
@@ -599,7 +596,6 @@ struct CopyCx<'a> {
     imports: &'a [u32],
     src: &'a Src<'a>,
     ffo: &'a [u32],
-    stencils: &'a StencilCheck,
     seq: &'a [u32],
     shard: u32,
 }
@@ -615,13 +611,15 @@ struct Copied {
 }
 
 /// Copies and rewrites one shard's lowered functions' ops, function and block starts to their places, but for the data
-/// addresses, measuring each op and each function on the way (`Measured`).
+/// addresses, recording each function's landing-pad flag and outgoing references (`Measured`).
 fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
-    let CopyCx { base, funcs, pl, sf, imports, src, ffo, stencils, seq, shard } = *cx;
+    let CopyCx { base, funcs, pl, sf, imports, src, ffo, seq, shard } = *cx;
     let (mut addrs, mut addr_refs, mut exts, mut refs) = (vec![], vec![], vec![], vec![]);
     // Each lowered function by its blocks, for references to a block outside the function being copied.
     let mut by_block: Vec<(u32, u32)> = funcs.iter().enumerate().map(|(r, f)| (f.blocks.0, r as u32)).collect();
-    by_block.sort_unstable();
+    if !by_block.is_sorted_by_key(|x| x.0) {
+        by_block.sort_unstable();
+    }
     let block_of = |b: u32| -> u32 {
         let i = by_block.partition_point(|x| x.0 <= b);
         i.checked_sub(1)
@@ -641,7 +639,7 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
             }
         };
         let shift = |p: u32| p.wrapping_sub(rec.ops.0).wrapping_add(new_op);
-        let (refs0, mut words, mut pads) = (refs.len() as u32, 0u32, false);
+        let (refs0, mut pads) = (refs.len() as u32, false);
         for (k, s) in ops[rec.ops.0 as usize..rec.ops.1 as usize].iter().enumerate() {
             let mut op = *s;
             // A call's landing pad (block + 1, `LPAD_CATCH`).
@@ -679,12 +677,11 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
                 OP_TLSADDR => refs.push(REF_TLV | op.a),
                 _ => {}
             }
-            // (Only `GlobalAddr`'s `a` changes after this, which no op's words depend on.)
-            words += stencils.op_words(&op);
             // SAFETY: see `Cols`.
             unsafe { *cols.ops.add(new_op as usize + k) = op };
         }
-        let mf_rec = MeasuredFn { first: new_op, id: mf, words, pads, refs: (shard, refs0, refs.len() as u32) };
+        // `words = 0` (`!= u32::MAX`) marks the function as measured; codegen measures exact stencil words per op.
+        let mf_rec = MeasuredFn { first: new_op, id: mf, words: 0, pads, refs: (shard, refs0, refs.len() as u32) };
         // SAFETY: see `Cols`.
         unsafe { *cols.measured.add(seq[r] as usize) = mf_rec };
         for blk in rec.blocks.0..rec.blocks.1 {
@@ -753,5 +750,65 @@ mod tests {
         assert!(!is_cold_def_path("core::slice::<impl [T]>::binary_search_by"));
         assert!(!is_cold_def_path("alloc::collections::btree::map::BTreeMap::get"));
         assert!(!is_cold_def_path("hashbrown::raw::RawTable::find"));
+    }
+
+    #[test]
+    fn bulk_shard_frame_objs_merge_preserves_exact_slices_across_hot_cold_bands() {
+        use super::{Appendix, Base, FnRec, Ident, Order, fork, merge};
+        use concorde_codegen::builder::FuncBuilder;
+
+        let ctx = MetalContext::host_only();
+        let caps = Caps { ops: 64, funcs: 16, blocks: 16 };
+        let mut out = ModuleBuf::new(&ctx, caps).unwrap();
+        out.record_frame_objs = true;
+        let base = Base::of(&out);
+
+        let make_shard = |root_idx: u32, cold: bool, objs: &[(u32, u32)], frame: u32| {
+            let mut m = fork(&ctx, &out, caps).unwrap();
+            let f = m.declare_func();
+            let op0 = m.n_ops as u32;
+            let blk0 = m.n_blocks as u32;
+            let mut b = FuncBuilder::new(&mut m, f, 192);
+            b.ret();
+            b.finish();
+            m.set_func_frame_objs(f.0, objs, frame);
+            let op1 = m.n_ops as u32;
+            let blk1 = m.n_blocks as u32;
+            let prep = crate::merge_data::prepare(&m, &base, &[]).unwrap();
+            Appendix {
+                m,
+                funcs: vec![FnRec {
+                    fid: f.0,
+                    ops: (op0, op1),
+                    blocks: (blk0, blk1),
+                    ident: Ident::Root(root_idx),
+                    is_cold: cold,
+                }],
+                decl: vec![],
+                items: vec![],
+                prep,
+            }
+        };
+
+        let objs_cold = [(192u32, 16u32), (208, 32)];
+        let objs_hot = [(192u32, 8u32), (200, 24), (224, 64)];
+        let shards = vec![
+            make_shard(0, true, &objs_cold, 256),
+            make_shard(1, false, &objs_hot, 320),
+        ];
+        let ro = crate::merge_data::rodata(&mut out, &shards).unwrap();
+        let order = Order { roots: &[0, 1], n_roots: 2, claims: &[] };
+        let (merged, ()) = merge(&mut out, None, base, &shards, &order, ro, None, |_, _| ()).unwrap();
+
+        // Hot root (index 1) packs before cold root (index 0).
+        let hot_mf = merged.slot_mf[1] as usize;
+        let cold_mf = merged.slot_mf[0] as usize;
+        assert!(hot_mf < cold_mf);
+        let (hst, hln, hfr) = out.func_frame_objs[hot_mf];
+        assert_eq!((hln, hfr), (objs_hot.len() as u32, 320));
+        assert_eq!(&out.frame_objs[hst as usize..(hst + hln) as usize], &objs_hot);
+        let (cst, cln, cfr) = out.func_frame_objs[cold_mf];
+        assert_eq!((cln, cfr), (objs_cold.len() as u32, 256));
+        assert_eq!(&out.frame_objs[cst as usize..(cst + cln) as usize], &objs_cold);
     }
 }

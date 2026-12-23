@@ -179,6 +179,116 @@ impl Solver<'_> {
         self.tail_maybe_unsized(tail).then_some(tail)
     }
 
+    /// Fast predicate for `assemble`: equivalent to `self.auto_cand(tr, me).map(|obls| !obls.is_empty())`,
+    /// short-circuiting on the first non-trivial field with zero `Vec<Obl>` allocations.
+    pub(crate) fn auto_cand_has_nested(&mut self, tr: u32, me: u32) -> Option<bool> {
+        if me == 0 || me == crate::consts::UNSET || me & crate::consts::CONST_TAG != 0 {
+            return None;
+        }
+        let e = self.tcx.ent(me);
+        let needs_obl = |s: &Self, ft: u32| -> bool {
+            if ft == 0 || ft == crate::consts::UNSET || ft & crate::consts::CONST_TAG != 0 {
+                return false;
+            }
+            let fk = s.tcx.kind(ft);
+            !(matches!(
+                fk,
+                tk::INT
+                    | tk::UINT
+                    | tk::FLOAT
+                    | tk::BOOL
+                    | tk::CHAR
+                    | tk::NEVER
+                    | tk::STR
+                    | tk::FN_DEF
+                    | tk::FN_PTR
+                    | tk::ERROR
+            ) && s.w.impls_for(tr, super::assemble::simp_of(&s.tcx, ft)).0.next().is_none())
+        };
+        match e[0] {
+            tk::INT
+            | tk::UINT
+            | tk::FLOAT
+            | tk::BOOL
+            | tk::CHAR
+            | tk::NEVER
+            | tk::STR
+            | tk::FN_DEF
+            | tk::FN_PTR
+            | tk::PTR_CONST
+            | tk::PTR_MUT
+            | tk::FOREIGN
+            | tk::ERROR
+            | tk::ALIAS_OPAQUE => Some(false),
+            tk::INFER if matches!(e[2], 1 | 2) => Some(false),
+            tk::REF | tk::REF_MUT | tk::ARRAY | tk::SLICE => Some(needs_obl(self, e[1])),
+            tk::TUPLE => Some(self.tcx.list(e[1]).iter().any(|&ft| needs_obl(self, ft))),
+            tk::CLOSURE => {
+                let up = *self.tcx.list(e[2]).last()?;
+                Some(needs_obl(self, up))
+            }
+            tk::ADT => {
+                let adt = e[1];
+                let phantom = self.w.lang_def[lk::PHANTOM_DATA as usize - 1];
+                if phantom != crate::consts::NONE && adt == phantom {
+                    return Some(self.tcx.list(e[2]).first().is_some_and(|&t| needs_obl(self, t)));
+                }
+                let mut args_stack = [0u32; 8];
+                let args_heap: Vec<u32>;
+                let args: &[u32] = {
+                    let l = self.tcx.list(e[2]);
+                    if l.len() <= 8 {
+                        args_stack[..l.len()].copy_from_slice(l);
+                        &args_stack[..l.len()]
+                    } else {
+                        args_heap = l.to_vec();
+                        &args_heap
+                    }
+                };
+                let check_fields = |s: &mut Self, fs: &[u32]| -> bool {
+                    for &f in fs {
+                        let ft = s.w.ty_of.get(f as usize).copied().unwrap_or(0);
+                        if ft == 0 || ft == crate::consts::UNSET {
+                            continue;
+                        }
+                        let inst = if args.is_empty() || s.tcx.flags(ft) & crate::consts::tf::HAS_PARAM == 0 {
+                            ft
+                        } else {
+                            s.tcx.subst(ft, args)
+                        };
+                        if needs_obl(s, inst) {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                match self.w.kind(adt) {
+                    dk::STRUCT | dk::UNION => {
+                        if let Some(fs) = self.w.fields.get(&adt)
+                            && check_fields(self, fs)
+                        {
+                            return Some(true);
+                        }
+                    }
+                    dk::ENUM => {
+                        if let Some(vars) = self.w.fields.get(&adt) {
+                            for &v in vars {
+                                if let Some(fs) = self.w.fields.get(&v)
+                                    && check_fields(self, fs)
+                                {
+                                    return Some(true);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
     /// Default structural obligations of an auto trait (`Send`, `Sync`, `Unpin`, `Freeze`, etc.) for `me` when no
     /// explicit positive/negative impl, env clause, alias bound, or `dyn` object candidate applies.
     /// `None` means `me` does not structurally implement `tr` (`PARAM`, `DYN`, unnormalized aliases, open infer vars).

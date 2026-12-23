@@ -318,7 +318,13 @@ impl Fx<'_, '_, '_> {
             return Ok(self.finish_result(dst, &tl));
         }
         let end = self.b.new_block();
-        let arms: Vec<u32> = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
+        let arms_owned: Vec<u32>;
+        let arms: &[u32] = if kids[1..].iter().all(|&a| self.nk(a) == k::ARM) {
+            &kids[1..]
+        } else {
+            arms_owned = kids[1..].iter().copied().filter(|&a| self.nk(a) == k::ARM).collect();
+            &arms_owned
+        };
         let mut i = 0usize;
         while i < arms.len() {
             if let Some(run) = self.collect_bsearch_run(&arms[i..], sty)? {
@@ -546,6 +552,47 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// Returns `true` iff field sub-pattern `p` is guaranteed irrefutable with zero side effects (no literals,
+    /// ranges, constants, nested enum variants, slice lengths, or deref patterns).
+    fn pat_is_irrefutable_field(&self, p: u32) -> bool {
+        if self.tb.pderef.get(&p).copied().unwrap_or(0) != 0 {
+            return false;
+        }
+        match self.nk(p) {
+            k::PAT_WILD | k::PAT_REST => true,
+            k::PAT_PAREN | k::PAT_REF => self.kids(p).first().is_some_and(|&c| self.pat_is_irrefutable_field(c)),
+            k::PAT_IDENT => {
+                self.tb.body.res[p as usize] == 0
+                    && (self.fl(p) & k::F_HAS_SUB == 0
+                        || self.kids(p).first().is_some_and(|&c| self.pat_is_irrefutable_field(c)))
+            }
+            k::PAT_TUPLE => self.kids(p).into_iter().all(|c| self.pat_is_irrefutable_field(c)),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if an enum variant pattern `pat` (`PAT_TUPLE_STRUCT` or `PAT_STRUCT`) has any potentially
+    /// refutable sub-pattern that requires `test_pat` after binary-search discriminant dispatch.
+    fn enum_pat_has_refutable_inner(&self, pat: u32) -> bool {
+        let kids = self.kids(pat);
+        match self.nk(pat) {
+            k::PAT_TUPLE_STRUCT => {
+                let start = usize::from(kids.first().is_some_and(|&c| self.nk(c) == k::PAT_PATH));
+                !kids[start..].iter().all(|&c| self.pat_is_irrefutable_field(c))
+            }
+            k::PAT_STRUCT => !kids.iter().all(|&c| match self.nk(c) {
+                k::PAT_PATH | k::PAT_REST => true,
+                k::PAT_FIELD => {
+                    self.tb.pderef.get(&c).copied().unwrap_or(0) == 0
+                        && (self.fl(c) & k::F_SHORTHAND != 0
+                            || self.kids(c).first().is_some_and(|&sub| self.pat_is_irrefutable_field(sub)))
+                }
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+
     /// Extracts `(0, variant_index)` keys for an enum arm; returns `Some(has_inner)` or `None` if ineligible.
     fn extract_enum_keys(&self, pat: u32, peel_ref: bool, out: &mut Vec<(i64, u64)>) -> Option<bool> {
         let want_adj = u32::from(peel_ref);
@@ -562,7 +609,7 @@ impl Fx<'_, '_, '_> {
                     return None;
                 }
                 out.push((0, self.cx.variant_of_def(d) as u64));
-                Some(matches!(kd, k::PAT_TUPLE_STRUCT | k::PAT_STRUCT))
+                Some(matches!(kd, k::PAT_TUPLE_STRUCT | k::PAT_STRUCT) && self.enum_pat_has_refutable_inner(pat))
             }
             k::PAT_OR => {
                 if self.tb.padj.get(&pat).copied().unwrap_or(0) != 0 || self.pat_binds(pat) {

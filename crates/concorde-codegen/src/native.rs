@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use concorde_cpu::FxMap;
+use concorde_cpu::{FxMap, FxSet};
 
 use crate::cpu::emit::{EmitCtx, emit_op_id};
 use crate::cpu::{
@@ -632,16 +632,29 @@ pub(crate) fn plan_native_layout(
         && fs.is_some_and(|f| f.native_live.len() != n_funcs))
         .then(|| Funcs::reachable(m));
     let fs = recomputed_fs.as_ref().or(fs);
-    // Map each valid non-zero `OP_PROLOGUE` op offset to its canonical lowest-id `NativeFn` so ICF-aliased
-    // `FuncId`s sharing the same IR prologue redirect straight to the single `NativeFn` (zero duplicate stencils).
-    // Note: `op0 == 0` is excluded because unlowered pure-native `FuncId`s leave `func_first_op` zero-initialized.
+    // Map each non-native function's non-zero `OP_PROLOGUE` op offset to its canonical lowest-id `NativeFn` so
+    // ICF-aliased `FuncId`s sharing the same IR prologue redirect straight to the single `NativeFn` (zero duplicate
+    // stencils). Pre-filtering on non-native `op0`s avoids allocating a 250k-entry map when >=99.9% of fns are native.
     let mut native_canon_by_op: FxMap<u32, u32> = FxMap::default();
     if m.n_ops > 0 && m.has_native_fns() {
-        for (fid, nf) in m.native_fns.iter().enumerate().take(n_funcs) {
-            if nf.is_some() {
-                let op0 = ffo[fid];
-                if op0 > 0 && (op0 as usize) < m.n_ops && ops[op0 as usize].code == OP_PROLOGUE {
-                    native_canon_by_op.entry(op0).or_insert(fid as u32);
+        let mut non_native_ops: FxSet<u32> = FxSet::default();
+        for (fid, &op0) in ffo.iter().enumerate().take(n_funcs) {
+            if m.native_fns.get(fid).is_none_or(Option::is_none)
+                && op0 > 0
+                && (op0 as usize) < m.n_ops
+                && ops[op0 as usize].code == OP_PROLOGUE
+            {
+                non_native_ops.insert(op0);
+            }
+        }
+        if !non_native_ops.is_empty() {
+            native_canon_by_op.reserve(non_native_ops.len());
+            for (fid, nf) in m.native_fns.iter().enumerate().take(n_funcs) {
+                if nf.is_some() {
+                    let op0 = ffo[fid];
+                    if non_native_ops.contains(&op0) {
+                        native_canon_by_op.entry(op0).or_insert(fid as u32);
+                    }
                 }
             }
         }
@@ -1264,26 +1277,52 @@ fn push_uleb(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
+#[inline]
+fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = fx_mix(0x9E37_79B9_7F4A_7C15, bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        h = fx_mix(h, u64::from_le_bytes(c.try_into().unwrap()));
+    }
+    if !chunks.remainder().is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        h = fx_mix(h, u64::from_le_bytes(tail));
+    }
+    h
+}
+
 /// Builds a complete, gap-free GCC LSDA (`__gcc_except_tab`) covering `[0 .. 4 * words_len)` for a [`NativeFn`]
-/// whose `call_sites` is non-empty. Every byte not covered by a landing pad gets an explicit `(lp=0, action=0)`
-/// entry so `rust_eh_personality` continues unwinding across `_Unwind_Resume` instead of calling `abort()`.
-pub(crate) fn build_native_lsda_bytes(words_len: u32, call_sites: &[NativeCallSite]) -> Vec<u8> {
+/// whose `call_sites` is non-empty, reusing `cs_buf` scratch memory and skipping clone+sort when already sorted.
+fn build_native_lsda_bytes_with_scratch(
+    words_len: u32,
+    call_sites: &[NativeCallSite],
+    cs_buf: &mut Vec<u8>,
+) -> Vec<u8> {
     let fn_bytes = (words_len as u64) * 4;
-    let mut sorted: Vec<NativeCallSite> = call_sites.to_vec();
-    sorted.sort_unstable_by_key(|c| c.call_word);
+    let owned;
+    let sorted: &[NativeCallSite] = if call_sites.is_sorted_by_key(|c| c.call_word) {
+        call_sites
+    } else {
+        let mut v = call_sites.to_vec();
+        v.sort_unstable_by_key(|c| c.call_word);
+        owned = v;
+        &owned
+    };
     let any_catch = sorted.iter().any(|c| c.is_catch);
 
     // Partition [0 .. fn_bytes) cleanly with no gaps.
-    let mut cs_buf = Vec::with_capacity(sorted.len() * 12 + 16);
+    cs_buf.clear();
+    cs_buf.reserve(sorted.len() * 12 + 16);
     let mut cur = 0u64;
     let mut idx = 0usize;
     while idx < sorted.len() {
         let cs = sorted[idx];
         let start = (cs.call_word as u64) * 4;
         if start > cur {
-            push_uleb(&mut cs_buf, cur);
-            push_uleb(&mut cs_buf, start - cur);
-            push_uleb(&mut cs_buf, 0);
+            push_uleb(cs_buf, cur);
+            push_uleb(cs_buf, start - cur);
+            push_uleb(cs_buf, 0);
             cs_buf.push(0);
             cur = start;
         }
@@ -1298,29 +1337,37 @@ pub(crate) fn build_native_lsda_bytes(words_len: u32, call_sites: &[NativeCallSi
             end = (end + 4).min(fn_bytes);
         }
         if end > cur {
-            push_uleb(&mut cs_buf, cur);
-            push_uleb(&mut cs_buf, end - cur);
-            push_uleb(&mut cs_buf, (cs.lpad_word as u64) * 4);
+            push_uleb(cs_buf, cur);
+            push_uleb(cs_buf, end - cur);
+            push_uleb(cs_buf, (cs.lpad_word as u64) * 4);
             cs_buf.push(u8::from(cs.is_catch));
             cur = end;
         }
         idx += 1;
     }
     if cur < fn_bytes {
-        push_uleb(&mut cs_buf, cur);
-        push_uleb(&mut cs_buf, fn_bytes - cur);
-        push_uleb(&mut cs_buf, 0);
+        push_uleb(cs_buf, cur);
+        push_uleb(cs_buf, fn_bytes - cur);
+        push_uleb(cs_buf, 0);
         cs_buf.push(0);
     }
 
     let mut out = Vec::with_capacity(cs_buf.len() + 8);
     out.extend_from_slice(&[0xFF, 0xFF, 0x01]);
     push_uleb(&mut out, cs_buf.len() as u64);
-    out.extend_from_slice(&cs_buf);
+    out.extend_from_slice(cs_buf);
     if any_catch {
         out.extend_from_slice(&[0x01, 0x00]); // action record 1: catch-all (type index 1, next 0)
     }
     out
+}
+
+/// Builds a complete, gap-free GCC LSDA (`__gcc_except_tab`) covering `[0 .. 4 * words_len)` for a [`NativeFn`]
+/// whose `call_sites` is non-empty. Every byte not covered by a landing pad gets an explicit `(lp=0, action=0)`
+/// entry so `rust_eh_personality` continues unwinding across `_Unwind_Resume` instead of calling `abort()`.
+pub(crate) fn build_native_lsda_bytes(words_len: u32, call_sites: &[NativeCallSite]) -> Vec<u8> {
+    let mut cs_buf = Vec::with_capacity(call_sites.len() * 12 + 16);
+    build_native_lsda_bytes_with_scratch(words_len, call_sites, &mut cs_buf)
 }
 
 /// Builds exact GCC LSDA bytes for a stencil-fallback function whose exact op word offsets are known.
@@ -1332,9 +1379,26 @@ pub(crate) fn build_stencil_lsda_bytes(
     e: usize,
     fn_words: u32,
 ) -> Result<Option<Vec<u8>>, String> {
-    let ops = m.ops();
-    let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
-    let tab = &be.tables;
+    build_stencil_lsda_bytes_slices(
+        &be.tables,
+        m.ops(),
+        &m.block_first_op.as_slice()[..m.n_blocks],
+        layout,
+        s,
+        e,
+        fn_words,
+    )
+}
+
+fn build_stencil_lsda_bytes_slices(
+    tab: &crate::cpu::tables::Tables,
+    ops: &[Op],
+    blocks: &[u32],
+    layout: &NativeLayout,
+    s: usize,
+    e: usize,
+    fn_words: u32,
+) -> Result<Option<Vec<u8>>, String> {
 
     let mut any_pad = false;
     for op in &ops[s..e] {
@@ -1452,56 +1516,119 @@ pub(crate) fn build_native_unwind(
     pers_at: u32,
 ) -> Result<UnwindPlan, String> {
     let ops = m.ops();
-    // Collect `(fn_word_off, compact_encoding, Option<lsda_bytes>)` in exact ascending `layout.order`!
-    let mut ents: Vec<(u32, u32)> = Vec::new();
-    let mut lsda_entries: Vec<(u32, u32)> = Vec::new(); // (fn_word_off, rel_off_into_lsda_blob)
-    let mut lsda_blob: Vec<u8> = Vec::new();
-    let mut lsda_dedup: FxMap<Vec<u8>, u32> = FxMap::default();
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+    let native_fns = &m.native_fns;
+    let n_ops = m.n_ops;
+    let tab = &be.tables;
+    let n_ord = layout.order.len();
 
-    for &fid in &layout.order {
-        let i = fid as usize;
-        let w_off = layout.fn_word_off[i];
-        let w_len = layout.fn_word_len[i];
-        if w_len == 0 {
-            continue;
-        }
-        let (enc, lsda_opt) = if let Some(Some(nf)) = m.native_fns.get(i) {
-            let has_lsda = !nf.call_sites.is_empty();
-            let e = nf.unwind.compact_unwind_encoding(has_lsda);
-            let l = has_lsda.then(|| build_native_lsda_bytes(w_len, &nf.call_sites));
-            (e, l)
-        } else if let Some((s, e)) = stencil_op_range(&m.func_first_op.as_slice()[..m.n_funcs], ops, m.n_ops, fs, i) {
-            let (ty, sub) = ops
-                .get(s)
-                .filter(|op| op.code == OP_PROLOGUE)
-                .map_or((TY_I64, 0u16), |op| (op.ty, op.flags & 7));
-            let lsda = build_stencil_lsda_bytes(be, m, layout, s, e, w_len)?;
-            let has_lsda = lsda.is_some();
-            let base_enc = match (ty, sub) {
-                (TY_I64, 4) if !has_lsda => ENC_FRAMELESS,
-                (TY_I64, 5) | (TY_PTR, 3) => ENC_FRAME | ENC_FRAME_X19_X20,
-                (TY_I64, 6 | 7) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22,
-                (TY_PTR, 4 | 5) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24,
-                (TY_PTR, 6 | 7) => {
-                    ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24 | ENC_FRAME_X25_X26
-                }
-                _ => ENC_FRAME,
+    // Step 1: Compute `(w_off, compact_encoding, Option<lsda_bytes>)` per placed function (parallel when `n_ord >= 1024`).
+    type UnwindRow = Option<(u32, u32, Option<Vec<u8>>)>;
+    let mut rows: Vec<UnwindRow> = (0..n_ord).map(|_| None).collect();
+    let rows_ptr = rows.as_mut_ptr() as usize;
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    let compute_range = |lo: usize, hi: usize| {
+        let mut cs_buf = Vec::with_capacity(64);
+        for k in lo..hi {
+            let i = layout.order[k] as usize;
+            let w_off = layout.fn_word_off[i];
+            let w_len = layout.fn_word_len[i];
+            if w_len == 0 {
+                continue;
+            }
+            let (enc, lsda_opt) = if let Some(Some(nf)) = native_fns.get(i) {
+                let has_lsda = !nf.call_sites.is_empty();
+                let e = nf.unwind.compact_unwind_encoding(has_lsda);
+                let l = has_lsda.then(|| build_native_lsda_bytes_with_scratch(w_len, &nf.call_sites, &mut cs_buf));
+                (e, l)
+            } else if let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, i) {
+                let (ty, sub) = ops
+                    .get(s)
+                    .filter(|op| op.code == OP_PROLOGUE)
+                    .map_or((TY_I64, 0u16), |op| (op.ty, op.flags & 7));
+                let lsda = match build_stencil_lsda_bytes_slices(tab, ops, blocks, layout, s, e, w_len) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.is_none() {
+                            *g = Some(err);
+                        }
+                        return;
+                    }
+                };
+                let has_lsda = lsda.is_some();
+                let base_enc = match (ty, sub) {
+                    (TY_I64, 4) if !has_lsda => ENC_FRAMELESS,
+                    (TY_I64, 5) | (TY_PTR, 3) => ENC_FRAME | ENC_FRAME_X19_X20,
+                    (TY_I64, 6 | 7) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22,
+                    (TY_PTR, 4 | 5) => ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24,
+                    (TY_PTR, 6 | 7) => {
+                        ENC_FRAME | ENC_FRAME_X19_X20 | ENC_FRAME_X21_X22 | ENC_FRAME_X23_X24 | ENC_FRAME_X25_X26
+                    }
+                    _ => ENC_FRAME,
+                };
+                let enc = if has_lsda { base_enc | ENC_LSDA | ENC_PERSONALITY1 } else { base_enc };
+                (enc, lsda)
+            } else {
+                continue;
             };
-            let enc = if has_lsda { base_enc | ENC_LSDA | ENC_PERSONALITY1 } else { base_enc };
-            (enc, lsda)
-        } else {
-            continue;
-        };
+            // SAFETY: index `k` is uniquely owned by this worker.
+            unsafe { *(rows_ptr as *mut UnwindRow).add(k) = Some((w_off, enc, lsda_opt)) };
+        }
+    };
 
+    if n_ord >= 1024 {
+        par_chunks(be.pool, n_ord, 256, &compute_range);
+    } else {
+        compute_range(0, n_ord);
+    }
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+
+    // Step 2: Pack compact unwind entries and deduplicate LSDA blobs via zero-Vec-key slice hashing.
+    let mut ents: Vec<(u32, u32)> = Vec::with_capacity(n_ord / 2 + 16);
+    let mut lsda_entries: Vec<(u32, u32)> = Vec::with_capacity(n_ord / 4 + 16);
+    let mut lsda_blob: Vec<u8> = Vec::new();
+    let mut lsda_first: FxMap<u64, (u32, u32)> = if m.compact_eh {
+        FxMap::with_capacity_and_hasher(n_ord / 4 + 16, Default::default())
+    } else {
+        FxMap::default()
+    };
+    let mut lsda_extra: FxMap<u64, Vec<(u32, u32)>> = FxMap::default();
+
+    for row in rows {
+        let Some((w_off, enc, lsda_opt)) = row else { continue };
         if let Some(bytes) = lsda_opt {
             ents.push((w_off, enc));
             let rel = if m.compact_eh {
-                if let Some(&existing) = lsda_dedup.get(&bytes) {
+                let h = fx_hash_bytes(&bytes);
+                let len = bytes.len() as u32;
+                let mut found: Option<u32> = None;
+                if let Some(&(p, l)) = lsda_first.get(&h) {
+                    if l == len && &lsda_blob[p as usize..(p + l) as usize] == bytes.as_slice() {
+                        found = Some(p);
+                    } else if let Some(extras) = lsda_extra.get(&h) {
+                        for &(ep, el) in extras {
+                            if el == len && &lsda_blob[ep as usize..(ep + el) as usize] == bytes.as_slice() {
+                                found = Some(ep);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(existing) = found {
                     existing
                 } else {
                     let pos = lsda_blob.len() as u32;
                     lsda_blob.extend_from_slice(&bytes);
-                    lsda_dedup.insert(bytes, pos);
+                    if lsda_first.contains_key(&h) {
+                        lsda_extra.entry(h).or_default().push((pos, len));
+                    } else {
+                        lsda_first.insert(h, (pos, len));
+                    }
                     pos
                 }
             } else {
@@ -2070,13 +2197,20 @@ pub(crate) fn x86_cfi_for_native(u: NativeUnwind) -> Vec<u8> {
 /// `cs.lpad_word` stores the exact landing-pad byte offset.
 pub(crate) fn build_x64_native_lsda_bytes(bytes_len: u32, call_sites: &[NativeCallSite]) -> Vec<u8> {
     let fn_bytes = bytes_len as u64;
-    let mut sorted: Vec<NativeCallSite> = call_sites.to_vec();
-    sorted.sort_unstable_by_key(|c| c.call_word);
+    let owned;
+    let sorted: &[NativeCallSite] = if call_sites.is_sorted_by_key(|c| c.call_word) {
+        call_sites
+    } else {
+        let mut v = call_sites.to_vec();
+        v.sort_unstable_by_key(|c| c.call_word);
+        owned = v;
+        &owned
+    };
     let any_catch = sorted.iter().any(|c| c.is_catch);
 
     let mut cs_buf = Vec::with_capacity(sorted.len() * 12 + 16);
     let mut cur = 0u64;
-    for cs in sorted {
+    for &cs in sorted {
         let start = cs.call_word as u64;
         if start > cur {
             push_uleb(&mut cs_buf, cur);
@@ -2170,4 +2304,88 @@ pub(crate) fn build_x64_stencil_lsda_bytes(
         out.extend_from_slice(&[0x01, 0x00]);
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Caps;
+    use concorde_gpu::MetalContext;
+
+    #[test]
+    fn parallel_native_unwind_dedup_and_symtab_match_reference() {
+        let ctx = MetalContext::host_only();
+        let n = 2200usize;
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: n, blocks: 4 }).expect("ModuleBuf");
+        m.n_funcs = n;
+        m.compact_eh = true;
+        m.native_fns = Vec::with_capacity(n);
+        m.names = Vec::with_capacity(n);
+
+        for i in 0..n {
+            // Mix sorted, unsorted, duplicate, and empty `call_sites` across `>= 2048` functions to hit BOTH
+            // parallel `build_native_unwind` (`>= 1024`) AND parallel `build_image_for_native` symtab (`>= 2048`).
+            let call_sites = match i % 4 {
+                0 => Vec::new(),
+                1 => vec![NativeCallSite { call_word: 2, lpad_word: 4, is_catch: false }],
+                2 => vec![
+                    // Deliberately unsorted to verify fallback sort path matches sorted path bit-for-bit!
+                    NativeCallSite { call_word: 4, lpad_word: 6, is_catch: true },
+                    NativeCallSite { call_word: 1, lpad_word: 5, is_catch: false },
+                ],
+                _ => vec![
+                    NativeCallSite { call_word: 1, lpad_word: 5, is_catch: false },
+                    NativeCallSite { call_word: 4, lpad_word: 6, is_catch: true },
+                ],
+            };
+            m.native_fns.push(Some(NativeFn {
+                // Distinct `movz x0, #i` per function so ICF keeps all 2,200 functions separate, exercising
+                // BOTH parallel `build_native_unwind` (`>= 1024`) and parallel symtab (`>= 2048`).
+                words: vec![
+                    0xD280_0000 | (((i as u32) & 0xFFFF) << 5),
+                    0xD65F_03C0,
+                    ARM64_NOP,
+                    ARM64_NOP,
+                    ARM64_NOP,
+                    ARM64_NOP,
+                    ARM64_NOP,
+                    ARM64_NOP,
+                ],
+                bytes: Vec::new(),
+                relocs: Vec::new(),
+                unwind: NativeUnwind {
+                    frame_bytes: if i % 4 == 0 { 0 } else { 16 },
+                    saved_gpr_mask: 0,
+                    saved_fpr_mask: 0,
+                    has_fp_lr: i % 4 != 0,
+                    frameless: i % 4 == 0,
+                },
+                call_sites,
+            }));
+            m.names.push(format!("_fn_{i:04}").into());
+        }
+
+        let be = CpuBackend::new();
+        let nlayout = plan_native_layout(&be, &m, false, None).expect("plan_native_layout");
+        assert_eq!(nlayout.order.len(), n);
+        // Verify LSDA bytes from unsorted vs sorted call sites are bit-exact identical.
+        let lsda_unsorted = build_native_lsda_bytes(8, &m.native_fns[2].as_ref().unwrap().call_sites);
+        let lsda_sorted = build_native_lsda_bytes(8, &m.native_fns[3].as_ref().unwrap().call_sites);
+        assert_eq!(lsda_unsorted, lsda_sorted);
+
+        let uplan = build_native_unwind(&be, &m, None, &nlayout, 0, 0).expect("build_native_unwind");
+        let lsda_len = (uplan.bytes.len() as u32) - uplan.info_len;
+        // Under `compact_eh = true`, all 1,650 LSDA-bearing functions collapse to ONLY 2 unique LSDA blobs!
+        let lsda_1 = build_native_lsda_bytes(8, &m.native_fns[1].as_ref().unwrap().call_sites);
+        assert_eq!(lsda_len as usize, lsda_1.len() + lsda_sorted.len());
+
+        // Verify parallel `build_image_for_native` symtab (`>= 2048` symbols) writes exact strings & `R_SYM` records.
+        let img = crate::macho::build_image_for_native(&m, "test_par", None, Some(uplan), &nlayout.live_ids, &nlayout.fn_word_off);
+        assert!(img.error.is_none());
+        let sym_recs_count = img.unwind_recs.iter().filter(|r| r[1] == crate::unwind::R_SYM).count();
+        assert_eq!(sym_recs_count, n, "expected exact R_SYM record for every live symbol");
+        // Verify first & last symbol names landed intact in the blob string table.
+        assert!(img.blob.windows(9).any(|w| w == b"_fn_0000\0"));
+        assert!(img.blob.windows(9).any(|w| w == b"_fn_2199\0"));
+    }
 }

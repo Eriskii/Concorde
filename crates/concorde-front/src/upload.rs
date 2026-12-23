@@ -41,8 +41,11 @@ fn drain(slots: Dst<Option<Task<'_>>>, len: usize, next: &AtomicUsize) {
 
 /// Runs `tasks` on worker threads while `main` runs on this thread; returns after both finished.
 pub fn overlapped<'a, R>(tasks: Vec<Task<'a>>, main: impl FnOnce() -> R) -> R {
-    // Cap helper threads to 4 so copies saturate memory bandwidth without oversubscribing `ex.pool` during `splice`.
-    let n = workers().min(tasks.len()).min(4);
+    // Cap helper threads to 4 (or 1 on 2-thread pinned concurrent `build.rs`) so copies saturate memory bandwidth
+    // without oversubscribing `ex.pool` during `splice`.
+    let caps = concorde_cpu::Capabilities::global();
+    let cap = if caps.pinned && caps.cpu_threads <= 2 { 1 } else { 4 };
+    let n = workers().min(tasks.len()).min(cap);
     let mut slots: Vec<Option<Task<'a>>> = tasks.into_iter().map(Some).collect();
     let len = slots.len();
     let ptr = Dst(slots.as_mut_ptr());
@@ -109,11 +112,14 @@ pub fn copy_plain_tasks<'a, T: Copy + Send + Sync + 'a>(dst: &'a mut [T], src: &
 /// The token columns of the type stages and the sources, allocated and not yet filled.
 pub struct TokBufs {
     pub kind: GpuBuffer<u8>,
+    pub flags: GpuBuffer<u8>,
     pub aux: GpuBuffer<u32>,
     pub lo: GpuBuffer<u32>,
     pub hi: GpuBuffer<u32>,
     pub tok_ctx: GpuBuffer<u32>,
     pub src: GpuBuffer<u8>,
+    pub sym_lo: Option<GpuBuffer<u32>>,
+    pub sym_hi: Option<GpuBuffer<u32>>,
     pub base_len: u32,
 }
 
@@ -122,11 +128,14 @@ impl TokBufs {
     pub fn alloc_cap(ctx: &MetalContext, n: usize, src: usize) -> Result<TokBufs, String> {
         Ok(TokBufs {
             kind: ctx.alloc_buffer(n)?,
+            flags: ctx.alloc_buffer(n)?,
             aux: ctx.alloc_buffer(n)?,
             lo: ctx.alloc_buffer(n)?,
             hi: ctx.alloc_buffer(n)?,
             tok_ctx: ctx.alloc_buffer(n)?,
             src: ctx.alloc_buffer(src)?,
+            sym_lo: None,
+            sym_hi: None,
             base_len: 0,
         })
     }
@@ -137,15 +146,16 @@ impl TokBufs {
 
     /// The u32 columns and the byte columns, for `make_resident`.
     pub fn columns(&self) -> (Vec<&GpuBuffer<u32>>, Vec<&GpuBuffer<u8>>) {
-        (vec![&self.aux, &self.lo, &self.hi, &self.tok_ctx], vec![&self.kind, &self.src])
+        (vec![&self.aux, &self.lo, &self.hi, &self.tok_ctx], vec![&self.kind, &self.flags, &self.src])
     }
 
-    /// Exactly the size of `ex`'s tokens and sources: truncated, or allocated again (only the columns that outgrew)
-    /// so pre-faulted resident buffers are preserved when only `src` or only token columns outgrow.
+    /// Exactly the size of `ex`'s tokens, sources, and symbol tables: truncated, or allocated again (only the columns
+    /// that outgrew) so pre-faulted resident buffers are preserved when only `src` or only token columns outgrow.
     pub fn fit(mut self, ctx: &MetalContext, ex: &Expander) -> Result<TokBufs, String> {
-        let (n, src) = (ex.toks.len(), ex.src.base.len() + ex.src.ext.len());
+        let (n, src, n_syms) = (ex.toks.len(), ex.src.base.len() + ex.src.ext.len(), ex.syms.len());
         if self.kind.len() < n {
             self.kind = ctx.alloc_buffer(n)?;
+            self.flags = ctx.alloc_buffer(n)?;
             self.aux = ctx.alloc_buffer(n)?;
             self.lo = ctx.alloc_buffer(n)?;
             self.hi = ctx.alloc_buffer(n)?;
@@ -158,7 +168,10 @@ impl TokBufs {
             c.truncate(n);
         }
         self.kind.truncate(n);
+        self.flags.truncate(n);
         self.src.truncate(src);
+        self.sym_lo = Some(ctx.alloc_buffer(n_syms)?);
+        self.sym_hi = Some(ctx.alloc_buffer(n_syms)?);
         self.base_len = ex.src.base.len() as u32;
         Ok(self)
     }
@@ -172,6 +185,7 @@ impl TokBufs {
             let mut t = t;
             let b = &mut t.0;
             touch(b.kind.as_mut_slice(), n);
+            touch(b.flags.as_mut_slice(), n);
             for c in [&mut b.aux, &mut b.lo, &mut b.hi, &mut b.tok_ctx] {
                 touch(c.as_mut_slice(), n);
             }
@@ -180,24 +194,31 @@ impl TokBufs {
         }))
     }
 
-    /// The copies that fill the buffers from `ex` (tokens and sources must not change until they are done).
+    /// The copies that fill the buffers from `ex` (tokens, sources, and symbols must not change until they are done).
     pub fn tasks<'a>(&'a mut self, ex: &'a Expander) -> Vec<Task<'a>> {
         let delta = self.base_len.wrapping_sub(EXT_BASE);
         let re = move |x: u32| {
             let is_ext = (x >= EXT_BASE) & (x != u32::MAX);
             x.wrapping_add(if is_ext { delta } else { 0 })
         };
-        let (n_tok, n_src) = (self.lo.len(), self.src.len());
-        let (mut lo_t, mut hi_t, mut aux_t, mut ctx_t, mut kind_t, mut src_t) =
-            (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (n_tok, n_src, n_sym) = (self.lo.len(), self.src.len(), ex.syms.len());
+        let (mut lo_t, mut hi_t, mut aux_t, mut ctx_t, mut kind_t, mut flags_t, mut src_t, mut sym_t) =
+            (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
         copy_tasks(self.lo.as_mut_slice(), &ex.toks.lo, re, &mut lo_t);
         copy_tasks(self.hi.as_mut_slice(), &ex.toks.hi, re, &mut hi_t);
         copy_plain_tasks(self.aux.as_mut_slice(), &ex.toks.aux, &mut aux_t);
         copy_plain_tasks(self.tok_ctx.as_mut_slice(), &ex.toks.ctx, &mut ctx_t);
         copy_plain_tasks(self.kind.as_mut_slice(), &ex.toks.kind, &mut kind_t);
+        copy_plain_tasks(self.flags.as_mut_slice(), &ex.toks.flags, &mut flags_t);
         let (b, e) = self.src.as_mut_slice().split_at_mut(ex.src.base.len());
         copy_plain_tasks(b, &ex.src.base, &mut src_t);
         copy_plain_tasks(e, &ex.src.ext, &mut src_t);
+        if let Some(slo) = self.sym_lo.as_mut() {
+            copy_tasks(slo.as_mut_slice(), &ex.syms.lo, re, &mut sym_t);
+        }
+        if let Some(shi) = self.sym_hi.as_mut() {
+            copy_tasks(shi.as_mut_slice(), &ex.syms.hi, re, &mut sym_t);
+        }
         // Interleave independent Metal buffers round-robin so concurrent workers touch distinct XNU VM objects.
         interleave(vec![
             (n_tok * 4, lo_t),
@@ -206,6 +227,8 @@ impl TokBufs {
             (n_tok * 4, ctx_t),
             (n_src, src_t),
             (n_tok, kind_t),
+            (n_tok, flags_t),
+            (n_sym * 8, sym_t),
         ])
     }
 }

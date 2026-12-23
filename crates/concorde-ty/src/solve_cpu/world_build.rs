@@ -14,6 +14,13 @@ struct In<'a> {
     defs: &'a [Def],
     head: &'a [u32],
     size: &'a [u32],
+    payload: &'a [u32],
+    tok_lo: &'a [u32],
+    tok_hi: &'a [u32],
+    sym_lo: &'a [u32],
+    sym_hi: &'a [u32],
+    n_lex_symbols: usize,
+    crate_sym_names: &'a [String],
     gi: &'a [[u32; 4]],
     wpos: &'a [u32],
     out: &'a [u32],
@@ -47,6 +54,13 @@ impl World {
             defs: &d.defs,
             head: d.c.parsed.ast.head.as_slice(),
             size: d.c.parsed.ast.size.as_slice(),
+            payload: d.c.parsed.ast.payload.as_slice(),
+            tok_lo: d.c.parsed.ast.tok_lo.as_slice(),
+            tok_hi: d.c.parsed.ast.tok_hi.as_slice(),
+            sym_lo: d.c.parsed.lex.sym_lo.as_slice(),
+            sym_hi: d.c.parsed.lex.sym_hi.as_slice(),
+            n_lex_symbols: d.c.n_lex_symbols,
+            crate_sym_names: &d.c.crate_sym_names,
             gi: l.ginfo.as_slice(),
             wpos: l.wpos.as_slice(),
             out: l.out.as_slice(),
@@ -71,7 +85,7 @@ impl World {
         };
         let i = &i;
         // Independent passes over the buffers run on scoped threads; `ty_of` gets the impl self types afterwards.
-        let (pd, ip, lp, mp) = std::thread::scope(|sc| {
+        let (pd, ip, lp, dc, m) = std::thread::scope(|sc| {
             use concorde_cpu::trace::span;
             let a = sc.spawn(|| {
                 let _s = span("SWorld: per_def");
@@ -85,26 +99,31 @@ impl World {
                 let _s = span("SWorld: lang_and_preds");
                 lang_and_preds(i)
             });
+            let e = sc.spawn(|| {
+                let _s = span("SWorld: discr_tys");
+                discr_tys_fast(i)
+            });
             let s = span("SWorld: maps");
             let m = maps(i);
             drop(s);
-            let s = span("SWorld: discr_tys");
-            let r = discr_tys(d);
-            let cd = crate_deps(d);
-            drop(s);
-            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), (m, r, cd))
+            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), e.join().unwrap(), m)
         });
         let (defs, gen_total, gen_own, mut ty_of, dflags) = pd;
-        let (impls, impl_krate, tent, tseg, spec_parent) = ip;
-        let mut impl_trait = vec![NONE; ty_of.len()];
+        let (impls, impl_krate, impl_trait, tent, tseg, spec_parent) = ip;
         for im in &impls {
             if im.def != NONE {
                 ty_of[im.def as usize] = im.self_ty;
-                impl_trait[im.def as usize] = im.trait_def;
             }
         }
         let (lang, lang_def, pred_first, pred_count, preds) = lp;
-        let ((assoc, fields, trait_fns, trait_tys, trait_params), discr_ty, crate_deps) = mp;
+        let (mut discr_ty, cfg_enums) = dc;
+        for (id, node) in cfg_enums {
+            if let Some(t) = crate::dump::repr::repr_discr_ty(d, node) {
+                discr_ty.insert(id, t);
+            }
+        }
+        let crate_deps = crate_deps(d);
+        let (assoc, fields, trait_fns, trait_tys, trait_params) = m;
         World {
             id: super::world::WorldId::default(),
             defs,
@@ -131,6 +150,7 @@ impl World {
             trait_params,
             envs: Vec::new(),
             env_of: FxMap::default(),
+            envs_tag: (0, 0),
             discr_ty,
         }
     }
@@ -176,15 +196,35 @@ fn crate_deps(d: &Dump<'_>) -> Vec<Vec<u64>> {
     out
 }
 
-/// The discriminant types of the enums with a `repr(int)` (`World::discr_ty`).
-fn discr_tys(d: &Dump<'_>) -> FxMap<u32, u32> {
+/// The discriminant types of the enums with a `repr(int)` (`World::discr_ty`), plus `(def_id, node)` for the rare
+/// enums carrying `#[cfg_attr(..)]` that need full `eval_pred` on the calling thread.
+fn discr_tys_fast(i: &In) -> (FxMap<u32, u32>, Vec<(u32, u32)>) {
     let mut m = FxMap::default();
-    for def in d.defs.iter().filter(|x| x.kind == dk::ENUM && x.node != NONE) {
-        if let Some(t) = crate::dump::repr::repr_discr_ty(d, def.node) {
-            m.insert(def.id, t);
+    let mut cfg_enums = Vec::new();
+    for def in i.defs.iter().filter(|x| x.kind == dk::ENUM && x.node != NONE) {
+        match crate::dump::repr::repr_discr_ty_fast(
+            i.head,
+            i.size,
+            i.payload,
+            i.tok_lo,
+            i.tok_hi,
+            i.tlo,
+            i.thi,
+            i.src,
+            i.n_lex_symbols,
+            i.sym_lo,
+            i.sym_hi,
+            i.crate_sym_names,
+            def.node,
+        ) {
+            Ok(Some(t)) => {
+                m.insert(def.id, t);
+            }
+            Ok(None) => {}
+            Err(()) => cfg_enums.push((def.id, def.node)),
         }
     }
-    m
+    (m, cfg_enums)
 }
 
 type PerDef = (Vec<DefInfo>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
@@ -222,40 +262,56 @@ fn per_def(i: &In) -> PerDef {
         }
         return (defs, gen_total, gen_own, ty_of, dflags);
     }
-    // Allocate uninitialized with slack and write every element in parallel across `PIECES` threads so page faults
-    // happen in parallel instead of serially on the main thread.
+    // Allocate uninitialized with slack and write every element across `pieces` threads (clamped to `cpu_threads`)
+    // so page faults happen in parallel on multi-core builds without oversubscribing concurrent `build.rs` procs.
     let mut defs: Vec<DefInfo> = Vec::with_capacity(n_defs + SYNTH_SLACK);
     let mut gen_total: Vec<u32> = Vec::with_capacity(n_defs + SYNTH_SLACK);
     let mut gen_own: Vec<u32> = Vec::with_capacity(n_defs + SYNTH_SLACK);
     let mut ty_of: Vec<u32> = Vec::with_capacity(n_defs + SYNTH_SLACK);
     let mut dflags: Vec<u32> = Vec::with_capacity(n_defs + SYNTH_SLACK);
-    let per = n_defs.div_ceil(PIECES).max(1);
-    std::thread::scope(|sc| {
-        let mut rest = (
-            &mut defs.spare_capacity_mut()[..n_defs],
-            &mut gen_total.spare_capacity_mut()[..n_defs],
-            &mut gen_own.spare_capacity_mut()[..n_defs],
-            &mut ty_of.spare_capacity_mut()[..n_defs],
-            &mut dflags.spare_capacity_mut()[..n_defs],
+    let pieces = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, PIECES);
+    if pieces == 1 || n_defs < 4096 {
+        per_def_range_uninit(
+            i,
+            0,
+            n_defs,
+            (
+                &mut defs.spare_capacity_mut()[..n_defs],
+                &mut gen_total.spare_capacity_mut()[..n_defs],
+                &mut gen_own.spare_capacity_mut()[..n_defs],
+                &mut ty_of.spare_capacity_mut()[..n_defs],
+                &mut dflags.spare_capacity_mut()[..n_defs],
+            ),
         );
-        for p in 0..PIECES {
-            let lo = (p * per).min(n_defs);
-            let hi = ((p + 1) * per).min(n_defs);
-            let take = if p + 1 == PIECES { rest.0.len() } else { hi - lo };
-            let (d0, d1) = std::mem::take(&mut rest.0).split_at_mut(take);
-            let (a0, a1) = std::mem::take(&mut rest.1).split_at_mut(take);
-            let (b0, b1) = std::mem::take(&mut rest.2).split_at_mut(take);
-            let (c0, c1) = std::mem::take(&mut rest.3).split_at_mut(take);
-            let (e0, e1) = std::mem::take(&mut rest.4).split_at_mut(take);
-            rest = (d1, a1, b1, c1, e1);
-            let mut run = move || per_def_range_uninit(i, lo, hi, (d0, a0, b0, c0, e0));
-            if p + 1 == PIECES {
-                run();
-            } else {
-                sc.spawn(run);
+    } else {
+        let per = n_defs.div_ceil(pieces).max(1);
+        std::thread::scope(|sc| {
+            let mut rest = (
+                &mut defs.spare_capacity_mut()[..n_defs],
+                &mut gen_total.spare_capacity_mut()[..n_defs],
+                &mut gen_own.spare_capacity_mut()[..n_defs],
+                &mut ty_of.spare_capacity_mut()[..n_defs],
+                &mut dflags.spare_capacity_mut()[..n_defs],
+            );
+            for p in 0..pieces {
+                let lo = (p * per).min(n_defs);
+                let hi = ((p + 1) * per).min(n_defs);
+                let take = if p + 1 == pieces { rest.0.len() } else { hi - lo };
+                let (d0, d1) = std::mem::take(&mut rest.0).split_at_mut(take);
+                let (a0, a1) = std::mem::take(&mut rest.1).split_at_mut(take);
+                let (b0, b1) = std::mem::take(&mut rest.2).split_at_mut(take);
+                let (c0, c1) = std::mem::take(&mut rest.3).split_at_mut(take);
+                let (e0, e1) = std::mem::take(&mut rest.4).split_at_mut(take);
+                rest = (d1, a1, b1, c1, e1);
+                let mut run = move || per_def_range_uninit(i, lo, hi, (d0, a0, b0, c0, e0));
+                if p + 1 == pieces {
+                    run();
+                } else {
+                    sc.spawn(run);
+                }
             }
-        }
-    });
+        });
+    }
     // SAFETY: `per_def_range_uninit` unconditionally initializes every element in `0..n_defs`.
     unsafe {
         defs.set_len(n_defs);
@@ -335,19 +391,24 @@ fn per_def_range_uninit(i: &In, lo: usize, hi: usize, out: PerDefUninit<'_>) {
     }
 }
 
-type ImplPart = (Vec<ImplRec>, Vec<u32>, Vec<[u32; 3]>, Vec<[u32; 3]>, Vec<u32>);
+type ImplPart = (Vec<ImplRec>, Vec<u32>, Vec<u32>, Vec<[u32; 3]>, Vec<[u32; 3]>, Vec<u32>);
 
-/// Impl records, their owning crates, and the sorted trait-impl index.
+/// Impl records, their owning crates, per-def `impl_trait` table, and the sorted trait-impl index.
 fn impl_tables(i: &In) -> ImplPart {
     let (r0, r1, abits, defs) = (i.irec0, i.irec1, i.abits, i.defs);
     let mut impls = Vec::with_capacity(i.n_impls);
     let mut impl_krate = Vec::with_capacity(i.n_impls);
+    let mut impl_trait = vec![NONE; defs.len()];
     for k in 0..i.n_impls {
         let def = r0[k][0];
+        let trait_def = r0[k][1];
         let node = r1[k][2];
+        if def != NONE {
+            impl_trait[def as usize] = trait_def;
+        }
         impls.push(ImplRec {
             def,
-            trait_def: r0[k][1],
+            trait_def,
             self_ty: r0[k][2],
             flags: r0[k][3],
             simp: r1[k][0],
@@ -360,7 +421,7 @@ fn impl_tables(i: &In) -> ImplPart {
     let (tk, tv) = (i.tkeys, i.tvals);
     let tent: Vec<[u32; 3]> = (0..tk.len()).map(|j| [(tk[j] >> 32) as u32, tk[j] as u32, tv[j]]).collect();
     let tseg = (0..=i.defs.len()).map(|t| [i.trait_lo[t], i.trait_bl[t], i.trait_hi[t]]).collect();
-    (impls, impl_krate, tent, tseg, i.spec_parent.to_vec())
+    (impls, impl_krate, impl_trait, tent, tseg, i.spec_parent.to_vec())
 }
 
 type LangPart = (Vec<u8>, super::world::LangDefs, Vec<u32>, Vec<u32>, Vec<Pred>);
@@ -414,14 +475,15 @@ fn lang_and_preds(i: &In) -> LangPart {
             off += c;
         }
     }
-    let mut cursor = pred_first[..n_defs].to_vec();
     let mut preds: Vec<Pred> = Vec::with_capacity(total + SYNTH_SLACK * 4);
     let spare = &mut preds.spare_capacity_mut()[..total];
+    // Scatter in-place using `pred_first` as write cursor, then restore `pred_first[d] -= pred_count[d]` (zero 1.4 MB
+    // `cursor` allocation/fault).
     for r in &p0[..i.n_rows] {
         let def = dof[r[0] as usize];
         if def != NONE {
-            let dst = cursor[def as usize] as usize;
-            cursor[def as usize] = (dst + 1) as u32;
+            let dst = pred_first[def as usize] as usize;
+            pred_first[def as usize] = (dst + 1) as u32;
             spare[dst].write(Pred {
                 kind: r[1] & 0xFF,
                 tags: (r[1] >> 8) & 0xFF,
@@ -430,6 +492,9 @@ fn lang_and_preds(i: &In) -> LangPart {
                 b: r[3],
             });
         }
+    }
+    for d in 0..n_defs {
+        pred_first[d] -= pred_count[d];
     }
     // SAFETY: `pred_count` and `pred_first` were computed from the exact same `p0[..i.n_rows]` filter, so every index
     // in `0..total` is written exactly once.
@@ -444,36 +509,39 @@ type Maps =
 /// parameters by parent.
 fn maps(i: &In) -> Maps {
     let nd = i.defs.len();
-    std::thread::scope(|sc| {
-        let assoc_h = sc.spawn(|| {
-            let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
-            assoc.reserve(nd / 3);
-            for def in i.defs {
-                if def.parent == NONE {
-                    continue;
+    let build_assoc = || {
+        let mut assoc: FxMap<(u32, u32), u32> = FxMap::default();
+        assoc.reserve(nd / 3);
+        let (mut last_p, mut last_ok) = (NONE, false);
+        for def in i.defs {
+            if def.parent == NONE {
+                continue;
+            }
+            if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) {
+                if def.parent != last_p {
+                    last_p = def.parent;
+                    let pk_ = i.defs[last_p as usize].kind;
+                    last_ok = pk_ == dk::TRAIT || pk_ == dk::IMPL;
                 }
-                if matches!(def.kind, dk::ASSOC_FN | dk::ASSOC_TY | dk::ASSOC_CONST) {
-                    let pk_ = i.defs[def.parent as usize].kind;
-                    if pk_ == dk::TRAIT || pk_ == dk::IMPL {
-                        let ns = if def.kind == dk::ASSOC_TY { NS_TYPE } else { NS_VALUE };
-                        assoc.insert((def.parent, ns | (def.name & 0x7FFF_FFFF)), def.id);
-                    }
+                if last_ok {
+                    let ns = if def.kind == dk::ASSOC_TY { NS_TYPE } else { NS_VALUE };
+                    assoc.insert((def.parent, ns | (def.name & 0x7FFF_FFFF)), def.id);
                 }
             }
-            assoc
-        });
+        }
+        assoc
+    };
+    let build_other = || {
         let gi = i.gi;
         let head_len = i.head.len();
         let mut fields: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 8, Default::default());
         let mut trait_fns: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 32, Default::default());
         let mut trait_tys: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 64, Default::default());
         let mut trait_params: FxMap<u32, Vec<u32>> = FxMap::with_capacity_and_hasher(nd / 64, Default::default());
-        // Coalesce contiguous runs of fields/variants sharing the same parent (AST-ordered `defs`) into one map probe.
-        let mut run_parent = NONE;
-        let mut run_ids: Vec<u32> = Vec::new();
-        let flush_fields = |fields: &mut FxMap<u32, Vec<u32>>, rp: &mut u32, rids: &mut Vec<u32>| {
+        // Coalesce contiguous runs sharing the same parent (AST-ordered `defs`) into one map probe.
+        let flush_run = |map: &mut FxMap<u32, Vec<u32>>, rp: &mut u32, rids: &mut Vec<u32>| {
             if *rp != NONE {
-                match fields.entry(*rp) {
+                match map.entry(*rp) {
                     std::collections::hash_map::Entry::Vacant(v) => {
                         v.insert(std::mem::take(rids));
                     }
@@ -485,34 +553,70 @@ fn maps(i: &In) -> Maps {
                 *rp = NONE;
             }
         };
+        let (mut fld_p, mut fld_ids) = (NONE, Vec::new());
+        let (mut tfn_p, mut tfn_ids) = (NONE, Vec::new());
+        let (mut tty_p, mut tty_ids) = (NONE, Vec::new());
+        let (mut tpar_p, mut tpar_ids) = (NONE, Vec::new());
+        let (mut last_p, mut last_pk) = (NONE, 0u32);
         for def in i.defs {
             if def.parent == NONE {
                 continue;
             }
-            let pk_ = i.defs[def.parent as usize].kind;
-            match (def.kind, pk_) {
+            if def.parent != last_p {
+                last_p = def.parent;
+                last_pk = i.defs[last_p as usize].kind;
+            }
+            match (def.kind, last_pk) {
                 (dk::FIELD, dk::STRUCT | dk::UNION | dk::VARIANT) | (dk::VARIANT, dk::ENUM) => {
-                    if def.parent != run_parent {
-                        flush_fields(&mut fields, &mut run_parent, &mut run_ids);
-                        run_parent = def.parent;
+                    if def.parent != fld_p {
+                        flush_run(&mut fields, &mut fld_p, &mut fld_ids);
+                        fld_p = def.parent;
                     }
-                    run_ids.push(def.id);
+                    fld_ids.push(def.id);
                 }
-                (dk::ASSOC_FN, dk::TRAIT) => trait_fns.entry(def.parent).or_default().push(def.id),
+                (dk::ASSOC_FN, dk::TRAIT) => {
+                    if def.parent != tfn_p {
+                        flush_run(&mut trait_fns, &mut tfn_p, &mut tfn_ids);
+                        tfn_p = def.parent;
+                    }
+                    tfn_ids.push(def.id);
+                }
                 (dk::ASSOC_TY, dk::TRAIT)
                     if def.node == NONE || (def.node as usize) >= head_len || gi[def.node as usize][0] == 0 =>
                 {
-                    trait_tys.entry(def.parent).or_default().push(def.id);
+                    if def.parent != tty_p {
+                        flush_run(&mut trait_tys, &mut tty_p, &mut tty_ids);
+                        tty_p = def.parent;
+                    }
+                    tty_ids.push(def.id);
                 }
                 (dk::TY_PARAM | dk::CONST_PARAM, dk::TRAIT) => {
-                    trait_params.entry(def.parent).or_default().push(def.id);
+                    if def.parent != tpar_p {
+                        flush_run(&mut trait_params, &mut tpar_p, &mut tpar_ids);
+                        tpar_p = def.parent;
+                    }
+                    tpar_ids.push(def.id);
                 }
                 _ => {}
             }
         }
-        flush_fields(&mut fields, &mut run_parent, &mut run_ids);
-        (assoc_h.join().unwrap(), fields, trait_fns, trait_tys, trait_params)
-    })
+        flush_run(&mut fields, &mut fld_p, &mut fld_ids);
+        flush_run(&mut trait_fns, &mut tfn_p, &mut tfn_ids);
+        flush_run(&mut trait_tys, &mut tty_p, &mut tty_ids);
+        flush_run(&mut trait_params, &mut tpar_p, &mut tpar_ids);
+        (fields, trait_fns, trait_tys, trait_params)
+    };
+    if concorde_cpu::Capabilities::global().cpu_threads >= 3 && nd >= 4096 {
+        std::thread::scope(|sc| {
+            let assoc_h = sc.spawn(build_assoc);
+            let (fields, trait_fns, trait_tys, trait_params) = build_other();
+            (assoc_h.join().unwrap(), fields, trait_fns, trait_tys, trait_params)
+        })
+    } else {
+        let assoc = build_assoc();
+        let (fields, trait_fns, trait_tys, trait_params) = build_other();
+        (assoc, fields, trait_fns, trait_tys, trait_params)
+    }
 }
 
 fn first_child(head: &[u32], size: &[u32], n: u32, want: impl Fn(u16) -> bool) -> u32 {

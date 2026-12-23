@@ -113,12 +113,13 @@ impl Arena {
         Children { a: self, c: i + 1, end: self.end(i).min(self.len()) }
     }
     /// Does the node's payload hold a token index (rebased when a segment is merged)?
-    #[inline]
+    #[inline(always)]
     pub fn payload_is_token_of(head: u32, payload: u32) -> bool {
-        match (head & 0xFFFF) as u16 {
-            k::ABI | k::E_LIT | k::E_TUPLE_FIELD => payload != NONE,
-            k::E_FIELD_INIT => (head >> 16) & 2 != 0,
-            _ => false,
+        let kd = head & 0xFFFF;
+        if kd == k::E_LIT as u32 || kd == k::E_TUPLE_FIELD as u32 || kd == k::ABI as u32 {
+            payload != NONE
+        } else {
+            kd == k::E_FIELD_INIT as u32 && (head & (2 << 16)) != 0
         }
     }
     /// Appends `seg` (parsed from a token slice that starts at global token `tok_base`) and returns the index of

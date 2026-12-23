@@ -1976,14 +1976,25 @@ impl AppleCostModel {
                 }
             }
             AndImm | OrImm | XorImm => {
-                // Most bitmask immediates encode in 1 word; arbitrary constants take movz/movk + alu.
-                let w = if (imm & ty.scalar_mask()).is_power_of_two()
-                    || ((imm & ty.scalar_mask()).wrapping_add(1)).is_power_of_two()
-                {
-                    1
+                // ARM64 logical bitmask immediates encode ANY contiguous run of 1s or 0s (including
+                // power-of-2 alignment masks `!(2^s - 1)`, low masks `(2^s - 1)`, and shifted bitfields
+                // `((1<<w)-1) << lsb`) in 1 single-cycle instruction; arbitrary masks take movz/movk + alu.
+                let mask = ty.scalar_mask();
+                let v = imm & mask;
+                let inv = (!v) & mask;
+                let v_run = if v != 0 && v != mask {
+                    let s = v >> v.trailing_zeros();
+                    s == u64::MAX || s.wrapping_add(1).is_power_of_two()
                 } else {
-                    2
+                    true
                 };
+                let inv_run = if inv != 0 && inv != mask {
+                    let s = inv >> inv.trailing_zeros();
+                    s == u64::MAX || s.wrapping_add(1).is_power_of_two()
+                } else {
+                    true
+                };
+                let w = if v_run || inv_run { 1 } else { 2 };
                 OpCostInfo { lat_x10: (w as u16) * 10, alu_uops: w, mul_uops: 0, neon_uops: 0, div_uops: 0, words: w }
             }
             AddLsl | AddLsr | AddAsr | SubLsl | SubLsr | SubAsr | AndLsl | AndLsr | AndAsr | OrLsl | OrLsr
@@ -2122,19 +2133,29 @@ impl AppleCostModel {
 // ============================================================================
 
 /// Packs a [`SuperProg`] into a 200-byte POD [`GpuSuperCand`] for `Evaluator::eval_super_batch` /
-/// `Evaluator::fingerprint_super_batch`, using `consts` for wide 64-bit / 128-bit constants.
+/// `Evaluator::fingerprint_super_batch` / `Evaluator::score_super_batch`, using `consts` for wide 64/128-bit constants.
 pub fn pack_super_cand(prog: &SuperProg, consts: &[Val128; MAX_CONST_POOL]) -> Option<GpuSuperCand> {
-    if prog.insts.len() > MAX_SUPER_GPU_OPS {
+    pack_super_insts(prog.ty, &prog.insts, prog.out_reg, consts)
+}
+
+/// Zero-allocation slice variant of [`pack_super_cand`] for hot inner loops (e.g. GPU Obs-Equiv packing).
+pub fn pack_super_insts(
+    ty: SuperType,
+    insts: &[SuperInst],
+    out_reg: u8,
+    consts: &[Val128; MAX_CONST_POOL],
+) -> Option<GpuSuperCand> {
+    if insts.len() > MAX_SUPER_GPU_OPS {
         return None;
     }
     let mut cand = GpuSuperCand {
-        header: (prog.insts.len() as u32) | ((prog.out_reg as u32) << 8),
+        header: (insts.len() as u32) | ((out_reg as u32) << 8),
         pad: 0,
         insts: [GpuSuperInst::default(); MAX_SUPER_GPU_OPS],
     };
-    let mask = prog.ty.scalar_mask();
-    let sm = prog.ty.shift_mask();
-    for (idx, inst) in prog.insts.iter().enumerate() {
+    let mask = ty.scalar_mask();
+    let sm = ty.shift_mask();
+    for (idx, inst) in insts.iter().enumerate() {
         let mut opc = inst.op.as_u8();
         let imm32: u32 = match inst.op {
             SuperOp::Const => {
@@ -2200,6 +2221,47 @@ pub fn pack_super_cand(prog: &SuperProg, consts: &[Val128; MAX_CONST_POOL]) -> O
         cand.insts[idx] = GpuSuperInst { word0, imm: imm32 };
     }
     Some(cand)
+}
+
+/// Losslessly unpacks a [`GpuSuperCand`] back into a [`SuperProg`] using the same `consts` pool.
+/// Used by zero-alloc GPU STOKE-PT so only winning/zero-error candidates allocate a `SuperProg`!
+pub fn unpack_super_cand(
+    cand: &GpuSuperCand,
+    ty: SuperType,
+    n_inputs: u8,
+    consts: &[Val128; MAX_CONST_POOL],
+) -> Option<SuperProg> {
+    let n_insts = ((cand.header & 0xFF) as usize).min(MAX_SUPER_GPU_OPS);
+    let out_reg = ((cand.header >> 8) & 0xFF) as u8;
+    let mask = ty.scalar_mask();
+    let mut insts = Vec::with_capacity(n_insts);
+    for gi in &cand.insts[..n_insts] {
+        let raw_op = (gi.word0 & 0xFF) as u8;
+        let a = ((gi.word0 >> 8) & 0xFF) as u8;
+        let b = ((gi.word0 >> 16) & 0xFF) as u8;
+        let c = ((gi.word0 >> 24) & 0xFF) as u8;
+        let (op, imm, imm_hi) = if raw_op == SUPER_OP_CONST_POOL {
+            (SuperOp::Const, consts[(gi.imm & 7) as usize].lo & mask, 0)
+        } else if raw_op == SUPER_OP_CONST_VEC_POOL {
+            let v = consts[(gi.imm & 7) as usize];
+            (SuperOp::ConstVec, v.lo, v.hi)
+        } else {
+            let op = SuperOp::from_u8(raw_op)?;
+            match op {
+                SuperOp::Const
+                | SuperOp::AddImm
+                | SuperOp::SubImm
+                | SuperOp::AndImm
+                | SuperOp::OrImm
+                | SuperOp::XorImm => (op, ((gi.imm as i32) as i64 as u64) & mask, 0),
+                SuperOp::ConstVec => (op, (gi.imm as i32) as i64 as u64, 0),
+                _ => (op, gi.imm as u64, 0),
+            }
+        };
+        insts.push(SuperInst { op, a, b, c, imm, imm_hi });
+    }
+    let prog = SuperProg::new(ty, n_inputs, insts, out_reg);
+    prog.is_valid().then_some(prog)
 }
 
 /// Packs the first `n_vecs` (`<= 64`) rows of `bank` and `consts` into a [`GpuSuperVecs`] for Metal GPU dispatch.

@@ -42,6 +42,7 @@ struct Phase<'a> {
     static_vals: &'a Option<BaseMap<u32, ()>>,
     user_krate: u32,
     libs: &'a std::sync::Arc<[crate::inst::LibKrate]>,
+    krate_table: &'a Option<std::sync::Arc<crate::cx::KrateTable>>,
     target: concorde_load::TargetSpec,
     user_file: &'a str,
     panic_abort: bool,
@@ -147,15 +148,21 @@ pub(crate) fn shard_caps_for(base_funcs: usize, n: usize, n_roots: usize) -> Cap
 }
 
 /// Per-shard module capacity scaled to shard count `n`, root count `n_roots`, and total world def count `n_defs`:
-/// - Reachability-driven (`n_roots == 0`, `n_defs <= 200k`, `n >= 4`) builds (`hello`, `regex`, `tokio`, `rkyv`,
-///   `serde_derive`, `build.rs`) use lean `MAIN_ONLY_*` (`512K` ops = `8 MiB/shard`, saving `414 MiB` of Metal buffers
-///   across 16 shards with `8x–23x` headroom).
-/// - Larger worlds (`selfhost` `~260k` defs, `bevy` `~750k` defs) or low shard counts (`n = 1..=3`) divide a scaled
+/// - Reachability-driven (`n_roots == 0`, `n_defs <= 200k`, `n >= 2`) builds (`hello`, `regex`, `tokio`, `rkyv`,
+///   `serde_derive`, concurrent 2-shard Cargo `build.rs`) use lean `MAIN_ONLY_*` (`512K` ops = `8 MiB/shard` for
+///   `n >= 4`, `1M` ops = `16 MiB/shard` for `n = 2..=3`, cutting `build.rs` Metal allocations `8.5×` from `274 MiB`
+///   to `32 MiB` with `25×` headroom).
+/// - Larger worlds (`selfhost` `~260k` defs, `bevy` `~750k` defs) or single-shard (`n = 1`) divide a scaled
 ///   total graph budget across `n.max(1)` (2x multi-shard skew headroom) so neither `selfhost` nor 3-vCPU CI runners
 ///   can blow per-shard op capacity.
 pub(crate) fn shard_caps_for_world(base_funcs: usize, n: usize, n_roots: usize, n_defs: usize) -> Caps {
-    if n_roots == 0 && n_defs <= MAIN_ONLY_MAX_DEFS && n >= 4 {
-        return Caps { ops: MAIN_ONLY_OPS, funcs: base_funcs + MAIN_ONLY_FUNCS, blocks: MAIN_ONLY_BLOCKS };
+    if n_roots == 0 && n_defs <= MAIN_ONLY_MAX_DEFS && n >= 2 {
+        let mult = if n >= 4 { 1 } else { 2 };
+        return Caps {
+            ops: MAIN_ONLY_OPS * mult,
+            funcs: base_funcs + MAIN_ONLY_FUNCS * mult,
+            blocks: MAIN_ONLY_BLOCKS * mult,
+        };
     }
     let eff_roots = if n_roots == 0 && n_defs > MAIN_ONLY_MAX_DEFS { n_defs / 3 } else { n_roots };
     let mut c = shard_caps(base_funcs, n);
@@ -179,8 +186,9 @@ pub(crate) fn shard_caps_for_world(base_funcs: usize, n: usize, n_roots: usize, 
 
 /// `World::defs.len()` threshold above which lowering synchronously drops shard Metal buffers, `CxGarbage`, and
 /// `Namer` shard interners right after merge/naming instead of deferring `1–4.5 GiB` onto a low-priority
-/// `Qos::Utility` thread across `concorde-opt` + `concorde-codegen`.
-pub(crate) const SYNC_DROP_MIN_DEFS: usize = 120_000;
+/// `Qos::Utility` thread across `concorde-opt` + `concorde-codegen`. Kept above `std` + `build.rs` (~125k–190k defs,
+/// `32 MiB` shard buffers) while still catching `selfhost` (`260k+`), `rustc-main` (`600k+`), and `bevy` (`750k+`).
+pub(crate) const SYNC_DROP_MIN_DEFS: usize = 220_000;
 /// Total simultaneous shard Metal-buffer byte threshold above which shard buffers are always dropped synchronously.
 pub(crate) const SYNC_DROP_MIN_SHARD_BYTES: usize = 256 << 20;
 
@@ -409,6 +417,7 @@ fn start_cx<'a>(
         static_list: ph.static_list.to_vec(),
         user_krate: ph.user_krate,
         libs: ph.libs.clone(),
+        krate_table: ph.krate_table.clone(),
         target: ph.target,
         user_file: ph.user_file.to_string(),
         panic_abort: ph.panic_abort,
@@ -614,6 +623,7 @@ pub(crate) fn run<'a>(
         static_vals: &cx.static_vals,
         user_krate: cx.user_krate,
         libs: &cx.libs,
+        krate_table: &cx.krate_table,
         target: cx.target,
         user_file: &cx.user_file,
         panic_abort: cx.panic_abort,
@@ -841,13 +851,21 @@ mod tests {
         assert_eq!(bevy_1.blocks, 1 << 24);
         assert_eq!(bevy_1.funcs, 4096 + (1 << 20));
 
-        // Reachability-driven (`n_roots == 0`, `main_only_lower`) uses lean `MAIN_ONLY_*` (`512K` ops/shard) on
-        // `<= 200k` solver-def worlds (`std` ~120k, `regex`/`tokio`/`serde_derive` ~150–190k) and scales up for
-        // `selfhost` (~260k defs -> `eff_roots ~87k`) and `bevy` (~750k defs).
+        // Reachability-driven (`n_roots == 0`, `main_only_lower`) uses lean `MAIN_ONLY_*` (`512K` ops/shard for
+        // `n >= 4`, `1M` ops/shard for 2–3-shard concurrent `build.rs` crates) on `<= 200k` solver-def worlds
+        // (`std` ~120k, `regex`/`tokio`/`serde_derive` ~150–190k) and scales up for `selfhost` (~260k defs ->
+        // `eff_roots ~87k`) and `bevy` (~750k defs).
         let main_only = shard_caps_for_world(1024, 16, 0, 180_000);
         assert_eq!(main_only.ops, MAIN_ONLY_OPS);
         assert_eq!(main_only.blocks, MAIN_ONLY_BLOCKS);
         assert_eq!(main_only.funcs, 1024 + MAIN_ONLY_FUNCS);
+
+        let build_rs_2 = shard_caps_for_world(1024, 2, 0, 125_000);
+        assert_eq!(build_rs_2.ops, MAIN_ONLY_OPS * 2);
+        assert_eq!(build_rs_2.blocks, MAIN_ONLY_BLOCKS * 2);
+        assert_eq!(build_rs_2.funcs, 1024 + MAIN_ONLY_FUNCS * 2);
+        assert!(2 * caps_bytes(build_rs_2) < SYNC_DROP_MIN_SHARD_BYTES);
+        assert!(SYNC_DROP_MIN_DEFS > 190_000 && SYNC_DROP_MIN_DEFS < 260_000);
 
         let main_only_selfhost = shard_caps_for_world(1024, 16, 0, 260_000);
         assert!(main_only_selfhost.ops >= SHARD_OPS * 2);

@@ -9,6 +9,7 @@ use super::tcx::{FxMap, Tcx};
 use super::world::World;
 use crate::consts::{UNSET, tf};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum St {
@@ -72,11 +73,13 @@ pub(crate) fn env_clauses<'a>(table: &'a [Vec<Clause>], own: &'a [Env], id: u32)
     }
 }
 
-/// Param envs computed ahead of time (`World::envs`, `World::env_of`): clause lists, and def -> index into them.
+/// Param envs computed ahead of time (`World::envs`, `World::env_of`): clause lists, def -> index into them, and an
+/// optional precomputed content fingerprint (`tag == 0` falls back to `World::cached_envs_tag` or lazy hashing).
 #[derive(Clone, Copy)]
 pub struct EnvTable<'w> {
     pub envs: &'w [Vec<Clause>],
     pub env_of: &'w FxMap<u32, u32>,
+    pub tag: u64,
 }
 
 /// The result of a root goal. `vars[k]` is the caller's variable that canonical variable `k` stands for.
@@ -108,8 +111,8 @@ pub struct Solver<'w> {
     pub tcx: Tcx,
     pub w: &'w World,
     pub(crate) table: EnvTable<'w>,
-    /// Content fingerprint of `table.envs` (`0` if empty), avoiding raw-pointer ABA in `SharedKey`.
-    env_table_tag: u64,
+    /// Content fingerprint of `table.envs` (`0` = uncomputed / empty), avoiding raw-pointer ABA in `SharedKey`.
+    env_table_tag: AtomicU64,
     pub cfg: Config,
     pub stats: Stats,
     pub(crate) nodes: Vec<Node>,
@@ -150,18 +153,24 @@ impl<'w> Solver<'w> {
     }
 
     pub fn new(w: &'w World, tcx: Tcx) -> Solver<'w> {
-        Solver::with_envs(w, tcx, EnvTable { envs: &w.envs, env_of: &w.env_of })
+        Solver::with_envs(w, tcx, EnvTable { envs: &w.envs, env_of: &w.env_of, tag: w.cached_envs_tag() })
     }
 
     /// A solver that reads `table` as the envs computed ahead of time instead of the world's (`tcx` must hold their
     /// types): a table built while solvers without it already run.
     pub fn with_envs(w: &'w World, tcx: Tcx, table: EnvTable<'w>) -> Solver<'w> {
-        let env_table_tag = hash_env_table(table.envs);
+        let cached_tag = if table.tag != 0 {
+            table.tag
+        } else if std::ptr::eq(table.envs.as_ptr(), w.envs.as_ptr()) && table.envs.len() == w.envs.len() {
+            w.cached_envs_tag()
+        } else {
+            0
+        };
         Solver {
             tcx,
             w,
             table,
-            env_table_tag,
+            env_table_tag: AtomicU64::new(cached_tag),
             cfg: Config::default(),
             stats: Stats::default(),
             nodes: Vec::new(),
@@ -434,11 +443,23 @@ impl<'w> Solver<'w> {
         {
             return None;
         }
+        let env_tag = if env == 0 {
+            0
+        } else {
+            let tag = self.env_table_tag.load(Ordering::Relaxed);
+            if tag != 0 {
+                tag
+            } else {
+                let h = hash_env_table(self.table.envs);
+                self.env_table_tag.store(h, Ordering::Relaxed);
+                h
+            }
+        };
         let mut elems = [UNSET; 4];
         elems[..canon.len()].copy_from_slice(canon);
         Some(SharedKey {
             world: self.w.id.0,
-            env_tag: if env == 0 { 0 } else { self.env_table_tag },
+            env_tag,
             w0,
             env,
             krate: self.cur_krate.unwrap_or(u32::MAX),
@@ -546,8 +567,21 @@ impl<'w> Solver<'w> {
         let env = self.env_with_opaques(env, &canon);
         let payload = if op == op::NORM { canon[0] } else { self.tcx.intern_list(&canon) };
         let key = Key([w0, payload, env, 0]);
-        let local_hit = self.cache.get(&key).is_some_and(|&g| self.nodes[g as usize].st == St::Done);
-        let sk = if local_hit { None } else { self.shared_key(w0, env, &canon) };
+        if let Some(&g) = self.cache.get(&key)
+            && self.nodes[g as usize].st == St::Done
+        {
+            self.cur_root += 1;
+            self.stats.root_hits += 1;
+            if let Some(k) = rk {
+                self.raw.insert(k, (g, vars.clone()));
+            }
+            let n = &self.nodes[g as usize];
+            if op != op::NORM {
+                self.last_taint = n.taint;
+            }
+            return Solution { ans: n.ans, vars, taint: n.taint };
+        }
+        let sk = self.shared_key(w0, env, &canon);
         if let Some(ref k) = sk
             && let Some((ans, taint)) = self.shared_get(k)
         {
@@ -619,12 +653,23 @@ impl<'w> Solver<'w> {
             return Vec::new();
         }
         let ng = s.vars.len() as u32;
-        let b = self.tcx.list(s.ans.binds).to_vec();
+        let mut b_stack = [0u32; 8];
+        let b_heap: Vec<u32>;
+        let b: &[u32] = {
+            let l = self.tcx.list(s.ans.binds);
+            if l.len() <= 8 {
+                b_stack[..l.len()].copy_from_slice(l);
+                &b_stack[..l.len()]
+            } else {
+                b_heap = l.to_vec();
+                &b_heap
+            }
+        };
         let ext: Vec<u32>;
         let (skip_local, map): (bool, &[u32]) = match fresh {
             None => (true, &s.vars),
             Some(f) => {
-                let ex = self.existential_classes(&b, ng);
+                let ex = self.existential_classes(b, ng);
                 if ex.is_empty() {
                     (false, &s.vars)
                 } else {
@@ -650,7 +695,7 @@ impl<'w> Solver<'w> {
 
 /// Content fingerprint of an ahead-of-time param env table (`0` when empty, guaranteed non-zero otherwise).
 /// Content-based (never pointer-based) so distinct tables allocated at reused addresses never alias in `SharedGoalCache`.
-fn hash_env_table(envs: &[Vec<Clause>]) -> u64 {
+pub fn hash_env_table(envs: &[Vec<Clause>]) -> u64 {
     if envs.is_empty() {
         return 0;
     }
@@ -795,13 +840,15 @@ mod tests {
         // allocated sequentially in identical slots.
         let empty_of = FxMap::default();
         let envs_a = vec![vec![Clause::Trait { trait_def: 2, args: args_u8 }]];
-        let mut sa = Solver::with_envs(&w2, tcx.clone(), EnvTable { envs: &envs_a, env_of: &empty_of });
+        let tag_a = hash_env_table(&envs_a);
+        let mut sa = Solver::with_envs(&w2, tcx.clone(), EnvTable { envs: &envs_a, env_of: &empty_of, tag: tag_a });
+        assert_eq!(sa.env_table_tag.load(Ordering::Relaxed), tag_a);
         assert_eq!(sa.eval(2, &[u8_ty], 1).ans.status, Status::Ok);
         drop(sa);
         drop(envs_a);
 
         let envs_b = vec![vec![Clause::Trait { trait_def: 1, args: args_u8 }]];
-        let mut sb = Solver::with_envs(&w2, tcx.clone(), EnvTable { envs: &envs_b, env_of: &empty_of });
+        let mut sb = Solver::with_envs(&w2, tcx.clone(), EnvTable { envs: &envs_b, env_of: &empty_of, tag: 0 });
         assert_eq!(sb.eval(2, &[u8_ty], 1).ans.status, Status::No);
     }
 
@@ -940,5 +987,33 @@ mod tests {
         let sol = s.project(3, &[wrap_u8, v0], 0);
         assert_eq!(sol.ans.status, Status::Ambig);
         assert_eq!(sol.ans.term, 0);
+    }
+
+    #[test]
+    fn world_set_envs_caches_tag_and_invalidates_on_direct_push() {
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let args_u8 = tcx.intern_list(&[u8_ty]);
+        tcx.freeze();
+
+        let mut wb = WorldB::new(&[(dk::MOD, NONE, 0), (dk::TRAIT, 0, 0), (dk::TRAIT, 0, 0)], &[0, 1, 1]);
+        wb.lang(1, lk::SIZED);
+        let mut w = wb.build();
+        assert_eq!(w.cached_envs_tag(), 0);
+
+        let envs = vec![vec![Clause::Trait { trait_def: 2, args: args_u8 }]];
+        let want_tag = hash_env_table(&envs);
+        w.set_envs(envs, FxMap::default());
+        assert_eq!(w.cached_envs_tag(), want_tag);
+
+        let mut s1 = Solver::new(&w, tcx.clone());
+        assert_eq!(s1.env_table_tag.load(Ordering::Relaxed), want_tag);
+        assert_eq!(s1.eval(2, &[u8_ty], 1).ans.status, Status::Ok);
+
+        // Mutating `w.envs` directly without `set_envs` must invalidate `cached_envs_tag` so `Solver` recomputes.
+        w.envs.push(vec![Clause::Trait { trait_def: 1, args: args_u8 }]);
+        assert_eq!(w.cached_envs_tag(), 0);
+        let s2 = Solver::new(&w, tcx.clone());
+        assert_eq!(s2.env_table_tag.load(Ordering::Relaxed), 0);
     }
 }

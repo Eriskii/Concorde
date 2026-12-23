@@ -46,7 +46,10 @@ use regalloc::optimize_ops_inner;
 
 pub(super) const NOP: Op = Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
 /// Maximum function op count optimized on normal builds (proc-macro host builds have no cap).
-pub(crate) const NORMAL_MAX_OPS: usize = 4096;
+/// Passes A–G are strictly O(L) linear time, so covering up to 6144 ops gives large `-O0` match/typeck functions
+/// full loop-weighted `x19..x26` pinning, `x12..x15` BB caching, and `ICMP+JMP`/`PTRIDX` fusion without tail
+/// stragglers on giant generated tables.
+pub(crate) const NORMAL_MAX_OPS: usize = 6144;
 /// `OP_PROLOGUE.d` tag bit certifying a contiguous `Base::Far` block at `[d & 0xFFFF, frame)` (`align = 1 << ((d >> 24) & 7)`).
 pub(crate) const COMPACT_FAR_BIT: u32 = 0x8000_0000;
 /// Direct scalar slots always live below 32 KiB (`reach(8) == 32768`); higher offsets belong to `Far`/`Huge` objects.
@@ -166,9 +169,13 @@ pub struct Scratch {
     /// Reusable block-id and block-first-op scratch buffers for `optimize_and_prune_reachable`.
     pub(super) fn_blocks: Vec<u32>,
     pub(super) fn_block_ops: Vec<u32>,
+    pub(super) live_mask: Vec<bool>,
     /// Reusable whole-function `x19..x26` pinning scratch buffers (lazily grown up to `16384` in Pass D2).
     pub(super) pin: Vec<PinSlot>,
     pub(super) pin_cands: Vec<(u32, u32, u8, bool)>,
+    /// Reusable O(L) back-edge loop nesting depth buffers for Pass D2 when `mid_opt` loop depths are absent (`-O0`).
+    pub(super) loop_diff: Vec<i16>,
+    pub(super) loop_depth: Vec<u8>,
     /// Clean scalar slot head offsets discovered in Pass A (avoids O(`max_off`) fills/scans in Passes C & D2).
     pub(super) clean_heads: Vec<u32>,
 }
@@ -579,6 +586,7 @@ pub(crate) fn optimize_single_fn(
         compact_cfg,
         None,
         if loop_depths.is_empty() { None } else { Some(loop_depths.as_slice()) },
+        false,
     )
 }
 
@@ -589,6 +597,7 @@ pub(crate) fn optimize_single_fn(
 ///    - runs peephole Passes A–G (`optimize_ops`) on functions marked `OP_PROLOGUE.d == 1` with trailing `OP_NOP` padding,
 ///    - recomputes `(words, pads)` in-place via `concorde_codegen::unwind::measure_fn_words_and_pads` and updates
 ///      `plan.words[r]`, `plan.pads[r]`, `m.measured`, and `m.bound_words` without `ms.forget`.
+#[cfg(test)]
 pub fn optimize_and_prune_reachable(
     m: &mut ModuleBuf,
     plan: &mut Funcs,
@@ -597,6 +606,20 @@ pub fn optimize_and_prune_reachable(
     unlimited: bool,
     is_x86: bool,
     mid_opt: crate::opt::OptCfg,
+) {
+    optimize_and_prune_reachable_ex(m, plan, do_prune_lsda, do_peephole, unlimited, is_x86, mid_opt, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn optimize_and_prune_reachable_ex(
+    m: &mut ModuleBuf,
+    plan: &mut Funcs,
+    do_prune_lsda: bool,
+    do_peephole: bool,
+    unlimited: bool,
+    is_x86: bool,
+    mid_opt: crate::opt::OptCfg,
+    skip_stencil_regalloc: bool,
 ) {
     let n_ops = m.n_ops;
     let n_blocks = m.n_blocks;
@@ -689,6 +712,22 @@ pub fn optimize_and_prune_reachable(
     let may_unwind_ref: &[bool] = &may_unwind;
     let end_of = |r: usize| starts.get(r + 1).copied().unwrap_or(n_ops as u32) as usize;
 
+    let mut mid_opt = mid_opt;
+    if skip_stencil_regalloc {
+        // Under `-O1+` SSA compilation (`concorde-opt`), `lift.rs` ignores stencil register tags (Passes D2–G) and
+        // `concorde-opt` runs full SSA SCCP, GVN, diamond if-conversion, magic-div, LICM, BCE, and loop unrolling +
+        // NEON auto-vectorization. Keep ONLY the fast linear + ICF-enabling front passes (`sroa`, `cfg`, `tco`,
+        // `-Os/-Oz` `size_opt`) and skip redundant CFG/DomTree/loop passes here (avoiding both duplicate mid-end
+        // compile time and pre-inliner 4× loop unroll / `ops[0].a` growth that hurts `lift.rs` & `concorde-opt`!).
+        mid_opt.enable_gvn = false;
+        mid_opt.enable_select = false;
+        mid_opt.enable_licm = false;
+        mid_opt.enable_bce = false;
+        mid_opt.unroll_factor = 1;
+        mid_opt.enable_magic_div = false;
+        mid_opt.enable_loop_weight = false;
+    }
+
     let run_range = |sc: &mut Scratch,
                      lo: usize,
                      hi: usize,
@@ -743,17 +782,18 @@ pub fn optimize_and_prune_reachable(
             // After mid-end CFG simplification (`OP_SELECT`, const-branch fold, fallthrough `OP_BR` deletion),
             // drop dead block IDs no longer targeted by any op so `peephole` Pass B/E/F/G merge straight-line BBs!
             if mid_opt.any() && !sc.fn_blocks.is_empty() {
-                let mut live_mask = vec![false; sc.fn_blocks.len()];
+                sc.live_mask.clear();
+                sc.live_mask.resize(sc.fn_blocks.len(), false);
                 for op in &fops[1..opt_len] {
                     if let Some(bid) = target_block_of(op)
                         && let Ok(idx) = sc.fn_blocks.binary_search(&bid)
                     {
-                        live_mask[idx] = true;
+                        sc.live_mask[idx] = true;
                     }
                 }
                 let mut w = 0usize;
                 for r in 0..sc.fn_blocks.len() {
-                    if live_mask[r] {
+                    if sc.live_mask[r] {
                         sc.fn_blocks[w] = sc.fn_blocks[r];
                         fn_block_ops[w] = fn_block_ops[r];
                         w += 1;
@@ -773,6 +813,7 @@ pub fn optimize_and_prune_reachable(
                 compact_cfg,
                 if mid_opt.any() { None } else { Some(has_ovf_cand) },
                 if loop_depths.is_empty() { None } else { Some(loop_depths.as_slice()) },
+                skip_stencil_regalloc,
             );
             let blocks_dirty = opt_len < fops.len() || new_len < opt_len || mid_opt.any();
             if new_len < fops.len() {

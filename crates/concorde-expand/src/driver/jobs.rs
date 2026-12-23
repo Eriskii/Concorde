@@ -106,8 +106,8 @@ impl Expander {
         Self::par_each_on(self.pool, n, weight, f);
     }
 
-    /// Maps `0..n` in blocks of `block` items across the pool (or serially if `weight < PAR_MIN`), giving each block
-    /// its own state `init()`.
+    /// Maps `0..n` in blocks of `block` items across the pool (or serially if `weight < PAR_MIN`), giving each worker
+    /// thread its own persistent state `init()` reused across every block it claims (keeping caches/scratch warm).
     pub(crate) fn par_map_blocks_with<R: Send, S>(
         &self,
         n: usize,
@@ -118,16 +118,32 @@ impl Expander {
     ) -> Vec<R> {
         let mut out: Vec<R> = Vec::with_capacity(n);
         let ptr = SyncSlotPtr::new(out.as_mut_ptr());
-        self.par_each(n.div_ceil(block), weight, |b| {
-            let lo = b * block;
-            let hi = (lo + block).min(n);
+        let n_blocks = n.div_ceil(block);
+        if weight >= PAR_MIN && self.pool.threads() > 1 && n_blocks > 1 {
+            let next = AtomicUsize::new(0);
+            self.pool.run_claimed(&|_| {
+                let mut st = init();
+                loop {
+                    let b = next.fetch_add(1, Ordering::Relaxed);
+                    if b >= n_blocks {
+                        break;
+                    }
+                    let lo = b * block;
+                    let hi = (lo + block).min(n);
+                    for i in lo..hi {
+                        // SAFETY: block `b` exclusively owns uninitialized slots `lo..hi` in `out`'s reserved capacity.
+                        unsafe { ptr.init(i, f(&mut st, i)) };
+                    }
+                }
+            });
+        } else {
             let mut st = init();
-            for i in lo..hi {
-                // SAFETY: block `b` exclusively owns uninitialized slots `lo..hi` in `out`'s reserved capacity.
+            for i in 0..n {
+                // SAFETY: single-threaded loop initializes `0..n` in `out`'s reserved capacity.
                 unsafe { ptr.init(i, f(&mut st, i)) };
             }
-        });
-        // SAFETY: every slot in `0..n` was initialized by exactly one block above.
+        }
+        // SAFETY: every slot in `0..n` was initialized by exactly one worker above.
         unsafe { out.set_len(n) };
         out
     }

@@ -12,10 +12,13 @@ use std::time::{Duration, Instant};
 
 use concorde_cpu::FxSet;
 
+use crate::gpu_eval::{
+    GPU_MIN_BATCH, GpuScore, GpuSuperCand, N_FAST_VECS, SharedEvaluator, score_super_batch_unlocked,
+};
 use crate::isa::{
-    AppleCost, AppleCostModel, MAX_SUPER_OPS, MAX_SUPER_REGS, NEON_SEARCH_OPS,
+    AppleCost, AppleCostModel, MAX_CONST_POOL, MAX_SUPER_OPS, MAX_SUPER_REGS, NEON_SEARCH_OPS,
     SCALAR_SEARCH_OPS, SuperInst, SuperOp, SuperProg, SuperType, Val128, VecBank, eval_super_inst,
-    matches_bank, semantic_fingerprint,
+    matches_bank, pack_super_insts, pack_super_vecs, semantic_fingerprint, unpack_super_cand,
 };
 use crate::synth::{SuperProveResult, cegis_verify_and_refine, extract_magic_constants, extract_neon_constants};
 
@@ -295,10 +298,29 @@ impl MctsEngine {
         self.cfg.max_nodes = new_max_nodes.max(self.cfg.max_nodes);
     }
 
-    /// Runs PUCT MCTS rollouts until `deadline` and returns updated telemetry + best proven program.
+    /// Runs PUCT MCTS rollouts until `deadline` and returns updated telemetry + best proven program (CPU path).
     pub fn run_until(&mut self, bank: &mut VecBank, deadline: Instant) -> MctsReport {
+        self.run_until_with_gpu(bank, deadline, None)
+    }
+
+    /// Runs PUCT MCTS rollouts until `deadline`, routing batched multi-step frontier rollouts (`4,096`
+    /// candidates/burst) onto the shared Metal GPU `ScoreSlot` ring when `gpu` is active (`eval_vecs <= N_FAST_VECS`)
+    /// and falling back seamlessly to CPU otherwise.
+    pub fn run_until_with_gpu(
+        &mut self,
+        bank: &mut VecBank,
+        deadline: Instant,
+        gpu: Option<&SharedEvaluator>,
+    ) -> MctsReport {
         self.eval_vecs = self.eval_vecs.min(bank.len().max(1));
         let max_depth = self.cfg.max_ops.clamp(1, MAX_SUPER_OPS) as u8;
+
+        if self.eval_vecs <= N_FAST_VECS
+            && let Some(gpu_ref) = gpu
+            && gpu_ref.lock().is_ok_and(|mut ev| ev.has_gpu())
+        {
+            return self.run_gpu_batched_until(bank, max_depth, deadline, gpu_ref);
+        }
 
         // Reusable prefix register matrix `[reg][vec]` reconstructed along the selected tree path.
         let mut reg_vals: Vec<Vec<Val128>> = Vec::with_capacity(MAX_SUPER_REGS);
@@ -409,6 +431,190 @@ impl MctsEngine {
                 if value > node.max_value {
                     node.max_value = value;
                 }
+            }
+        }
+
+        self.stats.nodes_expanded = self.nodes.len();
+        self.stats.best = self.best_prog.as_ref().map(|p| (p.clone(), self.best_cost));
+        self.stats.clone()
+    }
+
+    fn run_gpu_batched_until(
+        &mut self,
+        bank: &mut VecBank,
+        max_depth: u8,
+        deadline: Instant,
+        gpu_ref: &SharedEvaluator,
+    ) -> MctsReport {
+        let mut const_pool = [Val128::ZERO; MAX_CONST_POOL];
+        if self.ty.is_scalar() {
+            for (slot, &c) in const_pool.iter_mut().zip(self.scalar_imms.iter()) {
+                *slot = Val128::from_u64(c);
+            }
+        } else {
+            for (slot, &v) in const_pool.iter_mut().zip(self.neon_consts.iter()) {
+                *slot = v;
+            }
+        }
+        let mut gpu_vecs = pack_super_vecs(bank, &const_pool, self.eval_vecs);
+
+        const FRONTIER_PATHS: usize = 64;
+        const ROLLOUTS_PER_PATH: usize = 64; // 64 * 64 = 4,096 rollouts/burst (~0.6ms on Metal GPU!)
+        let mut gpu_cands: Vec<GpuSuperCand> = Vec::with_capacity(FRONTIER_PATHS * ROLLOUTS_PER_PATH);
+        let mut cand_owner: Vec<usize> = Vec::with_capacity(FRONTIER_PATHS * ROLLOUTS_PER_PATH);
+        let mut gpu_scores: Vec<GpuScore> = Vec::with_capacity(FRONTIER_PATHS * ROLLOUTS_PER_PATH);
+
+        let mut reg_vals: Vec<Vec<Val128>> = Vec::with_capacity(MAX_SUPER_REGS);
+        let mut frontier_paths: Vec<(Vec<usize>, Vec<SuperInst>, u64)> = Vec::with_capacity(FRONTIER_PATHS);
+        let mut r_insts: Vec<SuperInst> = Vec::with_capacity(MAX_SUPER_OPS);
+        let mut seen_zero: FxSet<u64> = FxSet::default();
+        let mut zero_hits: Vec<SuperProg> = Vec::with_capacity(16);
+
+        let scale = (self.eval_vecs as f64) * (self.ty.bits() as f64) * 0.5;
+        let n_in = self.spec.n_inputs;
+
+        while Instant::now() < deadline {
+            frontier_paths.clear();
+            gpu_cands.clear();
+            cand_owner.clear();
+
+            for pi in 0..FRONTIER_PATHS {
+                let mut path_nodes: Vec<usize> = Vec::with_capacity(max_depth as usize + 1);
+                let mut path_insts: Vec<SuperInst> = Vec::with_capacity(max_depth as usize);
+                let mut cur = 0usize;
+                path_nodes.push(cur);
+
+                while self.nodes[cur].depth < max_depth {
+                    let n_vis = self.nodes[cur].visits;
+                    let pw_cap = ((self.cfg.pw_c * ((n_vis.max(1) as f64).powf(self.cfg.pw_alpha))).ceil() as usize).max(2);
+                    if (self.nodes[cur].children.len() < pw_cap && self.nodes.len() < self.cfg.max_nodes)
+                        || self.nodes[cur].children.is_empty()
+                    {
+                        break;
+                    }
+                    cur = self.select_puct_child(cur);
+                    path_nodes.push(cur);
+                    if let Some(inst) = self.nodes[cur].inst {
+                        path_insts.push(inst);
+                    }
+                }
+
+                self.load_prefix_regs(&path_nodes, bank, &mut reg_vals);
+                let leaf = if self.nodes[cur].depth < max_depth && self.nodes.len() < self.cfg.max_nodes {
+                    if let Some(child_id) = self.expand_one_child(cur, &path_insts, &reg_vals, bank) {
+                        path_nodes.push(child_id);
+                        if let Some(inst) = self.nodes[child_id].inst {
+                            path_insts.push(inst);
+                        }
+                        child_id
+                    } else {
+                        cur
+                    }
+                } else {
+                    cur
+                };
+
+                let leaf_dist = self.nodes[leaf].dist;
+                if leaf_dist == 0 && !path_insts.is_empty() {
+                    let out_reg = n_in + (path_insts.len() as u8) - 1;
+                    let cand = SuperProg::new(self.ty, n_in, path_insts.clone(), out_reg);
+                    let ce_b = self.stats.counterexamples_found;
+                    self.try_verify_candidate(cand, bank);
+                    if self.stats.counterexamples_found > ce_b {
+                        self.eval_vecs = self.eval_vecs.min(bank.len().max(1));
+                        gpu_vecs = pack_super_vecs(bank, &const_pool, self.eval_vecs);
+                    }
+                }
+
+                let rem_steps = (max_depth.saturating_sub(self.nodes[leaf].depth) as usize).min(3);
+                if rem_steps > 0 && leaf_dist > 0 {
+                    for rk in 0..ROLLOUTS_PER_PATH {
+                        r_insts.clear();
+                        r_insts.extend_from_slice(&path_insts);
+                        let steps = 1 + (rk % rem_steps);
+                        let mut prev_op = r_insts.last().map(|i| i.op);
+                        for _ in 0..steps {
+                            if r_insts.len() >= MAX_SUPER_OPS {
+                                break;
+                            }
+                            let n_regs = n_in + r_insts.len() as u8;
+                            let (inst, _) = self.sample_action(prev_op, n_regs);
+                            prev_op = Some(inst.op);
+                            r_insts.push(inst);
+                        }
+                        if !r_insts.is_empty() {
+                            let out_reg = n_in + r_insts.len() as u8 - 1;
+                            if let Some(gc) = pack_super_insts(self.ty, &r_insts, out_reg, &const_pool) {
+                                gpu_cands.push(gc);
+                                cand_owner.push(pi);
+                            }
+                        }
+                    }
+                }
+                frontier_paths.push((path_nodes, path_insts, leaf_dist));
+            }
+
+            // Score all packed PUCT rollout continuations on the Metal GPU ring without holding mutex during wait!
+            let mut path_best_dist: Vec<u64> = frontier_paths.iter().map(|p| p.2).collect();
+            seen_zero.clear();
+            zero_hits.clear();
+            if gpu_cands.len() >= GPU_MIN_BATCH {
+                score_super_batch_unlocked(gpu_ref, &gpu_cands, &gpu_vecs, &mut gpu_scores);
+                self.stats.simulations += gpu_scores.len() as u64;
+                for (gi, (&owner, &sc)) in cand_owner.iter().zip(gpu_scores.iter()).enumerate() {
+                    let d = sc.bit_err as u64;
+                    if d < path_best_dist[owner] {
+                        path_best_dist[owner] = d;
+                    }
+                    if sc.vec_mismatches == 0
+                        && let Some(cand) = unpack_super_cand(&gpu_cands[gi], self.ty, n_in, &const_pool)
+                    {
+                        let h = cand.canonical_hash();
+                        if seen_zero.insert(h) {
+                            zero_hits.push(cand);
+                        }
+                    }
+                }
+            } else {
+                self.stats.simulations += frontier_paths.len() as u64;
+            }
+
+            // Backpropagate GPU rollout distances up each frontier path & reinforce bigram prior.
+            for (pi, (path_nodes, path_insts, _)) in frontier_paths.iter().enumerate() {
+                let d = path_best_dist[pi];
+                let leaf = *path_nodes.last().unwrap_or(&0);
+                if d < self.best_dist {
+                    self.best_dist = d;
+                    self.stats.best_distance = d;
+                    if !path_insts.is_empty() {
+                        let tmp = SuperProg::new(self.ty, n_in, path_insts.clone(), n_in + path_insts.len() as u8 - 1);
+                        self.prior.learn_from_program(&tmp, 0.25);
+                    }
+                }
+                let dist_val = 1.0 / (1.0 + (d as f64) / scale.max(1.0));
+                let depth_bonus = 1.0 - 0.02 * (self.nodes[leaf].depth as f64);
+                let value = (dist_val * depth_bonus.max(0.5)).clamp(0.0, 1.0);
+                for &nid in path_nodes {
+                    let node = &mut self.nodes[nid];
+                    node.visits = node.visits.saturating_add(1);
+                    node.total_value += value;
+                    if value > node.max_value {
+                        node.max_value = value;
+                    }
+                }
+            }
+
+            // Formally CEGIS/CDCL-SAT verify every unique zero-mismatch GPU rollout hit!
+            let ce_before = self.stats.counterexamples_found;
+            for cand in zero_hits.drain(..) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                self.try_verify_candidate(cand, bank);
+            }
+            if self.stats.counterexamples_found > ce_before {
+                self.eval_vecs = self.eval_vecs.min(bank.len().max(1));
+                gpu_vecs = pack_super_vecs(bank, &const_pool, self.eval_vecs);
             }
         }
 
@@ -655,9 +861,20 @@ impl MctsEngine {
 
 /// One-shot convenience entry point running AlphaDev PUCT MCTS for `cfg.budget_ms`.
 pub fn search_mcts(spec: &SuperProg, bank: &mut VecBank, cfg: MctsCfg) -> MctsReport {
+    search_mcts_with_gpu(spec, bank, cfg, None)
+}
+
+/// One-shot convenience entry point running AlphaDev PUCT MCTS for `cfg.budget_ms`, routing
+/// multi-step frontier rollout batches onto the shared Metal GPU `ScoreSlot` ring when `gpu` is active.
+pub fn search_mcts_with_gpu(
+    spec: &SuperProg,
+    bank: &mut VecBank,
+    cfg: MctsCfg,
+    gpu: Option<&SharedEvaluator>,
+) -> MctsReport {
     let deadline = Instant::now() + Duration::from_millis(cfg.budget_ms.max(1));
     let mut eng = MctsEngine::new(spec, bank, cfg);
-    eng.run_until(bank, deadline)
+    eng.run_until_with_gpu(bank, deadline, gpu)
 }
 
 fn collect_shifts(spec: &SuperProg) -> Vec<u64> {
@@ -701,6 +918,28 @@ mod tests {
         let rep = search_mcts(&spec, &mut bank, cfg.clone());
         assert!(rep.simulations > 0 && rep.nodes_expanded > 1);
         let (best, cost) = rep.best.expect("PUCT MCTS must find strictly cheaper proven Bic");
+        assert!(cost.is_strictly_better_than(AppleCostModel::SPEED.cost(&spec)));
+        assert_eq!(prove_super_equiv(&spec, &best, cfg.sat_conflict_budget), SuperProveResult::Proven);
+    }
+
+    #[test]
+    fn wave83_mcts_gpu_ring_batched_rollouts_synthesize_proven_bic() {
+        let spec = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::Not, 1),
+                SuperInst::binary(SuperOp::And, 0, 2),
+                SuperInst::reg_imm(SuperOp::AddImm, 3, 0),
+            ],
+            4,
+        );
+        let mut bank = VecBank::generate_for(&spec, 64, 83);
+        let cfg = MctsCfg { budget_ms: 350, max_ops: 4, ..MctsCfg::default() };
+        let gpu = std::sync::Arc::new(std::sync::Mutex::new(crate::gpu_eval::Evaluator::new(true)));
+        let rep = search_mcts_with_gpu(&spec, &mut bank, cfg.clone(), Some(&gpu));
+        assert!(rep.simulations > 0 && rep.nodes_expanded > 1);
+        let (best, cost) = rep.best.expect("GPU/CPU PUCT MCTS must find strictly cheaper proven Bic");
         assert!(cost.is_strictly_better_than(AppleCostModel::SPEED.cost(&spec)));
         assert_eq!(prove_super_equiv(&spec, &best, cfg.sat_conflict_budget), SuperProveResult::Proven);
     }

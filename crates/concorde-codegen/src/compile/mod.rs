@@ -422,6 +422,34 @@ impl CompactMap {
         }
     }
 
+    /// Cursor-hinted twin of [`Self::map_op`]: resolves monotonic unwind/symbol op streams in O(1) per record.
+    #[inline]
+    fn map_op_hint(&self, orig: u32, hint: &mut usize) -> u32 {
+        let h = *hint;
+        if let Some(&(lo, hi, clo)) = self.spans.get(h) {
+            if orig >= lo && orig < hi {
+                return clo + (orig - lo);
+            }
+            if orig >= hi {
+                if let Some(&(lo2, hi2, clo2)) = self.spans.get(h + 1) {
+                    if orig < hi2 {
+                        *hint = h + 1;
+                        return if orig >= lo2 { clo2 + (orig - lo2) } else { clo2 };
+                    }
+                } else {
+                    return self.live_ops;
+                }
+            }
+        }
+        let idx = self.spans.partition_point(|s| s.1 <= orig);
+        *hint = idx;
+        match self.spans.get(idx) {
+            Some(&(lo, _, clo)) if orig >= lo => clo + (orig - lo),
+            Some(&(_, _, clo)) => clo,
+            None => self.live_ops,
+        }
+    }
+
     fn orig_of(&self, comp: u32) -> u32 {
         let idx = self.spans.partition_point(|s| s.2 + (s.1 - s.0) <= comp);
         match self.spans.get(idx) {
@@ -1087,7 +1115,7 @@ impl Backend {
         let imgbuf = ensure_cap(sc_imgbuf, ctx, img.packed_size())?;
         let (blob_len, regions_off, patches_off, relocs_off, unwind_off) = match &cmap {
             Some(cm) => {
-                let map = |o: u32| cm.map_op(o);
+                let map = |o: u32, hint: &mut usize| cm.map_op_hint(o, hint);
                 img.pack_into(m, fs, imgbuf.as_mut_slice(), Some(&map))
             }
             None => img.pack_into(m, fs, imgbuf.as_mut_slice(), None),
@@ -1606,5 +1634,30 @@ impl Backend {
         tm.file_bytes = file_size;
         tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
         Ok(tm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CompactMap;
+
+    #[test]
+    fn compact_map_hint_matches_binary_search_for_all_offsets_and_hints() {
+        let cm = CompactMap {
+            spans: vec![(0, 10, 0), (20, 35, 10), (35, 50, 25), (100, 101, 40)],
+            live_ops: 41,
+        };
+        // Monotonic forward sweep.
+        let mut hint = 0usize;
+        for orig in 0..120u32 {
+            assert_eq!(cm.map_op_hint(orig, &mut hint), cm.map_op(orig), "monotonic orig={orig}");
+        }
+        // Reverse sweep and arbitrary starting hints.
+        for start_hint in 0..=cm.spans.len() + 1 {
+            for orig in (0..120u32).rev() {
+                let mut h = start_hint;
+                assert_eq!(cm.map_op_hint(orig, &mut h), cm.map_op(orig), "orig={orig} start_hint={start_hint}");
+            }
+        }
     }
 }

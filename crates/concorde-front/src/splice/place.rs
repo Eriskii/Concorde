@@ -48,21 +48,31 @@ pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
         let heads = &a.head[lo..hi];
         let deads = &ex.dead[lo..hi];
         let sizes = &a.size[lo..hi];
-        for off in 0..heads.len() {
+        let len = heads.len();
+        let mut off = 0usize;
+        while off < len {
+            let dead = deads[off] != 0;
+            let sz = sizes[off];
+            if dead {
+                mark_ancestors(lo + off);
+                // `kill_scan` marks entire dead subtrees and `Cx::item`/`Cx::body` stop immediately at `dead[n] != 0`,
+                // so skip the rest of this dead subtree in O(1).
+                off += (sz as usize).max(1);
+                continue;
+            }
             let kd = (heads[off] & 0xFFFF) as u16;
-            let split = deads[off] != 0
-                || sizes[off] == 0
+            let split = sz == 0
                 || ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE)
                 || kd == k::MACRO_CALL
                 || super::deleg::is_reuse(kd);
-            if !split {
-                continue;
+            if split {
+                let j = lo + off;
+                if super::deleg::is_glob(ex, j) {
+                    glob.store(true, Ordering::Relaxed);
+                }
+                mark_ancestors(j);
             }
-            let j = lo + off;
-            if super::deleg::is_glob(ex, j) {
-                glob.store(true, Ordering::Relaxed);
-            }
-            mark_ancestors(j);
+            off += 1;
         }
     });
     // Scatter parsed body leaves (`ex.body_root`) directly instead of probing the hash map on every `FN_BODY` /
@@ -142,6 +152,7 @@ const DIRTY_BLOCK: usize = 1 << 13;
 /// `b..b + w.n` of every column is in bounds and written by this call only.
 pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[Dst<u32>; 8]) -> (CfgAttrStats, bool) {
     const PIN_MASK: u32 = (concorde_syntax::ast::F_SELF_PIN | concorde_syntax::ast::F_TY_PIN) << 16;
+    const ATTR_K: u32 = k::ATTR as u32;
     let a = &ex.arena;
     let mut st = CfgAttrStats::default();
     let mut head_or = 0u32;
@@ -156,7 +167,8 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
         let local = (at - b as usize) as u32;
         let base_old = r[6];
         let flags = r[7];
-        // First node of the row (or single emitted node).
+        // First node of the row (or single emitted node). Guard `cfgattr::row` before taking `&mut` so `payload` and
+        // `tok_lo` stay in registers on the 99.9% non-`cfg_attr` fast path.
         let head = r[0];
         head_or |= head;
         let parent = if r[1] == NONE { NONE } else { r[1] + b };
@@ -164,7 +176,12 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
         let mut tok_lo = r[3];
         let tok_hi = r[4];
         let mut payload = r[5];
-        cfgattr::row(ex, c, head, tok_hi, &mut payload, &mut tok_lo, &mut st);
+        if (head & 0x1_FFFF) == ATTR_K && payload == concorde_lex::sym::S_CFG_ATTR {
+            let (mut pl, mut tlo) = (payload, tok_lo);
+            cfgattr::row(ex, c, head, tok_hi, &mut pl, &mut tlo, &mut st);
+            payload = pl;
+            tok_lo = tlo;
+        }
         // SAFETY: `at < b + w.n`, owned by this call.
         unsafe {
             *d0.add(at) = head;
@@ -182,7 +199,7 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
             let par_shift = (local + b).wrapping_sub(base_old);
             let rem = (len - 1) as usize;
             let o0 = (base_old + 1) as usize;
-            if rem >= 8 {
+            if rem >= 4 {
                 let o1 = o0 + rem;
                 // SAFETY: `at..at + rem` is in `b..b + w.n` (owned by this call), and `o0..o1` is in `a`.
                 unsafe {
@@ -198,19 +215,25 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
                     for (i, dst) in std::slice::from_raw_parts_mut(d6.add(at), rem).iter_mut().enumerate() {
                         *dst = (o0 + i) as u32;
                     }
-                    // Fused single pass over `a.head[o0..o1]`: copy to `d0`, accumulate `head_or`, and apply `cfg_attr`.
-                    const ATTR_K: u32 = k::ATTR as u32;
-                    let dst_head = std::slice::from_raw_parts_mut(d0.add(at), rem);
-                    for (i, (&h, dh)) in a.head[o0..o1].iter().zip(dst_head.iter_mut()).enumerate() {
-                        *dh = h;
+                    // Bulk-copy `a.head[o0..o1]` and run a vectorizable `head_or` / outer-`ATTR` scan so the ~97% of
+                    // clean body/expression subtrees with zero attributes skip `cfg_attr` checks completely.
+                    let src_head = &a.head[o0..o1];
+                    std::slice::from_raw_parts_mut(d0.add(at), rem).copy_from_slice(src_head);
+                    let mut any_attr = false;
+                    for &h in src_head {
                         head_or |= h;
-                        if (h & 0x1_FFFF) == ATTR_K {
-                            let mut pl = a.payload[o0 + i];
-                            if pl == concorde_lex::sym::S_CFG_ATTR {
-                                let mut tlo = a.tok_lo[o0 + i];
-                                cfgattr::row(ex, c, h, a.tok_hi[o0 + i], &mut pl, &mut tlo, &mut st);
-                                *d3.add(at + i) = tlo;
-                                *d5.add(at + i) = pl;
+                        any_attr |= (h & 0x1_FFFF) == ATTR_K;
+                    }
+                    if any_attr {
+                        for (i, &h) in src_head.iter().enumerate() {
+                            if (h & 0x1_FFFF) == ATTR_K {
+                                let mut pl = a.payload[o0 + i];
+                                if pl == concorde_lex::sym::S_CFG_ATTR {
+                                    let mut tlo = a.tok_lo[o0 + i];
+                                    cfgattr::row(ex, c, h, a.tok_hi[o0 + i], &mut pl, &mut tlo, &mut st);
+                                    *d3.add(at + i) = tlo;
+                                    *d5.add(at + i) = pl;
+                                }
                             }
                         }
                     }
@@ -226,7 +249,12 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
                     let mut tok_lo = a.tok_lo[o];
                     let tok_hi = a.tok_hi[o];
                     let mut payload = a.payload[o];
-                    cfgattr::row(ex, c, head, tok_hi, &mut payload, &mut tok_lo, &mut st);
+                    if (head & 0x1_FFFF) == ATTR_K && payload == concorde_lex::sym::S_CFG_ATTR {
+                        let (mut pl, mut tlo) = (payload, tok_lo);
+                        cfgattr::row(ex, c, head, tok_hi, &mut pl, &mut tlo, &mut st);
+                        payload = pl;
+                        tok_lo = tlo;
+                    }
                     // SAFETY: `at < b + w.n`, owned by this call.
                     unsafe {
                         *d0.add(at) = head;
@@ -263,8 +291,12 @@ pub(super) fn head_paths(head: &[u32], size: &[u32], flags: &[u32], leaves: &[u3
         let mut n = 0usize;
         let mut j = l + 1;
         while j < end {
+            if (flags[j] & flag::NOT_HEADER) != 0 {
+                j += (size[j] as usize).max(1);
+                continue;
+            }
             let kd = (head[j] & 0xFFFF) as u16;
-            if kd == FN_BODY || kd == CONST_INIT || (flags[j] & flag::NOT_HEADER) != 0 {
+            if kd == FN_BODY || kd == CONST_INIT {
                 j += (size[j] as usize).max(1);
                 continue;
             }

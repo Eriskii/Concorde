@@ -154,7 +154,7 @@ impl Expander {
         order.sort_unstable_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
         let next = AtomicUsize::new(0);
         let defer = self.opts.defer_bodies;
-        {
+        self.with_renames_read(|ren| {
             let this = &*self;
             let work = |id: usize| {
                 if id >= threads {
@@ -166,7 +166,7 @@ impl Expander {
                 if lane.toks.kind.capacity() < 8192 {
                     lane.toks.reserve(8192);
                 }
-                let mut memo = super::scope::ResolveCtxMemo::default();
+                let mut memo = super::scope::ResolveCtxMemo::with_renames(ren);
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     if k >= n {
@@ -186,7 +186,7 @@ impl Expander {
             } else {
                 work(0);
             }
-        }
+        });
         drop(span);
         let r = if lanes.iter().any(|l| l.host) {
             Dfs::Waves
@@ -201,7 +201,7 @@ impl Expander {
     /// Takes call `c`, found in the text of `parent` (`depth`: its wave): resolves it and expands it (`expand_spec`)
     /// with provisional contexts. Returns its index in the lane, `None` if it is not one (a later round takes it, as
     /// the waves leave it).
-    fn nested(&self, w: Worker, parent: Parent, c: &TokCall, depth: usize) -> Option<u32> {
+    fn nested(&self, w: Worker<'_, '_>, parent: Parent, c: &TokCall, depth: usize) -> Option<u32> {
         let (lane, id, scope, defer, memo) = w;
         let src: &Toks = match parent {
             Parent::Spec(_) => &lane.toks,
@@ -230,7 +230,7 @@ impl Expander {
 
     /// Expands call `c` of macro `m` (`depth`: its wave; its text where `parent` says) with contexts from `ctx_base`
     /// into the lane's scratch, then the calls of its output. Returns its index in the lane.
-    fn expand_spec(&self, w: Worker, parent: Parent, m: u32, c: Call, ctx_base: u32, depth: usize) -> u32 {
+    fn expand_spec(&self, w: Worker<'_, '_>, parent: Parent, m: u32, c: Call, ctx_base: u32, depth: usize) -> u32 {
         let (lane, id, scope, defer, memo) = w;
         let idx = lane.specs.len() as u32;
         let prov = ctx_base & LOCAL;
@@ -533,4 +533,4 @@ impl Expander {
 
 /// What a lane's work needs: the lane (with its reusable scratch), the lane's id, the scope (the node of the first
 /// wave's output the calls descend from), whether bodies are deferred, and its per-worker resolution memo.
-type Worker<'a> = (&'a mut Lane, usize, u32, bool, &'a mut super::scope::ResolveCtxMemo);
+type Worker<'a, 'r> = (&'a mut Lane, usize, u32, bool, &'a mut super::scope::ResolveCtxMemo<'r>);

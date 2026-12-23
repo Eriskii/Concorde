@@ -66,13 +66,13 @@ pub struct Lang {
     pub unsize: u32,
     pub cstr: u32,
     /// Precomputed per-crate feature bitflags (`cf::*`), avoiding per-body linear scans of `Facts::crate_features`.
-    pub crate_flags: Vec<u8>,
+    pub crate_flags: std::sync::Arc<[u8]>,
     /// ADT defs with a `CoerceUnsized` impl (`fire_basic.rs`, `adt_coerces`), computed once per run.
-    pub coerce_adts: std::sync::OnceLock<Option<Vec<u32>>>,
+    pub coerce_adts: std::sync::Arc<std::sync::OnceLock<Option<Vec<u32>>>>,
     /// ADT defs with a `Deref` impl (`fire_basic.rs`, `deref_step`), `None` if `Deref` has any blanket impl.
-    pub deref_adts: std::sync::OnceLock<Option<Vec<u32>>>,
+    pub deref_adts: std::sync::Arc<std::sync::OnceLock<Option<Vec<u32>>>>,
     /// ADT defs with a `Drop` impl (`capture_place.rs`, `has_drop_impl`), `None` if `Drop` has no impl table.
-    pub drop_adts: std::sync::OnceLock<Option<Vec<u32>>>,
+    pub drop_adts: std::sync::Arc<std::sync::OnceLock<Option<Vec<u32>>>>,
 }
 
 /// Per-crate feature bitflags precomputed on [`Lang::crate_flags`].
@@ -87,48 +87,118 @@ pub mod cf {
 
 impl Lang {
     pub fn new(f: &Facts) -> Lang {
-        let l = |p: &str| f.lookup(p);
-        let op = |n: &str, m: &str| l(&format!("core::ops::{m}::{n}"));
+        const PATHS: [&str; 95] = [
+            // 0..10: arithmetic & bitwise binary ops
+            "core::ops::arith::Add",
+            "core::ops::arith::Sub",
+            "core::ops::arith::Mul",
+            "core::ops::arith::Div",
+            "core::ops::arith::Rem",
+            "core::ops::bit::Shl",
+            "core::ops::bit::Shr",
+            "core::ops::bit::BitAnd",
+            "core::ops::bit::BitXor",
+            "core::ops::bit::BitOr",
+            // 10..12: comparison traits
+            "core::cmp::PartialEq",
+            "core::cmp::PartialOrd",
+            // 12..22: assign ops
+            "core::ops::arith::AddAssign",
+            "core::ops::arith::SubAssign",
+            "core::ops::arith::MulAssign",
+            "core::ops::arith::DivAssign",
+            "core::ops::arith::RemAssign",
+            "core::ops::bit::ShlAssign",
+            "core::ops::bit::ShrAssign",
+            "core::ops::bit::BitAndAssign",
+            "core::ops::bit::BitXorAssign",
+            "core::ops::bit::BitOrAssign",
+            // 22..32: binary op Output assoc types
+            "core::ops::arith::Add::Output",
+            "core::ops::arith::Sub::Output",
+            "core::ops::arith::Mul::Output",
+            "core::ops::arith::Div::Output",
+            "core::ops::arith::Rem::Output",
+            "core::ops::bit::Shl::Output",
+            "core::ops::bit::Shr::Output",
+            "core::ops::bit::BitAnd::Output",
+            "core::ops::bit::BitXor::Output",
+            "core::ops::bit::BitOr::Output",
+            // 32..61: unary, deref, index, iter, fn, option, result
+            "core::ops::arith::Neg",
+            "core::ops::bit::Not",
+            "core::ops::deref::Deref",
+            "core::ops::deref::DerefMut",
+            "core::ops::index::Index",
+            "core::ops::index::IndexMut",
+            "core::iter::traits::iterator::Iterator",
+            "core::iter::traits::collect::IntoIterator",
+            "core::ops::function::FnOnce",
+            "core::ops::function::FnMut",
+            "core::ops::function::Fn",
+            "core::ops::function::FnOnce::Output",
+            "core::ops::async_function::AsyncFn",
+            "core::ops::async_function::AsyncFnMut",
+            "core::ops::async_function::AsyncFnOnce",
+            "core::ops::function::Fn::call",
+            "core::ops::function::FnMut::call_mut",
+            "core::ops::function::FnOnce::call_once",
+            "core::ops::async_function::AsyncFn::async_call",
+            "core::ops::async_function::AsyncFnMut::async_call_mut",
+            "core::ops::async_function::AsyncFnOnce::async_call_once",
+            "core::ops::async_function::AsyncFnMut::CallRefFuture",
+            "core::ops::async_function::AsyncFnOnce::CallOnceFuture",
+            "core::iter::traits::iterator::Iterator::Item",
+            "core::ops::deref::Deref::Target",
+            "core::ops::deref::Receiver::Target",
+            "core::iter::traits::collect::IntoIterator::IntoIter",
+            "core::option::Option",
+            "core::result::Result",
+            // 61..67: ranges
+            "core::ops::range::RangeFull",
+            "core::ops::range::RangeFrom",
+            "core::ops::range::RangeTo",
+            "core::ops::range::Range",
+            "core::ops::range::RangeInclusive",
+            "core::ops::range::RangeToInclusive",
+            // 67..77: fmt
+            "core::fmt::Arguments",
+            "core::fmt::Display",
+            "core::fmt::Debug",
+            "core::fmt::LowerExp",
+            "core::fmt::UpperExp",
+            "core::fmt::Octal",
+            "core::fmt::Pointer",
+            "core::fmt::Binary",
+            "core::fmt::LowerHex",
+            "core::fmt::UpperHex",
+            // 77..95: try, convert, marker, alloc, pin, outputs, cstr
+            "core::ops::try_trait::Try",
+            "core::ops::try_trait::FromResidual",
+            "core::ops::try_trait::Residual::TryType",
+            "core::convert::From",
+            "core::marker::Copy",
+            "core::ops::drop::Drop",
+            "core::convert::Infallible",
+            "alloc::string::String",
+            "alloc::boxed::Box",
+            "core::marker::Sized",
+            "core::pin::Pin",
+            "core::ops::index::Index::Output",
+            "core::ops::arith::Neg::Output",
+            "core::ops::bit::Not::Output",
+            "core::ops::try_trait::Try::Output",
+            "core::marker::CoerceShared",
+            "core::marker::Unsize",
+            "core::ffi::c_str::CStr",
+        ];
+        let d = f.lookups_many(&PATHS);
         let ops = [
-            op("Add", "arith"),
-            op("Sub", "arith"),
-            op("Mul", "arith"),
-            op("Div", "arith"),
-            op("Rem", "arith"),
-            op("Shl", "bit"),
-            op("Shr", "bit"),
-            op("BitAnd", "bit"),
-            op("BitXor", "bit"),
-            op("BitOr", "bit"),
-            l("core::cmp::PartialEq"),
-            l("core::cmp::PartialEq"),
-            l("core::cmp::PartialOrd"),
-            l("core::cmp::PartialOrd"),
-            l("core::cmp::PartialOrd"),
-            l("core::cmp::PartialOrd"),
-            u32::MAX,
-            u32::MAX,
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[10], d[11], d[11], d[11], d[11],
+            u32::MAX, u32::MAX,
         ];
-        let oa = ["AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign"];
-        let ob = ["ShlAssign", "ShrAssign", "BitAndAssign", "BitXorAssign", "BitOrAssign"];
-        let mut ops_assign = [u32::MAX; 10];
-        for i in 0..5 {
-            ops_assign[i] = op(oa[i], "arith");
-            ops_assign[5 + i] = op(ob[i], "bit");
-        }
-        let item = |t: &str, n: &str| l(&format!("{t}::{n}"));
-        let ops_output = [
-            item("core::ops::arith::Add", "Output"),
-            item("core::ops::arith::Sub", "Output"),
-            item("core::ops::arith::Mul", "Output"),
-            item("core::ops::arith::Div", "Output"),
-            item("core::ops::arith::Rem", "Output"),
-            item("core::ops::bit::Shl", "Output"),
-            item("core::ops::bit::Shr", "Output"),
-            item("core::ops::bit::BitAnd", "Output"),
-            item("core::ops::bit::BitXor", "Output"),
-            item("core::ops::bit::BitOr", "Output"),
-        ];
+        let ops_assign = [d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21]];
+        let ops_output = [d[22], d[23], d[24], d[25], d[26], d[27], d[28], d[29], d[30], d[31]];
         let crate_flags: Vec<u8> = f
             .crate_features
             .iter()
@@ -154,81 +224,53 @@ impl Lang {
             ops,
             ops_output,
             ops_assign,
-            neg: op("Neg", "arith"),
-            not: op("Not", "bit"),
-            deref: op("Deref", "deref"),
-            deref_mut: op("DerefMut", "deref"),
-            index: op("Index", "index"),
-            index_mut: op("IndexMut", "index"),
-            iterator: l("core::iter::traits::iterator::Iterator"),
-            into_iterator: l("core::iter::traits::collect::IntoIterator"),
-            fn_once: op("FnOnce", "function"),
-            fn_mut: op("FnMut", "function"),
-            fn_: op("Fn", "function"),
-            fn_once_output: item("core::ops::function::FnOnce", "Output"),
-            async_fns: [
-                op("AsyncFn", "async_function"),
-                op("AsyncFnMut", "async_function"),
-                op("AsyncFnOnce", "async_function"),
-            ],
-            fn_call_methods: [
-                l("core::ops::function::Fn::call"),
-                l("core::ops::function::FnMut::call_mut"),
-                l("core::ops::function::FnOnce::call_once"),
-                l("core::ops::async_function::AsyncFn::async_call"),
-                l("core::ops::async_function::AsyncFnMut::async_call_mut"),
-                l("core::ops::async_function::AsyncFnOnce::async_call_once"),
-            ],
-            call_ref_future: item("core::ops::async_function::AsyncFnMut", "CallRefFuture"),
-            call_once_future: item("core::ops::async_function::AsyncFnOnce", "CallOnceFuture"),
-            iter_item: item("core::iter::traits::iterator::Iterator", "Item"),
-            deref_target: item("core::ops::deref::Deref", "Target"),
-            receiver_target: item("core::ops::deref::Receiver", "Target"),
-            into_iter_into_iter: item("core::iter::traits::collect::IntoIterator", "IntoIter"),
-            option: l("core::option::Option"),
-            result: l("core::result::Result"),
-            range: [
-                l("core::ops::range::RangeFull"),
-                l("core::ops::range::RangeFrom"),
-                l("core::ops::range::RangeTo"),
-                l("core::ops::range::Range"),
-                l("core::ops::range::RangeInclusive"),
-                l("core::ops::range::RangeToInclusive"),
-            ],
-            arguments: l("core::fmt::Arguments"),
-            fmt_traits: [
-                l("core::fmt::Display"),
-                l("core::fmt::Debug"),
-                l("core::fmt::LowerExp"),
-                l("core::fmt::UpperExp"),
-                l("core::fmt::Octal"),
-                l("core::fmt::Pointer"),
-                l("core::fmt::Binary"),
-                l("core::fmt::LowerHex"),
-                l("core::fmt::UpperHex"),
-            ],
-            try_: l("core::ops::try_trait::Try"),
-            from_residual: l("core::ops::try_trait::FromResidual"),
-            residual_try_type: item("core::ops::try_trait::Residual", "TryType"),
-            from: l("core::convert::From"),
-            copy: l("core::marker::Copy"),
-            drop: l("core::ops::drop::Drop"),
-            infallible: l("core::convert::Infallible"),
-            string: l("alloc::string::String"),
-            boxed: l("alloc::boxed::Box"),
-            sized: l("core::marker::Sized"),
-            pin: l("core::pin::Pin"),
-            index_output: item("core::ops::index::Index", "Output"),
-            neg_output: item("core::ops::arith::Neg", "Output"),
-            not_output: item("core::ops::bit::Not", "Output"),
-            try_output: item("core::ops::try_trait::Try", "Output"),
-            coerce_shared: l("core::marker::CoerceShared"),
-            unsize: l("core::marker::Unsize"),
-            cstr: l("core::ffi::c_str::CStr"),
-            crate_flags,
-            coerce_adts: std::sync::OnceLock::new(),
-            deref_adts: std::sync::OnceLock::new(),
-            drop_adts: std::sync::OnceLock::new(),
+            neg: d[32],
+            not: d[33],
+            deref: d[34],
+            deref_mut: d[35],
+            index: d[36],
+            index_mut: d[37],
+            iterator: d[38],
+            into_iterator: d[39],
+            fn_once: d[40],
+            fn_mut: d[41],
+            fn_: d[42],
+            fn_once_output: d[43],
+            async_fns: [d[44], d[45], d[46]],
+            fn_call_methods: [d[47], d[48], d[49], d[50], d[51], d[52]],
+            call_ref_future: d[53],
+            call_once_future: d[54],
+            iter_item: d[55],
+            deref_target: d[56],
+            receiver_target: d[57],
+            into_iter_into_iter: d[58],
+            option: d[59],
+            result: d[60],
+            range: [d[61], d[62], d[63], d[64], d[65], d[66]],
+            arguments: d[67],
+            fmt_traits: [d[68], d[69], d[70], d[71], d[72], d[73], d[74], d[75], d[76]],
+            try_: d[77],
+            from_residual: d[78],
+            residual_try_type: d[79],
+            from: d[80],
+            copy: d[81],
+            drop: d[82],
+            infallible: d[83],
+            string: d[84],
+            boxed: d[85],
+            sized: d[86],
+            pin: d[87],
+            index_output: d[88],
+            neg_output: d[89],
+            not_output: d[90],
+            try_output: d[91],
+            coerce_shared: d[92],
+            unsize: d[93],
+            cstr: d[94],
+            crate_flags: crate_flags.into(),
+            coerce_adts: std::sync::Arc::new(std::sync::OnceLock::new()),
+            deref_adts: std::sync::Arc::new(std::sync::OnceLock::new()),
+            drop_adts: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 }
@@ -339,11 +381,11 @@ pub enum Adj {
 }
 
 /// Sorted, deduped traits in scope for a body: borrows `Facts::scope_traits` directly when unchanged, or shares an
-/// `Rc<[u32]>` across sibling methods of the same impl block in O(1) without cloning the trait vector.
+/// `Arc<[u32]>` across sibling methods of the same impl block (and warm single-body on-demand checks) in O(1).
 #[derive(Clone)]
 pub enum TraitScope<'w> {
     Borrowed(&'w [u32]),
-    Shared(std::rc::Rc<[u32]>),
+    Shared(std::sync::Arc<[u32]>),
 }
 
 impl std::ops::Deref for TraitScope<'_> {
@@ -406,6 +448,12 @@ pub(crate) struct ChkTmp {
     pub(crate) cc_memo: FxMap<u32, u32>,
     pub(crate) probe_ustate: concorde_ty::solve_cpu::unify::UState,
     pub(crate) probe: ProbeScratch,
+    /// Per-worker cache of `module -> scope_traits contains a dk::TRAIT_ALIAS`, avoiding repeated O(|scope|) scans
+    /// across single-body `on_demand` checks.
+    pub(crate) mod_has_alias: FxMap<u32, bool>,
+    /// Per-worker cache of `(module, generics_parent) -> (Option<Arc<[u32]>>, has_deref_bound)` for sibling methods
+    /// across warm single-body `on_demand` checks (`None` means `TraitScope::Borrowed(base_scope)`).
+    pub(crate) sibling_scopes: FxMap<(u32, u32), (Option<std::sync::Arc<[u32]>>, bool)>,
 }
 
 /// Per-worker reusable storage pooled across chunks (`Chk::new_with_scratch` / `Chk::into_parts`), eliminating

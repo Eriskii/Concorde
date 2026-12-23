@@ -8,7 +8,12 @@
 use crate::adapt::{self, CrateMap};
 use crate::errors::{load_syntax_errors, missing_modules, syntax_errors};
 use crate::inc_diff::content_hash;
-use crate::run::{Front, Options, Recycling, Timings, configure, host_decls, lazy_std_crates, load, ms, test_harness};
+use crate::run::{
+    Front, FrontMetalCaps, Growth, Options, Recycling, Timings, configure, finish_tail, front_metal_bytes,
+    front_metal_caps, host_decls, lazy_std_crates, load, ms, test_harness,
+};
+use crate::splice;
+use crate::upload;
 use crate::world::{Tail, world_of};
 use concorde_cpu::{FxMap, FxSet, trace};
 use concorde_expand::arena::{Arena, NONE, k};
@@ -425,7 +430,7 @@ impl FrontSnapshot {
 
     /// Unpacks the flat payload into `(Loaded, CrateMap, Expander)` in parallel without running downstream crates.
     pub fn unpack(&self) -> Result<(Loaded, CrateMap, Expander), String> {
-        let (ld, map, mut ex) = decode_payload(self.payload(), self.header.target, &self.header.library)?;
+        let (ld, map, mut ex) = decode_payload(self.payload(), self.header.target, &self.header.library, false)?;
         ex.mod_resolver = Some(ModResolver::new(adapt::mod_resolver(&ld)));
         Ok((ld, map, ex))
     }
@@ -454,7 +459,7 @@ impl FrontSnapshot {
                     Ok(None)
                 }
             });
-            let unpacked = decode_payload(self.payload(), self.header.target, &self.header.library);
+            let unpacked = decode_payload(self.payload(), self.header.target, &self.header.library, has_extra);
             let extra_ld = h_extra.join().map_err(|_| "extra loader thread panicked".to_string())?;
             let syn_res = h_syn.join().map_err(|_| "parser thread panicked".to_string())?;
             Ok::<_, String>((unpacked, extra_ld, syn_res))
@@ -548,7 +553,8 @@ pub fn run_from_snapshot_with<R: Send>(
                 Ok(None)
             }
         });
-        let h_unpack = s.spawn(|| decode_payload(snapshot.payload(), snapshot.header.target, &snapshot.header.library));
+        let h_unpack =
+            s.spawn(|| decode_payload(snapshot.payload(), snapshot.header.target, &snapshot.header.library, has_extra));
         let w = Instant::now();
         let mut ctx = MetalContext::empty()?;
         concorde_resolve::register(&mut ctx)?;
@@ -569,12 +575,15 @@ pub fn run_from_snapshot_with<R: Send>(
     let prefix_arena_len = snapshot.header.prefix_arena_len as usize;
 
     let t_adapt = Instant::now();
-    if let Some(ld_extra) = extra_ld {
+    let (extra_nodes, extra_toks, extra_src) = if let Some(ld_extra) = extra_ld {
         load_syntax_errors(&ld_extra)?;
+        let dims = (ld_extra.n_nodes, ld_extra.n_tokens, ld_extra.src_len);
         merge_extra_into_prefix(&mut ld, &mut map, &mut ex, &ld_extra, extra_libs, user_opts)?;
+        dims
     } else {
         ex.mod_resolver = Some(ModResolver::new(adapt::mod_resolver(&ld)));
-    }
+        (0, 0, 0)
+    };
     configure_extended(snapshot, extra_libs, user_opts, &map, &mut ex);
     tm.adapt = ms(t_adapt);
 
@@ -584,12 +593,88 @@ pub fn run_from_snapshot_with<R: Send>(
         if caps.has_gpu() && !defer_gpu_lock { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
     concorde_cpu::note_boot_done();
 
+    let prefix_bodies_ready =
+        snapshot.header.bodies && (!snapshot.header.lazy_std_bodies || user_opts.lazy_std_bodies);
+    let has_expand_work =
+        ex.crates.len() > prefix_ex_crates || user_opts.harness.is_some() || (user_opts.bodies && !prefix_bodies_ready);
+    // Overlap Metal buffer allocation, background page prefaulting, and GPU residency wiring with downstream
+    // expansion & body parsing (started after `decode_payload` + `merge_extra_into_prefix` so faults never contend
+    // with snapshot unpack on XNU's `vm_map` lock, and bounded against physical RAM like `run.rs`).
+    let (mut pending_tail, mut reserve, mut tail) = if has_expand_work {
+        let cur_nodes = ex.arena.len();
+        let cur_toks = ex.toks.len();
+        let cur_src = ex.src.base.len() + ex.src.ext.len();
+        let (mc, res_cap) = snapshot_metal_caps(
+            cur_nodes,
+            cur_toks,
+            cur_src,
+            extra_nodes,
+            extra_toks,
+            extra_src,
+            ex.mod_root.len(),
+            prefix_bodies_ready,
+            user_opts.bodies,
+            user_opts.pm.is_some(),
+            concorde_cpu::host_memory_bytes(),
+        );
+        let prefault = splice::Cols::alloc(&ctx, mc.cols_cap)?.prefault_async(mc.cols_touch);
+        let prefault_toks =
+            upload::TokBufs::alloc_cap(&ctx, mc.tok_cap, mc.src_cap)?.prefault_async(mc.tok_touch, mc.src_touch);
+        let res = concorde_ty::Reserve::new(&ctx, res_cap)?;
+        let warm_tables = if caps.has_gpu() && !defer_gpu_lock {
+            Some(upload::make_resident(&ctx, &[], &[], res.buffers())?)
+        } else {
+            None
+        };
+        (Some((prefault, prefault_toks, warm_tables)), Some(res), None)
+    } else {
+        (None, None, None)
+    };
+
     let t_exp = Instant::now();
     let recycling = Recycling::start();
     let mut rounds = snapshot.header.rounds as usize;
+    let lazy = if user_opts.bodies { lazy_std_crates(user_opts, &map, ex.crates.len()) } else { Vec::new() };
+    let prefix_done_vec: Vec<bool> = (0..ex.crates.len()).map(|c| c < prefix_ex_crates).collect();
+    let done_before = prefix_bodies_ready.then_some((prefix_arena_len, prefix_done_vec.as_slice()));
+    let want_gpu_parser = user_opts.bodies
+        && caps.has_gpu()
+        && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
+        && (extra_toks >= crate::bodies::GPU_MIN_TOKENS || (!user_opts.lazy_std_bodies && !prefix_bodies_ready));
+    let gpu_parser = if ex.crates.len() > prefix_ex_crates {
+        if want_gpu_parser {
+            std::thread::scope(|s| {
+                let h = s.spawn(|| ex.start_crates(prefix_ex_crates..ex.crates.len()));
+                let gp = concorde_syntax::register(&mut ctx)
+                    .and_then(|()| concorde_syntax::parse::Parser::new(&ctx).map(Some));
+                h.join().expect("expander start_crates thread panicked");
+                gp
+            })?
+        } else {
+            ex.start_crates(prefix_ex_crates..ex.crates.len());
+            None
+        }
+    } else if want_gpu_parser {
+        concorde_syntax::register(&mut ctx)
+            .and_then(|()| concorde_syntax::parse::Parser::new(&ctx).map(Some))?
+    } else {
+        None
+    };
+    let mut early = match &gpu_parser {
+        Some(p) => crate::early::Early::start_filtered(&ex, (&ctx, p), &lazy, done_before)?,
+        None => None,
+    };
+    if defer_gpu_lock && early.is_some() {
+        concorde_gpu::release_lock_when_idle();
+    }
     if ex.crates.len() > prefix_ex_crates {
-        ex.start_crates(prefix_ex_crates..ex.crates.len());
-        rounds += ex.run(&mut syn, user_opts.max_rounds)?;
+        let first = user_opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
+        if let Some(e) = early.as_mut() {
+            e.start_cpu(&syn);
+        }
+        if first {
+            rounds += 1 + ex.run(&mut syn, user_opts.max_rounds.saturating_sub(1))?;
+        }
         ex.expand_header_types(&mut syn, 8)?;
     }
     if !user_opts.pm_host_crates.is_empty() {
@@ -607,25 +692,10 @@ pub fn run_from_snapshot_with<R: Send>(
 
     if user_opts.bodies {
         let tb = Instant::now();
-        let lazy = lazy_std_crates(user_opts, &map, ex.crates.len());
-        // Skip every already-expanded prefix body when the snapshot satisfies `user_opts`'s body mode!
-        let prefix_done_vec: Vec<bool> = (0..ex.crates.len()).map(|c| c < prefix_ex_crates).collect();
-        let prefix_bodies_ready =
-            snapshot.header.bodies && (!snapshot.header.lazy_std_bodies || user_opts.lazy_std_bodies);
-        let done_before = prefix_bodies_ready.then_some((prefix_arena_len, prefix_done_vec.as_slice()));
-        let gpu_parser = if !user_opts.lazy_std_bodies
-            && caps.has_gpu()
-            && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
-            && !prefix_bodies_ready
-        {
-            concorde_syntax::register(&mut ctx)
-                .and_then(|()| concorde_syntax::parse::Parser::new(&ctx).map(Some))?
-        } else {
-            None
-        };
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, None, None, &[], done_before, &lazy, &mut || {
-            Ok(())
+        let room = (extra_toks >= 32_768).then_some((extra_toks / 2, extra_nodes * 2));
+        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], done_before, &lazy, &mut || {
+            finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
         })?;
         tm.bodies = ms(tb);
         syntax_errors(&ex)?;
@@ -635,8 +705,74 @@ pub fn run_from_snapshot_with<R: Send>(
         ex.clean_entry_points(krate);
     }
     drop(recycling);
-    let tail = Tail::fresh(&ctx, &ex)?;
+    finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)?;
+    let tail = match tail.take() {
+        Some(t) => t,
+        None => Tail::fresh(&ctx, &ex)?,
+    };
     world_of(user_opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, None), awake, &|e, _| side(e))
+}
+
+/// Computes RAM-bounded Metal `Cols`/`TokBufs`/`Reserve` capacities and prefault touches for `run_from_snapshot_with`.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_metal_caps(
+    cur_nodes: usize,
+    cur_toks: usize,
+    cur_src: usize,
+    extra_nodes: usize,
+    extra_toks: usize,
+    extra_src: usize,
+    mod_roots: usize,
+    prefix_bodies_ready: bool,
+    bodies: bool,
+    has_pm: bool,
+    host_mem_bytes: u64,
+) -> (FrontMetalCaps, usize) {
+    if bodies && !prefix_bodies_ready {
+        let g = Growth { nodes: (36, 24), toks: (24, 17) };
+        let est = cur_nodes * g.nodes.0 / 10 + (1 << 16);
+        let mc = front_metal_caps(cur_nodes, cur_toks, cur_src, est, g, true, has_pm, host_mem_bytes);
+        let res_cap = (cur_nodes * (g.nodes.1 - 1) / 10 + (1 << 16)).min(mc.cols_cap);
+        return (mc, res_cap);
+    }
+    let mul = if has_pm { 6 } else { 4 };
+    let mut cols_cap = cur_nodes + mod_roots + extra_nodes * mul + (cur_nodes / 8).max(1 << 16);
+    let mut tok_cap = cur_toks + extra_toks * mul + (cur_toks / 8).max(1 << 16);
+    let mut src_cap = cur_src + extra_src * 2 + (2 << 20);
+
+    let min_cols = (cur_nodes + mod_roots + (cur_nodes / 16).max(4096)).min(cols_cap);
+    let min_toks = (cur_toks + 4096).min(tok_cap);
+    let min_src = (cur_src + (512 << 10)).min(src_cap);
+
+    let budget_bytes = if host_mem_bytes > 0 { (host_mem_bytes / 5).max(512u64 << 20) } else { 3200u64 << 20 };
+    let want_bytes = front_metal_bytes(cols_cap, tok_cap, src_cap);
+    if want_bytes > budget_bytes {
+        let floor_bytes = front_metal_bytes(min_cols, min_toks, min_src);
+        if floor_bytes >= budget_bytes {
+            cols_cap = min_cols;
+            tok_cap = min_toks;
+            src_cap = min_src;
+        } else {
+            let extra_want = want_bytes - floor_bytes;
+            let extra_allow = budget_bytes - floor_bytes;
+            cols_cap = min_cols + (((cols_cap - min_cols) as u128 * extra_allow as u128) / extra_want as u128) as usize;
+            tok_cap = min_toks + (((tok_cap - min_toks) as u128 * extra_allow as u128) / extra_want as u128) as usize;
+            src_cap = min_src + (((src_cap - min_src) as u128 * extra_allow as u128) / extra_want as u128) as usize;
+        }
+    }
+
+    let mut cols_touch = (cur_nodes + mod_roots + extra_nodes * 2 + (cur_nodes / 16).max(4096)).min(cols_cap);
+    let mut tok_touch = (cur_toks + extra_toks * 2 + 4096).min(tok_cap);
+    let mut src_touch = (cur_src + extra_src + (512 << 10)).min(src_cap);
+    let touch_budget = budget_bytes / 2;
+    let touch_bytes = front_metal_bytes(cols_touch, tok_touch, src_touch);
+    if touch_bytes > touch_budget && touch_bytes > 0 {
+        cols_touch = ((cols_touch as u128 * touch_budget as u128) / touch_bytes as u128) as usize;
+        tok_touch = ((tok_touch as u128 * touch_budget as u128) / touch_bytes as u128) as usize;
+        src_touch = ((src_touch as u128 * touch_budget as u128) / touch_bytes as u128) as usize;
+    }
+    let res_cap = (cur_nodes + mod_roots + extra_nodes * 3 + (1 << 16)).min(cols_cap);
+    (FrontMetalCaps { cols_cap, tok_cap, src_cap, cols_touch, tok_touch, src_touch }, res_cap)
 }
 
 // ── Incremental extension of `(Loaded, CrateMap, Expander)` with `extra_libs + user` ─────────────────────
@@ -707,51 +843,120 @@ fn merge_extra_into_prefix(
         }
     }
 
-    // 2. Append source bytes.
-    ex.src.base.extend_from_slice(extra_src);
-    ld.src_len = ex.src.base.len();
-
-    // 3. Append tokens (rebasing `lo`/`hi` by `src_base_off` and remapping symbol `aux`).
+    // 2-4. Append source bytes, rebased tokens, rebased arena nodes, and `dead` flags (in parallel across disjoint
+    // columns for large extra loads; `decode_payload` pre-reserved virtual headroom so these appends avoid reallocs).
     let nt = ld_extra.n_tokens;
-    ex.toks.reserve(nt);
-    ex.toks.kind.extend_from_slice(ld_extra.kind());
-    ex.toks.flags.extend_from_slice(ld_extra.flags());
-    ex.toks.lo.extend(ld_extra.lo().iter().map(|&x| x + src_base_off));
-    ex.toks.hi.extend(ld_extra.hi().iter().map(|&x| x + src_base_off));
-    ex.toks.aux.extend(ld_extra.kind().iter().zip(ld_extra.aux()).map(|(&kd, &a)| {
-        if Toks::is_sym(kd, a) {
-            sym_map.get(a as usize).copied().unwrap_or(a)
-        } else {
-            a
-        }
-    }));
-    ex.toks.ctx.resize(ex.toks.len(), 0);
-    ld.n_tokens += nt;
-
-    // 4. Append arena nodes (rebasing `parent`, `tok_lo`, `tok_hi`, and relocating `payload` sym/tok words).
     let na = ld_extra.n_nodes;
+    let new_tok_len = tok_base_off as usize + nt;
+    let new_node_len = node_base_off as usize + na;
     let ptable = concorde_load::payload::table();
-    ex.arena.head.extend_from_slice(ld_extra.head());
-    ex.arena.size.extend_from_slice(ld_extra.size());
-    ex.arena.parent.reserve(na);
-    ex.arena.parent.extend(ld_extra.parent().iter().map(|&p| if p == NONE { NONE } else { p + node_base_off }));
-    ex.arena.tok_lo.reserve(na);
-    ex.arena.tok_lo.extend(ld_extra.tok_lo().iter().map(|&t| t + tok_base_off));
-    ex.arena.tok_hi.reserve(na);
-    ex.arena.tok_hi.extend(ld_extra.tok_hi().iter().map(|&t| t + tok_base_off));
-    ex.arena.payload.reserve(na);
-    ex.arena.payload.extend(ld_extra.head().iter().zip(ld_extra.payload()).map(|(&h, &pl)| {
-        if pl == NONE {
-            NONE
-        } else {
-            match concorde_load::payload::class_of(&ptable, h) {
-                1 => sym_map.get(pl as usize).copied().unwrap_or(pl),
-                2 => pl + tok_base_off,
-                _ => pl,
+    if nt >= 16_384 || na >= 16_384 {
+        let src_base = &mut ex.src.base;
+        let t_kind = &mut ex.toks.kind;
+        let t_flags = &mut ex.toks.flags;
+        let t_lo = &mut ex.toks.lo;
+        let t_hi = &mut ex.toks.hi;
+        let t_aux = &mut ex.toks.aux;
+        let t_ctx = &mut ex.toks.ctx;
+        let a_head = &mut ex.arena.head;
+        let a_size = &mut ex.arena.size;
+        let a_parent = &mut ex.arena.parent;
+        let a_tok_lo = &mut ex.arena.tok_lo;
+        let a_tok_hi = &mut ex.arena.tok_hi;
+        let a_payload = &mut ex.arena.payload;
+        let dead = &mut ex.dead;
+        let sym_map_ref = sym_map.as_slice();
+        let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
+            Box::new(move || {
+                t_aux.reserve(nt);
+                t_aux.extend(ld_extra.kind().iter().zip(ld_extra.aux()).map(|(&kd, &a)| {
+                    if Toks::is_sym(kd, a) { sym_map_ref.get(a as usize).copied().unwrap_or(a) } else { a }
+                }));
+            }),
+            Box::new(move || {
+                a_payload.reserve(na);
+                a_payload.extend(ld_extra.head().iter().zip(ld_extra.payload()).map(|(&h, &pl)| {
+                    if pl == NONE {
+                        NONE
+                    } else {
+                        match concorde_load::payload::class_of(&ptable, h) {
+                            1 => sym_map_ref.get(pl as usize).copied().unwrap_or(pl),
+                            2 => pl + tok_base_off,
+                            _ => pl,
+                        }
+                    }
+                }));
+            }),
+            Box::new(move || {
+                t_lo.reserve(nt);
+                t_lo.extend(ld_extra.lo().iter().map(|&x| x + src_base_off));
+            }),
+            Box::new(move || {
+                t_hi.reserve(nt);
+                t_hi.extend(ld_extra.hi().iter().map(|&x| x + src_base_off));
+            }),
+            Box::new(move || {
+                a_parent.reserve(na);
+                a_parent.extend(ld_extra.parent().iter().map(|&p| if p == NONE { NONE } else { p + node_base_off }));
+            }),
+            Box::new(move || {
+                a_tok_lo.reserve(na);
+                a_tok_lo.extend(ld_extra.tok_lo().iter().map(|&t| t + tok_base_off));
+            }),
+            Box::new(move || {
+                a_tok_hi.reserve(na);
+                a_tok_hi.extend(ld_extra.tok_hi().iter().map(|&t| t + tok_base_off));
+            }),
+            Box::new(move || src_base.extend_from_slice(extra_src)),
+            Box::new(move || t_kind.extend_from_slice(ld_extra.kind())),
+            Box::new(move || t_flags.extend_from_slice(ld_extra.flags())),
+            Box::new(move || t_ctx.resize(new_tok_len, 0)),
+            Box::new(move || a_head.extend_from_slice(ld_extra.head())),
+            Box::new(move || a_size.extend_from_slice(ld_extra.size())),
+            Box::new(move || dead.resize(new_node_len, 0)),
+        ];
+        let slots: Vec<std::sync::Mutex<Option<Box<dyn FnOnce() + Send + '_>>>> =
+            jobs.into_iter().map(|j| std::sync::Mutex::new(Some(j))).collect();
+        concorde_cpu::shared_pool().for_each_claimed(slots.len(), 1, |i| {
+            if let Some(job) = slots[i].lock().unwrap().take() {
+                job();
             }
-        }
-    }));
-    ex.dead.resize(ex.arena.len(), 0);
+        });
+    } else {
+        ex.src.base.extend_from_slice(extra_src);
+        ex.toks.reserve(nt);
+        ex.toks.kind.extend_from_slice(ld_extra.kind());
+        ex.toks.flags.extend_from_slice(ld_extra.flags());
+        ex.toks.lo.extend(ld_extra.lo().iter().map(|&x| x + src_base_off));
+        ex.toks.hi.extend(ld_extra.hi().iter().map(|&x| x + src_base_off));
+        ex.toks.aux.extend(ld_extra.kind().iter().zip(ld_extra.aux()).map(|(&kd, &a)| {
+            if Toks::is_sym(kd, a) { sym_map.get(a as usize).copied().unwrap_or(a) } else { a }
+        }));
+        ex.toks.ctx.resize(new_tok_len, 0);
+        ex.arena.head.extend_from_slice(ld_extra.head());
+        ex.arena.size.extend_from_slice(ld_extra.size());
+        ex.arena.parent.reserve(na);
+        ex.arena.parent.extend(ld_extra.parent().iter().map(|&p| if p == NONE { NONE } else { p + node_base_off }));
+        ex.arena.tok_lo.reserve(na);
+        ex.arena.tok_lo.extend(ld_extra.tok_lo().iter().map(|&t| t + tok_base_off));
+        ex.arena.tok_hi.reserve(na);
+        ex.arena.tok_hi.extend(ld_extra.tok_hi().iter().map(|&t| t + tok_base_off));
+        ex.arena.payload.reserve(na);
+        ex.arena.payload.extend(ld_extra.head().iter().zip(ld_extra.payload()).map(|(&h, &pl)| {
+            if pl == NONE {
+                NONE
+            } else {
+                match concorde_load::payload::class_of(&ptable, h) {
+                    1 => sym_map.get(pl as usize).copied().unwrap_or(pl),
+                    2 => pl + tok_base_off,
+                    _ => pl,
+                }
+            }
+        }));
+        ex.dead.resize(new_node_len, 0);
+    }
+    ld.src_len = ex.src.base.len();
+    ld.n_tokens += nt;
     ld.n_nodes += na;
 
     let map_cid = |c: u16| -> u16 {
@@ -1145,11 +1350,21 @@ impl<'a> BinReader<'a> {
     }
 }
 
+fn copy_bytes_with_cap(b: &[u8], extra: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len().saturating_add(extra));
+    out.extend_from_slice(b);
+    out
+}
+
 fn bytes_to_u32_vec(b: &[u8], n: usize) -> Vec<u32> {
-    let mut out: Vec<u32> = Vec::with_capacity(n);
+    bytes_to_u32_vec_with_cap(b, n, 0)
+}
+
+fn bytes_to_u32_vec_with_cap(b: &[u8], n: usize, extra: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(n.saturating_add(extra));
     #[cfg(target_endian = "little")]
     {
-        // SAFETY: `out` has capacity `n`, `b.len() == n * 4`, little-endian matches host.
+        // SAFETY: `out` has capacity `>= n`, `b.len() == n * 4`, little-endian matches host.
         unsafe {
             std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr().cast::<u8>(), b.len());
             out.set_len(n);
@@ -1308,6 +1523,7 @@ fn decode_payload(
     payload: &[u8],
     target: TargetSpec,
     library: &Path,
+    extra_headroom: bool,
 ) -> Result<(Loaded, CrateMap, Expander), String> {
     let dir_bytes = N_BULK_SECTIONS * 16 + 8;
     if payload.len() < dir_bytes {
@@ -1361,8 +1577,26 @@ fn decode_payload(
     let (s_athi, n_athi) = u32_slice(14)?;
     let (s_apl, n_apl) = u32_slice(15)?;
     let s_dead = u8_slice(16)?;
+    if n_slo != n_shi {
+        return Err("FrontSnapshot mismatched symbol lo/hi section lengths".into());
+    }
 
-    // Parallel bulk copy of all 17 columns alongside metadata decoding!
+    // Virtual spare capacity when downstream crates will be merged on top: avoids 14 serial `Vec` reallocations
+    // (~175 MiB redundant `memcpy`) inside `merge_extra_into_prefix` with zero extra physical pages touched up front.
+    let (tok_pad, node_pad, src_pad, ext_pad, sym_pad) = if extra_headroom {
+        (
+            (n_tlo / 4).max(262_144),
+            (n_ah / 4).max(131_072),
+            (s_base.len() / 4).max(2 << 20),
+            (s_ext.len() / 4).max(65_536),
+            (n_slo / 4).max(16_384),
+        )
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+
+    // Parallel bulk copy of all 17 columns alongside metadata decoding and symbol-index construction (LPT order:
+    // heaviest CPU jobs first so `decode_meta_section` and `Symbols::prepare_over_slices` never tail-straggle).
     let mut tok_kind = Vec::new();
     let mut tok_flags = Vec::new();
     let mut tok_lo = Vec::new();
@@ -1371,8 +1605,7 @@ fn decode_payload(
     let mut tok_ctx = Vec::new();
     let mut src_base = Vec::new();
     let mut src_ext = Vec::new();
-    let mut sym_lo = Vec::new();
-    let mut sym_hi = Vec::new();
+    let mut syms_out: Option<Symbols> = None;
     let mut a_head = Vec::new();
     let mut a_parent = Vec::new();
     let mut a_size = Vec::new();
@@ -1384,29 +1617,34 @@ fn decode_payload(
 
     {
         let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
-            Box::new(|| tok_kind = s_tk.to_vec()),
-            Box::new(|| tok_flags = s_tf.to_vec()),
-            Box::new(|| tok_lo = bytes_to_u32_vec(s_tlo, n_tlo)),
-            Box::new(|| tok_hi = bytes_to_u32_vec(s_thi, n_thi)),
-            Box::new(|| tok_aux = bytes_to_u32_vec(s_taux, n_taux)),
-            Box::new(|| tok_ctx = bytes_to_u32_vec(s_tctx, n_tctx)),
-            Box::new(|| src_base = s_base.to_vec()),
-            Box::new(|| src_ext = s_ext.to_vec()),
-            Box::new(|| {
-                sym_lo = bytes_to_u32_vec(s_slo, n_slo);
-                sym_hi = bytes_to_u32_vec(s_shi, n_shi);
-            }),
-            Box::new(|| a_head = bytes_to_u32_vec(s_ah, n_ah)),
-            Box::new(|| a_parent = bytes_to_u32_vec(s_ap, n_ap)),
-            Box::new(|| a_size = bytes_to_u32_vec(s_as, n_as)),
-            Box::new(|| a_tok_lo = bytes_to_u32_vec(s_atlo, n_atlo)),
-            Box::new(|| a_tok_hi = bytes_to_u32_vec(s_athi, n_athi)),
-            Box::new(|| a_payload = bytes_to_u32_vec(s_apl, n_apl)),
-            Box::new(|| dead = s_dead.to_vec()),
             Box::new(|| {
                 let mut r = BinReader::new(&payload[meta_off..]);
                 meta_res = Some(decode_meta_section(&mut r, target, library));
             }),
+            Box::new(|| {
+                let sym_lo = bytes_to_u32_vec_with_cap(s_slo, n_slo, sym_pad);
+                let sym_hi = bytes_to_u32_vec_with_cap(s_shi, n_shi, sym_pad);
+                let mut s = Symbols::new(sym_lo, sym_hi);
+                if extra_headroom {
+                    s.prepare_over_slices(s_base, s_ext);
+                }
+                syms_out = Some(s);
+            }),
+            Box::new(|| src_base = copy_bytes_with_cap(s_base, src_pad)),
+            Box::new(|| tok_lo = bytes_to_u32_vec_with_cap(s_tlo, n_tlo, tok_pad)),
+            Box::new(|| tok_hi = bytes_to_u32_vec_with_cap(s_thi, n_thi, tok_pad)),
+            Box::new(|| tok_aux = bytes_to_u32_vec_with_cap(s_taux, n_taux, tok_pad)),
+            Box::new(|| tok_ctx = bytes_to_u32_vec_with_cap(s_tctx, n_tctx, tok_pad)),
+            Box::new(|| a_head = bytes_to_u32_vec_with_cap(s_ah, n_ah, node_pad)),
+            Box::new(|| a_parent = bytes_to_u32_vec_with_cap(s_ap, n_ap, node_pad)),
+            Box::new(|| a_size = bytes_to_u32_vec_with_cap(s_as, n_as, node_pad)),
+            Box::new(|| a_tok_lo = bytes_to_u32_vec_with_cap(s_atlo, n_atlo, node_pad)),
+            Box::new(|| a_tok_hi = bytes_to_u32_vec_with_cap(s_athi, n_athi, node_pad)),
+            Box::new(|| a_payload = bytes_to_u32_vec_with_cap(s_apl, n_apl, node_pad)),
+            Box::new(|| tok_kind = copy_bytes_with_cap(s_tk, tok_pad)),
+            Box::new(|| tok_flags = copy_bytes_with_cap(s_tf, tok_pad)),
+            Box::new(|| dead = copy_bytes_with_cap(s_dead, node_pad)),
+            Box::new(|| src_ext = copy_bytes_with_cap(s_ext, ext_pad)),
         ];
         let jobs_slots: Vec<std::sync::Mutex<Option<Box<dyn FnOnce() + Send + '_>>>> =
             jobs.into_iter().map(|j| std::sync::Mutex::new(Some(j))).collect();
@@ -1421,7 +1659,7 @@ fn decode_payload(
     let ld = Loaded::from_meta(meta.loaded)?;
     let toks = Toks { kind: tok_kind, flags: tok_flags, lo: tok_lo, hi: tok_hi, aux: tok_aux, ctx: tok_ctx };
     let src = Source { base: src_base, ext: src_ext };
-    let syms = Symbols::new(sym_lo, sym_hi);
+    let syms = syms_out.expect("syms decoded");
     let arena = Arena {
         head: a_head,
         parent: a_parent,

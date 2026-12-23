@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use concorde_codegen::ir::{ModuleBuf, Op};
 use concorde_codegen::opcodes::*;
 
-pub use gpu_eval::Evaluator;
+pub use gpu_eval::{Evaluator, GpuScore, SharedEvaluator};
 pub use prover::{DEFAULT_CONFLICT_BUDGET, ProveResult, prove_equiv};
 pub use slice::{Cost, Inst, Program, Spec, Width, Window, extract_windows, program_cost, spec_fingerprint};
 pub use ssa_bridge::{

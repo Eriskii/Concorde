@@ -499,7 +499,7 @@ pub(crate) fn measured(
     m: &concorde_codegen::ir::ModuleBuf,
     prior: concorde_codegen::ir::Measured,
     own: concorde_codegen::ir::Measured,
-    is_x86: bool,
+    _is_x86: bool,
 ) -> concorde_codegen::ir::Measured {
     use concorde_codegen::ir::{LPAD_CATCH, Measured, MeasuredFn, REF_DATA, REF_TLV};
     use concorde_codegen::opcodes::*;
@@ -511,14 +511,13 @@ pub(crate) fn measured(
         ffo.iter().enumerate().filter(|&(_, &o)| o >= lo && o < hi).map(|(f, &o)| (o, f as u32)).collect();
     between.sort_unstable();
     between.dedup_by_key(|x| x.0);
-    let stencils = concorde_codegen::cpu::StencilCheck::for_arch(is_x86);
     let mut funcs = prior.funcs;
     let mut refs = prior.refs;
     let piece = refs.len() as u32;
     let mut mine = vec![];
     for (k, &(first, id)) in between.iter().enumerate() {
         let end = between.get(k + 1).map_or(hi, |x| x.0);
-        let (r0, mut words, mut pads) = (mine.len() as u32, 0u32, false);
+        let (r0, mut pads) = (mine.len() as u32, false);
         for op in &ops[first as usize..end as usize] {
             if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
                 pads = true;
@@ -529,9 +528,8 @@ pub(crate) fn measured(
                 OP_TLSADDR => mine.push(REF_TLV | op.a),
                 _ => {}
             }
-            words += stencils.op_words(op);
         }
-        funcs.push(MeasuredFn { first, id, words, pads, refs: (piece, r0, mine.len() as u32) });
+        funcs.push(MeasuredFn { first, id, words: 0, pads, refs: (piece, r0, mine.len() as u32) });
     }
     refs.push(mine);
     let shift = refs.len() as u32;

@@ -319,6 +319,14 @@ impl Sigs {
 
     #[inline]
     pub fn struct_field_buckets(&mut self, shared: &SharedCache, cx: &crate::Cx<'_>, adt: u32) -> Option<&[u8]> {
+        // Real builds populate `cx.tys.lifetimes` for every struct/enum with >= 1 lifetime param; skip map/mutex
+        // traffic for the ~95% of structs that carry no lifetime parameters at all.
+        if cx.tys.lifetimes.len() >= 64 {
+            let owner = if cx.w.kind(adt) == concorde_resolve::consts::dk::VARIANT { cx.w.parent(adt) } else { adt };
+            if !cx.tys.lifetimes.contains_key(&owner) {
+                return None;
+            }
+        }
         self.struct_fields.entry(adt).or_insert_with(|| shared.struct_field_buckets(cx, adt)).as_deref()
     }
 }

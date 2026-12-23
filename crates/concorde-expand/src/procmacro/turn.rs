@@ -111,26 +111,30 @@ impl Expander {
         let defer_bodies = self.opts.defer_bodies;
         let mut builtin_gens: Vec<Result<Option<Gen>, String>> = Vec::with_capacity(derives.len());
         if !derives.is_empty() {
-            let prep_one = |memo: &mut crate::driver::scope::ResolveCtxMemo, item: u32| {
+            let prep_one = |memo: &mut crate::driver::scope::ResolveCtxMemo<'_>, item: u32| {
                 let (custom_idxs, pm_list, inputs) = self.pm_derive_inputs(item, Some(memo));
                 let bgen = generate_with_custom(self, item, defer_bodies, &custom_idxs);
                 (pm_list, inputs, bgen)
             };
-            let prepped = if derives.len() >= 2 {
-                let _span = concorde_cpu::trace::span("pm_turn: prep derive inputs (parallel)");
+            if derives.len() >= 2 {
                 self.prescan_uses();
-                let block = if derives.len() >= 32 { 4 } else { 1 };
-                self.par_map_blocks_with(
-                    derives.len(),
-                    block,
-                    derives.len() * 32,
-                    crate::driver::scope::ResolveCtxMemo::default,
-                    |memo, idx| prep_one(memo, derives[idx]),
-                )
-            } else {
-                let mut memo = crate::driver::scope::ResolveCtxMemo::default();
-                derives.iter().map(|&item| prep_one(&mut memo, item)).collect()
-            };
+            }
+            let prepped = self.with_renames_read(|ren| {
+                if derives.len() >= 2 {
+                    let _span = concorde_cpu::trace::span("pm_turn: prep derive inputs (parallel)");
+                    let block = if derives.len() >= 32 { 4 } else { 1 };
+                    self.par_map_blocks_with(
+                        derives.len(),
+                        block,
+                        derives.len() * 32,
+                        || crate::driver::scope::ResolveCtxMemo::with_renames(ren),
+                        |memo, idx| prep_one(memo, derives[idx]),
+                    )
+                } else {
+                    let mut memo = crate::driver::scope::ResolveCtxMemo::with_renames(ren);
+                    derives.iter().map(|&item| prep_one(&mut memo, item)).collect()
+                }
+            });
             for (slot, (&item, (pm_list, inputs, bgen))) in derives.iter().zip(prepped).enumerate() {
                 builtin_gens.push(bgen);
                 let u = self.pm_finish_derive(&mut p, item, pm_list, inputs, false, Some(slot));
@@ -271,7 +275,7 @@ impl Expander {
                 pre: Option<(PmDecl, Vec<PmTok>, Vec<PmTok>)>,
             },
         }
-        let prep_one = |memo: &mut crate::driver::scope::ResolveCtxMemo, item: u32| -> AttrPrep {
+        let prep_one = |memo: &mut crate::driver::scope::ResolveCtxMemo<'_>, item: u32| -> AttrPrep {
             let n = item as usize;
             if self.dead[n] != 0 || self.exp_of.contains_key(&item) {
                 return AttrPrep::Skip;
@@ -296,20 +300,25 @@ impl Expander {
             };
             AttrPrep::Ready { attr, m, content, before, stmts, pre }
         };
-        let prepped: Vec<AttrPrep> = if items.len() >= 2 {
-            let _span = concorde_cpu::trace::span("pm_turn: prep attr inputs (parallel)");
-            let block = if items.len() >= 32 { 4 } else { 1 };
-            self.par_map_blocks_with(
-                items.len(),
-                block,
-                items.len() * 32,
-                crate::driver::scope::ResolveCtxMemo::default,
-                |memo, idx| prep_one(memo, items[idx]),
-            )
-        } else {
-            let mut memo = crate::driver::scope::ResolveCtxMemo::default();
-            items.iter().map(|&item| prep_one(&mut memo, item)).collect()
-        };
+        if items.len() >= 2 {
+            self.prescan_uses();
+        }
+        let prepped: Vec<AttrPrep> = self.with_renames_read(|ren| {
+            if items.len() >= 2 {
+                let _span = concorde_cpu::trace::span("pm_turn: prep attr inputs (parallel)");
+                let block = if items.len() >= 32 { 4 } else { 1 };
+                self.par_map_blocks_with(
+                    items.len(),
+                    block,
+                    items.len() * 32,
+                    || crate::driver::scope::ResolveCtxMemo::with_renames(ren),
+                    |memo, idx| prep_one(memo, items[idx]),
+                )
+            } else {
+                let mut memo = crate::driver::scope::ResolveCtxMemo::with_renames(ren);
+                items.iter().map(|&item| prep_one(&mut memo, item)).collect()
+            }
+        });
         for (item, ap) in items.into_iter().zip(prepped) {
             let n = item as usize;
             // Re-check `dead[n]` because an earlier item in this batch may have consumed `item` as a descendant.
@@ -385,7 +394,7 @@ impl Expander {
     fn pm_derive_inputs(
         &self,
         item: u32,
-        memo: Option<&mut crate::driver::scope::ResolveCtxMemo>,
+        memo: Option<&mut crate::driver::scope::ResolveCtxMemo<'_>>,
     ) -> (Vec<u32>, Vec<(u32, u32)>, Vec<Vec<PmTok>>) {
         let customs = self.custom_derives_of_with(item as usize, memo);
         let mut custom_idxs = Vec::with_capacity(customs.len());
@@ -846,15 +855,19 @@ fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads:
     let (lexed, sym_map, default_crate_sym, default_body_sym, custom_syms) = if bytes.is_empty() {
         (Ok(None), vec![], None, None, concorde_cpu::FxMap::default())
     } else {
+        // Generated builtin derive impls are punctuation-dense (>0.33 tokens/byte vs normal Rust's ~0.25); size token
+        // capacity at `bytes.len() / 2` so `lex_blocking_with` finishes in 1 pass without overflowing and re-lexing.
+        let mut limits = concorde_lex::LexLimits::for_source(bytes.len());
+        limits.token_capacity = (bytes.len() / 2).max(4096);
         let lex_res = if bytes.len() < 16_384 || threads <= 1 {
-            concorde_lex::cpu::CpuLexer::new(1).lex_blocking(&bytes, &fs)
+            concorde_lex::cpu::CpuLexer::new(1).lex_blocking_with(&bytes, &fs, limits)
         } else {
             static PM_BUILTIN_LEXER: std::sync::OnceLock<concorde_lex::cpu::CpuLexer> = std::sync::OnceLock::new();
             let lexer = PM_BUILTIN_LEXER.get_or_init(|| {
-                let n = concorde_cpu::Capabilities::global().cpu_threads.div_ceil(4).clamp(2, 4);
+                let n = concorde_cpu::Capabilities::global().cpu_threads.div_ceil(2).clamp(2, 6);
                 concorde_lex::cpu::CpuLexer::new(n)
             });
-            lexer.lex_blocking(&bytes, &fs)
+            lexer.lex_blocking_with(&bytes, &fs, limits)
         };
         match lex_res {
             Ok(out) => {

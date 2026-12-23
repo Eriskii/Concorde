@@ -133,9 +133,18 @@ impl Tcx {
             | tk::ALIAS_INHERENT
             | tk::ALIAS_FREE => self.mk_list_ty(k, a, new),
             tk::FN_PTR => {
-                let mut v = vec![self.list(a)[0]];
-                v.extend_from_slice(new);
-                let l = self.intern_list(&v);
+                let hdr = self.list(a)[0];
+                let l = if new.len() <= 7 {
+                    let mut buf = [0u32; 8];
+                    buf[0] = hdr;
+                    buf[1..1 + new.len()].copy_from_slice(new);
+                    self.intern_list(&buf[..1 + new.len()])
+                } else {
+                    let mut v = Vec::with_capacity(1 + new.len());
+                    v.push(hdr);
+                    v.extend_from_slice(new);
+                    self.intern_list(&v)
+                };
                 // The binder signature (`binder.rs`) names paths, which the new kids keep.
                 self.mk(k, l, b)
             }
@@ -485,6 +494,28 @@ impl Tcx {
         (out, c.vars)
     }
 
+    /// Zero-allocation canonical form of a single type/const when it contains no inference variables.
+    #[inline]
+    pub fn canonicalize_one(&mut self, t: u32) -> (u32, Vec<u32>) {
+        if self.arg_flags(t) & tf::HAS_INFER == 0 {
+            return (t, Vec::new());
+        }
+        let mut c = Canon { vars: Vec::new() };
+        let out = self.fold(t, &mut c);
+        (out, c.vars)
+    }
+
+    /// Zero-allocation canonical form of an argument slice when no element contains inference variables.
+    #[inline]
+    pub fn canonicalize_cow<'a>(&mut self, elems: &'a [u32]) -> (std::borrow::Cow<'a, [u32]>, Vec<u32>) {
+        if elems.iter().all(|&e| self.arg_flags(e) & tf::HAS_INFER == 0) {
+            return (std::borrow::Cow::Borrowed(elems), Vec::new());
+        }
+        let mut c = Canon { vars: Vec::new() };
+        let out = elems.iter().map(|&e| self.fold(e, &mut c)).collect();
+        (std::borrow::Cow::Owned(out), c.vars)
+    }
+
     /// Maps canonical variable `k` back to `vars[k]` in `t`.
     pub fn uncanon(&mut self, t: u32, vars: &[u32]) -> u32 {
         if vars.is_empty() || self.arg_flags(t) & tf::HAS_INFER == 0 {
@@ -552,40 +583,68 @@ impl Tcx {
     }
 
     /// Visits every distinct type node reachable from `roots` whose flags intersect `mask` (skipping consts/0/`UNSET`),
-    /// stopping early and returning `true` if `f` returns `true`. Reuses a thread-local stack and visited set.
+    /// stopping early and returning `true` if `f` returns `true`. Reuses a thread-local stack and visited set
+    /// (linear `Vec` for <= 24 nodes, spilling to `FxMap` only for large graphs).
     pub(crate) fn visit_nodes(&self, roots: &[u32], mask: u32, mut f: impl FnMut(&Tcx, u32) -> bool) -> bool {
-        thread_local! {
-            static WALK: std::cell::RefCell<(Vec<u32>, FxMap<u32, ()>)> = std::cell::RefCell::default();
+        if !roots.iter().any(|&x| x != UNSET && x != 0 && x & CONST_TAG == 0 && self.ent(x)[3] & mask != 0) {
+            return false;
         }
-        let mut run = |stack: &mut Vec<u32>, seen: &mut FxMap<u32, ()>| {
-            stack.extend_from_slice(roots);
-            while let Some(x) = stack.pop() {
-                if x == UNSET
-                    || x == 0
-                    || x & CONST_TAG != 0
-                    || self.ent(x)[3] & mask == 0
-                    || seen.insert(x, ()).is_some()
-                {
+        #[derive(Default)]
+        struct WalkScratch {
+            stack: Vec<u32>,
+            seen_v: Vec<u32>,
+            seen_m: FxMap<u32, ()>,
+        }
+        impl WalkScratch {
+            #[inline]
+            fn mark(&mut self, x: u32) -> bool {
+                if self.seen_m.is_empty() {
+                    if self.seen_v.contains(&x) {
+                        return false;
+                    }
+                    if self.seen_v.len() < MEMO_LINEAR {
+                        self.seen_v.push(x);
+                        return true;
+                    }
+                    self.seen_m.extend(self.seen_v.drain(..).map(|v| (v, ())));
+                }
+                self.seen_m.insert(x, ()).is_none()
+            }
+            #[inline]
+            fn reset(&mut self) {
+                self.stack.clear();
+                self.seen_v.clear();
+                if !self.seen_m.is_empty() {
+                    if self.seen_m.capacity() > 4 * MEMO_LINEAR {
+                        self.seen_m = FxMap::default();
+                    } else {
+                        self.seen_m.clear();
+                    }
+                }
+            }
+        }
+        thread_local! {
+            static WALK: std::cell::RefCell<WalkScratch> = std::cell::RefCell::default();
+        }
+        let mut run = |ws: &mut WalkScratch| {
+            ws.stack.extend_from_slice(roots);
+            while let Some(x) = ws.stack.pop() {
+                if x == UNSET || x == 0 || x & CONST_TAG != 0 || self.ent(x)[3] & mask == 0 || !ws.mark(x) {
                     continue;
                 }
                 if f(self, x) {
                     return true;
                 }
-                self.kids(x, stack);
+                self.kids(x, &mut ws.stack);
             }
             false
         };
         WALK.with(|w| match w.try_borrow_mut() {
-            Ok(mut w) => {
-                let (stack, seen) = &mut *w;
-                stack.clear();
-                if seen.capacity() > 4096 {
-                    *seen = FxMap::default();
-                }
-                seen.clear();
-                run(stack, seen)
+            Ok(mut ws) => {
+                ws.reset();
+                run(&mut ws)
             }
-            Err(_) => run(&mut Vec::new(), &mut FxMap::default()),
+            Err(_) => run(&mut WalkScratch::default()),
         })
     }
 }

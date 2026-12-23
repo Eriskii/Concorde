@@ -25,7 +25,7 @@ pub fn unparsed_leaves(ex: &Expander, from: usize) -> Vec<u32> {
 /// `unparsed_leaves` but those of the crates `skip` marks (by expander crate id), skipping nodes `< before` in crates
 /// already processed in the pre-proc-macro body pass (`done_before`), and optionally filtering out pure-expression,
 /// macro-free, item-free, `#[cfg]`-free `FN_BODY` leaves of crates marked in `lazy`.
-fn unparsed_leaves_but(
+pub(crate) fn unparsed_leaves_but(
     ex: &Expander,
     from: usize,
     skip: &[bool],
@@ -284,7 +284,10 @@ fn expand_round(
         }
         return ex.expand_in_bodies(first_seg, syn, bs);
     }
-    let gpu = gpu.filter(|_| plan.tokens() >= GPU_MIN_TOKENS);
+    let gpu = gpu.filter(|_| {
+        let n = plan.tokens();
+        n >= GPU_MIN_TOKENS && n <= crate::early::LATE_GPU_MAX_TOKENS
+    });
     let mut g = gpu.map(|(ctx, parser)| concorde_expand::syntax_glue::GpuSyn::new(ctx, parser));
     if let (Some(g), Some((ctx, parser))) = (g.as_mut(), gpu) {
         g.scratch = Some(parser.frag_scratch(ctx, plan.tokens(), plan.units())?);
@@ -419,7 +422,7 @@ pub(crate) fn expand_all_with_hook(
 /// that are guaranteed pure-expression, macro-free, `#[cfg]`-free, item-free, and `use`-free, so `concorde-front` can
 /// skip eagerly parsing, expanding, and splicing them while `Expander::parse_lazy_body_ro` parses them lock-free on
 /// demand if reachable.
-struct LazyFilter<'a> {
+pub(crate) struct LazyFilter<'a> {
     lazy_crates: &'a [bool],
     eager_bloom: u64,
     eager_syms: concorde_cpu::FxSet<u32>,

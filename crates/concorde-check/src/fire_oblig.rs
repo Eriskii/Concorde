@@ -105,7 +105,6 @@ impl Chk<'_> {
             &ra_heap
         };
         let is_auto = self.w.flags(p.a) & concorde_ty::solve_cpu::consts::dyf::AUTO != 0;
-        let is_fmt = p.c == 1 || self.lang.fmt_traits.contains(&p.a);
         let auto_closure_cand = !self.skip_concrete_obligs
             && is_auto
             && ra.len() == 1
@@ -157,11 +156,13 @@ impl Chk<'_> {
         // A closure meeting an `Fn*` bound: the nested equality of the argument tuple binds the parameter variables.
         let sh = if concrete { ra[0] } else { self.shallow(arg0) };
         // So does a coroutine meeting `Coroutine<R>`: its resume type is `R`.
-        let coro_tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COROUTINE as usize - 1];
-        let fn_like = [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, coro_tr].contains(&p.a)
-            || self.lang.async_fns.contains(&p.a);
-        self.use_eval =
-            (fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF)) || is_auto || (concrete && is_fmt);
+        let fn_like_closure = matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF) && {
+            let coro_tr = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COROUTINE as usize - 1];
+            [self.lang.fn_, self.lang.fn_mut, self.lang.fn_once, coro_tr].contains(&p.a)
+                || self.lang.async_fns.contains(&p.a)
+        };
+        let is_fmt_concrete = concrete && (p.c == 1 || self.lang.fmt_traits.contains(&p.a));
+        self.use_eval = fn_like_closure || is_auto || is_fmt_concrete;
         self.register_nested = true;
         let ans = self.solve_trait_resolved_ans(bi, p.a, ra, true);
         self.register_nested = false;
@@ -174,11 +175,7 @@ impl Chk<'_> {
             let _ = self.solve_trait_resolved_ans(bi, p.a, ra, true);
         }
         self.use_eval = false;
-        if st == Status::Ok
-            && let Some(k) = ok_key
-            && !auto_closure_cand
-            && !(fn_like && matches!(self.kind(sh), tk::CLOSURE | tk::FN_DEF))
-        {
+        if st == Status::Ok && let Some(k) = ok_key && !auto_closure_cand && !fn_like_closure {
             self.oblig_ok.insert(k, ());
         }
         match st {

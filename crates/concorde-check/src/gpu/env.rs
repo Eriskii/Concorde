@@ -72,13 +72,16 @@ pub struct EnvStats {
 pub struct EnvTable {
     pub envs: Vec<Vec<Clause>>,
     pub env_of: FxMap<u32, u32>,
+    /// Precomputed [`concorde_ty::solve_cpu::solver::hash_env_table`] fingerprint so all check workers and
+    /// `env::install` share it in O(1) without re-hashing every clause per worker.
+    pub tag: u64,
     pub stats: EnvStats,
 }
 
 impl EnvTable {
     /// The table as a solver reads it (`Solver::with_envs`).
     pub fn view(&self) -> concorde_ty::solve_cpu::EnvTable<'_> {
-        concorde_ty::solve_cpu::EnvTable { envs: &self.envs, env_of: &self.env_of }
+        concorde_ty::solve_cpu::EnvTable { envs: &self.envs, env_of: &self.env_of, tag: self.tag }
     }
 }
 
@@ -123,10 +126,56 @@ pub fn build_beside_then(
     let t1 = Instant::now();
     let (reps, n) = (&keys.reps[..], keys.reps.len());
     let (n0, p0) = (base.n_ents(), base.pool_len());
-    let threads = threads.max(1);
     // Envs claimed in blocks: sizes vary from 1 to ~650 clauses, and a worker the scheduler put aside holds up no more
-    // than its block.
+    // than its block. Clamp worker count to the number of blocks so small crates (`build.rs`, `<= 8` envs) never spawn
+    // idle threads.
     const BLOCK: usize = 8;
+    let threads = threads.clamp(1, n.div_ceil(BLOCK).max(1));
+    if threads == 1 {
+        let span = concorde_cpu::trace::span("param envs: inline");
+        let mut class = low().then(|| concorde_cpu::Qos::Utility.set_current());
+        let mut s = Solver::new(w, base.clone());
+        let mut raw_envs: Vec<Vec<Clause>> = Vec::with_capacity(n);
+        for &d in reps {
+            if let Some(c) = class.filter(|_| !low()) {
+                c.unwrap_or(concorde_cpu::Qos::Default).set_current();
+                class = None;
+            }
+            raw_envs.push(s.env_clauses(d));
+        }
+        if let Some(c) = class {
+            c.unwrap_or(concorde_cpu::Qos::Default).set_current();
+        }
+        let fresh = fresh_clauses(&raw_envs, n0 as u32, p0 as u32);
+        let (tcx, rest) = s.split_tcx();
+        drop(rest);
+        let mut dst = base.clone();
+        let mut im = Import::new(&tcx, n0, p0);
+        for (env, fr) in raw_envs.iter().zip(&fresh) {
+            for &c in fr {
+                import_clause(&mut im, &mut dst, env[c as usize]);
+            }
+        }
+        dst.freeze();
+        let memo = im.into_memo();
+        let envs: Vec<Vec<Clause>> =
+            raw_envs.iter().map(|e| e.iter().map(|&c| imported_clause(&memo, c)).collect()).collect();
+        drop(tcx);
+        let stats = EnvStats {
+            defs: defs.len(),
+            contributors: keys.contributors,
+            envs: envs.len(),
+            clauses: envs.iter().map(|e| e.len()).sum(),
+            max_clauses: envs.iter().map(|e| e.len()).max().unwrap_or(0),
+            types_added: dst.n_ents() - n0,
+            keys_ms,
+            build_ms: t1.elapsed().as_secs_f64() * 1e3,
+        };
+        let tag = concorde_ty::solve_cpu::solver::hash_env_table(&envs);
+        drop(span);
+        publish(dst, EnvTable { envs, env_of: keys.env_of, tag, stats });
+        return;
+    }
     let next = AtomicUsize::new(0);
     let left = AtomicUsize::new(threads);
     let slots: Vec<Mutex<Option<Part>>> = (0..threads).map(|_| Mutex::new(None)).collect();
@@ -180,14 +229,18 @@ pub fn build_beside_then(
                 build_ms: t1.elapsed().as_secs_f64() * 1e3,
             };
             let env_of = env_of.lock().unwrap().take().unwrap_or_default();
-            publish(dst, EnvTable { envs, env_of, stats });
+            let tag = concorde_ty::solve_cpu::solver::hash_env_table(&envs);
+            publish(dst, EnvTable { envs, env_of, tag, stats });
         }
     };
+    let base_frozen = base.is_frozen();
     std::thread::scope(|sc| {
-        sc.spawn(|| {
-            let _s = concorde_cpu::trace::span("param envs: copy the interner");
-            let _ = copy.set(Mutex::new(Some(base.clone())));
-        });
+        if !base_frozen {
+            sc.spawn(|| {
+                let _s = concorde_cpu::trace::span("param envs: copy the interner");
+                let _ = copy.set(Mutex::new(Some(base.clone())));
+            });
+        }
         for t in 0..threads {
             let (next, left, slots, copy, imported, gate, rewrite) =
                 (&next, &left, &slots, &copy, &imported, &gate, &rewrite);
@@ -233,7 +286,11 @@ pub fn build_beside_then(
                             owner[i as usize] = (t as u32, j as u32);
                         }
                     }
-                    let mut dst = copy.wait().lock().unwrap().take().expect("the interner copy");
+                    let mut dst = if base_frozen {
+                        base.clone()
+                    } else {
+                        copy.wait().lock().unwrap().take().expect("the interner copy")
+                    };
                     let mut ims: Vec<Import> = parts.iter().map(|p| Import::new(&p.tcx, n0, p0)).collect();
                     for &(t, j) in &owner {
                         let p = &parts[t as usize];
@@ -242,10 +299,10 @@ pub fn build_beside_then(
                             import_clause(&mut ims[t as usize], &mut dst, env[c as usize]);
                         }
                     }
-                    // Freeze `dst` into an immutable snapshot with a fresh `SharedGoalCache` isolated from `base`'s
-                    // (so pre-switchover workers on `base` never see post-env type IDs, while all post-switchover
-                    // workers clone `dst` lock-free via `Arc::clone` and share one `SharedGoalCache`).
-                    let dst = dst.clone();
+                    // Freeze `dst` in-place (moves `own` maps without deep-cloning them, and isolates a fresh
+                    // `SharedGoalCache` whenever `base_ents`/`base_pool` grew so pre-switchover workers on `base`
+                    // never see post-env type IDs while all post-switchover workers share one `SharedGoalCache`).
+                    dst.freeze();
                     let memos = ims.into_iter().map(Import::into_memo).collect();
                     let parts = parts.into_iter().map(|p| Mutex::new(Some(p))).collect();
                     let _ = imported.set(Imported { parts, memos, owner, dst: Mutex::new(Some(dst)) });
@@ -276,6 +333,73 @@ struct Keys {
 }
 
 fn keys_of(w: &World, base: &Tcx, defs: &[u32]) -> Keys {
+    if defs.len().saturating_mul(CHAIN * 4) < w.defs.len() {
+        return keys_of_sparse(w, base, defs);
+    }
+    keys_of_dense(w, base, defs)
+}
+
+/// Sparse `keys_of`: walks only the `<= CHAIN`-deep `generics_parent` chains of `defs`, avoiding a full ~220k-def
+/// `contributes` scan and ~1.4 MB `by_first` allocation on small crates (`build.rs`) and on-demand builds.
+fn keys_of_sparse(w: &World, base: &Tcx, defs: &[u32]) -> Keys {
+    let _span = concorde_cpu::trace::span("param envs: keys (sparse)");
+    let mut contrib: FxMap<u32, bool> = FxMap::with_capacity_and_hasher(defs.len() * 2, Default::default());
+    let mut reps: Vec<u32> = Vec::new();
+    let mut env_of = FxMap::with_capacity_and_hasher(defs.len(), Default::default());
+    let mut by_first: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(defs.len(), Default::default());
+    for &d in defs {
+        let (mut x, mut first) = (d, NONE);
+        for _ in 0..CHAIN {
+            if x == NONE {
+                break;
+            }
+            if first == NONE && *contrib.entry(x).or_insert_with(|| contributes(w, base, x)) {
+                first = x;
+            }
+            x = w.generics_parent(x);
+        }
+        if first != NONE && x != NONE {
+            return keys_hashed_sparse(w, base, &mut contrib, defs);
+        }
+        let e = *by_first.entry(first).or_insert_with(|| {
+            reps.push(d);
+            reps.len() as u32 - 1
+        });
+        env_of.insert(d, e);
+    }
+    let contributors = contrib.values().filter(|&&c| c).count();
+    Keys { env_of, reps, contributors }
+}
+
+/// Fallback for `keys_of_sparse` when a def's chain exceeds `CHAIN` above its innermost contributor.
+fn keys_hashed_sparse(w: &World, base: &Tcx, contrib: &mut FxMap<u32, bool>, defs: &[u32]) -> Keys {
+    let mut index: FxMap<([u32; CHAIN], usize), u32> = FxMap::default();
+    let mut reps: Vec<u32> = Vec::new();
+    let mut env_of = FxMap::with_capacity_and_hasher(defs.len(), Default::default());
+    for &d in defs {
+        let (mut k, mut n) = ([NONE; CHAIN], 0);
+        let mut x = d;
+        for _ in 0..CHAIN {
+            if x == NONE {
+                break;
+            }
+            if *contrib.entry(x).or_insert_with(|| contributes(w, base, x)) {
+                k[n] = x;
+                n += 1;
+            }
+            x = w.generics_parent(x);
+        }
+        let e = *index.entry((k, n)).or_insert_with(|| {
+            reps.push(d);
+            reps.len() as u32 - 1
+        });
+        env_of.insert(d, e);
+    }
+    let contributors = contrib.values().filter(|&&c| c).count();
+    Keys { env_of, reps, contributors }
+}
+
+fn keys_of_dense(w: &World, base: &Tcx, defs: &[u32]) -> Keys {
     let span = concorde_cpu::trace::span("param envs: contributors");
     let contrib: Vec<bool> = (0..w.defs.len() as u32).map(|d| contributes(w, base, d)).collect();
     drop(span);
@@ -413,8 +537,7 @@ fn import_clause(im: &mut Import, dst: &mut Tcx, c: Clause) -> Clause {
 
 /// Puts the table on the world (every solver made afterwards starts with it).
 pub fn install(w: &mut World, t: EnvTable) -> EnvStats {
-    w.envs = t.envs;
-    w.env_of = t.env_of;
+    w.set_envs_with_tag(t.envs, t.env_of, t.tag);
     t.stats
 }
 
@@ -587,5 +710,49 @@ mod tests {
             assert_eq!(s_env.eval(tr, args, e_tab).ans.status, Status::Ok);
             assert_eq!(s_new.eval(tr, args, e_new).ans.status, Status::Ok);
         }
+    }
+
+    #[test]
+    fn sparse_keys_and_inline_build_match_dense_and_parallel_bit_for_bit() {
+        let mut base = base_tcx();
+        let u8_ty = ty::UINT0;
+        let args_u8 = base.intern_list(&[u8_ty]);
+        let self_param = base.mk(tk::PARAM, 0, 0);
+        let ref_self = base.mk(tk::REF, self_param, 0);
+        let args_ref_self = base.intern_list(&[ref_self]);
+        base.freeze();
+
+        // Large world (200 defs) with only 4 queried defs -> triggers `keys_of_sparse` AND inline `threads == 1`.
+        let n_defs = 200usize;
+        let mut w = empty_world(n_defs);
+        w.defs = vec![def(dk::MOD, NONE, 0); n_defs];
+        w.defs[1] = def(dk::TRAIT, 0, 1);
+        w.defs[2] = def(dk::TRAIT, 0, 2);
+        w.defs[3] = def(dk::FN, 0, 3); // no predicates -> empty env
+        w.defs[4] = def(dk::FN, 0, 4); // has predicate -> distinct env
+        w.defs[5] = def(dk::ASSOC_FN, 2, 5); // inherits trait 2's env
+        w.defs[6] = def(dk::FN, 0, 6); // no predicates -> shares empty env with def 3
+        (w.gen_total[1], w.gen_total[2], w.gen_total[5]) = (1, 1, 1);
+        (w.pred_first[2], w.pred_count[2], w.pred_first[4], w.pred_count[4]) = (0, 1, 1, 1);
+        w.preds = vec![
+            Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: args_ref_self, b: 1 },
+            Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: args_u8, b: 2 },
+        ];
+        let queried = [3u32, 4, 5, 6];
+        let ks = super::keys_of_sparse(&w, &base, &queried);
+        let kd = super::keys_of_dense(&w, &base, &queried);
+        assert_eq!(ks.reps, kd.reps);
+        assert_eq!(ks.env_of, kd.env_of);
+
+        // Inline (threads=1, and threads=4 clamped to 1 since reps.len() <= BLOCK) matches parallel build bit-for-bit.
+        let (t1, tab1) = build_beside(&w, &base, &queried, 1);
+        let (t4, tab4) = build_beside(&w, &base, &queried, 4);
+        assert_eq!((t1.n_ents(), t1.pool_len()), (t4.n_ents(), t4.pool_len()));
+        assert_eq!(tab1.envs, tab4.envs);
+        assert_eq!(tab1.env_of, tab4.env_of);
+        assert_eq!(tab1.tag, tab4.tag);
+        assert_eq!(tab1.env_of[&3], tab1.env_of[&6]);
+        assert_ne!(tab1.env_of[&3], tab1.env_of[&4]);
+        assert_ne!(tab1.env_of[&4], tab1.env_of[&5]);
     }
 }

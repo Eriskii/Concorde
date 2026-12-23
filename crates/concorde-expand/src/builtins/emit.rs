@@ -46,8 +46,76 @@ impl BuiltinPlan {
     fn text(&mut self, intern: bool, bytes: &[u8]) -> u32 {
         let lo = self.bytes.len() as u32;
         self.bytes.extend_from_slice(bytes);
+        self.finish_text(intern, lo)
+    }
+
+    #[inline]
+    fn finish_text(&mut self, intern: bool, lo: u32) -> u32 {
         self.texts.push((intern, lo, self.bytes.len() as u32));
         self.texts.len() as u32 - 1
+    }
+
+    pub(crate) fn push_str_lit(&mut self, value: &str) {
+        let bytes = value.as_bytes();
+        let lo = self.bytes.len() as u32;
+        self.bytes.reserve(bytes.len() + 2);
+        self.bytes.push(b'"');
+        let mut run = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            let esc: &[u8] = match b {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                b'\n' => b"\\n",
+                b'\r' => b"\\r",
+                b'\t' => b"\\t",
+                b'\0' => b"\\0",
+                _ => continue,
+            };
+            if run < i {
+                self.bytes.extend_from_slice(&bytes[run..i]);
+            }
+            self.bytes.extend_from_slice(esc);
+            run = i + 1;
+        }
+        if run < bytes.len() {
+            self.bytes.extend_from_slice(&bytes[run..]);
+        }
+        self.bytes.push(b'"');
+        let k = self.finish_text(false, lo);
+        self.push(PTok::Src(kind::LIT_STR, k));
+    }
+
+    pub(crate) fn push_byte_str_lit(&mut self, bytes: &[u8]) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let lo = self.bytes.len() as u32;
+        self.bytes.reserve(bytes.len() + 3);
+        self.bytes.extend_from_slice(b"b\"");
+        for &b in bytes {
+            match b {
+                b'"' => self.bytes.extend_from_slice(b"\\\""),
+                b'\\' => self.bytes.extend_from_slice(b"\\\\"),
+                0x20..=0x7e => self.bytes.push(b),
+                _ => self.bytes.extend_from_slice(&[b'\\', b'x', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]),
+            }
+        }
+        self.bytes.push(b'"');
+        let k = self.finish_text(false, lo);
+        self.push(PTok::Src(kind::LIT_BYTE_STR, k));
+    }
+
+    pub(crate) fn push_int_lit(&mut self, mut n: u64) {
+        let mut buf = [0u8; 20];
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let k = self.text(false, &buf[i..]);
+        self.push(PTok::Src(kind::LIT_INT, k));
     }
 
     fn push(&mut self, t: PTok) {
@@ -147,14 +215,17 @@ impl Expander {
             let (_, base) = self.hyg.begin(m, crate::hygiene::TRANSP_SEMI, &[0], tok, call_ctx);
             debug_assert_eq!(base, p.base, "a builtin plan applied at another context base");
         }
-        let res = p
-            .texts
-            .iter()
-            .map(|&(intern, lo, hi)| {
-                let text = &p.bytes[lo as usize..hi as usize];
-                if intern { (self.syms.intern(&mut self.src, text), 0) } else { self.src.add(text) }
-            })
-            .collect();
+        let res = if p.texts.is_empty() {
+            Vec::new()
+        } else {
+            p.texts
+                .iter()
+                .map(|&(intern, lo, hi)| {
+                    let text = &p.bytes[lo as usize..hi as usize];
+                    if intern { (self.syms.intern(&mut self.src, text), 0) } else { self.src.add(text) }
+                })
+                .collect()
+        };
         if let Some(f) = p.format.take() {
             self.last_format = Some(self.formats.len() as u32);
             self.formats.push(f);
@@ -266,36 +337,13 @@ impl<'a> Emit<'a> {
         self.plan.push(PTok::Src(kind_, k));
     }
     pub fn str_lit(&mut self, value: &str) {
-        let mut text = String::from("\"");
-        for ch in value.chars() {
-            match ch {
-                '"' => text.push_str("\\\""),
-                '\\' => text.push_str("\\\\"),
-                '\n' => text.push_str("\\n"),
-                '\r' => text.push_str("\\r"),
-                '\t' => text.push_str("\\t"),
-                '\0' => text.push_str("\\0"),
-                c => text.push(c),
-            }
-        }
-        text.push('"');
-        self.lit(kind::LIT_STR, text.as_bytes());
+        self.plan.push_str_lit(value);
     }
     pub fn byte_str_lit(&mut self, bytes: &[u8]) {
-        let mut text = String::from("b\"");
-        for &b in bytes {
-            match b {
-                b'"' => text.push_str("\\\""),
-                b'\\' => text.push_str("\\\\"),
-                0x20..=0x7e => text.push(b as char),
-                _ => text.push_str(&format!("\\x{b:02x}")),
-            }
-        }
-        text.push('"');
-        self.lit(kind::LIT_BYTE_STR, text.as_bytes());
+        self.plan.push_byte_str_lit(bytes);
     }
     pub fn int_lit(&mut self, n: u64) {
-        self.lit(kind::LIT_INT, n.to_string().as_bytes());
+        self.plan.push_int_lit(n);
     }
     /// Copies tokens `lo..hi` unchanged (contexts included).
     pub fn copy(&mut self, lo: usize, hi: usize) {
@@ -430,4 +478,32 @@ pub fn unquote(text: &[u8], kind_: u8) -> Option<String> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_alloc_lits_exact_bytes() {
+        let mut plan = BuiltinPlan::new(0);
+        plan.push_str_lit("");
+        plan.push_str_lit("hello world");
+        plan.push_str_lit("a\"b\\c\nd\re\tf\0λ🚀");
+        plan.push_byte_str_lit(b"");
+        plan.push_byte_str_lit(b"hi\"\\\x00\x0a\x1f ~\x7f\xff");
+        plan.push_int_lit(0);
+        plan.push_int_lit(42);
+        plan.push_int_lit(u64::MAX);
+        let out: Vec<&[u8]> =
+            plan.texts.iter().map(|&(_, lo, hi)| &plan.bytes[lo as usize..hi as usize]).collect();
+        assert_eq!(out[0], br#""""#);
+        assert_eq!(out[1], br#""hello world""#);
+        assert_eq!(out[2], "\"a\\\"b\\\\c\\nd\\re\\tf\\0λ🚀\"".as_bytes());
+        assert_eq!(out[3], br#"b"""#);
+        assert_eq!(out[4], br#"b"hi\"\\\x00\x0a\x1f ~\x7f\xff""#);
+        assert_eq!(out[5], b"0");
+        assert_eq!(out[6], b"42");
+        assert_eq!(out[7], b"18446744073709551615");
+    }
 }

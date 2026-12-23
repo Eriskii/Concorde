@@ -304,35 +304,34 @@ impl Fx<'_, '_, '_> {
     }
 
     /// The field patterns of a tuple-struct pattern: all children after its path (a field pattern can itself be a
-    /// path, `Some(Align::Left)`).
-    pub fn sub_pats(&self, pat: u32) -> Vec<u32> {
-        let kids = self.kids(pat);
+    /// path, `Some(Align::Left)`), borrowed directly from a stack-inline `Kids` slice.
+    #[inline]
+    pub fn sub_pats_slice<'k>(&self, kids: &'k [u32]) -> &'k [u32] {
         match kids.first() {
-            Some(&p) if self.nk(p) == k::PAT_PATH => kids[1..].to_vec(),
-            _ => kids.to_vec(),
+            Some(&p) if self.nk(p) == k::PAT_PATH => &kids[1..],
+            _ => kids,
         }
     }
 
-    /// `(pattern, field index)` pairs of a positional pattern list with an optional `..` among them.
-    pub fn positional(&self, pats: &[u32], nfields: usize) -> Vec<(u32, usize)> {
+    /// Iterates `(pattern, field index)` pairs of a positional pattern list with an optional `..` among them
+    /// without heap allocation (and without borrowing `self` during iteration).
+    #[inline]
+    pub fn positional<'p>(&self, pats: &'p [u32], nfields: usize) -> impl Iterator<Item = (u32, usize)> + 'p {
         let rest = pats.iter().position(|&p| self.nk(p) == k::PAT_REST);
-        let mut out = vec![];
-        for (i, &p) in pats.iter().enumerate() {
-            match rest {
-                Some(r) if i == r => {}
-                Some(r) if i > r => out.push((p, nfields - (pats.len() - i))),
-                _ => out.push((p, i)),
-            }
-        }
-        out
+        let len = pats.len();
+        pats.iter().enumerate().filter_map(move |(i, &p)| match rest {
+            Some(r) if i == r => None,
+            Some(r) if i > r => Some((p, nfields - (len - i))),
+            _ => Some((p, i)),
+        })
     }
 
     pub fn struct_fields(&mut self, pat: u32, def: u32) -> Vec<(u32, usize)> {
-        let fields = self.cx.f.fields.get(&def).cloned().unwrap_or_default();
+        let fields = self.cx.f.fields.get(&def).map_or(&[][..], Vec::as_slice);
         let mut out = vec![];
         for c in self.kids(pat) {
             if self.nk(c) == k::PAT_FIELD
-                && let Some(fi) = self.tb.body.field_pos(c, &fields, |f| self.cx.w.defs[f as usize].name)
+                && let Some(fi) = self.tb.body.field_pos(c, fields, |f| self.cx.w.defs[f as usize].name)
             {
                 out.push((c, fi));
             }
@@ -381,16 +380,17 @@ impl Fx<'_, '_, '_> {
                 self.test_pat(self.kids(pat)[0], rp, pt, fail)
             }
             k::PAT_TUPLE | k::PAT_TUPLE_STRUCT => {
+                let kids = self.kids(pat);
                 let (vi, pats) = if self.nk(pat) == k::PAT_TUPLE {
-                    (0, self.kids(pat).to_vec())
+                    (0, &kids[..])
                 } else {
                     let def = self.tuple_struct_def(pat, ty)?;
                     let vi = self.cx.variant_of_def(def);
                     self.test_variant(pl, ty, vi, fail)?;
-                    (vi, self.sub_pats(pat))
+                    (vi, self.sub_pats_slice(&kids))
                 };
                 let tys = self.field_tys(ty, vi)?;
-                for (p, fi) in self.positional(&pats, tys.len()) {
+                for (p, fi) in self.positional(pats, tys.len()) {
                     let fp = self.field_pl(pl, ty, vi, fi)?;
                     let fp = self.tail_meta(fp, pl, tys[fi]);
                     self.test_pat(p, fp, tys[fi], fail)?;
@@ -526,8 +526,8 @@ impl Fx<'_, '_, '_> {
     fn lit_slot(&mut self, pat: u32, sty: u8, signed: bool) -> R<Slot> {
         if self.nk(pat) == k::PAT_PATH {
             let r = self.tb.body.res[pat as usize];
-            let (def, args) = match self.tb.callee.get(&pat).cloned() {
-                Some((d, a)) => (d, a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?),
+            let (def, args) = match self.mono_callee(pat)? {
+                Some((d, a)) => (d, a),
                 None if concorde_resolve::consts::res::class(r) == concorde_resolve::consts::res::DEF => {
                     (concorde_resolve::consts::res::payload(r), vec![])
                 }

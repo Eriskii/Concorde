@@ -745,7 +745,8 @@ pub(super) fn classify_slots_fused(sc: &mut Scratch, ops: &[Op]) -> PassAInfo {
         match op.code {
             OP_COPY => has_copy = true,
             OP_CONST if matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) => has_const = true,
-            OP_ADDI if matches!(op.ty, TY_I64 | TY_PTR) && op.d != op.a => has_addi = true,
+            OP_ADDI if (matches!(op.ty, TY_I64 | TY_PTR) && op.d != op.a) || op.b == 0 => has_addi = true,
+            OP_SUBI | OP_ANDI | OP_ORI | OP_XORI | OP_SHLI | OP_LSHRI | OP_ASHRI if op.b == 0 => has_addi = true,
             OP_ICMP_EQ..=OP_ICMP_SLE => has_icmp = true,
             OP_PTRIDX => has_ptridx = true,
             _ => {}

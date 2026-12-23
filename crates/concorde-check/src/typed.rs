@@ -434,7 +434,9 @@ impl Chk<'_> {
             };
             tb.ty = vec![0; len];
             tb.pexp = vec![0; len];
-            tb.bm = self.bm[base..base + len].to_vec();
+            if with_verdicts {
+                tb.bm = self.bm[base..base + len].to_vec();
+            }
             // The first expression or pattern with an error type and with a variable left.
             let (mut err, mut left) = (None, None);
             for l in 0..len {

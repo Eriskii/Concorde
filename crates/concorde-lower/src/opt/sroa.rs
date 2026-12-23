@@ -23,6 +23,27 @@ use super::gvn::SlotInfo;
 
 const NOP: Op = Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
 
+/// Thread-local pooled scratch buffers for `promote_non_escaping_frameaddr` and `copy_prop_and_dce` (zero per-function
+/// heap allocations across 100k+ functions in `optimize_and_prune_reachable`).
+#[derive(Default)]
+struct SroaScratch {
+    writes: Vec<u16>,
+    bad_temp: Vec<bool>,
+    bad_copy: Vec<bool>,
+    ptr_off: Vec<u32>,
+    ptr_root: Vec<u32>,
+    reads: Vec<u32>,
+    is_head: Vec<bool>,
+    bb0_ssa: Vec<bool>,
+    global_alias: Vec<u32>,
+    bb_alias: Vec<u32>,
+    active: Vec<u32>,
+}
+
+thread_local! {
+    static SROA_SCRATCH: std::cell::RefCell<SroaScratch> = std::cell::RefCell::new(SroaScratch::default());
+}
+
 /// Maps a scalar byte length (`1, 2, 4, 8`) to its integer IR type for `OP_COPY`/`OP_LOAD`/`OP_STORE`.
 #[inline]
 fn scalar_int_ty(n: u32) -> Option<u8> {
@@ -156,13 +177,24 @@ pub fn promote_non_escaping_frameaddr(ops: &mut [Op], scalar_lim: u32) -> bool {
     if len <= 2 || ops[0].code != OP_PROLOGUE || ops[0].a == 0 {
         return false;
     }
-    if !ops[1..len].iter().any(|o| o.code == OP_FRAMEADDR) {
-        return false;
-    }
     let lim = scalar_lim.min(ops[0].a).min(32768);
     if lim == 0 {
         return false;
     }
+    if !ops[1..len]
+        .iter()
+        .any(|o| o.code == OP_FRAMEADDR && o.ty == TY_PTR && (o.flags & 7) == 0 && o.a < lim)
+    {
+        return false;
+    }
+    SROA_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        promote_non_escaping_frameaddr_with(ops, lim, &mut sc)
+    })
+}
+
+fn promote_non_escaping_frameaddr_with(ops: &mut [Op], lim: u32, sc: &mut SroaScratch) -> bool {
+    let len = ops.len();
     let lim_usize = lim as usize;
 
     // 1. Identify clean single-write (SSA) 8-byte pointer slots that are never aliased themselves.
@@ -171,9 +203,15 @@ pub fn promote_non_escaping_frameaddr(ops: &mut [Op], scalar_lim: u32) -> bool {
     //      at an interior offset of another local, even when allocated right after a 4/8 B local whose address is taken).
     //    - `bad_copy`: also poisoned across `[fa.a, fa.a + 32)` for any `OP_FRAMEADDR` so an `OP_COPY` into a struct
     //      field whose enclosing aggregate escaped via `OP_FRAMEADDR` is never falsely assumed SSA-immutable.
-    let mut writes = vec![0u16; lim_usize];
-    let mut bad_temp = vec![false; lim_usize];
-    let mut bad_copy = vec![false; lim_usize];
+    sc.writes.clear();
+    sc.writes.resize(lim_usize, 0);
+    sc.bad_temp.clear();
+    sc.bad_temp.resize(lim_usize, false);
+    sc.bad_copy.clear();
+    sc.bad_copy.resize(lim_usize, false);
+    let writes = &mut sc.writes;
+    let bad_temp = &mut sc.bad_temp;
+    let bad_copy = &mut sc.bad_copy;
     let mark_bad = |bad: &mut [bool], lo: usize, n: usize| {
         let hi = lo.saturating_add(n).min(bad.len());
         for b in &mut bad[lo.min(hi)..hi] {
@@ -184,15 +222,15 @@ pub fn promote_non_escaping_frameaddr(ops: &mut [Op], scalar_lim: u32) -> bool {
     for op in &ops[1..len] {
         match op.code {
             OP_FRAMEADDR => {
-                mark_bad(&mut bad_temp, op.a as usize, 1);
-                mark_bad(&mut bad_copy, op.a as usize, 32);
+                mark_bad(bad_temp, op.a as usize, 1);
+                mark_bad(bad_copy, op.a as usize, 32);
             }
             OP_COPYN => {
                 let n = op.b.max(1) as usize;
-                mark_bad(&mut bad_temp, op.d as usize, n);
-                mark_bad(&mut bad_temp, op.a as usize, n);
-                mark_bad(&mut bad_copy, op.d as usize, n);
-                mark_bad(&mut bad_copy, op.a as usize, n);
+                mark_bad(bad_temp, op.d as usize, n);
+                mark_bad(bad_temp, op.a as usize, n);
+                mark_bad(bad_copy, op.d as usize, n);
+                mark_bad(bad_copy, op.a as usize, n);
             }
             _ => {}
         }
@@ -204,8 +242,8 @@ pub fn promote_non_escaping_frameaddr(ops: &mut [Op], scalar_lim: u32) -> bool {
                 continue;
             }
             if asz != 8 || (off & 7) != 0 || off + 8 > lim_usize {
-                mark_bad(&mut bad_temp, off, asz.max(1));
-                mark_bad(&mut bad_copy, off, asz.max(1));
+                mark_bad(bad_temp, off, asz.max(1));
+                mark_bad(bad_copy, off, asz.max(1));
                 continue;
             }
             if !a.input {
@@ -220,8 +258,12 @@ pub fn promote_non_escaping_frameaddr(ops: &mut [Op], scalar_lim: u32) -> bool {
     };
 
     // 2. Seed known constant frame offsets + root `OP_FRAMEADDR` id, then propagate through `OP_COPY` and `OP_ADDI`.
-    let mut ptr_off = vec![u32::MAX; lim_usize];
-    let mut ptr_root = vec![u32::MAX; lim_usize];
+    sc.ptr_off.clear();
+    sc.ptr_off.resize(lim_usize, u32::MAX);
+    sc.ptr_root.clear();
+    sc.ptr_root.resize(lim_usize, u32::MAX);
+    let ptr_off = &mut sc.ptr_off;
+    let ptr_root = &mut sc.ptr_root;
     let mut roots: Vec<(usize, u32)> = Vec::new();
     let mut untracked_fa: Vec<u32> = Vec::new();
     for (i, op) in ops.iter().enumerate().take(len).skip(1) {
@@ -517,7 +559,9 @@ pub fn promote_non_escaping_frameaddr(ops: &mut [Op], scalar_lim: u32) -> bool {
     }
 
     // 4. Backward DCE of dead tracked pointer chains (`OP_COPY`, `OP_ADDI`, and root `OP_FRAMEADDR`).
-    let mut reads = vec![0u32; lim_usize];
+    sc.reads.clear();
+    sc.reads.resize(lim_usize, 0);
+    let reads = &mut sc.reads;
     for op in &ops[1..len] {
         if op.code == OP_NOP {
             continue;
@@ -567,10 +611,17 @@ pub fn promote_non_escaping_frameaddr(ops: &mut [Op], scalar_lim: u32) -> bool {
 /// Cleans up copy chains exposed by SROA, GVN, LICM, and unrolling so downstream `peephole` Pass D2
 /// (`x19..x26` pinning) and Pass F (`x12..x15` caching) operate on minimal clean scalar slots.
 pub fn copy_prop_and_dce(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) -> bool {
-    let len = ops.len();
-    if len <= 2 {
+    if ops.len() <= 2 {
         return false;
     }
+    SROA_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        copy_prop_and_dce_with(ops, fn_block_ops, fn_start, &mut sc)
+    })
+}
+
+fn copy_prop_and_dce_with(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize, sc: &mut SroaScratch) -> bool {
+    let len = ops.len();
     let slots = SlotInfo::analyze(ops);
     let cap = slots.sz.len();
     if cap == 0 {
@@ -578,7 +629,9 @@ pub fn copy_prop_and_dce(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) 
     }
 
     // Mark BB heads (including targets and fallthroughs after terminators).
-    let mut is_head = vec![false; len];
+    sc.is_head.clear();
+    sc.is_head.resize(len, false);
+    let is_head = &mut sc.is_head;
     is_head[1] = true;
     for &raw in fn_block_ops {
         let r = raw as usize;
@@ -594,7 +647,9 @@ pub fn copy_prop_and_dce(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) 
 
     // Identify clean SSA slots defined in entry BB0 (`OP_PARAM` / `OP_CONST` / `OP_GLOBALADDR` / `OP_FUNCADDR`),
     // which execute strictly once at function entry and can never be overwritten across loop backedges.
-    let mut bb0_ssa = vec![false; cap];
+    sc.bb0_ssa.clear();
+    sc.bb0_ssa.resize(cap, false);
+    let bb0_ssa = &mut sc.bb0_ssa;
     let entry_is_target = fn_block_ops.iter().any(|&raw| raw as usize == fn_start + 1);
     if !entry_is_target {
         for i in 1..len {
@@ -612,12 +667,17 @@ pub fn copy_prop_and_dce(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) 
     }
 
     // Persistent SSA alias table for copies from immutable entry-BB0 SSA slots (`d = copy a` where both SSA and `a` in BB0).
-    let mut global_alias = vec![u32::MAX; cap];
+    sc.global_alias.clear();
+    sc.global_alias.resize(cap, u32::MAX);
+    let global_alias = &mut sc.global_alias;
     let mut changed = false;
 
     // Intra-BB active copy map: `bb_alias[d] = src`, tracked via `active` list for O(active) reset/invalidation.
-    let mut bb_alias = vec![u32::MAX; cap];
-    let mut active: Vec<u32> = Vec::with_capacity(16);
+    sc.bb_alias.clear();
+    sc.bb_alias.resize(cap, u32::MAX);
+    let bb_alias = &mut sc.bb_alias;
+    sc.active.clear();
+    let active = &mut sc.active;
     let clear_bb = |bb_alias: &mut [u32], active: &mut Vec<u32>| {
         for &d in active.iter() {
             bb_alias[d as usize] = u32::MAX;
@@ -639,7 +699,7 @@ pub fn copy_prop_and_dce(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) 
 
     for i in 1..len {
         if is_head[i] {
-            clear_bb(&mut bb_alias, &mut active);
+            clear_bb(bb_alias, active);
         }
         let op = ops[i];
         if op.code == OP_NOP {
@@ -698,7 +758,7 @@ pub fn copy_prop_and_dce(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) 
         // 2. Update alias state on writes / calls.
         let op = ops[i];
         if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT | OP_TLSADDR | OP_INSN | OP_RAW_A64) {
-            clear_bb(&mut bb_alias, &mut active);
+            clear_bb(bb_alias, active);
             continue;
         }
         let (acc2, n2) = op_accesses(&op);
@@ -706,7 +766,7 @@ pub fn copy_prop_and_dce(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) 
             if !a.input {
                 let w = slot_of(&op, a.field);
                 if (w as usize) < cap {
-                    invalidate(w, &mut bb_alias, &mut active);
+                    invalidate(w, bb_alias, active);
                 }
             }
         }
@@ -741,7 +801,9 @@ pub fn copy_prop_and_dce(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) 
     }
 
     // 3. Recompute exact read counts and run backward pure-scalar DCE (eliminates dead copies & dead temps).
-    let mut reads = vec![0u32; cap];
+    sc.reads.clear();
+    sc.reads.resize(cap, 0);
+    let reads = &mut sc.reads;
     for op in &ops[1..len] {
         if op.code == OP_NOP {
             continue;
@@ -801,7 +863,8 @@ pub fn run_sroa(
         cur_len = nl;
         any = true;
     }
-    if promote_non_escaping_frameaddr(&mut fops[..cur_len], scalar_lim) {
+    let promoted_fa = promote_non_escaping_frameaddr(&mut fops[..cur_len], scalar_lim);
+    if promoted_fa {
         any = true;
     }
     if copy_prop_and_dce(&mut fops[..cur_len], fn_block_ops, fn_start) {
@@ -811,18 +874,18 @@ pub fn run_sroa(
         cur_len = super::compact_nops(fops, cur_len, fn_block_ops, fn_start);
     }
 
-    // Second sweep: if compaction freed slack for `OP_COPYN(len = 16)` OR round 1 promoted an outer `OP_FRAMEADDR`
-    // exposing a nested `&&T` / `&mut &mut T` pointer copy, run one more SROA + copy-prop + DCE pass.
-    if any
-        && ((cur_len < cap && fops[1..cur_len].iter().any(|o| o.code == OP_COPYN && o.b == 16))
-            || fops[1..cur_len].iter().any(|o| o.code == OP_FRAMEADDR))
-    {
+    // Second sweep: only re-run if compaction freed slack for `OP_COPYN(len = 16)` OR round 1 actually promoted an
+    // outer `OP_FRAMEADDR` exposing a nested `&&T` / `&mut &mut T` pointer copy (avoids re-scanning escaping
+    // `OP_FRAMEADDR`s that round 1 already rejected).
+    let want_copyn16 = cur_len < cap && fops[1..cur_len].iter().any(|o| o.code == OP_COPYN && o.b == 16);
+    let want_nested_fa = promoted_fa && fops[1..cur_len].iter().any(|o| o.code == OP_FRAMEADDR);
+    if any && (want_copyn16 || want_nested_fa) {
         let mut round2 = false;
-        if let Some(nl) = scalarize_copyn(fops, cur_len, cap, fn_block_ops, fn_start) {
+        if want_copyn16 && let Some(nl) = scalarize_copyn(fops, cur_len, cap, fn_block_ops, fn_start) {
             cur_len = nl;
             round2 = true;
         }
-        if promote_non_escaping_frameaddr(&mut fops[..cur_len], scalar_lim) {
+        if (round2 || want_nested_fa) && promote_non_escaping_frameaddr(&mut fops[..cur_len], scalar_lim) {
             round2 = true;
         }
         if round2 {

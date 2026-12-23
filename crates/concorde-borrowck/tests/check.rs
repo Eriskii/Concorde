@@ -224,7 +224,7 @@ mod e2e {
         f: Facts,
         snap: tyq::Snapshot,
         lifetimes: FxMap<u32, u8>,
-        copy_impls: FxMap<u32, Vec<u32>>,
+        copy_impls: tyq::CopyImpls,
         drop_adts: FxMap<u32, ()>,
         ar_head: Vec<u32>,
         ar_size: Vec<u32>,

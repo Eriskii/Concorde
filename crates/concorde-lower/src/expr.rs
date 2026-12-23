@@ -434,11 +434,13 @@ impl Fx<'_, '_, '_> {
 
     pub fn array_parts(&mut self, t: u32) -> R<(u32, u64)> {
         let e = self.cx.ent(t);
-        let c = self.cx.list(e[2]);
-        if c.len() >= 4 && c[0] == concorde_ty::consts::ck::VALUE {
-            Ok((e[1], c[2] as u64 | (c[3] as u64) << 32))
-        } else {
-            Err(format!("array length of {} is not a value", self.cx.show(t)))
+        let parsed = {
+            let c = self.cx.tcx().list(e[2]);
+            (c.len() >= 4 && c[0] == concorde_ty::consts::ck::VALUE).then(|| c[2] as u64 | (c[3] as u64) << 32)
+        };
+        match parsed {
+            Some(n) => Ok((e[1], n)),
+            None => Err(format!("array length of {} is not a value", self.cx.show(t))),
         }
     }
 

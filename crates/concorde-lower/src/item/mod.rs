@@ -136,6 +136,7 @@ impl<'a> Cx<'a> {
             sh: std::sync::Arc<crate::shared::Shared>,
             user_krate: u32,
             libs: std::sync::Arc<[crate::inst::LibKrate]>,
+            krate_table: Option<std::sync::Arc<crate::cx::KrateTable>>,
             target: concorde_load::TargetSpec,
             user_file: &'b str,
             panic_abort: bool,
@@ -169,6 +170,7 @@ impl<'a> Cx<'a> {
             sh: self.sh.clone(),
             user_krate: self.user_krate,
             libs: self.libs.clone(),
+            krate_table: self.krate_table.clone(),
             target: self.target,
             user_file: &self.user_file,
             panic_abort: self.panic_abort,
@@ -188,6 +190,7 @@ impl<'a> Cx<'a> {
             let mut cx = Cx {
                 user_krate: env.user_krate,
                 libs: env.libs.clone(),
+                krate_table: env.krate_table.clone(),
                 target: env.target,
                 user_file: env.user_file.to_string(),
                 panic_abort: env.panic_abort,
@@ -309,39 +312,63 @@ impl Fx<'_, '_, '_> {
     /// Reads the incoming parameters of the given types (after an optional sret pointer), as places.
     pub fn incoming(&mut self, tys: &[u32], ret: u32) -> R<Vec<Pl>> {
         let rabi = self.abi_of_ty(ret)?;
-        let mut irtys = vec![];
+        let n = tys.len();
+        let mut ir_arr = [0u8; 16];
+        let mut ir_len = 0usize;
+        let mut ir_vec = Vec::new();
+        let mut push_ir = |ty: u8| {
+            if ir_vec.is_empty() && ir_len < ir_arr.len() {
+                ir_arr[ir_len] = ty;
+                ir_len += 1;
+            } else {
+                if ir_vec.is_empty() {
+                    ir_vec.reserve(n + 1);
+                    ir_vec.extend_from_slice(&ir_arr[..ir_len]);
+                }
+                ir_vec.push(ty);
+            }
+        };
         if rabi == Abi::Ind {
-            irtys.push(TY_PTR);
+            push_ir(TY_PTR);
         }
-        let mut abis = vec![];
-        for &t in tys {
+        let mut abi_arr = [Abi::Zst; 16];
+        let mut abi_vec = Vec::new();
+        if n > abi_arr.len() {
+            abi_vec.reserve(n);
+        }
+        for (i, &t) in tys.iter().enumerate() {
             let a = self.abi_of_ty(t)?;
-            abis.push(a);
+            if n <= abi_arr.len() {
+                abi_arr[i] = a;
+            } else {
+                abi_vec.push(a);
+            }
             match a {
                 Abi::Zst => {}
-                Abi::W8 => irtys.push(TY_I64),
-                Abi::W16 => irtys.push(TY_I128),
-                Abi::Ind => irtys.push(TY_PTR),
+                Abi::W8 => push_ir(TY_I64),
+                Abi::W16 => push_ir(TY_I128),
+                Abi::Ind => push_ir(TY_PTR),
             }
         }
+        let irtys: &[u8] = if ir_vec.is_empty() { &ir_arr[..ir_len] } else { &ir_vec };
+        let abis: &[Abi] = if n <= abi_arr.len() { &abi_arr[..n] } else { &abi_vec };
         let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
-        let slots = crate::abi::emit_params_for(&mut self.b, is_x86, &irtys);
+        let slots = crate::abi::emit_params_for(&mut self.b, is_x86, irtys);
         let mut si = 0;
         if rabi == Abi::Ind {
             self.sret = Some(slots[0]);
             si = 1;
         }
-        let mut out = vec![];
-        for (i, a) in abis.iter().enumerate() {
+        let mut out = Vec::with_capacity(n);
+        for &a in abis {
             let pl = match a {
                 Abi::Zst => self.obj(0, 1),
                 Abi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
                 _ => Pl { b: Base::Fr(slots[si]), off: 0, meta: None },
             };
-            if *a != Abi::Zst {
+            if a != Abi::Zst {
                 si += 1;
             }
-            let _ = i;
             out.push(pl);
         }
         Ok(out)
@@ -384,7 +411,7 @@ impl Fx<'_, '_, '_> {
             return Fx::lower_foreign_shim(cx, m, key, fid);
         }
         let tb = cx.body_of(def)?;
-        let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
+        let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args);
         fx.edition = fx.cx.edition_of(def);
         fx.promote = matches!(fx.cx.w.kind(def), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD);
         // A panic must not unwind out of an `extern "C"` or `#[rustc_nounwind]` fn: its landing pads abort instead of
@@ -578,10 +605,7 @@ impl Fx<'_, '_, '_> {
     }
 
     pub fn const_value(&mut self, def: u32, n: u32, t: u32) -> R<V> {
-        let args = match self.tb.callee.get(&n).cloned() {
-            Some((_, a)) => a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?,
-            None => vec![],
-        };
+        let args = self.mono_callee(n)?.map_or_else(Vec::new, |(_, a)| a);
         self.const_inst(def, args, t)
     }
 

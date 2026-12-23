@@ -98,6 +98,8 @@ pub(crate) struct B<'a, 'c> {
     /// Shared lock-free per-build type/drop/sig cache (`type_bits`, `def_bits`, 64-stripe `sigs`, `all_drop_adts`).
     pub shared: &'c SharedCache,
     pub env: &'a [Clause],
+    /// Whether `k.env_copy_tys` contains any concrete (`HAS_PARAM == 0`) type with an explicit `T: Copy` clause.
+    pub env_has_concrete_copy: bool,
     /// Whether this body is a function or method (temporary `E0515` applies; not `const`/`static` items).
     pub is_fn_body: bool,
     /// The current block (a block without predecessors once the code is unreachable).
@@ -174,6 +176,22 @@ fn build_with(
     keep.split_fut_refs.clear();
     keep.path_ix.clear();
     keep.closures.clear();
+    keep.env_copy_tys.clear();
+    let mut env_has_concrete_copy = false;
+    if !env.is_empty() && cx.tys.copy_trait != 0 && cx.tys.copy_trait != concorde_ty::consts::UNSET {
+        for c in env {
+            if let Clause::Trait { trait_def, args } = *c
+                && trait_def == cx.tys.copy_trait
+                && let Some(&t) = cx.tys.list(args).first()
+                && !keep.env_copy_tys.contains(&t)
+            {
+                keep.env_copy_tys.push(t);
+                if cx.tys.ok(t) && cx.tys.ents[t as usize][3] & concorde_ty::consts::tf::HAS_PARAM == 0 {
+                    env_has_concrete_copy = true;
+                }
+            }
+        }
+    }
     if !tb.adj.is_empty() {
         if keep.has_adj.len() < body_len {
             keep.has_adj.resize(body_len, false);
@@ -194,6 +212,7 @@ fn build_with(
         copy_memo: &mut sc.copy,
         shared,
         env,
+        env_has_concrete_copy,
         is_fn_body,
         cur: 0,
         reachable: true,
@@ -261,6 +280,8 @@ pub struct Keep {
     pub tuple_inner_only_vals: Vec<(u32, u8)>,
     pub temp_ref_vals: Vec<(u32, u32)>,
     pub split_fut_refs: Vec<(u32, u32)>,
+    /// Pre-extracted self-types from `Clause::Trait { trait_def: Copy, args: [t] }` in the current body's param env.
+    pub env_copy_tys: Vec<u32>,
 }
 
 /// Controls how `borrow_expr_mode` flows the borrowed place's loans into the reference's `INNER` slot.
@@ -371,12 +392,13 @@ impl B<'_, '_> {
             return false;
         }
         // A type without parameters is `Copy` or not whatever the param env (unless `env` itself asserts `T: Copy`).
-        if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0
-            && (self.env.is_empty() || !self.cx.tys.env_has_copy(t, self.env))
-        {
+        if e[3] & concorde_ty::consts::tf::HAS_PARAM == 0 {
+            if self.env_has_concrete_copy && self.k.env_copy_tys.contains(&t) {
+                return true;
+            }
             return self.shared.copy_cached(self.cx, t, self.copy_memo);
         }
-        self.cx.tys.copy(t, self.env, self.copy_memo) == Copyness::Yes
+        self.cx.tys.copy_with_env_tys(t, &self.k.env_copy_tys, self.copy_memo) == Copyness::Yes
     }
 
     /// Loans in slot `from` flow into slot `to`.

@@ -34,7 +34,8 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
         NONE
     };
     let mut parent = vec![NONE; n];
-    let threads = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, PARENT_THREADS);
+    let cpu = concorde_cpu::Capabilities::global().cpu_threads;
+    let threads = if cpu <= 2 { 1 } else { cpu.clamp(1, PARENT_THREADS) };
     let per = n.div_ceil(threads).max(1);
     if threads == 1 || n < 1024 {
         for (e, o) in ex.expansions.iter().zip(&mut parent) {
@@ -95,8 +96,8 @@ pub(super) fn ranks(ex: &Expander) -> Vec<u32> {
     rank
 }
 
-/// Threads of `ranks`' walks up the arena (capped at 4 so it overlaps `dirty_and_exp_at` without oversubscribing).
-const PARENT_THREADS: usize = 4;
+/// Threads of `ranks`' walks up the arena (capped at 2 since `ranks` runs beside `dirty_marks` on `ex.pool`).
+const PARENT_THREADS: usize = 2;
 
 /// Expansion root node -> expansion: open addressing with a multiplicative hash (the walks of `ranks` look up about
 /// 150,000 nodes of the std graph; a `HashMap` costs 0.6 ms more there).

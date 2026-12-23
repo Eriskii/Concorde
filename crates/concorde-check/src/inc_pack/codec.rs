@@ -20,7 +20,6 @@ use crate::facts::Facts;
 use crate::prep::deleg::Deleg;
 use crate::typed::{CapT, ClosT, TypedBody};
 use concorde_ty::dump::DefPaths;
-use concorde_ty::interner::TyView;
 use concorde_ty::solve_cpu::goal::Clause;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::world::{DefInfo, ImplRec, LangDefs, Pred};
@@ -580,9 +579,7 @@ fn decode_tcx(bytes: &[u8]) -> Result<Tcx, String> {
     if d.pos != bytes.len() {
         return Err("CheckedPack: trailing bytes in tcx section".into());
     }
-    let mut tcx = Tcx::from_view(TyView { ents: &ents, pool: &pool, n_types: ents.len() }, pool.len());
-    tcx.freeze();
-    Ok(tcx)
+    Ok(Tcx::from_frozen_tables(&ents, &pool))
 }
 
 fn encode_world(w: &World) -> Vec<u8> {
@@ -741,7 +738,7 @@ fn decode_world(bytes: &[u8]) -> Result<World, String> {
     w.trait_tys = d.map_u32_vec_u32()?;
     w.trait_params = d.map_u32_vec_u32()?;
     let n_envs = d.u32()? as usize;
-    w.envs = Vec::with_capacity(n_envs);
+    let mut envs = Vec::with_capacity(n_envs);
     for _ in 0..n_envs {
         let m = d.u32()? as usize;
         let mut env = Vec::with_capacity(m);
@@ -752,9 +749,10 @@ fn decode_world(bytes: &[u8]) -> Result<World, String> {
                 t => return Err(format!("CheckedPack: invalid Clause tag {t}")),
             }
         }
-        w.envs.push(env);
+        envs.push(env);
     }
-    w.env_of = d.map_u32_u32()?;
+    let env_of = d.map_u32_u32()?;
+    w.set_envs(envs, env_of);
     w.discr_ty = d.map_u32_u32()?;
     if d.pos != bytes.len() {
         return Err("CheckedPack: trailing bytes in world section".into());
@@ -790,17 +788,19 @@ fn encode_facts(f: &Facts) -> Vec<u8> {
     e.u32_slice(&f.module_of);
     e.map_u32_u32(&f.field_vis);
     e.u32_slice(&f.krate);
-    // Flat string blob for `syms`: 1 contiguous byte slice + length table (fast encode/decode!).
-    e.u32(f.syms.len() as u32);
+    // Flat string blob for `syms`: 1 contiguous byte slice + length table (streamed directly, 0 temp Vecs).
+    let n_syms = f.syms.len() as u32;
     let total_sym_bytes: usize = f.syms.iter().map(String::len).sum();
-    let mut sym_lens: Vec<u32> = Vec::with_capacity(f.syms.len());
-    let mut sym_blob: Vec<u8> = Vec::with_capacity(total_sym_bytes);
+    e.buf.reserve(12 + f.syms.len() * 4 + total_sym_bytes);
+    e.u32(n_syms);
+    e.u32(n_syms);
     for s in &f.syms {
-        sym_lens.push(s.len() as u32);
-        sym_blob.extend_from_slice(s.as_bytes());
+        e.u32(s.len() as u32);
     }
-    e.u32_slice(&sym_lens);
-    e.bytes(&sym_blob);
+    e.u32(total_sym_bytes as u32);
+    for s in &f.syms {
+        e.buf.extend_from_slice(s.as_bytes());
+    }
 
     e.u32(f.sym_static);
     e.u32(f.sym_anon);
@@ -1456,4 +1456,32 @@ fn decode_pack_opts(bytes: &[u8], verify_checksum: bool) -> Result<CheckedPack, 
         lang: OnceLock::new(),
         sym_by_name: OnceLock::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_ty::consts::tk;
+    use concorde_ty::interner::TyView;
+
+    #[test]
+    fn tcx_and_facts_streamed_syms_codec_roundtrip() {
+        let mut tcx = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let u32_ty = tcx.mk(tk::UINT, 32, 0);
+        let ref_u32 = tcx.mk(tk::REF, u32_ty, 0);
+        let tup = tcx.tuple(&[u32_ty, ref_u32]);
+        tcx.freeze();
+
+        let tcx_bytes = encode_tcx(&tcx);
+        let mut tcx2 = decode_tcx(&tcx_bytes).expect("decode_tcx");
+        assert_eq!(tcx2.flag_fixups_left(), 0);
+        assert_eq!(tcx2.mk(tk::REF, u32_ty, 0), ref_u32);
+        assert_eq!(tcx2.tuple(&[u32_ty, ref_u32]), tup);
+
+        let mut facts = Facts::default();
+        facts.syms = vec![String::new(), "alpha".into(), "beta_gamma".into(), "🦀".into()];
+        let f_bytes = encode_facts(&facts);
+        let facts2 = decode_facts(&f_bytes).expect("decode_facts");
+        assert_eq!(facts2.syms, facts.syms);
+    }
 }

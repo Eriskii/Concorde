@@ -538,8 +538,10 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     }
     validate_args(args).map_err(fail)?;
     let target = crate::parse_target(args).map_err(fail)?;
-    // The same settings `concorde build` reads, with rustc's default edition (2015).
-    let mut cfg = crate::cfg_of(args, 2015, target);
+    let for_compile = builds_program(args);
+    // The same settings `concorde build` reads, with rustc's default edition (2015); skip hardware/thread/superopt
+    // discovery on non-compiled `--crate-type=lib` manifests and `--print` probes.
+    let mut cfg = crate::cli::cfg_of_with_mode(args, 2015, target, for_compile);
     cfg.json_errors = report.json;
     let input = input(args);
     let codegen = crate::codegen_opts(args);
@@ -646,7 +648,8 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
             written.push((meta_path(), "metadata"));
         }
         let root = std::fs::canonicalize(&cfg.file).map_err(|e| fail(format!("{}: {e}", cfg.file)))?;
-        let m = libs::manifest_of_src(&cfg, &ty, &root, &src).map_err(fail)?;
+        let include_tests = cfg.cfgs.iter().any(|c| c == "test");
+        let (m, files, data) = libs::manifest_of_src_with_files(&cfg, &ty, &root, &src, include_tests).map_err(fail)?;
         let text = m.to_text();
         // The metadata first: what Cargo's pipelining waits for.
         written.sort_by_key(|w| w.1 != "metadata");
@@ -655,9 +658,8 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
             report.artifact(p, kind);
         }
         if let Some(d) = &dep_info {
-            let files = crate_files(&m, &src).map_err(fail)?;
             let targets: Vec<PathBuf> = written.iter().map(|w| w.0.clone()).collect();
-            write_dep_info(d, &targets, &files.0, &files.1).map_err(fail)?;
+            write_dep_info(d, &targets, &files, &data).map_err(fail)?;
             report.artifact(d, "dep-info");
         }
         return Ok(Job::Exit(0));
@@ -704,6 +706,9 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
 /// rustc's E0554 on a stable toolchain: `#![feature]` (also through a `cfg_attr` that holds) in a crate root, unless
 /// `RUSTC_BOOTSTRAP` is `1` or lists the crate (`-1` forbids it everywhere).
 pub(crate) fn feature_gate(src: &str, name: &str, cfg: &Cfg) -> Result<(), String> {
+    if !src.contains("feature") {
+        return Ok(());
+    }
     let boot = std::env::var("RUSTC_BOOTSTRAP").unwrap_or_default();
     if boot == "1" || boot.split(',').any(|c| c.trim() == name) {
         return Ok(());
@@ -784,25 +789,33 @@ pub(crate) fn inner_attrs(src: &str) -> Vec<String> {
     v
 }
 
-/// The source files (modules + `include!`) and data files (`include_str!` / `include_bytes!`) of the crate `m`
-/// describes, walked directly via `modwalk` (zero `concorde_load::Loader` startup/lex overhead on `.rlib` manifests).
-fn crate_files(m: &libs::Manifest, root_src: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    // Fast path for single-file crates: without `mod` or `include`, the crate has only its root file.
-    if !root_src.contains("mod") && !root_src.contains("include") {
-        return Ok((vec![m.root.clone()], vec![]));
-    }
-    let include_tests = m.cfgs.iter().any(|c| c == "test");
-    Ok(crate::modwalk::crate_files_with_data(&m.root, Some(root_src), include_tests))
-}
-
 /// A Makefile-style dep-info file, as rustc writes it: one rule per output naming every source, then an empty rule per
 /// source (so that a deleted file does not break `make`).
 pub fn write_dep_info(path: &Path, targets: &[PathBuf], files: &[PathBuf], data: &[PathBuf]) -> Result<(), String> {
+    use std::borrow::Cow;
     use std::fmt::Write as _;
-    let esc = |p: &Path| p.to_string_lossy().replace(' ', "\\ ");
-    let mut seen: concorde_cpu::FxSet<String> = concorde_cpu::FxSet::default();
-    let deps: Vec<String> = files.iter().chain(data).map(|p| esc(p)).filter(|d| seen.insert(d.clone())).collect();
-    let all = deps.join(" ");
+    fn esc(p: &Path) -> Cow<'_, str> {
+        let s = p.to_string_lossy();
+        if s.contains(' ') { Cow::Owned(s.replace(' ', "\\ ")) } else { s }
+    }
+    let mut seen: concorde_cpu::FxSet<&Path> =
+        concorde_cpu::FxSet::with_capacity_and_hasher(files.len() + data.len(), Default::default());
+    let mut deps: Vec<Cow<'_, str>> = Vec::with_capacity(files.len() + data.len());
+    let mut all_len = 0usize;
+    for p in files.iter().chain(data) {
+        if seen.insert(p.as_path()) {
+            let e = esc(p);
+            all_len += e.len() + 1;
+            deps.push(e);
+        }
+    }
+    let mut all = String::with_capacity(all_len);
+    for (i, d) in deps.iter().enumerate() {
+        if i > 0 {
+            all.push(' ');
+        }
+        all.push_str(d);
+    }
     let mut s = String::with_capacity((targets.len() + 2) * (all.len() + 64));
     for t in std::iter::once(path).chain(targets.iter().map(PathBuf::as_path)) {
         let _ = writeln!(s, "{}: {all}\n", esc(t));

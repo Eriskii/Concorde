@@ -74,6 +74,10 @@ pub(crate) struct ShardCheckCache<'w> {
     imp_stack: Vec<u32>,
     imp_tys: Vec<u32>,
     imp_lists: Vec<u32>,
+    q1: Vec<Query>,
+    q1_at: Vec<u32>,
+    is_path: FxMap<u32, u32>,
+    q2: Vec<Query>,
     syn: Option<Syn>,
     exp_scr: ExpandScratch,
 }
@@ -101,16 +105,20 @@ impl<'w> ShardCheckCache<'w> {
     }
 }
 
+/// Chunk size of `OnDemand::slots`: avoids eagerly allocating and zero-faulting ~3.5 MB of `OnceLock`s on every
+/// build when on-demand checking touches only ~1-2% of std defs (matches `DefPaths::MADE_CHUNK`).
+const SLOT_CHUNK: usize = 256;
+
 /// Shared, lock-free on-demand checker attached to [`crate::session::Session::on_demand`].
 pub struct OnDemand {
     /// Frozen base interner shared by all lowering shards (`env.tcx` right before lowering).
     base_tcx: Tcx,
     /// Prefix bounds of `base_tcx` (`Base::of(&base_tcx)`).
     base: Base,
-    /// Per-def lock-free cache indexed by real `def < n_defs` (boxed: 16 B/slot instead of ~550 B inline).
-    slots: Vec<OnceLock<Option<Box<CheckedDef>>>>,
-    /// Shared `Lang` (and its `deref_adts`/`coerce_adts` caches) across all lowering shards.
-    lang: OnceLock<Lang>,
+    /// Total number of real defs (`0..n_defs`).
+    n_defs: usize,
+    /// Per-def lock-free cache chunked into `SLOT_CHUNK`-def blocks (`~14 KB` upfront instead of `~3.5 MB`).
+    slots: Vec<OnceLock<Box<[OnceLock<Option<Box<CheckedDef>>>]>>>,
     /// Well-known `for await` / `do yeet` defs, resolved once lazily only if an on-demand body has `b.wk == true`.
     wk_defs: OnceLock<[u32; for_await::N_WK]>,
     /// Overflow closure allocator & table (`owner >= MAX_PACKED_DEF` or `> 512` closures in a single body).
@@ -131,13 +139,14 @@ impl OnDemand {
     pub fn new(mut base_tcx: Tcx, n_defs: usize) -> Arc<OnDemand> {
         base_tcx.freeze();
         let base = Base::of(&base_tcx);
-        let mut slots = Vec::with_capacity(n_defs);
-        slots.resize_with(n_defs, OnceLock::new);
+        let n_chunks = n_defs.div_ceil(SLOT_CHUNK);
+        let mut slots = Vec::with_capacity(n_chunks);
+        slots.resize_with(n_chunks, OnceLock::new);
         Arc::new(OnDemand {
             base_tcx,
             base,
+            n_defs,
             slots,
-            lang: OnceLock::new(),
             wk_defs: OnceLock::new(),
             overflow_next: AtomicU32::new(0),
             overflow_closures: RwLock::new(FxMap::default()),
@@ -148,6 +157,28 @@ impl OnDemand {
             lazy_parsed_count: AtomicUsize::new(0),
             check_ns: AtomicU64::new(0),
         })
+    }
+
+    #[inline]
+    fn slot_if_init(&self, def: u32) -> Option<&OnceLock<Option<Box<CheckedDef>>>> {
+        let idx = def as usize;
+        if idx >= self.n_defs {
+            return None;
+        }
+        self.slots.get(idx / SLOT_CHUNK)?.get()?.get(idx % SLOT_CHUNK)
+    }
+
+    #[inline]
+    fn slot_or_init(&self, def: u32) -> Option<&OnceLock<Option<Box<CheckedDef>>>> {
+        let idx = def as usize;
+        if idx >= self.n_defs {
+            return None;
+        }
+        let chunk = self
+            .slots
+            .get(idx / SLOT_CHUNK)?
+            .get_or_init(|| std::iter::repeat_with(OnceLock::new).take(SLOT_CHUNK).collect());
+        chunk.get(idx % SLOT_CHUNK)
     }
 
     /// Returns `Some((owner_def, closure_node))` if `def` is an on-demand closure stand-in DefId (O(1) lock-free for
@@ -163,7 +194,7 @@ impl OnDemand {
         let packed = def & !(ON_DEMAND_CLOSURE_BIT | OVERFLOW_CLOSURE_BIT);
         let owner = packed >> CLOSURE_SHIFT;
         let ord = (packed & CLOSURE_MASK) as usize;
-        let cd = self.slots.get(owner as usize)?.get()?.as_deref()?;
+        let cd = self.slot_if_init(owner)?.get()?.as_deref()?;
         let node = *cd.closure_nodes().get(ord)?;
         (node != NONE).then_some((owner, node))
     }
@@ -171,7 +202,7 @@ impl OnDemand {
     /// Lock-free O(1) lookup for an already-checked zero-delta body (valid in every shard's `Tcx` without rewriting).
     #[inline]
     pub fn get_closed(&self, def: u32) -> Option<Arc<TypedBody>> {
-        match self.slots.get(def as usize)?.get()?.as_deref()? {
+        match self.slot_if_init(def)?.get()?.as_deref()? {
             CheckedDef::Closed { tb, .. } => Some(tb.clone()),
             CheckedDef::Delta { .. } => None,
         }
@@ -180,7 +211,7 @@ impl OnDemand {
     /// Materializes `def`'s already-checked `TypedBody` into `dst_tcx` (for `mangle::SymCx` / symbol naming).
     /// Returns `None` if `def` has not been checked yet or had no body.
     pub fn materialize_if_checked(&self, def: u32, dst_tcx: &mut Tcx) -> Option<Arc<TypedBody>> {
-        let cd = self.slots.get(def as usize)?.get()?.as_deref()?;
+        let cd = self.slot_if_init(def)?.get()?.as_deref()?;
         let (mut stack, mut m_tys, mut m_lists) = (Vec::new(), Vec::new(), Vec::new());
         Some(self.materialize(cd, dst_tcx, &mut stack, &mut m_tys, &mut m_lists).0)
     }
@@ -228,11 +259,12 @@ impl OnDemand {
         def: u32,
         f: &'w Facts,
         w: &'w World,
+        lang: &Lang,
         prov: &Provider<'_>,
         dst_tcx: &mut Tcx,
         cache: &mut ShardCheckCache<'w>,
     ) -> Option<(Arc<TypedBody>, bool)> {
-        let slot = self.slots.get(def as usize)?;
+        let slot = self.slot_or_init(def)?;
         if let Some(cached) = slot.get() {
             return cached.as_deref().map(|cd| {
                 self.materialize(cd, dst_tcx, &mut cache.imp_stack, &mut cache.imp_tys, &mut cache.imp_lists)
@@ -244,7 +276,6 @@ impl OnDemand {
                 self.missing_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             };
-            let lang = self.lang.get_or_init(|| Lang::new(f));
             let cd = self.check_body_inner(def, body, f, w, lang, cache);
             self.checked_count.fetch_add(1, Ordering::Relaxed);
             self.check_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -267,11 +298,11 @@ impl OnDemand {
         dst_tcx: &mut Tcx,
         cache: &mut ShardCheckCache<'w>,
     ) -> Option<(Arc<TypedBody>, bool)> {
-        let slot = self.slots.get(def as usize)?;
+        let slot = self.slot_or_init(def)?;
         let cached = slot.get_or_init(|| {
             let t0 = Instant::now();
-            let lang = self.lang.get_or_init(|| Lang::new(f));
-            let cd = self.check_body_inner(def, body, f, w, lang, cache);
+            let lang = Lang::new(f);
+            let cd = self.check_body_inner(def, body, f, w, &lang, cache);
             self.checked_count.fetch_add(1, Ordering::Relaxed);
             self.check_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             Some(Box::new(cd))
@@ -314,7 +345,7 @@ impl OnDemand {
                     &mut cache.rec_buf,
                 );
             } else {
-                resolve_one_cpu(prov, facts, sworld, body);
+                resolve_one_cpu(prov, facts, sworld, body, cache);
             }
         };
         let mut body = if matches!(arena.kind(fnode as usize), k::REUSE | k::REUSE_ITEM) {
@@ -347,7 +378,7 @@ impl OnDemand {
             } else {
                 let syn = match cache.syn.as_mut() {
                     Some(s) => s,
-                    None => cache.syn.insert(Syn::new(1).ok()?),
+                    None => cache.syn.insert(Syn::shared().ok()?),
                 };
                 let lb = prov.ex.parse_lazy_body_ro(syn, &mut cache.exp_scr, leaf).ok()??;
                 self.lazy_parsed_count.fetch_add(1, Ordering::Relaxed);
@@ -573,35 +604,40 @@ enum ChkAttempt {
 }
 
 /// Lock-free CPU path resolution for a single on-demand body that lacks pre-computed GPU `BodyRes` records
-/// (uses `locals::Walker` + `Resolved::query_cpu` with zero GPU calls).
-fn resolve_one_cpu(prov: &Provider<'_>, facts: &Facts, sworld: &World, b: &mut Body) {
+/// (uses `locals::Walker` + `Resolved::query_cpu` with zero GPU calls, reusing `ShardCheckCache` scratch buffers).
+fn resolve_one_cpu(prov: &Provider<'_>, facts: &Facts, sworld: &World, b: &mut Body, cache: &mut ShardCheckCache<'_>) {
     let arena = prov.refs.corpus.input().arena;
     let scope = prov.dump.defs[b.def as usize].module;
-    let mut q1 = Vec::new();
-    let mut q1_at = Vec::new();
+    cache.q1.clear();
+    cache.q1_at.clear();
     for n in 0..b.len() as u32 {
         if b.kind[n as usize] == k::PAT_IDENT && b.fl(n) & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0 {
             let sym = b.payload[n as usize];
             if !(0x1000_0000..0x2000_0000).contains(&sym) {
-                q1.push(Query { segs: vec![sym], scope, def: b.def, ns: NS_VALUE });
-                q1_at.push(n);
+                cache.q1.push(Query { segs: vec![sym], scope, def: b.def, ns: NS_VALUE });
+                cache.q1_at.push(n);
             }
         }
     }
-    let mut is_path: FxMap<u32, u32> = FxMap::default();
-    if !q1.is_empty() {
-        let r1 = prov.refs.resolved.query_cpu(&arena, &q1);
-        for (i, &n) in q1_at.iter().enumerate() {
+    cache.is_path.clear();
+    if !cache.q1.is_empty() {
+        let r1 = prov.refs.resolved.query_cpu(&arena, &cache.q1);
+        for (i, &n) in cache.q1_at.iter().enumerate() {
             if bodies::is_pat_item_def(sworld, facts, r1[i]) {
-                is_path.insert(n, r1[i].res);
+                cache.is_path.insert(n, r1[i].res);
             }
         }
     }
-    let mut qs = bodies::walk_body_locals(b, &is_path);
+    let mut qs = bodies::walk_body_locals(b, &cache.is_path);
     if !qs.is_empty() {
-        let q2: Vec<Query> =
-            qs.iter_mut().map(|q| Query { segs: std::mem::take(&mut q.segs), scope, def: b.def, ns: q.ns }).collect();
-        let r2 = prov.refs.resolved.query_cpu(&arena, &q2);
+        cache.q2.clear();
+        cache.q2.extend(qs.iter_mut().map(|q| Query {
+            segs: std::mem::take(&mut q.segs),
+            scope,
+            def: b.def,
+            ns: q.ns,
+        }));
+        let r2 = prov.refs.resolved.query_cpu(&arena, &cache.q2);
         for (q, r) in qs.iter().zip(r2) {
             if b.res[q.node as usize] == 0 {
                 b.res[q.node as usize] = r.res;

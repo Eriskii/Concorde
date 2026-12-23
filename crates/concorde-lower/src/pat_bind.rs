@@ -77,9 +77,10 @@ impl Fx<'_, '_, '_> {
                 let def = self.tuple_struct_def(pat, ty)?;
                 let vi = self.cx.variant_of_def(def);
                 let tys = self.field_tys(ty, vi)?;
-                let pats = self.sub_pats(pat);
-                let fields: Vec<(u32, usize)> = self.positional(&pats, tys.len());
-                self.bind_fields(pl, ty, vi, &tys, fields.into_iter().map(|(p, fi)| (p, fi, false)), origin, path)
+                let kids = self.kids(pat);
+                let pats = self.sub_pats_slice(&kids);
+                let fields = self.positional(pats, tys.len()).map(|(p, fi)| (p, fi, false));
+                self.bind_fields(pl, ty, vi, &tys, fields, origin, path)
             }
             k::PAT_STRUCT => {
                 let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);
@@ -170,8 +171,9 @@ impl Fx<'_, '_, '_> {
                         let def = self.pat_def(pat).ok_or("tuple-struct pattern path")?;
                         let vi = self.cx.variant_of_def(def);
                         let n = self.field_tys(ty, vi)?.len();
-                        let pats = self.sub_pats(pat);
-                        (vi, self.positional(&pats, n).into_iter().map(|(p, fi)| (p, fi, false)).collect())
+                        let kids = self.kids(pat);
+                        let pats = self.sub_pats_slice(&kids);
+                        (vi, self.positional(pats, n).map(|(p, fi)| (p, fi, false)).collect())
                     }
                     _ => {
                         let def = self.pat_def(pat).unwrap_or_else(|| self.cx.ent(ty)[1]);

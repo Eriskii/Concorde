@@ -512,12 +512,13 @@ pub(super) fn pass_b_copy_const_fold(
                 }
             }
         }
-        // Fold `OP_CONST` into immediate arithmetic/shift/compare forms (`TY_I8..=TY_I64 | TY_PTR`).
-        let orig_code = op.code;
-        let orig_flags = op.flags;
+        // Fold `OP_CONST`, algebraic identities, unary/binary constant evaluation, chained `OP_ADDI`, and constant-index
+        // `OP_PTRIDX` (`TY_I8..=TY_I64 | TY_PTR`).
+        let (orig_code, orig_flags, orig_a, orig_b) = (op.code, op.flags, op.a, op.b);
         if matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let sz = tsz(op.ty) as u8;
-            let mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
+            let bits = (sz as u32) * 8;
+            let mask = if sz >= 8 { u64::MAX } else { (1u64 << bits) - 1 };
             let get_const = |s: u32| -> Option<u64> {
                 let si = s as usize;
                 (si < max_off && sc.slots[si].sz == sz)
@@ -528,17 +529,37 @@ pub(super) fn pass_b_copy_const_fold(
             let copy_or_nop = |d: u32, a: u32, ty: u8| {
                 if d == a { NOP } else { Op { code: OP_COPY, ty, flags: 0, d, a, b: 0 } }
             };
+            let make_const = |d: u32, ty: u8, v: u64, m: u64| {
+                let mv = v & m;
+                Op { code: OP_CONST, ty, flags: 0, d, a: mv as u32, b: (mv >> 32) as u32 }
+            };
+            let sext_val = |v: u64, b: u32| -> i64 {
+                let sh = 64 - b;
+                ((v << sh) as i64) >> sh
+            };
             match op.code {
                 OP_ADD if op.ty != TY_PTR => {
-                    if let Some(v) = get_const(op.b).filter(|&v| v <= u32::MAX as u64) {
-                        *op = Op { code: OP_ADDI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
-                    } else if let Some(v) = get_const(op.a).filter(|&v| v <= u32::MAX as u64) {
-                        *op = Op { code: OP_ADDI, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
+                    match (get_const(op.a), get_const(op.b)) {
+                        (Some(va), Some(vb)) => *op = make_const(op.d, op.ty, va.wrapping_add(vb), mask),
+                        (None, Some(v)) if (v & mask) == 0 => *op = copy_or_nop(op.d, op.a, op.ty),
+                        (Some(v), None) if (v & mask) == 0 => *op = copy_or_nop(op.d, op.b, op.ty),
+                        (None, Some(v)) if v <= u32::MAX as u64 => {
+                            *op = Op { code: OP_ADDI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
+                        }
+                        (Some(v), None) if v <= u32::MAX as u64 => {
+                            *op = Op { code: OP_ADDI, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
+                        }
+                        _ => {}
                     }
                 }
                 OP_SUB if op.ty != TY_PTR => {
-                    if let Some(v) = get_const(op.b).filter(|&v| v <= u32::MAX as u64) {
-                        *op = Op { code: OP_SUBI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
+                    match (get_const(op.a), get_const(op.b)) {
+                        (Some(va), Some(vb)) => *op = make_const(op.d, op.ty, va.wrapping_sub(vb), mask),
+                        (None, Some(v)) if (v & mask) == 0 => *op = copy_or_nop(op.d, op.a, op.ty),
+                        (None, Some(v)) if v <= u32::MAX as u64 => {
+                            *op = Op { code: OP_SUBI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
+                        }
+                        _ => {}
                     }
                 }
                 OP_AND | OP_OR | OP_XOR if op.ty != TY_PTR => {
@@ -548,55 +569,223 @@ pub(super) fn pass_b_copy_const_fold(
                         OP_OR => OP_ORI,
                         _ => OP_XORI,
                     };
-                    if let Some(v) = get_const(op.b).map(|x| x & mask).filter(|&v| v < lim) {
-                        *op = Op { code: imm_code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
-                    } else if let Some(v) = get_const(op.a).map(|x| x & mask).filter(|&v| v < lim) {
-                        *op = Op { code: imm_code, ty: op.ty, flags: 0, d: op.d, a: op.b, b: v as u32 };
+                    match (get_const(op.a), get_const(op.b)) {
+                        (Some(va), Some(vb)) => {
+                            let res = match op.code {
+                                OP_AND => va & vb,
+                                OP_OR => va | vb,
+                                _ => va ^ vb,
+                            };
+                            *op = make_const(op.d, op.ty, res, mask);
+                        }
+                        (ca, cb) => {
+                            let one = cb
+                                .map(|x| (x & mask, op.a))
+                                .or_else(|| ca.map(|x| (x & mask, op.b)));
+                            if let Some((v, other)) = one {
+                                if op.code == OP_AND && v == 0 {
+                                    *op = make_const(op.d, op.ty, 0, mask);
+                                } else if (op.code == OP_AND && v == mask)
+                                    || (matches!(op.code, OP_OR | OP_XOR) && v == 0)
+                                {
+                                    *op = copy_or_nop(op.d, other, op.ty);
+                                } else if op.code == OP_OR && v == mask {
+                                    *op = make_const(op.d, op.ty, mask, mask);
+                                } else if v < lim {
+                                    *op = Op { code: imm_code, ty: op.ty, flags: 0, d: op.d, a: other, b: v as u32 };
+                                }
+                            }
+                        }
                     }
                 }
                 OP_SHL | OP_LSHR | OP_ASHR if op.ty != TY_PTR => {
-                    if let Some(v) = get_const(op.b).filter(|&v| v < (sz as u64) * 8) {
-                        *op = if v == 0 {
-                            copy_or_nop(op.d, op.a, op.ty)
+                    if let Some(vb) = get_const(op.b).map(|x| x & mask).filter(|&v| v < bits as u64) {
+                        if let Some(va) = get_const(op.a) {
+                            let res = match op.code {
+                                OP_SHL => va << vb,
+                                OP_LSHR => (va & mask) >> vb,
+                                _ => (sext_val(va, bits) >> vb) as u64,
+                            };
+                            *op = make_const(op.d, op.ty, res, mask);
+                        } else if vb == 0 {
+                            *op = copy_or_nop(op.d, op.a, op.ty);
                         } else {
                             let code = match op.code {
                                 OP_SHL => OP_SHLI,
                                 OP_LSHR => OP_LSHRI,
                                 _ => OP_ASHRI,
                             };
-                            Op { code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 }
-                        };
+                            *op = Op { code, ty: op.ty, flags: 0, d: op.d, a: op.a, b: vb as u32 };
+                        }
                     }
                 }
                 OP_UDIV if op.ty != TY_PTR => {
-                    if let Some(v) = get_const(op.b).map(|x| x & mask).filter(|&v| v > 0 && v.is_power_of_two()) {
-                        *op = if v == 1 {
-                            copy_or_nop(op.d, op.a, op.ty)
-                        } else {
-                            Op { code: OP_LSHRI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v.trailing_zeros() }
-                        };
+                    if let Some(vb) = get_const(op.b).map(|x| x & mask).filter(|&v| v > 0) {
+                        if let Some(va) = get_const(op.a) {
+                            *op = make_const(op.d, op.ty, (va & mask) / vb, mask);
+                        } else if vb.is_power_of_two() {
+                            *op = if vb == 1 {
+                                copy_or_nop(op.d, op.a, op.ty)
+                            } else {
+                                Op { code: OP_LSHRI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: vb.trailing_zeros() }
+                            };
+                        }
                     }
                 }
                 OP_UREM if op.ty != TY_PTR => {
-                    if let Some(v) = get_const(op.b).map(|x| x & mask).filter(|&v| v > 0 && v.is_power_of_two()) {
-                        if v == 1 {
-                            *op = Op { code: OP_CONST, ty: op.ty, flags: 0, d: op.d, a: 0, b: 0 };
-                        } else if v - 1 < 65536 {
-                            *op = Op { code: OP_ANDI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: (v - 1) as u32 };
+                    if let Some(vb) = get_const(op.b).map(|x| x & mask).filter(|&v| v > 0) {
+                        if let Some(va) = get_const(op.a) {
+                            *op = make_const(op.d, op.ty, (va & mask) % vb, mask);
+                        } else if vb.is_power_of_two() {
+                            if vb == 1 {
+                                *op = make_const(op.d, op.ty, 0, mask);
+                            } else if vb - 1 < 65536 {
+                                *op = Op { code: OP_ANDI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: (vb - 1) as u32 };
+                            }
                         }
                     }
                 }
                 OP_MUL if op.ty != TY_PTR => {
-                    let pow2 = get_const(op.b)
-                        .map(|x| (x & mask, op.a))
-                        .filter(|&(v, _)| v == 0 || v.is_power_of_two())
-                        .or_else(|| get_const(op.a).map(|x| (x & mask, op.b)).filter(|&(v, _)| v == 0 || v.is_power_of_two()));
-                    if let Some((v, other)) = pow2 {
-                        *op = match v {
-                            0 => Op { code: OP_CONST, ty: op.ty, flags: 0, d: op.d, a: 0, b: 0 },
-                            1 => copy_or_nop(op.d, other, op.ty),
-                            _ => Op { code: OP_SHLI, ty: op.ty, flags: 0, d: op.d, a: other, b: v.trailing_zeros() },
+                    if let (Some(va), Some(vb)) = (get_const(op.a), get_const(op.b)) {
+                        *op = make_const(op.d, op.ty, va.wrapping_mul(vb), mask);
+                    } else {
+                        let pow2 = get_const(op.b)
+                            .map(|x| (x & mask, op.a))
+                            .filter(|&(v, _)| v == 0 || v.is_power_of_two())
+                            .or_else(|| {
+                                get_const(op.a).map(|x| (x & mask, op.b)).filter(|&(v, _)| v == 0 || v.is_power_of_two())
+                            });
+                        if let Some((v, other)) = pow2 {
+                            *op = match v {
+                                0 => make_const(op.d, op.ty, 0, mask),
+                                1 => copy_or_nop(op.d, other, op.ty),
+                                _ => Op { code: OP_SHLI, ty: op.ty, flags: 0, d: op.d, a: other, b: v.trailing_zeros() },
+                            };
+                        }
+                    }
+                }
+                OP_ADDI => {
+                    if op.b == 0 {
+                        *op = copy_or_nop(op.d, op.a, op.ty);
+                    } else if let Some(va) = get_const(op.a) {
+                        *op = make_const(op.d, op.ty, va.wrapping_add(op.b as u64), mask);
+                    } else if matches!(op.ty, TY_I64 | TY_PTR)
+                        && !sc.addi_active.is_empty()
+                        && (op.a as usize) < max_off
+                        && let Some(aidx) = sc.bb[op.a as usize].addi_idx(bb_ep)
+                    {
+                        let (base_u16, off1) = sc.addi_vals[aidx];
+                        let base = base_u16 as u32;
+                        if let Some(sum) = off1.checked_add(op.b)
+                            && base.is_multiple_of(8)
+                            && base + 8 <= reach(8)
+                        {
+                            *op = Op { code: OP_ADDI, ty: op.ty, flags: 0, d: op.d, a: base, b: sum };
+                        }
+                    }
+                }
+                OP_SUBI => {
+                    if op.b == 0 {
+                        *op = copy_or_nop(op.d, op.a, op.ty);
+                    } else if let Some(va) = get_const(op.a) {
+                        *op = make_const(op.d, op.ty, va.wrapping_sub(op.b as u64), mask);
+                    }
+                }
+                OP_ANDI if op.ty != TY_PTR => {
+                    let imm = (op.b as u64) & mask;
+                    if imm == 0 {
+                        *op = make_const(op.d, op.ty, 0, mask);
+                    } else if imm == mask {
+                        *op = copy_or_nop(op.d, op.a, op.ty);
+                    } else if let Some(va) = get_const(op.a) {
+                        *op = make_const(op.d, op.ty, va & imm, mask);
+                    }
+                }
+                OP_ORI if op.ty != TY_PTR => {
+                    let imm = (op.b as u64) & mask;
+                    if imm == 0 {
+                        *op = copy_or_nop(op.d, op.a, op.ty);
+                    } else if imm == mask {
+                        *op = make_const(op.d, op.ty, mask, mask);
+                    } else if let Some(va) = get_const(op.a) {
+                        *op = make_const(op.d, op.ty, va | imm, mask);
+                    }
+                }
+                OP_XORI if op.ty != TY_PTR => {
+                    let imm = (op.b as u64) & mask;
+                    if imm == 0 {
+                        *op = copy_or_nop(op.d, op.a, op.ty);
+                    } else if let Some(va) = get_const(op.a) {
+                        *op = make_const(op.d, op.ty, va ^ imm, mask);
+                    }
+                }
+                OP_SHLI | OP_LSHRI | OP_ASHRI if op.ty != TY_PTR => {
+                    if op.b == 0 {
+                        *op = copy_or_nop(op.d, op.a, op.ty);
+                    } else if op.b < bits
+                        && let Some(va) = get_const(op.a)
+                    {
+                        let res = match op.code {
+                            OP_SHLI => va << op.b,
+                            OP_LSHRI => (va & mask) >> op.b,
+                            _ => (sext_val(va, bits) >> op.b) as u64,
                         };
+                        *op = make_const(op.d, op.ty, res, mask);
+                    }
+                }
+                OP_NEG | OP_NOT if op.ty != TY_PTR => {
+                    if let Some(va) = get_const(op.a) {
+                        let res = if op.code == OP_NEG { 0u64.wrapping_sub(va) } else { !va };
+                        *op = make_const(op.d, op.ty, res, mask);
+                    }
+                }
+                OP_ZEXT | OP_SEXT => {
+                    let src_ty = (op.flags & 7) as u8;
+                    if matches!(src_ty, TY_I8..=TY_I64) {
+                        let src_sz = tsz(src_ty) as u8;
+                        let ai = op.a as usize;
+                        if src_sz <= sz
+                            && ai < max_off
+                            && sc.slots[ai].sz == src_sz
+                            && let Some(cidx) = sc.bb[ai].const_idx(bb_ep)
+                        {
+                            let va = sc.const_vals[cidx];
+                            let src_bits = (src_sz as u32) * 8;
+                            let src_mask = if src_bits >= 64 { u64::MAX } else { (1u64 << src_bits) - 1 };
+                            let res = if op.code == OP_ZEXT { va & src_mask } else { sext_val(va, src_bits) as u64 };
+                            *op = make_const(op.d, op.ty, res, mask);
+                        }
+                    }
+                }
+                OP_TRUNC => {
+                    if let Some(va) = get_const(op.a) {
+                        *op = make_const(op.d, op.ty, va, mask);
+                    }
+                }
+                OP_PTRIDX if op.ty == TY_I64 && (op.flags & 7) < 5 => {
+                    if let Some(vb) = get_const(op.b)
+                        && let Some(byte_off) = vb.checked_shl((op.flags & 7) as u32)
+                    {
+                        if let Some(va) = get_const(op.a) {
+                            *op = make_const(op.d, TY_I64, va.wrapping_add(byte_off), u64::MAX);
+                        } else if byte_off == 0 {
+                            *op = copy_or_nop(op.d, op.a, TY_I64);
+                        } else if byte_off <= u32::MAX as u64 {
+                            let bo = byte_off as u32;
+                            if !sc.addi_active.is_empty()
+                                && (op.a as usize) < max_off
+                                && let Some(aidx) = sc.bb[op.a as usize].addi_idx(bb_ep)
+                                && let (base_u16, off1) = sc.addi_vals[aidx]
+                                && let base = base_u16 as u32
+                                && let Some(sum) = off1.checked_add(bo)
+                                && base.is_multiple_of(8)
+                                && base + 8 <= reach(8)
+                            {
+                                *op = Op { code: OP_ADDI, ty: TY_I64, flags: 0, d: op.d, a: base, b: sum };
+                            } else {
+                                *op = Op { code: OP_ADDI, ty: TY_I64, flags: 0, d: op.d, a: op.a, b: bo };
+                            }
+                        }
                     }
                 }
                 OP_ICMP_EQ..=OP_ICMP_SLE | OP_JMP_EQ..=OP_JMP_SLE if matches!(op.flags & 7, 0 | 1) => {
@@ -661,6 +850,9 @@ pub(super) fn pass_b_copy_const_fold(
         }
         // Invalidate overwritten slots (reuse `acc` when Pass B did not rewrite `op.code`/`op.flags`).
         let (acc2, n2) = if op.code == orig_code && op.flags == orig_flags {
+            if op.a != orig_a || op.b != orig_b {
+                pass_b_changed = true;
+            }
             (acc, n)
         } else {
             pass_b_changed = true;

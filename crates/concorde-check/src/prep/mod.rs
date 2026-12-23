@@ -318,7 +318,7 @@ fn tables<
     records_later: bool,
 ) -> (Tables, Option<Result<Option<BodyRes>, E>>) {
     use concorde_cpu::trace::span;
-    if threads > 1 {
+    if threads > 2 {
         crate::warm_pool(threads + usize::from(crate::gpu2::co_check::enabled()));
     }
     crate::gpu2::co_check::warm();
@@ -362,25 +362,13 @@ fn tables<
             let (sym_static, sym_anon) = (sym_of("static"), sym_of("_"));
             (syms, sym_static, sym_anon, file_map(w.0, strips))
         });
-        let impl_s = sc.spawn(move || {
-            let dump = dr;
-            let _s = span("prepare_world: impl Trait sites (beside)");
-            synth::impl_trait_sites(dump.0)
-        });
-        let bound_s = sc.spawn(move || {
-            let dump = dr;
-            let _s = span("prepare_world: assoc bound sites (beside)");
-            synth::assoc_bound_sites(dump.0)
-        });
-        let input_attrs = sc.spawn(move || {
-            let dump = dr;
-            let _s = span("prepare_world: input attr sites (beside)");
-            tail::input_attr_sites(dump.0)
-        });
-        let sites_atd = sc.spawn(move || {
+        let sites = sc.spawn(move || {
             let (w, dump) = (wr, dr);
-            let _s = span("prepare_world: async, tait, deleg, discr sites (beside)");
+            let _s = span("prepare_world: synth & tail sites (beside)");
             (
+                synth::impl_trait_sites(dump.0),
+                synth::assoc_bound_sites(dump.0),
+                tail::input_attr_sites(dump.0),
                 tail::async_sites(dump.0),
                 tait::tait_sites(dump.0),
                 deleg::find_sites(dump.0, &w.0.ex, &w.0.merged_old),
@@ -442,25 +430,37 @@ fn tables<
             });
             drop(guard);
             let sp = span("prepare_world tail: join sites");
-            let impl_s = impl_s.join().unwrap();
-            let bound_s = bound_s.join().unwrap();
-            let input_attrs = input_attrs.join().unwrap();
-            let (async_sites, tait_s, deleg_sites, discr_sites) = sites_atd.join().unwrap();
+            let (impl_s, bound_s, input_attrs, async_sites, tait_s, deleg_sites, discr_sites) = sites.join().unwrap();
             drop(sp);
+            // Resolve all 11 well-known std paths needed by the serial tail in one single L1-Bloom scan
+            // (`~0.1 ms`, never tripping `DefPaths::INDEX_AFTER` or scanning 220k defs 13 times).
+            let td = facts.lookups_many(&[
+                "core::ops::function::FnOnce::Output",
+                "core::marker::Sized",
+                "core::marker::MetaSized",
+                "core::marker::PointeeSized",
+                "core::future::future::Future",
+                "core::future::future::Future::Output",
+                "core::iter::traits::iterator::Iterator",
+                "core::iter::traits::iterator::Iterator::Item",
+                "core::async_iter::async_iter::AsyncIterator",
+                "core::async_iter::async_iter::AsyncIterator::Item",
+                "core::pin::Pin",
+            ]);
             // Before the constructor signatures, which read the field types.
             let sp = span("prepare_world tail: type alias impl Trait");
-            tait::define_taits(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &tait_s);
+            tait::define_taits_with(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &tait_s, td[0]);
             drop(sp);
             let sp = span("prepare_world tail: synth_params");
-            synth::synth_params(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &impl_s);
+            synth::synth_params_with(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &impl_s, td[0], [td[1], td[2], td[3]]);
             drop(sp);
             let sp = span("prepare_world tail: synth_async, synth_splat, synth_pin");
-            synth::synth_async(dump, &mut facts, &mut sworld, &mut tcx, &async_sites);
+            synth::synth_async_with(dump, &mut facts, &mut sworld, &mut tcx, &async_sites, [td[4], td[5], td[6], td[7], td[8], td[9]]);
             synth::synth_splat(dump, &facts, &mut sworld, &mut tcx, &input_attrs);
-            pin_sig::synth_pin(dump, &facts, &mut sworld, &mut tcx);
+            pin_sig::synth_pin_with(dump, &facts, &mut sworld, &mut tcx, td[10]);
             drop(sp);
             let sp = span("prepare_world tail: assoc_bounds");
-            synth::assoc_bounds(dump, &w.resolved, &facts, &mut sworld, &mut tcx, &bound_s);
+            synth::assoc_bounds_with(dump, &w.resolved, &mut sworld, &mut tcx, &bound_s, td[0]);
             drop(sp);
             // After the other signature passes: a delegated fn copies its callee's signature and where-clauses.
             let sp = span("prepare_world tail: fn delegation");

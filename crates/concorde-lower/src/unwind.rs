@@ -100,6 +100,7 @@ impl<'m> Fx<'_, '_, 'm> {
     }
 
     /// The landing pad of a call emitted now, in the form of `Op::b` (0: none).
+    /// Reuses pooled `pad_live_buf`/`pad_key_buf` so the common cache-hit path performs zero heap allocations.
     pub fn unwind_pad(&mut self) -> u32 {
         if !self.unwinds {
             return 0;
@@ -115,12 +116,36 @@ impl<'m> Fx<'_, '_, 'm> {
         {
             return if self.nounwind { self.terminate_pad(true) } else { 0 };
         }
-        let live = self.live_ents();
-        let key: Vec<u32> = live.iter().map(|e| e.seq).collect();
-        if let Some(&blk) = self.pads.get(&key) {
+        self.pad_live_buf.clear();
+        for &e in &self.temps {
+            if self.dropping.is_empty() || !self.dropping.contains(&e.seq) {
+                self.pad_live_buf.push((e.depth * 2, e));
+            }
+        }
+        for &e in &self.arg_ents {
+            if self.dropping.is_empty() || !self.dropping.contains(&e.seq) {
+                self.pad_live_buf.push((e.depth * 2 + 1, e));
+            }
+        }
+        for (i, s) in self.scopes.iter().enumerate() {
+            let d = i as u32 * 2;
+            for &e in s {
+                if self.dropping.is_empty() || !self.dropping.contains(&e.seq) {
+                    self.pad_live_buf.push((d, e));
+                }
+            }
+        }
+        if self.pad_live_buf.len() > 1 {
+            self.pad_live_buf.sort_unstable_by_key(|(d, e)| std::cmp::Reverse((*d, e.seq)));
+        }
+        self.pad_key_buf.clear();
+        self.pad_key_buf.extend(self.pad_live_buf.iter().map(|(_, e)| e.seq));
+        if let Some(&blk) = self.pads.get(self.pad_key_buf.as_slice()) {
             return blk.0 + 1;
         }
         let blk = self.b.new_block();
+        let key = self.pad_key_buf.clone();
+        let live: Vec<DropEnt> = self.pad_live_buf.iter().map(|&(_, e)| e).collect();
         self.pads.insert(key, blk);
         self.pending_pads.push((blk, live));
         blk.0 + 1

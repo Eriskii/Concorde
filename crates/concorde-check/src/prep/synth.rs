@@ -477,7 +477,17 @@ fn append_def_preds(w: &mut World, d: u32, extra: impl IntoIterator<Item = Pred>
 }
 
 /// `sites`: `impl_trait_sites(dump)`.
-pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &[Site]) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn synth_params_with(
+    dump: &Dump<'_>,
+    r: &Resolved,
+    f: &mut Facts,
+    w: &mut World,
+    tcx: &mut Tcx,
+    sites: &[Site],
+    fn_once_output: u32,
+    sizedness: [u32; 3],
+) {
     let impl_sym = f.syms.len() as u32;
     f.syms.push("impl Trait".to_string());
     f.impl_sym = impl_sym;
@@ -487,9 +497,6 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let mut impl_name_syms: concorde_cpu::FxMap<String, u32> = concorde_cpu::FxMap::default();
-    let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
-    let sizedness =
-        ["core::marker::Sized", "core::marker::MetaSized", "core::marker::PointeeSized"].map(|p| f.lookup(p));
     for (d, impls, ret_impls) in sites {
         let d = *d;
         let sig = w.ty_of[d as usize];
@@ -612,18 +619,19 @@ pub fn synth_params(dump: &Dump<'_>, r: &Resolved, f: &mut Facts, w: &mut World,
 /// T>`): its hidden type is the body's, an `async move` (`gen move`) block (`flatten_fn`, `coroutine.rs`). The header
 /// lowering leaves an `async fn`'s output an error (`err::ASYNC`): `T` is its return type node's lowered type.
 /// `sites`: `tail::async_sites(dump)`.
-pub fn synth_async(dump: &Dump<'_>, f: &mut Facts, w: &mut World, tcx: &mut Tcx, sites: &[u32]) {
+pub(super) fn synth_async_with(
+    dump: &Dump<'_>,
+    f: &mut Facts,
+    w: &mut World,
+    tcx: &mut Tcx,
+    sites: &[u32],
+    async_defs: [u32; 6],
+) {
     if sites.is_empty() {
         return;
     }
     let size = dump.c.parsed.ast.size.as_slice();
-    let (fut, output) = (f.lookup("core::future::future::Future"), f.lookup("core::future::future::Future::Output"));
-    let (iter, item) =
-        (f.lookup("core::iter::traits::iterator::Iterator"), f.lookup("core::iter::traits::iterator::Iterator::Item"));
-    let (aiter, aitem) = (
-        f.lookup("core::async_iter::async_iter::AsyncIterator"),
-        f.lookup("core::async_iter::async_iter::AsyncIterator::Item"),
-    );
+    let [fut, output, iter, item, aiter, aitem] = async_defs;
     if [fut, output, iter, item].contains(&NONE) {
         return;
     }
@@ -776,13 +784,19 @@ pub fn assoc_bound_sites(dump: &Dump<'_>) -> Vec<u32> {
 /// `I: Iterator<Item: IntoIterator<IntoIter = U>>` adds `<I as Iterator>::Item: IntoIterator` and
 /// `<<I as Iterator>::Item as IntoIterator>::IntoIter == U`, and `I: Iterator<Item = impl AsRef<[u8]>>` replaces the
 /// stale `ERROR(impl-trait)` projection with `<I as Iterator>::Item: AsRef<[u8]>`.
-pub fn assoc_bounds(dump: &Dump<'_>, r: &Resolved, f: &Facts, w: &mut World, tcx: &mut Tcx, sites: &[u32]) {
+pub(super) fn assoc_bounds_with(
+    dump: &Dump<'_>,
+    r: &Resolved,
+    w: &mut World,
+    tcx: &mut Tcx,
+    sites: &[u32],
+    fn_once_output: u32,
+) {
     if sites.is_empty() {
         return;
     }
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
-    let fn_once_output = f.lookup("core::ops::function::FnOnce::Output");
     let parent = dump.c.parsed.ast.parent.as_slice();
     let mut add: Vec<(u32, Vec<Pred>, Vec<u32>)> = vec![];
     for &b in sites {

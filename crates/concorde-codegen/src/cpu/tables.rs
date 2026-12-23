@@ -10,9 +10,10 @@ pub const NO_STENCIL: u32 = 0xFFFF;
 pub const NO_DIRECT: u32 = 0xFF;
 const STENCILS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stencils.bin"));
 
-/// The serialized stencil table (the same bytes the GPU uploads), as words.
+/// The serialized stencil table (the same bytes the GPU uploads), backed by a process-wide immutable word slice.
+#[derive(Clone, Copy)]
 pub struct Tables {
-    pub blob: Vec<u32>,
+    pub blob: &'static [u32],
 }
 
 impl Default for Tables {
@@ -23,7 +24,11 @@ impl Default for Tables {
 
 impl Tables {
     pub fn new() -> Self {
-        Tables { blob: STENCILS.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
+        static BLOB: std::sync::OnceLock<Box<[u32]>> = std::sync::OnceLock::new();
+        let blob = BLOB.get_or_init(|| {
+            STENCILS.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        });
+        Tables { blob }
     }
 
     fn lut(&self, idx: usize) -> u32 {
@@ -1097,4 +1102,18 @@ pub fn const_plan(op: &Op) -> (u32, bool, bool) {
     }
     let neg = nf < nz;
     ((if neg { nf } else { nz }).max(1), neg, wide)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tables;
+
+    #[test]
+    fn tables_new_shares_single_process_wide_static_blob() {
+        let a = Tables::new();
+        let b = Tables::new();
+        assert!(!a.blob.is_empty());
+        assert_eq!(a.blob.as_ptr(), b.blob.as_ptr());
+        assert_eq!(a.blob.len(), b.blob.len());
+    }
 }

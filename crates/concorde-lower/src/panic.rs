@@ -10,11 +10,13 @@ use concorde_codegen::ir::{Block, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_ty::consts::ty;
 
-/// A check's cold block: the lang item to call (a path under `core::panicking`), its `usize` arguments and the site.
+/// A check's cold block: the lang item to call (a path under `core::panicking`), its `0..=2` `usize` arguments
+/// stored inline (zero heap allocation per check site), and the site.
 pub struct PanicSite {
     pub blk: Block,
     pub lang: &'static str,
-    pub args: Vec<Slot>,
+    pub args: [Slot; 2],
+    pub n_args: u8,
     /// Pre-captured `#[track_caller]` location slot (if any) and source byte offset at `panic_block` time.
     pub caller_loc: Option<Slot>,
     pub site_byte: u32,
@@ -26,11 +28,15 @@ impl Fx<'_, '_, '_> {
     /// A block that panics through `core::panicking::<lang>(args.., location of the current site)`; the caller
     /// branches to it. The blocks are emitted at the end of the function.
     pub fn panic_block(&mut self, lang: &'static str, args: &[Slot]) -> Block {
+        debug_assert!(args.len() <= 2);
         let blk = self.b.new_block();
         let unwind = self.unwind_pad();
         let caller_loc = self.caller_loc;
         let site_byte = if caller_loc.is_some() { u32::MAX } else { self.current_site_byte() };
-        self.panics.push(PanicSite { blk, lang, args: args.to_vec(), caller_loc, site_byte, unwind });
+        let mut inline_args = [0u32; 2];
+        let n_args = args.len().min(2);
+        inline_args[..n_args].copy_from_slice(&args[..n_args]);
+        self.panics.push(PanicSite { blk, lang, args: inline_args, n_args: n_args as u8, caller_loc, site_byte, unwind });
         blk
     }
 
@@ -41,7 +47,10 @@ impl Fx<'_, '_, '_> {
             let def =
                 self.cx.def_at("core::panicking::", p.lang).ok_or_else(|| format!("no lang item fn {}", p.lang))?;
             let usize_ty = ty::UINT0 + 5;
-            let vals: Vec<(V, u32)> = p.args.iter().map(|&s| (V::Sc(s, TY_I64), usize_ty)).collect();
+            let mut vals = Vec::with_capacity(p.n_args as usize);
+            for &s in &p.args[..p.n_args as usize] {
+                vals.push((V::Sc(s, TY_I64), usize_ty));
+            }
             let saved_unwind = self.unwind_override.replace(p.unwind);
             let saved_loc = self.caller_loc.replace(loc);
             let res = self.call_def(def, vec![], vals, ty::NEVER);

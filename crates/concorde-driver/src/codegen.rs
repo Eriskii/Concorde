@@ -245,10 +245,35 @@ pub fn check_imports(
     let mut miss = miss;
     if !libs.is_empty() {
         m.dylibs = libs.paths.clone();
-        for (i, x) in miss.iter_mut().enumerate() {
-            if *x && let Some(o) = libs.ordinal_of(&m.imports[i]) {
-                m.import_lib.insert(m.imports[i].clone(), o);
-                *x = false;
+        let miss_idx: Vec<usize> = miss.iter().enumerate().filter_map(|(i, &x)| x.then_some(i)).collect();
+        if miss_idx.len() <= 64 {
+            for i in miss_idx {
+                if let Some(o) = libs.ordinal_of(&m.imports[i]) {
+                    m.import_lib.insert(m.imports[i].clone(), o);
+                    miss[i] = false;
+                }
+            }
+        } else {
+            let imports = &m.imports;
+            let found: Vec<std::sync::atomic::AtomicU8> =
+                (0..miss_idx.len()).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+            let chunk = 32usize;
+            let n_chunks = miss_idx.len().div_ceil(chunk);
+            concorde_cpu::shared_pool().for_each_claimed(n_chunks, 2, |ci| {
+                let lo = ci * chunk;
+                let hi = (lo + chunk).min(miss_idx.len());
+                for j in lo..hi {
+                    if let Some(o) = libs.ordinal_of(&imports[miss_idx[j]]) {
+                        found[j].store(o, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+            for (j, i) in miss_idx.into_iter().enumerate() {
+                let o = found[j].load(std::sync::atomic::Ordering::Relaxed);
+                if o != 0 {
+                    m.import_lib.insert(m.imports[i].clone(), o);
+                    miss[i] = false;
+                }
             }
         }
     }

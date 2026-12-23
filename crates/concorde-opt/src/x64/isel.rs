@@ -881,8 +881,19 @@ impl<'a> SelCx<'a> {
         let n_insts = self.f.blocks[bi].insts.len();
         let mut out = std::mem::take(&mut self.mf.blocks[bi].insts);
 
+        // Defense-in-depth: in non-entry blocks (landing pads), always materialize `Inst::Param` (live-in unwind
+        // exception pointer `RAX`) FIRST before any other instruction can allocate or clobber `RAX`.
+        if bi != 0 {
+            for ii in 0..n_insts {
+                if !self.fused[bi][ii] && matches!(self.f.blocks[bi].insts[ii], Inst::Param { .. }) {
+                    let inst = self.f.blocks[bi].insts[ii].clone();
+                    self.select_inst(bi, inst, &mut out)?;
+                }
+            }
+        }
+
         for ii in 0..n_insts {
-            if self.fused[bi][ii] {
+            if self.fused[bi][ii] || (bi != 0 && matches!(self.f.blocks[bi].insts[ii], Inst::Param { .. })) {
                 continue;
             }
             let inst = self.f.blocks[bi].insts[ii].clone();

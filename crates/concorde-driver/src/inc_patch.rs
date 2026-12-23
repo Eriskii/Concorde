@@ -98,7 +98,7 @@ impl MappedSigArena {
 /// Lazily computed borrowck helper tables cached inside a resident [`IncCapture`] so repeated `BodyOnly` hot-patches
 /// never re-scan 21 `std` crates' `Copy` impls / `Drop` ADTs / `Fn*` call defs.
 pub struct BckCache {
-    copy_impls: FxMap<u32, Vec<u32>>,
+    copy_impls: tyq::CopyImpls,
     drop_adts: FxMap<u32, ()>,
     fn_calls: [u32; 6],
     boxed: u32,
@@ -109,8 +109,7 @@ impl BckCache {
         let (copy_impls, drop_adts, fn_calls, boxed) = std::thread::scope(|s| {
             let h_copy = s.spawn(|| tyq::copy_impls(&pack.world, ents));
             let h_drop = s.spawn(|| tyq::drop_adts(&pack.world, ents, &pack.facts.lifetimes));
-            let fn_calls = BckCx::fn_calls(&pack.facts);
-            let boxed = pack.facts.def("alloc::boxed::Box").unwrap_or(u32::MAX);
+            let (fn_calls, boxed) = BckCx::fn_calls_and_boxed(&pack.facts);
             (h_copy.join().expect("copy_impls thread"), h_drop.join().expect("drop_adts thread"), fn_calls, boxed)
         });
         Self { copy_impls, drop_adts, fn_calls, boxed }

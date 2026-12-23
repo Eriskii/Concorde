@@ -73,13 +73,12 @@ impl Expander {
 
     /// Whether the attribute at `ATTR` node `i` is an outer `#[test]` / `#[bench]` (bare, prelude-qualified, or via
     /// `#[cfg_attr]`) on a fn of a crate without `cfg(test)`.
-    pub(super) fn test_attr_strips(&self, i: usize) -> bool {
+    pub(super) fn test_attr_strips(&self, i: usize, cr: usize) -> bool {
         let a = &self.arena;
         let item = a.parent[i];
         if a.flags(i) & 1 != 0 || item == NONE || a.kind(item as usize) != k::FN {
             return false;
         }
-        let cr = self.crate_of(i as u32) as usize;
         if self.crates[cr].cfg.has("test") {
             return false;
         }
@@ -174,7 +173,21 @@ impl Expander {
         {
             // cfg_attr ( pred , attr , attr )
             let (a, b) = (lo + 2, hi - 1);
-            let mut parts = vec![];
+            let mut stack_parts = [(0usize, 0usize); 8];
+            let mut n_stack = 0usize;
+            let mut heap_parts: Vec<(usize, usize)> = Vec::new();
+            let mut push_part = |p: (usize, usize)| {
+                if n_stack < stack_parts.len() {
+                    stack_parts[n_stack] = p;
+                    n_stack += 1;
+                } else {
+                    if heap_parts.is_empty() {
+                        heap_parts.reserve(16);
+                        heap_parts.extend_from_slice(&stack_parts);
+                    }
+                    heap_parts.push(p);
+                }
+            };
             let mut start = a;
             let mut i = a;
             while i < b {
@@ -184,15 +197,16 @@ impl Expander {
                 }
                 if self.toks.kind[i] == kind::PUNCT && self.toks.aux[i] == b',' as u32 {
                     if i > start {
-                        parts.push((start, i));
+                        push_part((start, i));
                     }
                     start = i + 1;
                 }
                 i += 1;
             }
             if start < b {
-                parts.push((start, b));
+                push_part((start, b));
             }
+            let parts: &[(usize, usize)] = if heap_parts.is_empty() { &stack_parts[..n_stack] } else { &heap_parts };
             if parts.is_empty() {
                 return;
             }
@@ -232,7 +246,21 @@ impl Expander {
         if t.aux[lo] != self.names.cfg_attr {
             return Ok(true);
         }
-        let mut parts = vec![];
+        let mut stack_parts = [(0usize, 0usize); 8];
+        let mut n_stack = 0usize;
+        let mut heap_parts: Vec<(usize, usize)> = Vec::new();
+        let mut push_part = |p: (usize, usize)| {
+            if n_stack < stack_parts.len() {
+                stack_parts[n_stack] = p;
+                n_stack += 1;
+            } else {
+                if heap_parts.is_empty() {
+                    heap_parts.reserve(16);
+                    heap_parts.extend_from_slice(&stack_parts);
+                }
+                heap_parts.push(p);
+            }
+        };
         let (mut start, mut i) = (a, a);
         while i < b {
             if kind::is_open(t.kind[i]) {
@@ -241,15 +269,16 @@ impl Expander {
             }
             if t.kind[i] == kind::PUNCT && t.aux[i] == b',' as u32 {
                 if i > start {
-                    parts.push((start, i));
+                    push_part((start, i));
                 }
                 start = i + 1;
             }
             i += 1;
         }
         if start < b {
-            parts.push((start, b));
+            push_part((start, b));
         }
+        let parts: &[(usize, usize)] = if heap_parts.is_empty() { &stack_parts[..n_stack] } else { &heap_parts };
         let Some(&(p0, p1)) = parts.first() else {
             return Ok(true);
         };
@@ -325,7 +354,7 @@ impl Expander {
     fn macro_transparency(&self, node: usize) -> u8 {
         let a = &self.arena;
         for c in a.children(node) {
-            if a.kind(c) == k::ATTR && self.sym_text(a.payload[c]) == "rustc_macro_transparency" {
+            if a.kind(c) == k::ATTR && self.syms.text(&self.src, a.payload[c]) == b"rustc_macro_transparency" {
                 let (lo, hi) = self.attr_content(c);
                 for i in lo..hi {
                     let t = &self.toks;

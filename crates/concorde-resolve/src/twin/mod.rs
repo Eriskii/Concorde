@@ -216,7 +216,9 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
     let mut status = Vec::with_capacity(nb);
     let mut count_status = 0u32;
     let mut total_recs = 0usize;
+    let mut blk_rec_off = Vec::with_capacity(blocks.len());
     for blk in &blocks {
+        blk_rec_off.push(total_recs);
         count_status |= blk.count_status;
         for &l in &blk.lens {
             off.push(total_recs as u32);
@@ -226,10 +228,7 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
     }
     off.push(total_recs as u32);
 
-    let mut recs: Vec<[u32; 3]> = Vec::with_capacity(total_recs);
-    for blk in &blocks {
-        recs.extend_from_slice(&blk.recs);
-    }
+    let recs = flatten_block_recs(&blocks, &blk_rec_off, total_recs);
     TwinOut { recs, off, status, count_status, meters: Vec::new() }
 }
 
@@ -240,8 +239,148 @@ pub fn resolve_heads(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u
 }
 
 /// Like [`resolve_heads`], omitting per-body [`Meter`] storage when the caller only needs the records and status.
+/// Uses the single-pass fast path (`head_paths_single_pass`) with O(1) `NOT_HEADER` skipping, worker-persistent
+/// [`ModCache`], and largest-first (LPT) task scheduling, falling back per body to exact two-pass `head_count` +
+/// `head_paths` on any fuel overflow or missing owner so output is 100% byte-identical to [`resolve_heads`] and GPU.
 pub fn resolve_heads_no_meters(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32], threads: usize) -> TwinOut {
-    resolve_heads_inner(r, arena, flags, bodies, threads, false)
+    run_heads_fast(r, arena, flags, bodies, threads)
+}
+
+fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32], threads: usize) -> TwinOut {
+    const BLOCK: usize = 64;
+    const LARGE_BODY: u32 = 512;
+    let tab = Tab::of(r);
+    let n_defs = r.n(crate::consts::slot::DEFS);
+    let (d0, crates) = (&r.d0.as_slice()[..n_defs], r.crates.as_slice());
+    let nb = bodies.len();
+    let resolve_one = |b: u32, out: &mut Vec<[u32; 3]>, mc: &mut paths::ModCache, count_status: &mut u32| -> u32 {
+        if let Some(st) = heads::head_paths_single_pass(&tab, arena, flags, d0, crates, b, out, mc) {
+            return st;
+        }
+        let (mut m, mut o) = (Meter::default(), 0u32);
+        let cnt = head_count(arena, flags, b, &mut m, &mut o);
+        let st = head_paths(&tab, arena, flags, d0, crates, b, cnt, out, &mut m);
+        if o & crate::consts::ovf::FUEL != 0 {
+            *count_status |= crate::consts::bst::FUEL;
+        }
+        st
+    };
+    if threads <= 1 || nb <= BLOCK {
+        let mut out = TwinOut {
+            recs: Vec::new(),
+            off: Vec::with_capacity(nb + 1),
+            status: Vec::with_capacity(nb),
+            count_status: 0,
+            meters: Vec::new(),
+        };
+        let mut mc = paths::ModCache::new();
+        for &b in bodies {
+            out.off.push(out.recs.len() as u32);
+            let st = resolve_one(b, &mut out.recs, &mut mc, &mut out.count_status);
+            out.status.push(st);
+        }
+        out.off.push(out.recs.len() as u32);
+        return out;
+    }
+
+    let mut tasks: Vec<(usize, usize, u64)> = Vec::with_capacity(nb.div_ceil(BLOCK) + 16);
+    let mut i = 0usize;
+    while i < nb {
+        let sz = arena.size(bodies[i]);
+        if sz >= LARGE_BODY {
+            tasks.push((i, i + 1, sz as u64));
+            i += 1;
+            continue;
+        }
+        let lo = i;
+        let mut weight = 0u64;
+        while i < nb && i - lo < BLOCK {
+            let s = arena.size(bodies[i]);
+            if s >= LARGE_BODY {
+                break;
+            }
+            weight += s as u64;
+            i += 1;
+        }
+        tasks.push((lo, i, weight));
+    }
+    let n_tasks = tasks.len();
+    let mut order: Vec<usize> = (0..n_tasks).collect();
+    order.sort_unstable_by(|&a, &b| tasks[b].2.cmp(&tasks[a].2).then_with(|| a.cmp(&b)));
+
+    let mut blocks: Vec<Option<BlockOut>> = (0..n_tasks).map(|_| None).collect();
+    let slot = SyncSlot(blocks.as_mut_ptr());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    concorde_cpu::shared_pool().run(&|_| {
+        let mut mc = paths::ModCache::new();
+        loop {
+            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if k >= n_tasks {
+                break;
+            }
+            let ti = order[k];
+            let (lo, hi, _) = tasks[ti];
+            let len = hi - lo;
+            let mut recs = Vec::new();
+            let mut lens = Vec::with_capacity(len);
+            let mut status = Vec::with_capacity(len);
+            let mut count_status = 0u32;
+            for &b in &bodies[lo..hi] {
+                let before = recs.len();
+                let st = resolve_one(b, &mut recs, &mut mc, &mut count_status);
+                lens.push((recs.len() - before) as u32);
+                status.push(st);
+            }
+            // SAFETY: `order` is a permutation of `0..n_tasks` and each `k` is claimed once via `fetch_add`.
+            unsafe {
+                slot.write(ti, Some(BlockOut { recs, lens, status, count_status, meters: Vec::new() }));
+            }
+        }
+    });
+
+    let blocks: Vec<BlockOut> = blocks.into_iter().map(Option::unwrap).collect();
+    let mut off = Vec::with_capacity(nb + 1);
+    let mut status = Vec::with_capacity(nb);
+    let mut count_status = 0u32;
+    let mut total_recs = 0usize;
+    let mut blk_rec_off = Vec::with_capacity(blocks.len());
+    for blk in &blocks {
+        blk_rec_off.push(total_recs);
+        count_status |= blk.count_status;
+        for &l in &blk.lens {
+            off.push(total_recs as u32);
+            total_recs += l as usize;
+        }
+        status.extend_from_slice(&blk.status);
+    }
+    off.push(total_recs as u32);
+
+    let recs = flatten_block_recs(&blocks, &blk_rec_off, total_recs);
+    TwinOut { recs, off, status, count_status, meters: Vec::new() }
+}
+
+/// Flattens per-block `[u32; 3]` record slices into one contiguous `Vec`, scattering in parallel across
+/// `shared_pool()` when `total_recs >= 16_384` so multi-million-record outputs never fault pages on one thread.
+fn flatten_block_recs(blocks: &[BlockOut], blk_rec_off: &[usize], total_recs: usize) -> Vec<[u32; 3]> {
+    let mut recs: Vec<[u32; 3]> = Vec::with_capacity(total_recs);
+    if total_recs < 16_384 || blocks.len() <= 1 {
+        for blk in blocks {
+            recs.extend_from_slice(&blk.recs);
+        }
+        return recs;
+    }
+    let dst = concorde_cpu::RawSlice::new(recs.as_mut_ptr(), total_recs);
+    concorde_cpu::shared_pool().for_each_claimed(blocks.len(), 0, |bi| {
+        let src = &blocks[bi].recs;
+        if !src.is_empty() {
+            let lo = blk_rec_off[bi];
+            // SAFETY: block `bi` exclusively owns `[lo, lo + src.len())` inside `recs`'s reserved capacity.
+            unsafe { dst.slice_mut(lo, lo + src.len()).copy_from_slice(src) };
+        }
+    });
+    // SAFETY: disjoint block ranges cover `0..total_recs`.
+    unsafe { recs.set_len(total_recs) };
+    recs
 }
 
 fn resolve_heads_inner(
@@ -388,13 +527,37 @@ fn run(
 /// header path table (`pnode` sorted, `pres`, `pflags`).
 pub fn merge(head: &[u32], recs: &[[u32; 3]], pnode: &[u32], pres: &mut [u32], pflags: &mut [u32]) {
     use concorde_syntax::ast as k;
+    let np = pnode.len();
+    if np == 0 || recs.is_empty() {
+        return;
+    }
+    let mut cur = 0usize;
     for r in recs {
-        let kd = head[r[0] as usize] & 0xFFFF;
+        let node = r[0];
+        let kd = head[node as usize] & 0xFFFF;
         if kd != k::TY_PATH as u32 && kd != k::TRAIT_BOUND as u32 {
             continue;
         }
-        let p = pnode.partition_point(|&x| x < r[0]);
-        if p < pnode.len() && pnode[p] == r[0] && pflags[p] & crate::consts::pf::IN_BODY != 0 {
+        // `recs` is monotonic in `node` on normal body/header walks: gallop forward from `cur`, falling back to full
+        // `partition_point` only if `node < pnode[cur]` (unsorted caller).
+        let p = if cur < np && pnode[cur] == node {
+            cur
+        } else if cur < np && pnode[cur] < node {
+            let mut step = 1usize;
+            let mut lo = cur + 1;
+            while lo + step < np && pnode[lo + step] < node {
+                lo += step;
+                step <<= 1;
+            }
+            let hi = (lo + step + 1).min(np);
+            lo + pnode[lo..hi].partition_point(|&x| x < node)
+        } else if cur == np && pnode[np - 1] < node {
+            np
+        } else {
+            pnode.partition_point(|&x| x < node)
+        };
+        cur = p;
+        if p < np && pnode[p] == node && pflags[p] & crate::consts::pf::IN_BODY != 0 {
             pres[p] = r[1];
             pflags[p] = r[2];
         }
@@ -691,5 +854,148 @@ mod tests {
         let pub1_res = out.iter().find(|p| p[0] == 14).expect("E_PATH PUB1")[1];
         assert_eq!(x_res, res::make(res::DEF, 6), "private priv1::X must be skipped in favor of pub priv2::X");
         assert_eq!(pub1_res, res::make(res::DEF, 5), "pub priv1::PUB1 must still be visible via priv1::*");
+    }
+
+    #[test]
+    fn head_paths_single_pass_matches_two_pass_and_skips_not_header() {
+        use crate::consts::{NONE, PUBLIC, dk, res};
+        use concorde_syntax::ast as k;
+
+        const NS_TYPE: u32 = 0;
+        const SYM_F: u32 = 100;
+        const SYM_T: u32 = 101;
+        const SYM_INNER: u32 = 102;
+
+        // 0: FILE -> 1: FN f -> 2: FN_BODY -> 3: E_BLOCK -> 4: FN inner -> 5: TY_PATH -> 6: PATH_SEG(T)
+        // Plus 7: FN g -> 8: FN_BODY -> 9: E_BLOCK (NOT_HEADER)
+        let head = vec![
+            k::FILE as u32,
+            k::FN as u32,
+            k::FN_BODY as u32,
+            k::E_BLOCK as u32,
+            k::FN as u32,
+            k::TY_PATH as u32,
+            k::PATH_SEG as u32,
+            k::FN as u32,
+            k::FN_BODY as u32,
+            k::E_BLOCK as u32,
+        ];
+        let parent = vec![NONE, 0, 1, 2, 3, 4, 5, 0, 7, 8];
+        let size = vec![10, 6, 5, 4, 3, 2, 1, 3, 2, 1];
+        let tok_lo = vec![0; 10];
+        let payload = vec![0, SYM_F, 0, 0, SYM_INNER, 0, SYM_T, SYM_F, 0, 0];
+        let flags = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, NOT_HEADER];
+        let arena = Arena {
+            head: &head,
+            parent: &parent,
+            size: &size,
+            tok_lo: &tok_lo,
+            payload: &payload,
+            tok_ctx: &[],
+            ctx_crate: &[],
+            ctx_site: &[],
+            ctx_strip: &[],
+            ctx_def: &[],
+        };
+        let d0 = vec![
+            [0, dk::MOD, 0, NONE],
+            [1, dk::FN, SYM_F, 0],
+            [4, dk::FN, SYM_INNER, 1],
+            [100, dk::STRUCT, SYM_T, 0],
+        ];
+        let d1 = vec![[0, 0, 0, 0], [0, NONE, 0, 0], [0, NONE, 0, 0], [0, NONE, 0, 0]];
+        let cinfo = vec![[0, NONE, dk::MOD, 0]];
+        let sb = 16u32;
+        let ekey = vec![((NS_TYPE as u64) << sb) | SYM_T as u64];
+        let eval = vec![res::make(res::DEF, 3)];
+        let evis = vec![PUBLIC];
+        let seg_tab = vec![[0u32, 1]];
+        let gseg = vec![[0u32, 0]];
+        let cprelude = vec![NONE];
+        let croot = vec![0u32];
+        let croot_def = vec![0u32];
+        let wk_tab = vec![NONE; 32];
+        let crates = vec![[0u32, 0, 0, 2]];
+        let tab = Tab {
+            d1: &d1,
+            cinfo: &cinfo,
+            ekey: &ekey,
+            eval: &eval,
+            evis: &evis,
+            seg: &seg_tab,
+            glob0: &[],
+            gtarget: &[],
+            gseg: &gseg,
+            cprelude: &cprelude,
+            croot: &croot,
+            croot_def: &croot_def,
+            ext_key: &[],
+            ext_val: &[],
+            wk: &wk_tab,
+            dyn_ext: &[],
+            dyn_n: 0,
+            dyn_cap: 0,
+            sb,
+            n_ext: 0,
+        };
+
+        let mut mc = paths::ModCache::new();
+        for b in [2u32, 8u32] {
+            let (mut m, mut o) = (Meter::default(), 0u32);
+            let mut ref_out = Vec::new();
+            let cnt = head_count(&arena, &flags, b, &mut m, &mut o);
+            let ref_st = head_paths(&tab, &arena, &flags, &d0, &crates, b, cnt, &mut ref_out, &mut m);
+            let mut fast_out = Vec::new();
+            let fast_st = heads::head_paths_single_pass(&tab, &arena, &flags, &d0, &crates, b, &mut fast_out, &mut mc)
+                .expect("single-pass head_paths succeeds");
+            assert_eq!(fast_st, ref_st, "status mismatch for body {b}");
+            assert_eq!(fast_out, ref_out, "records mismatch for body {b}");
+        }
+    }
+
+    #[test]
+    fn merge_gallop_matches_sorted_and_unsorted_records() {
+        use crate::consts::pf;
+        use concorde_syntax::ast as k;
+
+        let mut head = vec![k::E_PATH as u32; 256];
+        for i in (0..256).step_by(3) {
+            head[i] = k::TY_PATH as u32;
+        }
+        for i in (1..256).step_by(5) {
+            head[i] = k::TRAIT_BOUND as u32;
+        }
+        let pnode: Vec<u32> = (0..256u32).filter(|x| x % 2 == 0).collect();
+
+        let ref_merge = |recs: &[[u32; 3]], pres: &mut [u32], pflags: &mut [u32]| {
+            for r in recs {
+                let kd = head[r[0] as usize] & 0xFFFF;
+                if kd != k::TY_PATH as u32 && kd != k::TRAIT_BOUND as u32 {
+                    continue;
+                }
+                let p = pnode.partition_point(|&x| x < r[0]);
+                if p < pnode.len() && pnode[p] == r[0] && pflags[p] & pf::IN_BODY != 0 {
+                    pres[p] = r[1];
+                    pflags[p] = r[2];
+                }
+            }
+        };
+
+        let sorted_recs: Vec<[u32; 3]> = (0..256u32).map(|i| [i, 1000 + i, 7]).collect();
+        let mut unsorted_recs = sorted_recs.clone();
+        unsorted_recs.reverse();
+        unsorted_recs.extend_from_slice(&[[0, 9999, 1], [255, 8888, 2], [42, 7777, 3]]);
+
+        for recs in [&sorted_recs[..], &unsorted_recs[..]] {
+            let mut pres_a = vec![0u32; pnode.len()];
+            let mut pflags_a: Vec<u32> = (0..pnode.len()).map(|i| if i % 3 == 0 { 0 } else { pf::IN_BODY }).collect();
+            let mut pres_b = pres_a.clone();
+            let mut pflags_b = pflags_a.clone();
+
+            ref_merge(recs, &mut pres_a, &mut pflags_a);
+            merge(&head, recs, &pnode, &mut pres_b, &mut pflags_b);
+            assert_eq!(pres_b, pres_a);
+            assert_eq!(pflags_b, pflags_a);
+        }
     }
 }

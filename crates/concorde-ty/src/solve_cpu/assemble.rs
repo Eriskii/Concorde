@@ -96,10 +96,19 @@ impl Solver<'_> {
     }
 
     pub(crate) fn match_impl(&self, rec: u32, goal: &[u32]) -> Option<UState> {
+        let mut st = UState::new(0);
+        self.match_impl_into(rec, goal, &mut st).then_some(st)
+    }
+
+    #[inline]
+    pub(crate) fn match_impl_into(&self, rec: u32, goal: &[u32], st: &mut UState) -> bool {
         let im = self.w.impls[rec as usize];
-        let mut st = UState::new(self.w.gen_total[im.def as usize] as usize);
-        (unify_args(&self.tcx, self.tcx.list(im.tref), goal, &mut st, false) && !header_cycle(&self.tcx, &st))
-            .then_some(st)
+        let tref = self.tcx.list(im.tref);
+        if tref.len() != goal.len() {
+            return false;
+        }
+        st.reset(self.w.gen_total[im.def as usize] as usize);
+        unify_args(&self.tcx, tref, goal, st, false) && !header_cycle(&self.tcx, st)
     }
 
     /// The arguments of the declared bound of the associated type `goal[0]` projects that matches `goal[0]: tr<..>`.
@@ -172,6 +181,7 @@ impl Solver<'_> {
 
     pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32) -> Assembled {
         let mut a = Assembled { cands: Vec::new(), neg: false, reserved: false };
+        let mut st = UState::new(0);
         // where-clauses
         for (i, c) in super::solver::env_clauses(self.table.envs, &self.envs, env).iter().enumerate() {
             // Clauses of other traits are skipped before their types are read (envs reach hundreds of clauses).
@@ -184,7 +194,8 @@ impl Solver<'_> {
                 // verified via `CANDEVAL`.
                 const ABSTRACT_PROJ: u32 =
                     tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
-                let (c0, g0) = (self.tcx.list(args)[0], self.tcx.kind(goal[0]));
+                let al = self.tcx.list(args);
+                let (c0, g0) = (al[0], self.tcx.kind(goal[0]));
                 if self.tcx.kind(c0) == tk::ALIAS_PROJ
                     && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR)
                     && self.tcx.flags(c0) & ABSTRACT_PROJ != 0
@@ -201,7 +212,8 @@ impl Solver<'_> {
                 {
                     continue;
                 }
-                if clause_matches(&self.tcx, self.tcx.list(args), goal, &mut UState::new(0)) {
+                st.reset(0);
+                if clause_matches(&self.tcx, al, goal, &mut st) {
                     a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
                 }
             }
@@ -290,34 +302,21 @@ impl Solver<'_> {
                 }
             }
         }
-        // impls: exact simplified type, then blanket
+        // impls: exact simplified type, then blanket (zero heap allocation via reusable `st`).
         let simp = simp_of(&self.tcx, goal[0]);
         let (exact, blanket) = self.w.impls_for(tr, simp);
-        let mut js: Vec<usize> = exact.chain(blanket).collect();
-        // An integer / float variable (`{integer}`) can still be any integer / float type: the impls of each.
-        let ge = self.tcx.ent(goal[0]);
-        if ge[0] == tk::INFER && matches!(ge[2], 1 | 2) {
-            let kinds: Vec<u32> = if ge[2] == 1 {
-                (0..6).flat_map(|k| [(5 << 24) | k, (6 << 24) | k]).collect()
-            } else {
-                (0..4).map(|k| (7 << 24) | k).collect()
-            };
-            for sp in kinds {
-                js.extend(self.w.impls_for(tr, sp).0);
-            }
-        }
-        for j in js {
+        let try_impl = |j: usize, a: &mut Assembled, st: &mut UState| {
             let rec = self.w.tent[j][2];
             if let Some(k) = self.cur_krate
                 && !self.w.impl_visible(k, rec)
             {
-                continue;
+                return;
             }
             let im = self.w.impls[rec as usize];
             if im.flags & iflag::ERROR != 0 {
-                continue;
+                return;
             }
-            if let Some(st) = self.match_impl(rec, goal) {
+            if self.match_impl_into(rec, goal, st) {
                 if im.reservation {
                     if st.deferred.is_empty() {
                         a.reserved = true;
@@ -329,9 +328,37 @@ impl Solver<'_> {
                     }
                 } else {
                     if self.impl_violates_fn_ptr_bound(im.def, &st.pbind) {
-                        continue;
+                        return;
                     }
                     a.cands.push(Cand { kind: CandKind::Impl, id: rec });
+                }
+            }
+        };
+        for j in exact.chain(blanket) {
+            try_impl(j, &mut a, &mut st);
+        }
+        // An integer / float variable (`{integer}`) can still be any integer / float type: the impls of each.
+        let ge = self.tcx.ent(goal[0]);
+        if ge[0] == tk::INFER && matches!(ge[2], 1 | 2) {
+            const INT_SIMPS: [u32; 12] = [
+                5 << 24,
+                6 << 24,
+                (5 << 24) | 1,
+                (6 << 24) | 1,
+                (5 << 24) | 2,
+                (6 << 24) | 2,
+                (5 << 24) | 3,
+                (6 << 24) | 3,
+                (5 << 24) | 4,
+                (6 << 24) | 4,
+                (5 << 24) | 5,
+                (6 << 24) | 5,
+            ];
+            const FLOAT_SIMPS: [u32; 4] = [7 << 24, (7 << 24) | 1, (7 << 24) | 2, (7 << 24) | 3];
+            let simps: &[u32] = if ge[2] == 1 { &INT_SIMPS } else { &FLOAT_SIMPS };
+            for &sp in simps {
+                for j in self.w.impls_for(tr, sp).0 {
+                    try_impl(j, &mut a, &mut st);
                 }
             }
         }
@@ -364,14 +391,13 @@ impl Solver<'_> {
         // Default structural auto-trait impl: applies only when no explicit impl (positive or negative), reservation
         // impl, non-deferred env clause, alias bound, or `dyn` object candidate matched. An unverified concrete
         // projection `Env` clause (`env_cand_needs_eval`) must not suppress structural auto-trait fallback.
-        let has_solid = a.cands.iter().any(|c| c.kind != CandKind::Env || !self.env_cand_needs_eval(c.id, goal, env));
         if self.is_auto(tr)
             && !a.neg
             && !a.reserved
-            && !has_solid
-            && let Some(obls) = self.auto_cand(tr, goal[0])
+            && !a.cands.iter().any(|c| c.kind != CandKind::Env || !self.env_cand_needs_eval(c.id, goal, env))
+            && let Some(has_nested) = self.auto_cand_has_nested(tr, goal[0])
         {
-            a.cands.push(Cand { kind: CandKind::Auto, id: (!obls.is_empty()) as u32 });
+            a.cands.push(Cand { kind: CandKind::Auto, id: has_nested as u32 });
         }
         self.winnow_static(&mut a.cands, goal, env);
         a

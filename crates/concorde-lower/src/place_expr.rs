@@ -336,9 +336,9 @@ impl Fx<'_, '_, '_> {
     pub fn path_value(&mut self, n: u32) -> R<V> {
         let r = self.tb.body.res[n as usize];
         let t = self.nty(n)?;
-        if let Some((d, a)) = self.tb.callee.get(&n).cloned() {
+        if let Some(&(d, _)) = self.tb.callee.get(&n) {
             if matches!(self.cx.w.kind(d), dk::CONST | dk::ASSOC_CONST) {
-                let args = a.iter().map(|&x| self.mono(x)).collect::<R<Vec<_>>>()?;
+                let (_, args) = self.mono_callee(n)?.unwrap();
                 return self.const_inst(d, args, t);
             }
             // A fn item through a type-relative path (`T::lt`): a zero-sized value.

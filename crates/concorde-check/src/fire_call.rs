@@ -372,11 +372,11 @@ impl Chk<'_> {
         (!(stuck && self.phase == 0)).then_some(steps)
     }
 
-    fn fn_def_call_sig(&mut self, bi: usize, def: u32, fargs: &[u32]) -> Option<(Vec<u32>, u32, u32, bool)> {
+    fn fn_def_call_sig(&mut self, bi: usize, def: u32, fargs: &[u32]) -> Option<(crate::sig::SigIns, u32, u32, bool)> {
         let ctor = matches!(self.w.kind(def), dk::STRUCT | dk::VARIANT);
         let (ins, out) = if ctor { self.ctor_sig(bi, def, fargs)? } else { self.inst_sig(bi, def, fargs)? };
         let hdr = if ctor { 0 } else { self.sig_hdr(def) };
-        Some((ins.to_vec(), out, hdr, ctor))
+        Some((ins, out, hdr, ctor))
     }
 
     fn call_fn_ptr(&mut self, bi: usize, node: u32, args: &[u32], list_id: u32) {
@@ -402,12 +402,12 @@ impl Chk<'_> {
     }
 
     /// The inputs of a fn pointer, a fn item or a closure whose signature is known (`None` for other callees).
-    fn callable_inputs(&mut self, bi: usize, t: u32) -> Option<Vec<u32>> {
+    fn callable_inputs(&mut self, bi: usize, t: u32) -> Option<crate::sig::SigIns> {
         let e = self.ent(t);
         match e[0] {
             tk::FN_PTR => {
-                let l = self.list(e[1]);
-                Some(l[1..l.len() - 1].to_vec())
+                let l = self.list_ref(e[1]);
+                Some(crate::sig::SigIns::from_slice(&l[1..l.len() - 1]))
             }
             tk::FN_DEF => {
                 let (mut fargs_stack, mut fargs_heap) = ([0u32; 8], Vec::new());
@@ -415,13 +415,16 @@ impl Chk<'_> {
                 self.fn_def_call_sig(bi, e[1], fargs).map(|(ins, _, _, _)| ins)
             }
             tk::CLOSURE => {
-                let a = self.list(e[2]);
-                let sig = self.shallow(a[a.len() - 2]);
+                let sig_raw = {
+                    let a = self.list_ref(e[2]);
+                    a[a.len() - 2]
+                };
+                let sig = self.shallow(sig_raw);
                 if self.kind(sig) != tk::FN_PTR {
                     return None;
                 }
-                let sl = self.list(self.ent(sig)[1]);
-                Some(sl[1..sl.len() - 1].to_vec())
+                let sl = self.list_ref(self.ent(sig)[1]);
+                Some(crate::sig::SigIns::from_slice(&sl[1..sl.len() - 1]))
             }
             _ => None,
         }
@@ -494,9 +497,9 @@ impl Chk<'_> {
         // them in its type: the builtin `Fn*` selection does not report them, so an argument would unify with a fresh
         // input and skip its coercion (`&String` passed where `&str` was expected).
         let known = self.callable_inputs(bi, callee_ty).filter(|ins| ins.len() == ats.len());
-        let formals: Vec<u32> = match known {
+        let formals: crate::sig::SigIns = match known {
             Some(ins) => ins,
-            None => ats.iter().map(|_| self.fresh()).collect(),
+            None => crate::sig::SigIns::Heap(ats.iter().map(|_| self.fresh()).collect()),
         };
         let mut tup = self.tuple(&formals);
         let mut chosen = None;

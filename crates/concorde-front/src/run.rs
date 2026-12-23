@@ -174,9 +174,9 @@ pub struct Front {
 
 /// Room for what expansion adds, in tenths of the loaded count: `(allocated, faulted in)`.
 #[derive(Clone, Copy)]
-struct Growth {
-    nodes: (usize, usize),
-    toks: (usize, usize),
+pub(crate) struct Growth {
+    pub(crate) nodes: (usize, usize),
+    pub(crate) toks: (usize, usize),
 }
 
 pub(crate) fn ms(t: Instant) -> f64 {
@@ -340,7 +340,7 @@ pub(crate) fn test_harness(ld: &Loaded, map: &CrateMap, ex: &mut Expander, syn: 
 
 /// Joins the background prefault threads (already finished during item expansion) and submits the non-blocking
 /// residency batch for the spliced arena columns and token buffers so the GPU wires them while `bodies` runs.
-fn finish_tail(
+pub(crate) fn finish_tail(
     ctx: &MetalContext,
     pending: &mut Option<(splice::Prefault, upload::PrefaultToks, Option<concorde_gpu::PendingBatch>)>,
     reserve: &mut Option<concorde_ty::Reserve>,
@@ -444,6 +444,21 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     if concorde_cpu::boot_done() && !beside {
         concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
     }
+    // Compute non-std token/node counts once so `ex` virtual capacities, GPU early-body parsing, and Pass-2 body
+    // prefaulting scale cleanly on large non-std graphs (e.g. `rustc-main`) without growing small/build.rs crates.
+    let (non_std_toks, non_std_nodes): (usize, usize) = if opts.lazy_std_bodies {
+        let std_n = concorde_load::graph::STD_GRAPH.len() as u16;
+        let sizes = ld.size();
+        ld.files.iter().enumerate().filter(|(_, f)| f.crate_id >= std_n).fold((0, 0), |(t, n), (fi, _)| {
+            let ft = (ld.file_tok[fi + 1] - ld.file_tok[fi]) as usize;
+            let root = ld.file_node[fi];
+            let fnodes =
+                if root != u32::MAX && (root as usize) < sizes.len() { sizes[root as usize] as usize } else { 0 };
+            (t + ft, n + fnodes)
+        })
+    } else {
+        (ld.n_tokens, ld.n_nodes)
+    };
     // Room in tenths of the loaded nodes and tokens, and how much of it is faulted in: expansion adds about 0.55x
     // the loaded nodes and 0.4x the tokens; full eager bodies add another 2.1x nodes and 0.6x tokens, while
     // `lazy_std_bodies` only parses item/const/user bodies (~0.4x nodes, ~0.2x tokens, saving ~350 MB RSS).
@@ -455,11 +470,21 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         Growth { nodes: (20, 18), toks: (20, 15) }
     };
     let est = ld.n_nodes * g.nodes.0 / 10 + (1 << 16);
+    // Size CPU `Expander` virtual capacities for non-std-heavy graphs (`lazy_std_bodies` still parses every non-std
+    // body eagerly) so Pass-2 expansion/bodies avoid 150+ MiB serial `Vec::realloc` + `memcpy` (untouched pages = 0 RSS).
+    let (ex_tok_cap, ex_node_cap) = if opts.bodies && opts.lazy_std_bodies && non_std_toks * 2 >= ld.n_tokens {
+        (
+            (ld.n_tokens * g.toks.0 / 10).max(ld.n_tokens + non_std_toks * 2) + (1 << 16),
+            est.max(ld.n_nodes + non_std_nodes * 5 + (1 << 16)),
+        )
+    } else {
+        (ld.n_tokens * g.toks.0 / 10 + (1 << 16), est)
+    };
 
     let t = Instant::now();
     let span = trace::span("front: adapt");
     let mut map = CrateMap::new(&ld);
-    let mut ex = adapt::expander_with_cap(&ld, &map, ld.n_tokens * g.toks.0 / 10 + (1 << 16), est);
+    let mut ex = adapt::expander_with_cap(&ld, &map, ex_tok_cap, ex_node_cap);
     adapt::link_empty_roots(&mut ld, &map, &ex);
     configure(opts, &map, &mut ex, beside);
     // A world shared with the host: the program's crates start after the host's root (expander ids).
@@ -501,9 +526,10 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let span = trace::span("front: expander start, early body batch");
     let ts = Instant::now();
     // Overlap `ex.start()` (CPU cfg+scan of loaded roots) with GPU syntax parser setup (`register` + `Parser::new`).
-    // Skip `Early::start` when `lazy_std_bodies` is active (the ~40k pure std fn bodies it pre-parses are skipped).
+    // Under `lazy_std_bodies`, enable GPU+CPU early body pre-parsing whenever non-std crates have >= `GPU_MIN_TOKENS`
+    // tokens (e.g. `concorde-driver`, `rustc-main`) while keeping small crates (`compute_bench`) at 0 GPU setup cost.
     let want_gpu_parser = opts.bodies
-        && !opts.lazy_std_bodies
+        && (!opts.lazy_std_bodies || non_std_toks >= crate::bodies::GPU_MIN_TOKENS)
         && caps.has_gpu()
         && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu");
     let gpu_parser = if want_gpu_parser {
@@ -522,7 +548,24 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
     let mut early = match &gpu_parser {
-        Some(p) => crate::early::Early::start(&ex, (&ctx, p))?,
+        Some(p) => {
+            let mut skip = lazy_std_crates(opts, &map, ex.crates.len());
+            if opts.pm.is_some() {
+                let pm_dep = ex.pm_dependent_crates();
+                if skip.is_empty() {
+                    skip = pm_dep;
+                } else {
+                    for (s, d) in skip.iter_mut().zip(pm_dep) {
+                        *s |= d;
+                    }
+                }
+            }
+            if skip.is_empty() {
+                crate::early::Early::start(&ex, (&ctx, p))?
+            } else {
+                crate::early::Early::start_filtered(&ex, (&ctx, p), &skip, None)?
+            }
+        }
         None => None,
     };
     if defer_gpu_lock && early.is_some() {
@@ -579,7 +622,18 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
     }
     let body_room = |opts: &Options, ld: &Loaded| {
-        if opts.lazy_std_bodies { (ld.n_tokens / 6, ld.n_nodes / 2) } else { (ld.n_tokens / 2, ld.n_nodes * 2) }
+        if opts.lazy_std_bodies {
+            if !pm_split && non_std_toks * 2 >= ld.n_tokens {
+                (
+                    (non_std_toks / 2).clamp(ld.n_tokens / 6, ld.n_tokens / 2),
+                    (non_std_nodes * 2).clamp(ld.n_nodes / 2, ld.n_nodes * 2),
+                )
+            } else {
+                (ld.n_tokens / 6, ld.n_nodes / 2)
+            }
+        } else {
+            (ld.n_tokens / 2, ld.n_nodes * 2)
+        }
     };
     let mut pre_pm_done: Option<(usize, Vec<bool>)> = None;
     if pm_split {
@@ -637,6 +691,33 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         let q = concorde_cpu::after_boot();
         syn.set_qos(q);
         ex.pool.set_qos_others(q);
+        // Overlap Pass-2 GPU + background CPU pre-parsing of unparsed `pm_dependent` crate bodies (e.g. the 60+
+        // `rustc_*` crates depending on `rustc_macros`) with the proc-macro host turn (`ex.run` below), keeping
+        // Metal dispatches strictly <= `EARLY_GPU_MAX_TOKENS` (Rule-0 safe) and skipping std + Pass-1 crates.
+        if opts.bodies
+            && early.is_none()
+            && let Some(p) = &gpu_parser
+        {
+            let mut skip2 = lazy_std_crates(opts, &map, ex.crates.len());
+            if let Some((_, done)) = pre_pm_done.as_ref() {
+                if skip2.is_empty() {
+                    skip2 = done.clone();
+                } else {
+                    for (s, &d) in skip2.iter_mut().zip(done) {
+                        *s |= d;
+                    }
+                }
+            }
+            let done_before = pre_pm_done.as_ref().map(|(n, d)| (*n, d.as_slice()));
+            early = crate::early::Early::start_filtered_with_budget(&ex, (&ctx, p), &skip2, done_before, 72, 8_000_000)?;
+            if defer_gpu_lock && early.is_some() {
+                concorde_gpu::release_lock_when_idle();
+            }
+            if let Some(e) = early.as_mut() {
+                let pm_cpu_threads = (caps.default_worker_threads() / 2).clamp(4, 8);
+                e.start_cpu_with_threads(&syn, pm_cpu_threads);
+            }
+        }
         ex.pm_hold(false);
         rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
     }
@@ -661,7 +742,16 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         let t = Instant::now();
         let _span = trace::span("front: bodies");
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
-        let room = (!pm_split).then_some(body_room(opts, &ld));
+        let room = if !pm_split {
+            Some(body_room(opts, &ld))
+        } else if ld.n_tokens >= 32_768 {
+            Some((
+                (non_std_toks / 2).clamp(ld.n_tokens / 6, ld.n_tokens),
+                (non_std_nodes * 2).clamp(ld.n_nodes / 2, ld.n_nodes * 2),
+            ))
+        } else {
+            None
+        };
         let lazy = lazy_std_crates(opts, &map, ex.crates.len());
         let done_before = pre_pm_done.as_ref().map(|(n, d)| (*n, d.as_slice()));
         crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], done_before, &lazy, &mut || {
@@ -698,20 +788,20 @@ pub(crate) fn lazy_std_crates(opts: &Options, map: &CrateMap, n_crates: usize) -
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FrontMetalCaps {
-    cols_cap: usize,
-    tok_cap: usize,
-    src_cap: usize,
-    cols_touch: usize,
-    tok_touch: usize,
-    src_touch: usize,
+pub(crate) struct FrontMetalCaps {
+    pub(crate) cols_cap: usize,
+    pub(crate) tok_cap: usize,
+    pub(crate) src_cap: usize,
+    pub(crate) cols_touch: usize,
+    pub(crate) tok_touch: usize,
+    pub(crate) src_touch: usize,
 }
 
 const COL_BYTES_PER_NODE: u64 = 28; // 7 × u32 (`Cols`)
-const TOK_BYTES_PER_TOK: u64 = 17; // 4 × u32 + 1 × u8 (`TokBufs`)
+const TOK_BYTES_PER_TOK: u64 = 18; // 4 × u32 + 2 × u8 (`TokBufs`)
 
 #[inline]
-fn front_metal_bytes(cols: usize, toks: usize, src: usize) -> u64 {
+pub(crate) fn front_metal_bytes(cols: usize, toks: usize, src: usize) -> u64 {
     (cols as u64)
         .saturating_mul(COL_BYTES_PER_NODE)
         .saturating_add((toks as u64).saturating_mul(TOK_BYTES_PER_TOK))
@@ -725,7 +815,7 @@ fn front_metal_bytes(cols: usize, toks: usize, src: usize) -> u64 {
 /// total wired Metal reservation against physical RAM (`<= 20%` of `host_mem_bytes`, min 512 MiB) and prefault
 /// touches (`<= 10%` of `host_mem_bytes`, `<= 1.6×`/`1.5×`/`1.125×`) so `prefault_async` + `make_resident` never
 /// wire multi-GiB unused Metal buffers (`Cols::alloc` and `TokBufs::fit` grow on demand if macro expansion overflows).
-fn front_metal_caps(
+pub(crate) fn front_metal_caps(
     n_nodes: usize,
     n_tokens: usize,
     src_len: usize,

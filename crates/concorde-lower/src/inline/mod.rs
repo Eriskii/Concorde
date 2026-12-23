@@ -528,7 +528,7 @@ pub(super) struct InlineSnap {
     flags: usize,
     panics: usize,
     pending_pads: usize,
-    far: (usize, u32, u32),
+    far: (usize, usize, u32, u32),
     huge: (usize, u64, u32),
     terminate: [Option<Block>; 2],
     sret_dst: Option<(u32, Pl)>,
@@ -545,7 +545,7 @@ impl Fx<'_, '_, '_> {
             flags: self.flags.len(),
             panics: self.panics.len(),
             pending_pads: self.pending_pads.len(),
-            far: (self.far_ops.len(), self.far_size, self.far_align),
+            far: (self.far_ops.len(), self.far_objs.len(), self.far_size, self.far_align),
             huge: (self.huge_ops.len(), self.huge_size, self.huge_align),
             terminate: self.terminate,
             sret_dst: self.sret_dst,
@@ -566,7 +566,8 @@ impl Fx<'_, '_, '_> {
             self.pads.retain(|_, b| (b.0 as usize) < snap.m.1);
         }
         self.far_ops.truncate(snap.far.0);
-        (self.far_size, self.far_align) = (snap.far.1, snap.far.2);
+        self.far_objs.truncate(snap.far.1);
+        (self.far_size, self.far_align) = (snap.far.2, snap.far.3);
         self.huge_ops.truncate(snap.huge.0);
         (self.huge_size, self.huge_align) = (snap.huge.1, snap.huge.2);
         self.terminate = snap.terminate;
@@ -777,8 +778,20 @@ impl Fx<'_, '_, '_> {
         let mut core_comb_only = false;
         let mut core_small_caller = false;
         let gen_cap = (policy.inline_generic_max_caller as usize).max(if is_btree_caller { BTREE_MAX_CALLER } else { 0 });
+        let mut user_tiny_only_big = false;
         let (max_inline_tier, max_depth, max_caller) = if self.cx.is_pm_host || self.inline_root_user {
-            (policy.inline_attr_tier as u32, policy.inline_max_depth as usize, policy.inline_user_max_caller as usize)
+            let cap = policy.inline_user_max_caller as usize;
+            if !self.cx.is_pm_host
+                && policy.inline_attr_tiny_only
+                && !policy.inline_size_only
+                && self.tb.body.kind.len() > cap
+                && self.tb.body.kind.len() <= cap * 2
+            {
+                user_tiny_only_big = true;
+                (policy.inline_attr_tier as u32, policy.inline_max_depth as usize, cap * 2)
+            } else {
+                (policy.inline_attr_tier as u32, policy.inline_max_depth as usize, cap)
+            }
         } else if !self.args.is_empty() && self.tb.body.kind.len() <= gen_cap {
             (policy.inline_attr_tier as u32, policy.inline_max_depth as usize, gen_cap)
         } else if policy.inline_core_small && self.cx.in_core_or_alloc(self.tb.def) && self.tb.body.kind.len() <= CORE_MAX_CALLER {
@@ -795,8 +808,11 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         };
         let depth = self.inline_depth as usize;
-        let btree_callee = self.cx.in_core_or_alloc(d) && self.cx.path_str(d).starts_with("alloc::collections::btree::");
-        let eff_max_depth = if btree_callee && !core_comb_only && policy.inline_auto_mode == 1 {
+        let btree_callee = !core_comb_only
+            && policy.inline_auto_mode == 1
+            && self.cx.in_core_or_alloc(d)
+            && self.cx.path_str(d).starts_with("alloc::collections::btree::");
+        let eff_max_depth = if btree_callee {
             max_depth.max(4).min(self.inline_frames.len())
         } else {
             max_depth.min(self.inline_frames.len())
@@ -807,7 +823,7 @@ impl Fx<'_, '_, '_> {
             12288
         } else if policy.inline_attr_tier == 3 {
             8192
-        } else if policy.inline_attr_tier == 2 {
+        } else if policy.inline_attr_tier == 2 || (!policy.mid_opt.any() && !policy.inline_size_only) {
             4096
         } else {
             3500
@@ -816,6 +832,9 @@ impl Fx<'_, '_, '_> {
             || depth >= eff_max_depth
             || self.tb.body.kind.len() > max_caller
             || self.b.m.n_ops.saturating_sub(self.b.first_op()) >= max_caller_ops
+            // Stop AST-level inlining once `fr_top` nears the 4 KiB direct `i8` reach cliff so large callers avoid
+            // `with_far_retry` double-lowering (both `-O0` `self-O0` and `-O1+` `func_frame_objs` preservation).
+            || (!self.cx.is_pm_host && self.fr_top >= 3400)
         {
             return Ok(None);
         }
@@ -826,6 +845,7 @@ impl Fx<'_, '_, '_> {
         }
         let (has_inline, has_inline_always) = ((bits & ab::H_INLINE) != 0, (bits & ab::H_INLINE_ALWAYS) != 0);
         let user_combinator = policy.inline_user_combinator
+            && !user_tiny_only_big
             && ((self.inline_root_user && depth < 2)
                 || (depth < 2 && !self.args.is_empty() && (is_btree_caller || self.tb.body.kind.len() <= GENERIC_COMBINATOR_MAX_CALLER))
                 || core_comb_only);

@@ -39,17 +39,13 @@ impl Chk<'_> {
             return false;
         }
         let target = if self.s.tcx.arg_flags(s) & tf::HAS_INFER != 0 {
-            self.s.tcx.canonicalize(&[s]).0[0]
+            self.s.tcx.canonicalize_one(s).0
         } else {
             s
         };
         let n_gen = self.w.gen_total[imp as usize] as usize;
         let st = &mut self.scratch_tmp.probe_ustate;
-        st.pbind.clear();
-        st.pbind.resize(n_gen, concorde_ty::consts::UNSET);
-        st.ivar.clear();
-        st.ipat.clear();
-        st.deferred.clear();
+        st.reset(n_gen);
         unify_args(&self.s.tcx, &[pat], &[target], st, false)
     }
 

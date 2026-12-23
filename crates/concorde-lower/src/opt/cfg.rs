@@ -225,6 +225,25 @@ pub(crate) fn branch_target(op: &Op) -> Option<u32> {
     }
 }
 
+/// Reusable thread-local scratch for lightweight `simplify_cfg` and `tail_call_opt` (zero per-function heap allocs).
+#[derive(Default)]
+struct CfgScratch {
+    is_head: Vec<bool>,
+    op_bb: Vec<u32>,
+    bb_start: Vec<usize>,
+    bb_end: Vec<usize>,
+    bb_is_lpad: Vec<bool>,
+    fwd_to: Vec<Option<u32>>,
+    visited: Vec<bool>,
+    stack: Vec<u32>,
+    consts: Vec<(u32, u8, u64)>,
+    is_target: Vec<bool>,
+}
+
+thread_local! {
+    static CFG_SCRATCH: std::cell::RefCell<CfgScratch> = std::cell::RefCell::new(CfgScratch::default());
+}
+
 /// Constant-branch folding + jump threading + unreachable-block elimination + single-pred block merging.
 /// Returns `true` if any op was modified.
 pub fn simplify_cfg(
@@ -233,24 +252,106 @@ pub fn simplify_cfg(
     fn_block_ops: &[u32],
     fn_start: usize,
 ) -> bool {
+    let len = ops.len();
+    if len <= 2 {
+        return false;
+    }
+    if fn_block_ops.is_empty()
+        && !ops[1..len - 1]
+            .iter()
+            .any(|o| matches!(o.code, OP_RET | OP_RETI | OP_TRAP | OP_TAILCALL | OP_TAILCALLIND))
+    {
+        return false;
+    }
+    CFG_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        simplify_cfg_with_scratch(ops, fn_blocks, fn_block_ops, fn_start, &mut sc)
+    })
+}
+
+fn simplify_cfg_with_scratch(
+    ops: &mut [Op],
+    fn_blocks: &[u32],
+    fn_block_ops: &[u32],
+    fn_start: usize,
+    sc: &mut CfgScratch,
+) -> bool {
+    let len = ops.len();
     let mut changed = false;
 
     // 1. Intra-BB constant branch folding (catches branches exposed by GVN/const-prop).
-    changed |= fold_const_branches(ops, fn_block_ops, fn_start);
+    changed |= fold_const_branches(ops, fn_block_ops, fn_start, sc);
 
-    let Some(cfg) = Cfg::build(ops, fn_blocks, fn_block_ops, fn_start) else {
+    // 2. Lightweight BB partition (no `preds`, `idom`, or `dom_children` needed by `simplify_cfg`).
+    sc.is_head.clear();
+    sc.is_head.resize(len, false);
+    sc.is_head[1] = true;
+    for &raw in fn_block_ops {
+        let r = raw as usize;
+        if r > fn_start && r < fn_start + len {
+            sc.is_head[r - fn_start] = true;
+        }
+    }
+    for i in 1..len.saturating_sub(1) {
+        if ends_bb(ops[i].code) {
+            sc.is_head[i + 1] = true;
+        }
+    }
+    sc.bb_start.clear();
+    sc.bb_end.clear();
+    sc.op_bb.clear();
+    sc.op_bb.resize(len, u32::MAX);
+    let mut i = 1usize;
+    while i < len {
+        let start = i;
+        i += 1;
+        while i < len && !sc.is_head[i] {
+            i += 1;
+        }
+        let bb = sc.bb_start.len() as u32;
+        sc.op_bb[start..i].fill(bb);
+        sc.bb_start.push(start);
+        sc.bb_end.push(i);
+    }
+    let n_bb = sc.bb_start.len();
+    if n_bb == 0 {
         return changed;
+    }
+
+    let op_bb = &sc.op_bb;
+    let resolve_bid = |bid: u32| -> Option<usize> {
+        let idx = fn_blocks.binary_search(&bid).ok()?;
+        let raw = *fn_block_ops.get(idx)? as usize;
+        if raw <= fn_start || raw >= fn_start + len {
+            return None;
+        }
+        let bb = op_bb[raw - fn_start];
+        (bb != u32::MAX).then_some(bb as usize)
     };
 
-    // 2. Jump threading: bypass pure `OP_NOP* + OP_BR target` trampoline blocks.
-    let mut fwd_to: Vec<Option<u32>> = vec![None; cfg.blocks.len()];
-    for (bi, bb) in cfg.blocks.iter().enumerate() {
-        if bb.is_lpad {
+    sc.bb_is_lpad.clear();
+    sc.bb_is_lpad.resize(n_bb, false);
+    for b in 0..n_bb {
+        let last = ops[sc.bb_end[b] - 1];
+        if matches!(last.code, OP_CALL | OP_CALLIND | OP_CALLEXT)
+            && (last.b & !LPAD_CATCH) != 0
+            && let Some(bid) = target_block_of(&last)
+            && let Some(tb) = resolve_bid(bid)
+        {
+            sc.bb_is_lpad[tb] = true;
+        }
+    }
+
+    // 3. Jump threading: bypass pure `OP_NOP* + OP_BR target` trampoline blocks.
+    sc.fwd_to.clear();
+    sc.fwd_to.resize(n_bb, None);
+    for bi in 0..n_bb {
+        if sc.bb_is_lpad[bi] {
             continue;
         }
         let mut only_br: Option<u32> = None;
         let mut pure_tramp = true;
-        for op in &ops[bb.start..bb.end] {
+        for op in &ops[sc.bb_start[bi]..sc.bb_end[bi]] {
             if op.code == OP_NOP {
                 continue;
             }
@@ -262,26 +363,16 @@ pub fn simplify_cfg(
             }
         }
         if pure_tramp {
-            fwd_to[bi] = only_br;
+            sc.fwd_to[bi] = only_br;
         }
     }
-    let ops_len = ops.len();
-    let resolve_bid = |bid: u32| -> Option<usize> {
-        let idx = fn_blocks.binary_search(&bid).ok()?;
-        let raw = *fn_block_ops.get(idx)? as usize;
-        if raw <= fn_start || raw >= fn_start + ops_len {
-            return None;
-        }
-        let bb = cfg.op_bb[raw - fn_start];
-        (bb != u32::MAX).then_some(bb as usize)
-    };
-    for bb in &cfg.blocks {
-        let last = &mut ops[bb.end - 1];
+    for bi in 0..n_bb {
+        let last = &mut ops[sc.bb_end[bi] - 1];
         if let Some(tref) = branch_target_mut(last) {
             let mut cur = *tref;
             for _ in 0..8 {
                 let Some(tbb) = resolve_bid(cur) else { break };
-                let Some(next_bid) = fwd_to[tbb] else { break };
+                let Some(next_bid) = sc.fwd_to[tbb] else { break };
                 if next_bid == cur {
                     break;
                 }
@@ -294,15 +385,36 @@ pub fn simplify_cfg(
         }
     }
 
-    // 3. Rebuild CFG after jump threading for exact reachability + single-pred block merging.
-    let Some(cfg2) = Cfg::build(ops, fn_blocks, fn_block_ops, fn_start) else {
-        return changed;
-    };
+    // 4. Exact reachability DFS from entry BB 0 on the jump-threaded edges (no 2nd CFG build or dominators).
+    sc.visited.clear();
+    sc.visited.resize(n_bb, false);
+    sc.stack.clear();
+    sc.visited[0] = true;
+    sc.stack.push(0);
+    while let Some(u) = sc.stack.pop() {
+        let ui = u as usize;
+        let last = ops[sc.bb_end[ui] - 1];
+        let falls_through = !matches!(
+            last.code,
+            OP_BR | OP_RET | OP_RETI | OP_TRAP | OP_TAILCALL | OP_TAILCALLIND
+        );
+        if falls_through && ui + 1 < n_bb && !sc.visited[ui + 1] {
+            sc.visited[ui + 1] = true;
+            sc.stack.push((ui + 1) as u32);
+        }
+        if let Some(bid) = target_block_of(&last)
+            && let Some(tb) = resolve_bid(bid)
+            && !sc.visited[tb]
+        {
+            sc.visited[tb] = true;
+            sc.stack.push(tb as u32);
+        }
+    }
 
-    // 3a. Eliminate unreachable blocks (never touch reachable landing pads).
-    for (bi, bb) in cfg2.blocks.iter().enumerate() {
-        if cfg2.rpo_num[bi] == u32::MAX && !bb.is_lpad {
-            for op in &mut ops[bb.start..bb.end] {
+    // 4a. Eliminate unreachable blocks (never touch reachable landing pads).
+    for bi in 0..n_bb {
+        if !sc.visited[bi] && !sc.bb_is_lpad[bi] {
+            for op in &mut ops[sc.bb_start[bi]..sc.bb_end[bi]] {
                 if op.code != OP_NOP {
                     *op = NOP;
                     changed = true;
@@ -311,21 +423,19 @@ pub fn simplify_cfg(
         }
     }
 
-    // 3b. Merge fallthrough `OP_BR -> next_bb` into straight-line code whenever `next_bb` immediately follows
-    //     (eliminating unconditional branch instructions & unlocking larger single-BB regalloc windows).
-    for bi in 0..cfg2.blocks.len().saturating_sub(1) {
-        if cfg2.rpo_num[bi] == u32::MAX {
+    // 4b. Merge fallthrough `OP_BR -> next_bb` into straight-line code whenever `next_bb` immediately follows.
+    for bi in 0..n_bb.saturating_sub(1) {
+        if !sc.visited[bi] {
             continue;
         }
-        let bb = &cfg2.blocks[bi];
-        let last = ops[bb.end - 1];
-        if last.code == OP_BR {
-            if let Some(tbb) = resolve_bid(last.a)
-                && tbb == bi + 1
-            {
-                ops[bb.end - 1] = NOP;
-                changed = true;
-            }
+        let last_idx = sc.bb_end[bi] - 1;
+        let last = ops[last_idx];
+        if last.code == OP_BR
+            && let Some(tbb) = resolve_bid(last.a)
+            && tbb == bi + 1
+        {
+            ops[last_idx] = NOP;
+            changed = true;
         }
     }
 
@@ -333,28 +443,33 @@ pub fn simplify_cfg(
 }
 
 /// Folds intra-BB constant conditional branches (`OP_JMPZ`/`OP_JMPNZ`/`OP_JMP_*`) into `OP_BR` or `OP_NOP`.
-fn fold_const_branches(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) -> bool {
+fn fold_const_branches(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize, sc: &mut CfgScratch) -> bool {
     let len = ops.len();
-    let mut is_head = vec![false; len];
+    if !ops[1..len].iter().any(|op| matches!(op.code, OP_JMPZ | OP_JMPNZ | OP_JMP_EQ..=OP_JMP_SLE)) {
+        return false;
+    }
+    sc.is_head.clear();
+    sc.is_head.resize(len, false);
     if len > 1 {
-        is_head[1] = true;
+        sc.is_head[1] = true;
     }
     for &raw in fn_block_ops {
         let r = raw as usize;
         if r > fn_start && r < fn_start + len {
-            is_head[r - fn_start] = true;
+            sc.is_head[r - fn_start] = true;
         }
     }
     for i in 1..len.saturating_sub(1) {
         if ends_bb(ops[i].code) {
-            is_head[i + 1] = true;
+            sc.is_head[i + 1] = true;
         }
     }
 
-    let mut consts: Vec<(u32, u8, u64)> = Vec::new();
+    sc.consts.clear();
+    let consts = &mut sc.consts;
     let mut changed = false;
     for i in 1..len {
-        if is_head[i] {
+        if sc.is_head[i] {
             consts.clear();
         }
         let op = &mut ops[i];
@@ -435,63 +550,73 @@ pub fn tail_call_opt(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) -> b
     {
         return false;
     }
+    let mut has_call = false;
     for op in &ops[1..len] {
-        if matches!(op.code, OP_FRAMEADDR | OP_ARGSTK | OP_PARAMSTK | OP_INSN | OP_RAW_A64) {
-            return false;
+        match op.code {
+            OP_FRAMEADDR | OP_ARGSTK | OP_PARAMSTK | OP_INSN | OP_RAW_A64 => return false,
+            OP_CALL if (op.flags & 7) == 0 && op.b == 0 => has_call = true,
+            _ => {}
         }
     }
-    let mut is_target = vec![false; len];
-    for &raw in fn_block_ops {
-        let r = raw as usize;
-        if r > fn_start && r < fn_start + len {
-            is_target[r - fn_start] = true;
-        }
+    if !has_call {
+        return false;
     }
-
-    let next_non_nop = |ops: &[Op], mut k: usize| -> Option<usize> {
-        while k < len {
-            if is_target[k] {
-                return None;
+    CFG_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.is_target.clear();
+        sc.is_target.resize(len, false);
+        for &raw in fn_block_ops {
+            let r = raw as usize;
+            if r > fn_start && r < fn_start + len {
+                sc.is_target[r - fn_start] = true;
             }
-            if ops[k].code != OP_NOP {
-                return Some(k);
+        }
+        let is_target = &sc.is_target;
+        let next_non_nop = |ops: &[Op], mut k: usize| -> Option<usize> {
+            while k < len {
+                if is_target[k] {
+                    return None;
+                }
+                if ops[k].code != OP_NOP {
+                    return Some(k);
+                }
+                k += 1;
             }
-            k += 1;
-        }
-        None
-    };
-
-    let mut changed = false;
-    for i in 1..len - 1 {
-        let call = ops[i];
-        if call.code != OP_CALL || (call.flags & 7) != 0 || call.b != 0 {
-            continue;
-        }
-        let Some(j) = next_non_nop(ops, i + 1) else {
-            continue;
+            None
         };
-        if ops[j].code == OP_RET && ops[j].ty == TY_I8 && (ops[j].flags & 7) == 0 {
-            ops[i] = Op { code: OP_TAILCALL, ty: TY_I64, flags: 0, d: 0, a: call.a, b: 0 };
-            ops[j] = NOP;
-            changed = true;
-        } else if ops[j].code == OP_RETVAL
-            && (ops[j].flags & 7) == 0
-            && matches!(ops[j].ty, TY_I8..=TY_I64 | TY_PTR)
-        {
-            let rv_slot = ops[j].d;
-            let rv_ty = ops[j].ty;
-            if let Some(k) = next_non_nop(ops, j + 1)
-                && ops[k].code == OP_RETI
-                && ops[k].ty == rv_ty
-                && (ops[k].flags & 7) == 0
-                && ops[k].a == rv_slot
-            {
+
+        let mut changed = false;
+        for i in 1..len - 1 {
+            let call = ops[i];
+            if call.code != OP_CALL || (call.flags & 7) != 0 || call.b != 0 {
+                continue;
+            }
+            let Some(j) = next_non_nop(ops, i + 1) else {
+                continue;
+            };
+            if ops[j].code == OP_RET && ops[j].ty == TY_I8 && (ops[j].flags & 7) == 0 {
                 ops[i] = Op { code: OP_TAILCALL, ty: TY_I64, flags: 0, d: 0, a: call.a, b: 0 };
                 ops[j] = NOP;
-                ops[k] = NOP;
                 changed = true;
+            } else if ops[j].code == OP_RETVAL
+                && (ops[j].flags & 7) == 0
+                && matches!(ops[j].ty, TY_I8..=TY_I64 | TY_PTR)
+            {
+                let rv_slot = ops[j].d;
+                let rv_ty = ops[j].ty;
+                if let Some(k) = next_non_nop(ops, j + 1)
+                    && ops[k].code == OP_RETI
+                    && ops[k].ty == rv_ty
+                    && (ops[k].flags & 7) == 0
+                    && ops[k].a == rv_slot
+                {
+                    ops[i] = Op { code: OP_TAILCALL, ty: TY_I64, flags: 0, d: 0, a: call.a, b: 0 };
+                    ops[j] = NOP;
+                    ops[k] = NOP;
+                    changed = true;
+                }
             }
         }
-    }
-    changed
+        changed
+    })
 }

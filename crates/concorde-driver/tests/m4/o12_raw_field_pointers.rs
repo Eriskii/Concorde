@@ -2,6 +2,7 @@
 // must not keep those in registers.
 #![allow(unused_assignments)]
 
+use std::future::Future;
 use std::hint::black_box as bb;
 use std::mem::offset_of;
 

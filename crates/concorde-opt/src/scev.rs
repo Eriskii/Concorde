@@ -29,7 +29,7 @@ use crate::loops::LoopForest;
 
 const PHI: u32 = 1 << 31;
 
-/// Where every value is defined. Valid until an instruction moves.
+/// Where every value is defined. Valid until an instruction moves: what is asked for after that is not found.
 pub struct Defs {
     at: Vec<(u32, u32)>,
     /// How many edges lead to each block.
@@ -70,13 +70,21 @@ impl Defs {
     #[inline]
     pub fn inst<'f>(&self, f: &'f SsaFn, v: Val) -> Option<&'f Inst> {
         let (b, i) = self.pos(v)?;
-        f.blocks[b].insts.get(i)
+        let defines = |inst: &&Inst| {
+            let mut found = false;
+            inst.for_each_def(|d| found |= d == v);
+            found
+        };
+        f.blocks[b].insts.get(i).filter(defines)
     }
 
     #[inline]
     pub fn phi<'f>(&self, f: &'f SsaFn, v: Val) -> Option<&'f Phi> {
         let &(b, i) = self.at.get(v.index())?;
-        if b == u32::MAX || i & PHI == 0 { None } else { f.blocks[b as usize].phis.get((i & !PHI) as usize) }
+        if b == u32::MAX || i & PHI == 0 {
+            return None;
+        }
+        f.blocks[b as usize].phis.get((i & !PHI) as usize).filter(|p| p.dst == v)
     }
 
     /// The constant `v` is, looking through copies and same-width bitcasts.

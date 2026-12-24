@@ -427,6 +427,8 @@ impl Emit<'_> {
             return (ty, ICmpOp::UGe, x, lo);
         }
         let (x, ty) = self.wide(x, ty, Ty::I32);
+        // (Not an address: `Inst::address_step`.)
+        let ty = if ty == Ty::Ptr { Ty::I64 } else { ty };
         let x = self.def(ty, |dst| Inst::IntBinImm { dst, ty, op: IntBinOp::Sub, lhs: x, imm: lo });
         (ty, ICmpOp::ULe, x, hi - lo)
     }
@@ -536,7 +538,8 @@ fn flags(f: &mut SsaFn, dom: &DomTree) -> bool {
             _ => {}
         }
     }
-    let mut changed = false;
+    // (Written when all are read: `defs` knows instructions by their places.)
+    let mut all: Vec<(usize, Vec<(usize, Vec<Inst>)>, Vec<(u64, Val)>)> = Vec::new();
     // (The blocks `chains` added hold tests in their final form.)
     for b in 0..f.blocks.len().min(dom.idom.len()) {
         let mut edits: Vec<(usize, Vec<Inst>)> = Vec::new();
@@ -569,18 +572,23 @@ fn flags(f: &mut SsaFn, dom: &DomTree) -> bool {
             e.out.push(Inst::ICmpImm { dst, ty, op, lhs, imm });
             edits.push((i, e.out));
         }
-        if edits.is_empty() {
-            continue;
+        if !edits.is_empty() {
+            all.push((b, edits, wide));
         }
-        changed = true;
+    }
+    let changed = !all.is_empty();
+    for (b, edits, _) in &mut all {
+        let b = *b;
         let old = std::mem::take(&mut f.blocks[b].insts);
-        let mut edits = edits.into_iter().peekable();
+        let mut edits = std::mem::take(edits).into_iter().peekable();
         for (i, inst) in old.into_iter().enumerate() {
             match edits.next_if(|e| e.0 == i) {
                 Some(e) => f.blocks[b].insts.extend(e.1),
                 None => f.blocks[b].insts.push(inst),
             }
         }
+    }
+    for (b, _, wide) in all {
         place(f, dom, BlockId(b as u32), wide);
     }
     changed
@@ -739,6 +747,8 @@ fn chains(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
     let nb = f.blocks.len();
     let mut done = vec![false; nb];
     let mut changed = false;
+    // The constants for the masks, placed at the end: `defs` knows instructions by their places.
+    let mut consts: Vec<(BlockId, Vec<(u64, Val)>)> = Vec::new();
     for &h in &dom.rpo {
         if done[h.index()] || matches!(f.blocks[h.index()].insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some()) {
             continue;
@@ -883,8 +893,11 @@ fn chains(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
             f.blocks[h.index()].term = Terminator::Jump(places[last].to);
             enter(f, h, &places[last]);
         }
-        place(f, dom, h, wide);
+        consts.push((h, wide));
         changed = true;
+    }
+    for (h, wide) in consts {
+        place(f, dom, h, wide);
     }
     changed
 }
@@ -1046,6 +1059,39 @@ mod tests {
         assert!(blocks && now <= left, "{now} instructions, {left} before");
     }
 
+    /// `if x is 8, 20, 23, 45 or 60 { x * 3; if x is 8, 20 or 45 { .. } }`: the mask of the first chain goes in front of what
+    /// `x` is computed from, and the second chain still has to find `x`, not the sum that stands before it.
+    #[test]
+    fn a_second_chain_after_a_mask() {
+        let (mut b, p) = Build::new(1, 11);
+        let product = b.imm(IntBinOp::Mul, p[0], 37);
+        let sums: Vec<Val> = (1..4).map(|k| b.imm(IntBinOp::Add, p[0], k)).collect();
+        let x = b.bin(IntBinOp::Xor, p[0], product);
+        let (inside, few, many, out) = (5, 8, 9, 10);
+        for (i, k) in [8, 20, 23, 45, 60].into_iter().enumerate() {
+            b.to(i as u32);
+            b.br_imm(ICmpOp::Eq, x, k, inside, if i == 4 { out } else { i as u32 + 1 });
+        }
+        b.to(inside);
+        let y = b.imm(IntBinOp::Mul, x, 3);
+        for (i, k) in [8, 20, 45].into_iter().enumerate() {
+            b.to(inside + i as u32);
+            b.br_imm(ICmpOp::Eq, x, k, few, if i == 2 { many } else { inside + i as u32 + 1 });
+        }
+        for to in [few, many, out] {
+            b.to(to);
+            let n = b.konst(to as u64);
+            let all = sums.iter().fold(if to == out { x } else { y }, |a, &s| b.bin(IntBinOp::Xor, a, s));
+            b.ret(&[n, all]);
+        }
+        let mut f = b.f.clone();
+        let (dom, preds) = DomTree::compute_with_preds(&f);
+        run(&mut f, &dom, &preds);
+        let tests = |f: &SsaFn| f.blocks.iter().filter(|b| matches!(b.term, Terminator::BrICmpImm { .. })).count();
+        assert_eq!((tests(&b.f), tests(&f)), (8, 2), "{}", crate::dump::text(&f));
+        check(b.f);
+    }
+
     #[test]
     fn letters_and_a_few_others_are_two_questions() {
         let of = |parts: &[(u8, u8)]| {
@@ -1066,7 +1112,9 @@ mod tests {
         for seed in 0..5000 {
             let mut r = Rng(seed);
             let ty = r.pick(&[Ty::I8, Ty::I8, Ty::I32, Ty::I64]);
-            let (tests, places) = (2 + r.below(7) as u32, 2 + r.below(3) as u32);
+            let many = r.one_in(3);
+            let (tests, places) = (2 + r.below(if many { 13 } else { 7 }), 2 + r.below(if many { 12 } else { 3 }));
+            let (tests, places) = (tests as u32, places as u32);
             // The entry, the tests, a loop latch, the places, the end.
             let (mut b, x0) = start((tests + places + 3) as usize, ty);
             let ks: Vec<Val> = (0..4).map(|k| b.konst(k)).collect();

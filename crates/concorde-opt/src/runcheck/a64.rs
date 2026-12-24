@@ -1568,6 +1568,7 @@ fn word_of(r: &NativeReloc) -> Option<u32> {
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
 mod tests {
+    use concorde_codegen::ir::NativeUnwind;
     use concorde_codegen::patch::sym_hash;
 
     use super::*;
@@ -1858,15 +1859,25 @@ mod tests {
 
     #[test]
     fn callers_count_on_what_callees_promise() {
-        let (w, f, mut code) = adds_a_result();
-        // `x` waits in x9 for the end of the call, where the backend took x19.
-        for i in code.words.iter_mut().filter(|i| **i >> 25 & 5 != 4) {
-            for lo in [0, 5, 16] {
-                if at(*i, lo, 5) == 19 {
-                    *i ^= (19 ^ 9) << lo;
-                }
-            }
-        }
+        let (w, f, _) = adds_a_result();
+        // `x` waits in x9 for the end of the call.
+        #[rustfmt::skip]
+        let words = vec![
+            0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+            0x9100_03FD, // mov x29, sp
+            0xAA00_03E9, // mov x9, x0
+            0xAA01_03E0, // mov x0, x1
+            0x9400_0000, // bl g
+            0x8B00_0120, // add x0, x9, x0
+            0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+            0xD65F_03C0, // ret
+        ];
+        let code = NativeFn {
+            words,
+            relocs: vec![NativeReloc::CallFunc { word: 4, func: 1, is_tail: false }],
+            unwind: NativeUnwind { has_fp_lr: true, ..NativeUnwind::default() },
+            ..NativeFn::default()
+        };
         let differ = |of: Kept, own: Kept| {
             code_differs(&w, &f, &code, &Promises { of: &|_| of, own }, 0..24, &mut Ran::default())
         };

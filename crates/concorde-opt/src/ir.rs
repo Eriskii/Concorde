@@ -741,6 +741,64 @@ impl Inst {
         }
     }
 
+    /// Rewrites every SSA value defined by this instruction in-place.
+    pub fn remap_defs(&mut self, mut f: impl FnMut(&mut Val)) {
+        match self {
+            Inst::IntOvf { dst_val: a, dst_ovf: b, .. } | Inst::AtomicCas { dst_old: a, dst_ok: b, .. } => {
+                f(a);
+                f(b);
+            }
+            Inst::Call(ci) => ci.rets.iter_mut().for_each(|r| f(&mut r.2)),
+            Inst::Const { dst, .. }
+            | Inst::Const128 { dst, .. }
+            | Inst::Copy { dst, .. }
+            | Inst::Param { dst, .. }
+            | Inst::StackAddr { dst, .. }
+            | Inst::GlobalAddr { dst, .. }
+            | Inst::ParamAddr { dst, .. }
+            | Inst::IntBin { dst, .. }
+            | Inst::IntBinImm { dst, .. }
+            | Inst::IntUn { dst, .. }
+            | Inst::FltBin { dst, .. }
+            | Inst::FltUn { dst, .. }
+            | Inst::MAdd { dst, .. }
+            | Inst::ICmp { dst, .. }
+            | Inst::ICmpImm { dst, .. }
+            | Inst::FCmp { dst, .. }
+            | Inst::Select { dst, .. }
+            | Inst::ZExt { dst, .. }
+            | Inst::SExt { dst, .. }
+            | Inst::Trunc { dst, .. }
+            | Inst::IntToFlt { dst, .. }
+            | Inst::FltToInt { dst, .. }
+            | Inst::FpExt { dst, .. }
+            | Inst::FpTrunc { dst, .. }
+            | Inst::Bitcast { dst, .. }
+            | Inst::PtrIdx { dst, .. }
+            | Inst::Load { dst, .. }
+            | Inst::LoadIdx { dst, .. }
+            | Inst::SlotLoad { dst, .. }
+            | Inst::AtomicLoad { dst, .. }
+            | Inst::AtomicRmw { dst, .. }
+            | Inst::VecSplat { dst, .. }
+            | Inst::VecLoad { dst, .. }
+            | Inst::VecBin { dst, .. }
+            | Inst::VecUn { dst, .. }
+            | Inst::VecBsl { dst, .. }
+            | Inst::VecExtract { dst, .. }
+            | Inst::VecInsert { dst, .. }
+            | Inst::VecReduceAdd { dst, .. } => f(dst),
+            Inst::Store { .. }
+            | Inst::StoreIdx { .. }
+            | Inst::SlotStore { .. }
+            | Inst::SlotCopy { .. }
+            | Inst::MemCpy { .. }
+            | Inst::AtomicStore { .. }
+            | Inst::Fence { .. }
+            | Inst::VecStore { .. } => {}
+        }
+    }
+
     /// Calls `f` for every SSA value read by this instruction.
     pub fn for_each_use(&self, mut f: impl FnMut(Val)) {
         match self {

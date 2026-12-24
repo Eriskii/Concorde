@@ -1356,7 +1356,7 @@ fn wait_unlocked(gpu_ref: &SharedEvaluator, ticket: Ticket) -> Result<(), String
             // Another process has the GPU. This one queues up for it, and the next look here sends what waits. (Also if
             // it takes longer than this part of the search should: a part whose batch comes back late uses it still.)
             let start = std::time::Instant::now();
-            let got = concorde_gpu::wait_for_lock(until);
+            let got = crate::gpu_run::wait_for_lock(until);
             crate::prover::later(start.elapsed());
             if let Ok(mut ev) = gpu_ref.lock() {
                 ev.is_ready(ticket);

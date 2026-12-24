@@ -13,6 +13,7 @@
 //! what the threads take is measured without a GPU (`CONCORDE_SUPEROPT_TWIN=1`).
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, Place};
@@ -45,6 +46,61 @@ const REVIEWED: bool = true;
 
 /// Another process had the GPU until it was too late for the batch.
 pub const OUT_OF_TIME: &str = "no time left to wait for the GPU";
+
+/// The process's waits for the GPU: its threads that wait now and since when, all the waiting so far, and the batches given
+/// up because it was too late for them.
+struct Line {
+    waiting: u32,
+    since: Option<Instant>,
+    all: Duration,
+    late: u64,
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line { waiting: 0, since: None, all: Duration::ZERO, late: 0 });
+
+fn line() -> MutexGuard<'static, Line> {
+    LINE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits until the process has the GPU lock; `false` if that takes longer than `until`: then one batch is given up.
+pub fn wait_for_lock(until: Option<Instant>) -> bool {
+    let mut l = line();
+    l.waiting += 1;
+    l.since.get_or_insert_with(Instant::now);
+    drop(l);
+    let got = concorde_gpu::wait_for_lock(until);
+    let mut l = line();
+    l.waiting -= 1;
+    if l.waiting == 0 {
+        let waited = l.since.take().map_or(Duration::ZERO, |t| t.elapsed());
+        l.all += waited;
+    }
+    l.late += !got as u64;
+    got
+}
+
+/// How a search shares the GPU with other processes, from [`Turns::begin`] on.
+pub struct Turns {
+    line: (Duration, u64),
+    held: Duration,
+}
+
+impl Turns {
+    pub fn begin() -> Self {
+        let l = line();
+        Turns { line: (l.all, l.late), held: concorde_gpu::lock_held().all }
+    }
+
+    pub fn report(&self) -> String {
+        let l = line();
+        format!(
+            "had the GPU lock {} ms and stood in line for it {} ms, {} batches too late",
+            (concorde_gpu::lock_held().all.saturating_sub(self.held)).as_millis(),
+            (l.all.saturating_sub(self.line.0)).as_millis(),
+            l.late - self.line.1
+        )
+    }
+}
 
 /// Batches prepared or running at once.
 const SLOTS: usize = 8;
@@ -516,7 +572,7 @@ impl Session {
                 self.finish(oldest);
                 start = Instant::now();
             } else if self.kept_out {
-                if !concorde_gpu::wait_for_lock(self.until) {
+                if !wait_for_lock(self.until) {
                     self.slots[i].state = State::Free;
                     return Err(OUT_OF_TIME.to_string());
                 }

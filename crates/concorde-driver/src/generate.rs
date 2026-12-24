@@ -400,7 +400,7 @@ pub(crate) fn codegen(
             // with Wave 65 SOTA superoptimization (`-O4`/`--superopt`) running directly over native `SsaFn`s before `emit_a64`
             // (eliminating all legacy `OP_RAW_A64` stencil fallbacks!).
             // Strictly bypassed with 0.000 ms overhead on `-O0` (`DEFAULT`), `--fast` (`FAST`), and `CONCORDE_NO_SSA_OPT=1`.
-            let mut ssa_superopt_note: Option<(concorde_superopt::PortfolioStats, f64)> = None;
+            let mut ssa_superopt_note: Option<(concorde_superopt::PortfolioStats, f64, String)> = None;
             let run_superopt = should_run_superopt(cfg);
             let ssa_opt_note = if let Some((mode, opt_target)) = should_run_ssa_opt(cfg) {
                 let t_opt = Instant::now();
@@ -440,8 +440,9 @@ pub(crate) fn codegen(
                     concorde_opt::optimize_module_with_hook(m, ocfg, |fns, inner_cfg| {
                         let t_so = Instant::now();
                         let _so_span = trace::span("codegen: wave65 ssa superopt");
+                        let turns = concorde_superopt::gpu_run::Turns::begin();
                         let pst = crate::superopt_ssa::run_ssa_superopt(fns, inner_cfg, pcfg.clone());
-                        ssa_superopt_note = Some((pst, ms(t_so)));
+                        ssa_superopt_note = Some((pst, ms(t_so), turns.report()));
                     })
                 } else {
                     concorde_opt::optimize_module(m, ocfg)
@@ -558,13 +559,14 @@ pub(crate) fn codegen(
     }
     let (rejected, t_imports, runs, used_gpu, ssa_opt_note, ssa_superopt_note, superopt_note, rodata_note) = cg?;
     let ssa_opt_ms = ssa_opt_note.as_ref().map(|&(_, _, opt_ms)| opt_ms);
-    if let Some((pst, so_ms)) = ssa_superopt_note {
-        let held = concorde_gpu::lock_held();
-        let (all, longest) = (held.all.as_millis(), held.longest.as_millis());
-        let lock = format!("GPU lock held {all} ms, {longest} at a time");
+    if let Some((pst, so_ms, turns)) = ssa_superopt_note {
+        let longest = concorde_gpu::lock_held().longest.as_millis();
         let late = concorde_superopt::prover::given_up();
-        let msg =
-            format!("superopt-ssa ({so_ms:.1} ms; {lock}; {late} proofs out of time): {}", pst.format_summary());
+        let msg = format!(
+            "superopt-ssa ({so_ms:.1} ms; {turns} (the whole build at most {longest} ms at a time); {late} proofs out of \
+             time): {}",
+            pst.format_summary()
+        );
         if cfg.superopt_stats {
             eprintln!("[superopt] {msg}");
         }

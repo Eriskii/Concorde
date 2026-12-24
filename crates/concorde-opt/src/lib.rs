@@ -38,6 +38,7 @@ impl<T> DisjointMut<T> {
 }
 
 pub mod attrs;
+pub mod cond;
 pub mod dump;
 #[cfg(test)]
 mod interp;

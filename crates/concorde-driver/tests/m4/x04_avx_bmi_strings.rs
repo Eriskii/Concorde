@@ -1,7 +1,7 @@
 // Every operation of AVX, AVX2, FMA, F16C, BMI, LZCNT and SSE4.2's strings on edge values, with all immediates or a
 // choice of them, and through pointers where it goes through one. A checksum of all results for each, compared with
-// those of rustc's build. Not here: what is undefined, and the approximations of `rcp` and `rsqrt`, which are each
-// processor's own.
+// those of rustc's build. Not here: what is undefined, the approximations of `rcp` and `rsqrt`, which are each processor's
+// own, and the streaming stores, which are `asm!` in std.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     #![allow(unused_unsafe)]
@@ -203,6 +203,25 @@ mod x86 {
         })*};
     }
     indices! { By32 __m128i i32 4; By64 __m128i i64 2; By32x256 __m256i i32 8; By64x256 __m256i i64 4; }
+
+    /// Counts of shifts for lanes of 64 bits: up to 69, and three large ones. (Rosetta looks at the lowest byte of a count
+    /// only, so that a shift by 2^32 leaves the lane as it is; on a processor of Intel's the lane becomes 0.)
+    struct Count64;
+    struct Count64x256;
+    macro_rules! counts {
+        ($($name:ident $t:ident $n:literal;)*) => {$(impl Arg for $name {
+            type T = $t;
+            fn of(g: &mut Gen) -> $t {
+                let v: [u64; $n] = std::array::from_fn(|_| match g.next() % 80 {
+                    n @ 0..70 => n,
+                    n => [127, 255, u64::MAX][n as usize % 3],
+                });
+                // SAFETY: as many bytes.
+                black_box(unsafe { std::mem::transmute(v) })
+            }
+        })*};
+    }
+    counts! { Count64 __m128i 2; Count64x256 __m256i 4; }
 
     /// What an operation gives, as bits. `calm`: where rustc may choose the bits of a NaN they are all the same. `low`:
     /// where the upper half is undefined.
@@ -418,15 +437,15 @@ mod x86 {
         imms!(bits (__m256i, i16) [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]: _mm256_insert_epi16);
         imms!(bits (__m256i, i32) [0 1 2 3 4 5 6 7]: _mm256_insert_epi32);
         ops!(bits (*const f64): _mm256_load_pd);
-        ops!(bits (*mut f64, __m256d): _mm256_store_pd _mm256_stream_pd);
+        ops!(bits (*mut f64, __m256d): _mm256_store_pd);
         ops!(bits (*const f32): _mm256_load_ps);
-        ops!(bits (*mut f32, __m256): _mm256_store_ps _mm256_stream_ps);
+        ops!(bits (*mut f32, __m256): _mm256_store_ps);
         ops!(bits (Odd<*const f64>): _mm256_loadu_pd);
         ops!(bits (Odd<*mut f64>, __m256d): _mm256_storeu_pd);
         ops!(bits (Odd<*const f32>): _mm256_loadu_ps);
         ops!(bits (Odd<*mut f32>, __m256): _mm256_storeu_ps);
         ops!(bits (*const __m256i): _mm256_load_si256);
-        ops!(bits (*mut __m256i, __m256i): _mm256_store_si256 _mm256_stream_si256);
+        ops!(bits (*mut __m256i, __m256i): _mm256_store_si256);
         ops!(bits (Odd<*const __m256i>): _mm256_loadu_si256 _mm256_lddqu_si256);
         ops!(bits (Odd<*mut __m256i>, __m256i): _mm256_storeu_si256);
         ops!(bits (*const f64, __m256i): _mm256_maskload_pd);
@@ -449,10 +468,10 @@ mod x86 {
             _mm256_mullo_epi16 _mm256_mullo_epi32 _mm256_mulhrs_epi16 _mm256_or_si256 _mm256_packs_epi16
             _mm256_packs_epi32 _mm256_packus_epi16 _mm256_packus_epi32 _mm256_permutevar8x32_epi32 _mm256_sad_epu8
             _mm256_shuffle_epi8 _mm256_sign_epi16 _mm256_sign_epi32 _mm256_sign_epi8 _mm256_sllv_epi32
-            _mm256_sllv_epi64 _mm256_srav_epi32 _mm256_srlv_epi32 _mm256_srlv_epi64 _mm256_sub_epi16
-            _mm256_sub_epi32 _mm256_sub_epi64 _mm256_sub_epi8 _mm256_subs_epi16 _mm256_subs_epi8 _mm256_subs_epu16
-            _mm256_subs_epu8 _mm256_unpackhi_epi8 _mm256_unpacklo_epi8 _mm256_unpackhi_epi16 _mm256_unpacklo_epi16
-            _mm256_unpackhi_epi32 _mm256_unpacklo_epi32 _mm256_unpackhi_epi64 _mm256_unpacklo_epi64 _mm256_xor_si256);
+            _mm256_srav_epi32 _mm256_srlv_epi32 _mm256_sub_epi16 _mm256_sub_epi32 _mm256_sub_epi64 _mm256_sub_epi8
+            _mm256_subs_epi16 _mm256_subs_epi8 _mm256_subs_epu16 _mm256_subs_epu8 _mm256_unpackhi_epi8
+            _mm256_unpacklo_epi8 _mm256_unpackhi_epi16 _mm256_unpacklo_epi16 _mm256_unpackhi_epi32
+            _mm256_unpacklo_epi32 _mm256_unpackhi_epi64 _mm256_unpacklo_epi64 _mm256_xor_si256);
         ops!(bits (__m128d, __m128d): _mm_testz_pd _mm_testc_pd _mm_testnzc_pd _mm256_set_m128d _mm256_setr_m128d);
         ops!(bits (__m128, __m128): _mm_testz_ps _mm_testc_ps _mm_testnzc_ps _mm256_set_m128 _mm256_setr_m128);
         ops!(bits (): _mm256_setzero_pd _mm256_setzero_ps _mm256_setzero_si256);
@@ -482,8 +501,8 @@ mod x86 {
             _mm256_cvtepu16_epi64 _mm256_cvtepu32_epi64 _mm256_cvtepu8_epi16 _mm256_cvtepu8_epi32
             _mm256_cvtepu8_epi64);
         ops!(bits (__m128d): _mm256_zextpd128_pd256 _mm_broadcastsd_pd _mm256_broadcastsd_pd);
-        ops!(bits (__m128i, __m128i): _mm256_set_m128i _mm256_setr_m128i _mm_sllv_epi32 _mm_sllv_epi64
-            _mm_srav_epi32 _mm_srlv_epi32 _mm_srlv_epi64 _mm_cmpgt_epi64);
+        ops!(bits (__m128i, __m128i): _mm256_set_m128i _mm256_setr_m128i _mm_sllv_epi32 _mm_srav_epi32
+            _mm_srlv_epi32 _mm_cmpgt_epi64);
         ops!(bits (Odd<*const f32>, Odd<*const f32>): _mm256_loadu2_m128);
         ops!(bits (Odd<*const f64>, Odd<*const f64>): _mm256_loadu2_m128d);
         ops!(bits (Odd<*const __m128i>, Odd<*const __m128i>): _mm256_loadu2_m128i);
@@ -556,6 +575,8 @@ mod x86 {
             _mm256_permute4x64_pd);
         ops!(bits (__m256i, __m128i): _mm256_sll_epi16 _mm256_sll_epi32 _mm256_sll_epi64 _mm256_sra_epi16
             _mm256_sra_epi32 _mm256_srl_epi16 _mm256_srl_epi32 _mm256_srl_epi64);
+        ops!(bits (__m128i, Count64): _mm_sllv_epi64 _mm_srlv_epi64);
+        ops!(bits (__m256i, Count64x256): _mm256_sllv_epi64 _mm256_srlv_epi64);
         imms!(bits (__m256i) [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30
             31]:
             _mm256_extract_epi8);
@@ -759,17 +780,14 @@ _mm256_insert_epi16 805c238180862650
 _mm256_insert_epi32 93ea69e2d1c168be
 _mm256_load_pd d747e1a166efe8b2
 _mm256_store_pd 460811657c6392c2
-_mm256_stream_pd 460811657c6392c2
 _mm256_load_ps 110ae6170df9eca7
 _mm256_store_ps d97bc922bbedc571
-_mm256_stream_ps d97bc922bbedc571
 _mm256_loadu_pd a37332b557162062
 _mm256_storeu_pd 80fe4032f9d4fae6
 _mm256_loadu_ps 3dcad7158dfe3fb1
 _mm256_storeu_ps 351d831d3fb1ff80
 _mm256_load_si256 587fcb2d5190d28f
 _mm256_store_si256 264e4766334fa4f5
-_mm256_stream_si256 264e4766334fa4f5
 _mm256_loadu_si256 c5b633c93da7c7c7
 _mm256_lddqu_si256 c5b633c93da7c7c7
 _mm256_storeu_si256 86a996524754172d
@@ -843,10 +861,8 @@ _mm256_sign_epi16 da571e61fa7926c7
 _mm256_sign_epi32 dc409f3096cd3e5c
 _mm256_sign_epi8 b12028bca4784ef4
 _mm256_sllv_epi32 164218864440d43f
-_mm256_sllv_epi64 5c98b704b5f57c88
 _mm256_srav_epi32 a491eaf384ba8939
 _mm256_srlv_epi32 b4d1147bf824a58d
-_mm256_srlv_epi64 b123a383c2d520a2
 _mm256_sub_epi16 efef3356501094c8
 _mm256_sub_epi32 607178e2850bd7a1
 _mm256_sub_epi64 3c4feff53aa915c9
@@ -932,10 +948,8 @@ _mm256_broadcastsd_pd f9db837e6a249555
 _mm256_set_m128i 94c836bc542eff6d
 _mm256_setr_m128i 96a29f7b29ce05d6
 _mm_sllv_epi32 cd16209233a35a6d
-_mm_sllv_epi64 ad84b3086a36c3ce
 _mm_srav_epi32 6f4892c816dc67f1
 _mm_srlv_epi32 3adb0311eb61e19e
-_mm_srlv_epi64 7fb25f810ebd2711
 _mm_cmpgt_epi64 5b2538be70cb9017
 _mm256_loadu2_m128 c5d381e81b8dd253
 _mm256_loadu2_m128d 18913ac76d5c6e05
@@ -1010,6 +1024,10 @@ _mm256_sra_epi32 132dd3ea7124ce16
 _mm256_srl_epi16 51aca50586a0624f
 _mm256_srl_epi32 0527adabe08611fd
 _mm256_srl_epi64 975d7ac5fec61d3d
+_mm_sllv_epi64 7fd5e9013d862fc5
+_mm_srlv_epi64 bd95f8192ec67b62
+_mm256_sllv_epi64 05b8eb5629e2c466
+_mm256_srlv_epi64 8dd6376d370ff3f4
 _mm256_extract_epi8 92251ed0a7db4f2c
 _mm256_extract_epi16 78c20260f8b49677
 _mm_fmadd_pd e85efbfeac3d94fd

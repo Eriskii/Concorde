@@ -366,7 +366,11 @@ impl Fx<'_, '_, '_> {
                 let is_scalar = link.ends_with(".ss") || link.ends_with(".sd");
                 let (ap, _) = self.vec_arg(argn[0])?;
                 let (sp, imm_idx) = if is_scalar { (self.vec_arg(argn[1])?.0, 2usize) } else { (ap, 1usize) };
-                let mode = self.vec_imm_u32(argn[imm_idx])? & 3;
+                // (Bit 2: as the processor is set, whatever the two bits below say. That is to the nearest.)
+                let mode = match self.vec_imm_u32(argn[imm_idx])? {
+                    imm if imm & 4 != 0 => 0,
+                    imm => imm & 3,
+                };
                 let (out, rtl) = self.vec_out(ret)?;
                 self.copy(out, ap, rtl.size);
                 let is_f64 = link.contains(".pd") || link.contains(".sd");

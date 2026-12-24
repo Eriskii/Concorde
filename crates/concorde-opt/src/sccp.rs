@@ -1511,7 +1511,8 @@ pub(crate) fn apply_val_replacements(f: &mut SsaFn, repl: &mut [Val]) -> bool {
         }
         let mut cur = v;
         let mut steps = 0;
-        while repl[cur.index()] != cur && steps < 64 {
+        // (However long the chain is: the values in between are gone. A loop that is unrolled 40 times makes long ones.)
+        while repl[cur.index()] != cur && steps < repl.len() {
             cur = repl[cur.index()];
             steps += 1;
         }

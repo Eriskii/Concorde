@@ -121,6 +121,18 @@ impl Tools {
         if rc == Some(0) { Ok(read(&out)) } else { Err(format!("the reference ended with {rc:?}")) }
     }
 
+    /// The compiler on `dir/p.rs`. At -O4 always without the GPU: the superoptimizer's kernels have no bound on how
+    /// long they run (docs/GPU-SAFETY.md).
+    fn concorde(&self, dir: &Path, way: &Way) -> Command {
+        let mut c = Command::new(&self.concorde);
+        c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target]);
+        c.arg(format!("-{}", way.mode));
+        if way.mode == "O4" {
+            c.env("CONCORDE_UNITS", "no-gpu");
+        }
+        c
+    }
+
     /// Builds `dir/p.rs` with Concorde and runs it `runs` times.
     fn check(&self, dir: &Path, way: &Way, env: &Env, want: &str, runs: usize) -> Result<(), Failure> {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
@@ -131,9 +143,8 @@ impl Tools {
         let id = SERIAL.fetch_add(1, Ordering::Relaxed);
         let (exe, out) = (dir.join(format!("mine{id}")), dir.join(format!("mine{id}.txt")));
         let fail = |kind, what: String| Err(Failure { kind, what });
-        let mut c = Command::new(&self.concorde);
-        c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target]);
-        c.arg(format!("-{}", way.mode)).arg("-o").arg(&exe).envs(env.iter().map(|(k, v)| (*k, v)));
+        let mut c = self.concorde(dir, way);
+        c.arg("-o").arg(&exe).envs(env.iter().map(|(k, v)| (*k, v)));
         let rc = timed(&mut c, &out, BUILD_TIME);
         let result = if rc != Some(0) || !exe.exists() {
             let text = read(&out);
@@ -209,9 +220,8 @@ impl Tools {
         let upto = |s: usize| vec![("CONCORDE_OPT_FN", format!("0..{n}")), ("CONCORDE_OPT_STEPS", s.to_string())];
         let s = search(1 << 12, |s| bad(&upto(s)));
         let trace = dir.join("trace.txt");
-        let mut c = Command::new(&self.concorde);
-        c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target, "-o", "traced"]);
-        c.arg(format!("-{}", way.mode)).envs(upto(s)).env("CONCORDE_OPT_TRACE", "1");
+        let mut c = self.concorde(dir, way);
+        c.args(["-o", "traced"]).envs(upto(s)).env("CONCORDE_OPT_TRACE", "1");
         timed(&mut c, &trace, BUILD_TIME);
         let _ = std::fs::remove_file(dir.join("traced"));
         let text = read(&trace);

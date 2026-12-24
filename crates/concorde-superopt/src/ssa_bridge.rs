@@ -4361,7 +4361,8 @@ mod tests {
         assert!(db_path.is_file(), "persistent LemmaDb must be flushed atomically to disk");
 
         // Second run on the same hot cones must get instant Lemma DB hit(s)!
-        let (patches2, stats2) = run_portfolio_live(&[f], PortfolioCfg { budget: BudgetSpec::from_ms(60), ..cfg });
+        // (The lookup has a tenth of the budget, and the tests beside this one take the processors.)
+        let (patches2, stats2) = run_portfolio_live(&[f], PortfolioCfg { budget: BudgetSpec::from_ms(1000), ..cfg });
         assert!(!patches2.is_empty());
         assert!(stats2.lemma_hits >= 1, "expected persistent LemmaDb hit on second run: {stats2:?}");
         // Verify GPU telemetry formatting is present in `format_summary()`.

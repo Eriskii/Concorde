@@ -2226,6 +2226,14 @@ impl<'a> SelCx<'a> {
                 out.push(X64Inst::VecReduceAdd { dst: self.vreg(dst), elem, vec: self.vreg(vec) });
             }
 
+            // Never created for x86-64: `vectorize::target::supports` does not offer them.
+            Inst::VecConst { .. }
+            | Inst::VecReduce { .. }
+            | Inst::VecAnyTrue { .. }
+            | Inst::VecFirstTrue { .. }
+            | Inst::VecExt { .. }
+            | Inst::VecTbl { .. } => return None,
+
             // ---- SysV AMD64 Call ----
             Inst::Call(ci) => {
                 self.mf.has_calls = true;

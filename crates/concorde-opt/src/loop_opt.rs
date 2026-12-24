@@ -4561,7 +4561,13 @@ fn remap_inst_defs(f: &mut SsaFn, inst: &mut Inst, map: &mut FxMap<u32, Val>) {
         | Inst::VecBsl { dst, .. }
         | Inst::VecExtract { dst, .. }
         | Inst::VecInsert { dst, .. }
-        | Inst::VecReduceAdd { dst, .. } => alloc(dst),
+        | Inst::VecReduceAdd { dst, .. }
+        | Inst::VecConst { dst, .. }
+        | Inst::VecReduce { dst, .. }
+        | Inst::VecAnyTrue { dst, .. }
+        | Inst::VecFirstTrue { dst, .. }
+        | Inst::VecExt { dst, .. }
+        | Inst::VecTbl { dst, .. } => alloc(dst),
         Inst::IntOvf { dst_val, dst_ovf, .. } => {
             alloc(dst_val);
             alloc(dst_ovf);

@@ -1159,6 +1159,7 @@ impl Emitter {
                     VecBinOp::FDiv => 0x6E20_FC00 | (fsz << 22) | (b << 16) | (a << 5) | d,
                     VecBinOp::FMin => 0x4EA0_F400 | (fsz << 22) | (b << 16) | (a << 5) | d,
                     VecBinOp::FMax => 0x4E20_F400 | (fsz << 22) | (b << 16) | (a << 5) | d,
+                    _ => return None, // `isel_vec` selects the others as `Neon2`
                 };
                 self.push(w);
             }
@@ -1193,6 +1194,7 @@ impl Emitter {
                         let imm = (2 * ebits - sh) & 0x7F;
                         self.push(0x6F00_0400 | (imm << 16) | (s << 5) | d);
                     }
+                    _ => return None, // `isel_vec` selects the others as `Neon1`
                 }
             }
             MInst::VecBsl { dst, mask, tval, fval } => {
@@ -1284,6 +1286,27 @@ impl Emitter {
                     }
                 }
             }
+
+            MInst::Neon1 { dst, src, word } => self.push(word | (r(src) << 5) | r(dst)),
+            MInst::Neon2 { dst, lhs, rhs, word } => self.push(word | (r(rhs) << 16) | (r(lhs) << 5) | r(dst)),
+            MInst::NeonAcc { dst, acc, lhs, rhs, word } => {
+                let (d, a, l) = (r(dst), r(acc), r(lhs));
+                let mov = |from: u32, to: u32| 0x4EA0_1C00 | (from << 16) | (from << 5) | to;
+                let m = if rhs == VReg::INVALID { None } else { Some(r(rhs)) };
+                let fields = (m.unwrap_or(0) << 16) | (l << 5);
+                if d != a && (d == l || Some(d) == m) {
+                    let t = [VT0, VT1, VT2].into_iter().find(|&c| c != l && Some(c) != m)?;
+                    self.push(mov(a, t));
+                    self.push(word | fields | t);
+                    self.push(mov(t, d));
+                } else {
+                    if d != a {
+                        self.push(mov(a, d));
+                    }
+                    self.push(word | fields | d);
+                }
+            }
+            MInst::VecMovi { dst, word } => self.push(word | r(dst)),
 
             // ---- Calls & Control Flow ----
             MInst::Call { target, lpad, lpad_catch, .. } => {

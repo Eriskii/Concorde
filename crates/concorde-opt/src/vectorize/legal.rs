@@ -196,9 +196,16 @@ pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: us
         loads: FxMap::default(),
         accs: Vec::new(),
     };
-    let counts = b.se.exits();
-    if counts.is_empty() || lp.exits.iter().any(|&(from, _)| !counts.iter().any(|c| c.block == from)) {
-        return Err("an exit without a count");
+    let mut counts = b.se.exits();
+    // The others only say how long the loop goes on at least.
+    let whole = counts.len();
+    for &(from, _) in &lp.exits {
+        if !counts.iter().any(|c| c.block == from) {
+            counts.push(b.se.at_least(from).ok_or("an exit without a count")?);
+        }
+    }
+    if counts.is_empty() {
+        return Err("no exit");
     }
     let mut header_ivs = Vec::new();
     for p in &f.blocks[header.index()].phis {
@@ -210,7 +217,7 @@ pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: us
     let scalar_cost = b.body(&counts)?;
     let reds = b.reductions()?;
     let direct = match (&lp.latches[..], lp.exits.len()) {
-        (&[latch], _) => counts.iter().position(|c| c.block == latch).map(|i| (latch, counts[i].exit, i)),
+        (&[latch], _) => counts[..whole].iter().position(|c| c.block == latch).map(|i| (latch, counts[i].exit, i)),
         _ => None,
     };
     let mut direct = direct.filter(|d| !lp.exits.iter().any(|e| e.1 == d.1 && e.0 != d.0));

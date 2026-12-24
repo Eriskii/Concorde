@@ -512,7 +512,20 @@ pub fn random_case(r: &mut Rng) -> Case {
     if two_exits {
         let go = g.b.block();
         leaves.push((g.b.cur, now.clone()));
-        g.b.end(Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: i, rhs: m, then_bb: exit, else_bb: go }, go);
+        // The counter, a multiple of it (which may step past `m`), or a pointer that never is null.
+        let (lhs, rhs) = match g.r.below(4) {
+            0 | 1 => (i, m),
+            2 => {
+                let imm = 2 + g.r.below(3);
+                let ty = Ty::I64;
+                (g.b.push(ty, |dst| Inst::IntBinImm { dst, ty, op: IntBinOp::Mul, lhs: i, imm }), m)
+            }
+            _ => {
+                let src = g.at[0];
+                (g.b.push(Ty::I64, |dst| Inst::Bitcast { dst, dst_ty: Ty::I64, src }), zero)
+            }
+        };
+        g.b.end(Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs, rhs, then_bb: exit, else_bb: go }, go);
     }
     if shown {
         pool.extend(now.first());
@@ -668,7 +681,11 @@ fn compare(seed: u64, cases: usize, target: OptTarget, uf: Option<u32>) -> (usiz
     let mut whys = BTreeMap::new();
     for c in 0..cases {
         let mut r = Rng(seed ^ (c as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let case = random_case(&mut r);
+        let mut case = random_case(&mut r);
+        // As the passes before leave it: with the test at the bottom, behind a copy of the test.
+        if c % 2 == 0 && crate::rotate::run(&mut case.f) > 0 {
+            crate::sccp::run(&mut case.f);
+        }
         case.f.verify().unwrap_or_else(|e| panic!("case {c}: {e}\n{}", crate::dump::text(&case.f)));
         let mut v = case.f.clone();
         let n = vectorize_loops(&mut v, target, uf, &mut |_, _, why| {
@@ -728,7 +745,11 @@ fn random_loops_for_x86_compute_the_same() {
 fn show_case() {
     let k: usize = std::env::var("CASE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut r = Rng(5 ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let c = random_case(&mut r);
+    let mut c = random_case(&mut r);
+    if std::env::var("ROTATE").is_ok() {
+        crate::rotate::run(&mut c.f);
+        crate::sccp::run(&mut c.f);
+    }
     eprintln!("{}", crate::dump::text(&c.f));
     let mut f = c.f.clone();
     vectorize_loops(&mut f, OptTarget::Arm64Macos, Some(2), &mut |_, _, why| eprintln!("{why:?}"));

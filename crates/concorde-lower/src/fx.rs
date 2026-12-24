@@ -28,6 +28,17 @@ pub struct Pl {
     pub meta: Option<Slot>,
 }
 
+/// What the place being lowered is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Under {
+    /// It is read or written.
+    Value,
+    /// It is the operand of a `&`.
+    Ref,
+    /// It is the operand of a `&raw` ([`Fx::raw_base`]).
+    Raw,
+}
+
 /// Active inlined callee frame (`inline.rs`): redirects early `return` to `ret_dst` + `exit_blk`.
 #[derive(Clone, Copy, Debug)]
 pub struct InlineFrame {
@@ -226,7 +237,7 @@ pub struct Fx<'c, 'a, 'm> {
     pub lflag: FxMap<u32, Slot>,
     pub temps: Vec<DropEnt>,
     pub extending: bool,
-    pub place_ext: bool,
+    pub place_ext: Under,
     pub extend_to: usize,
     pub ext_at: Option<(usize, usize)>,
     pub reg_temp_flag: Slot,
@@ -363,7 +374,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             lflag: sc.lflag,
             temps: sc.temps,
             extending: false,
-            place_ext: false,
+            place_ext: Under::Value,
             extend_to: 0,
             ext_at: None,
             reg_temp_flag: 0,

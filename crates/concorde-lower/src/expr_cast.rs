@@ -3,7 +3,7 @@
 use crate::R;
 use crate::expr::{St, V};
 use crate::expr_ops::bits;
-use crate::fx::{Base, Fx, Pl};
+use crate::fx::{Fx, Pl, Under};
 use crate::inst::Key;
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
@@ -64,7 +64,8 @@ impl Fx<'_, '_, '_> {
         let (pl, t) = match pc {
             Some(x) => x,
             None => {
-                let pe = std::mem::replace(&mut self.place_ext, true);
+                let under = if self.fl(n) & k::F_REF_RAW != 0 { Under::Raw } else { Under::Ref };
+                let pe = std::mem::replace(&mut self.place_ext, under);
                 let r = self.ref_operand(op, promoted, min_align);
                 self.place_ext = pe;
                 r?
@@ -75,13 +76,7 @@ impl Fx<'_, '_, '_> {
         }
         self.extending = saved;
         let _ = t;
-        // `&raw mut local.field` may step back to the whole of `local`. The optimizer takes a frame address for the start
-        // of all it leads to, so this one is a step from the start of the object.
-        let field = self.fl(n) & k::F_REF_RAW != 0 && pl.off != 0 && !matches!(pl.b, Base::Ptr(_));
-        if field && !self.cx.ceval.mode && self.cx.opt_policy().mid_opt.any() {
-            let whole = self.addr(Pl { off: 0, ..pl });
-            return Ok(self.ptr_v(Pl { b: Base::Ptr(whole), ..pl }));
-        }
+        let pl = if self.fl(n) & k::F_REF_RAW != 0 { self.raw_base(pl) } else { pl };
         Ok(self.ptr_v(pl))
     }
 

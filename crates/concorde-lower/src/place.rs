@@ -129,6 +129,21 @@ impl Fx<'_, '_, '_> {
         self.b.konst_new(ty, v)
     }
 
+    /// `pl`, whose address goes into a raw pointer: `&raw mut local.field` may step back to the whole of `local`. The
+    /// optimizer takes a frame address for the start of all it leads to, so such an address is a step from the start of
+    /// the object. (References may not leave their field.)
+    pub fn raw_base(&mut self, pl: Pl) -> Pl {
+        if pl.off == 0
+            || matches!(pl.b, Base::Ptr(_))
+            || self.cx.ceval.mode
+            || !self.cx.opt_policy().mid_opt.any()
+        {
+            return pl;
+        }
+        let whole = self.addr(Pl { off: 0, ..pl });
+        Pl { b: Base::Ptr(whole), ..pl }
+    }
+
     /// Pointer to the place. The address of a coroutine object escapes: a borrow (`addr_as` for one whose use is
     /// known).
     pub fn addr(&mut self, p: Pl) -> Slot {

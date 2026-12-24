@@ -569,7 +569,7 @@ impl Fx<'_, '_, '_> {
     /// of a method call or a call's argument inside them is an ordinary temporary (`let v = (D(1).len(), ..)` dropped
     /// `D(1)` at the end of the scope instead of the statement).
     pub fn expr_raw(&mut self, n: u32) -> R<V> {
-        let pe = std::mem::replace(&mut self.place_ext, false);
+        let pe = std::mem::replace(&mut self.place_ext, crate::fx::Under::Value);
         let r = if !self.extending || self.extending_expr(n)? {
             self.expr_kind(n)
         } else {

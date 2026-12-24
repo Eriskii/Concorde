@@ -66,12 +66,14 @@ impl X64Features {
 pub struct X64Target {
     /// Darwin (thread-local variables through `__thread_vars` descriptors) rather than Linux (`fs:`).
     pub macos: bool,
+    /// Linux code of a library (`.so`, `.a`): thread-local variables through TLSDESC descriptors.
+    pub lib: bool,
     pub features: X64Features,
 }
 
 impl X64Target {
-    pub const LINUX: X64Target = X64Target { macos: false, features: X64Features::LINUX };
-    pub const MACOS: X64Target = X64Target { macos: true, features: X64Features::MACOS };
+    pub const LINUX: X64Target = X64Target { macos: false, lib: false, features: X64Features::LINUX };
+    pub const MACOS: X64Target = X64Target { macos: true, lib: false, features: X64Features::MACOS };
 
     /// `t` with its baseline CPU; `None` if it is no x86_64 target.
     pub fn baseline(t: OptTarget) -> Option<X64Target> {

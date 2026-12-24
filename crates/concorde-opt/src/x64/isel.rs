@@ -1143,11 +1143,15 @@ impl<'a> SelCx<'a> {
             Inst::GlobalAddr { dst, kind } => {
                 if let GlobalKind::Tls(tlv) = kind {
                     let d = self.vreg(dst);
-                    if self.target.macos {
+                    if self.target.macos || self.target.lib {
                         self.mf.has_calls = true;
                         self.mf.set_hint(d, RAX);
                         out.push(X64Inst::Call {
-                            target: X64CallTarget::Tlv(tlv),
+                            target: if self.target.macos {
+                                X64CallTarget::Tlv(tlv)
+                            } else {
+                                X64CallTarget::TlsDesc(tlv)
+                            },
                             arg_gpr_mask: 0,
                             arg_xmm_mask: 0,
                             ret_gpr_mask: 1 << RAX,

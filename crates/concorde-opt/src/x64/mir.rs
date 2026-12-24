@@ -319,6 +319,9 @@ pub enum X64CallTarget {
     Indirect(X64Reg),
     /// Darwin thread-local variable: `lea rdi, [rip + descriptor]; call [rdi]`, the variable's address in `rax`.
     Tlv(u32),
+    /// Thread-local variable of a Linux library: `lea rax, [rip + descriptor]; call [rax]; add rax, fs:[0]`, the
+    /// variable's address in `rax`.
+    TlsDesc(u32),
 }
 
 /// One parallel copy `(dst, src, class)` emitted for Phi destruction, entry params, calls, or returns.

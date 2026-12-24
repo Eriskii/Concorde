@@ -4,6 +4,7 @@ pub mod deps;
 mod divide;
 pub mod emit;
 pub mod expr;
+mod halves;
 pub mod legal;
 pub mod target;
 
@@ -14,6 +15,7 @@ use crate::{OptConfig, OptTarget};
 
 /// Vectorizes the innermost loops where that pays. Returns how many.
 pub fn run(f: &mut SsaFn, cfg: &OptConfig) -> usize {
+    crate::check::pass(f, "vectorize.halves", halves::run);
     crate::check::pass(f, "loop_opt.vectorize", |f| {
         vectorize_loops(f, cfg.target, None, &mut |f, header, why| {
             if why != Some("done before") && crate::dump::wanted().is_some_and(|w| f.name.contains(w)) {

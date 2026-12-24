@@ -773,6 +773,9 @@ impl Graph {
         if let Some(r) = self.bin_narrow(elem, op, a, b) {
             return Some(r);
         }
+        if let Some(r) = self.clamped_float(elem, op, a, b) {
+            return Some(r);
+        }
         // A product of numbers extended twice fits in the type between: (u8 as u32) * (u8 as u32) is a u16.
         if op == B::Mul
             && let (Node::Conv { from: h, op: o, a: x, .. }, Node::Conv { op: q, a: y, .. }) = (self.at(a), self.at(b))
@@ -827,6 +830,59 @@ impl Graph {
         };
         let n = self.bin(from, op, x, y);
         Some(self.conv(from, elem, ext, n))
+    }
+
+    /// `f32 as u8` is a conversion to 64 bits, clamped to what a byte holds. What is clamped to a range that 32 bits
+    /// have may as well be converted to those: both conversions stop at the end of their own range.
+    fn clamped_float(&mut self, elem: VecElem, op: VecBinOp, a: Id, b: Id) -> Option<Id> {
+        use VecBinOp as B;
+        if elem != VecElem::I64 {
+            return None;
+        }
+        let single = |g: &Graph, n: Id, signed: bool| match g.at(n) {
+            Node::Conv { from: VecElem::F64, op, a, .. }
+                if op == if signed { Conv::FltToIntS } else { Conv::FltToIntU } =>
+            {
+                match g.at(a) {
+                    Node::Conv { op: Conv::FExt, a, .. } => Some(a),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let (n, k) = match (self.as_konst(a), self.as_konst(b)) {
+            (None, Some(k)) => (a, k),
+            (Some(k), None) => (b, k),
+            _ => return None,
+        };
+        let (small, int) = (VecElem::I32, |k: u64| k as i64 == k as i64 as i32 as i64);
+        if op == B::MinU && k <= u32::MAX as u64 {
+            let x = single(self, n, false)?;
+            let (x, k) = (self.conv(VecElem::F32, small, Conv::FltToIntU, x), self.konst(small, k));
+            let r = self.bin(small, B::MinU, x, k);
+            return Some(self.conv(small, elem, Conv::ZExt, r));
+        }
+        // From both sides, in either order.
+        let other = match op {
+            B::MinS => B::MaxS,
+            B::MaxS => B::MinS,
+            _ => return None,
+        };
+        let Node::Bin { op: inner, a, b, .. } = self.at(n) else { return None };
+        let (n, j) = match (self.as_konst(a), self.as_konst(b)) {
+            (None, Some(j)) => (a, j),
+            (Some(j), None) => (b, j),
+            _ => return None,
+        };
+        if inner != other || !int(k) || !int(j) {
+            return None;
+        }
+        let x = single(self, n, true)?;
+        let x = self.conv(VecElem::F32, small, Conv::FltToIntS, x);
+        let (j, k) = (self.konst(small, j & u32::MAX as u64), self.konst(small, k & u32::MAX as u64));
+        let r = self.bin(small, inner, x, j);
+        let r = self.bin(small, op, r, k);
+        Some(self.conv(small, elem, Conv::SExt, r))
     }
 
     /// The low half of `n` as an operation on `to` lanes, if every value it starts from is an extension or a constant.

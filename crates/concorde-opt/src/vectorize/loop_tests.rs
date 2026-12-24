@@ -259,8 +259,26 @@ impl Body<'_> {
             }
             4 => {
                 use IntBinOp::*;
-                let op = self.r.pick(&[Add, Mul, And, Shl, LShr, AShr, Ror, Xor]);
-                let (lhs, imm) = (self.get(pool, ty), self.r.below(ty.bits() as u64));
+                let op = self.r.pick(&[Add, Mul, Mul, And, Shl, LShr, AShr, Ror, Xor]);
+                let imm = match op {
+                    Shl | LShr | AShr | Ror => self.r.below(ty.bits() as u64),
+                    _ => self.r.pick(&[
+                        1,
+                        5,
+                        77,
+                        127,
+                        128,
+                        255,
+                        256,
+                        1000,
+                        40_000,
+                        65_535,
+                        65_537,
+                        1 << 31,
+                        u64::MAX - 6,
+                    ]),
+                };
+                let (lhs, imm) = (self.get(pool, ty), imm & ty.mask_u64());
                 self.b.push(ty, |dst| Inst::IntBinImm { dst, ty, op, lhs, imm })
             }
             5 if ty.is_float() => {
@@ -301,7 +319,8 @@ impl Body<'_> {
         let src_ty = self.b.f.val_ty(src);
         let signed = self.r.one_in(2);
         if src_ty.is_float() {
-            return match self.r.below(3) {
+            return match self.r.below(4) {
+                3 => self.clamped(src),
                 0 if src_ty == Ty::F32 => self.b.push(Ty::F64, |dst| Inst::FpExt { dst, src }),
                 0 => self.b.push(Ty::F32, |dst| Inst::FpTrunc { dst, src }),
                 _ => {
@@ -331,11 +350,46 @@ impl Body<'_> {
             self.b.push(dst_ty, |dst| Inst::Trunc { dst, dst_ty, src_ty, src })
         } else if dst_ty == src_ty {
             src
-        } else if signed {
-            self.b.push(dst_ty, |dst| Inst::SExt { dst, dst_ty, src_ty, src })
         } else {
-            self.b.push(dst_ty, |dst| Inst::ZExt { dst, dst_ty, src_ty, src })
+            let lhs = if signed {
+                self.b.push(dst_ty, |dst| Inst::SExt { dst, dst_ty, src_ty, src })
+            } else {
+                self.b.push(dst_ty, |dst| Inst::ZExt { dst, dst_ty, src_ty, src })
+            };
+            if self.r.one_in(2) {
+                return lhs;
+            }
+            // Times a constant that fits in the narrow type, or does not.
+            let imm = self.r.pick(&[3, 127, 128, 255, 256, 1000, 40_000, 65_536, 100_000]) & dst_ty.mask_u64();
+            self.b.push(dst_ty, |dst| Inst::IntBinImm { dst, ty: dst_ty, op: IntBinOp::Mul, lhs, imm })
         }
+    }
+
+    /// `x as u8` and `x as i16` as they are lowered: to 64 bits, clamped, and cut off. Now and then with odd limits.
+    fn clamped(&mut self, src: Val) -> Val {
+        let (ty, src_ty) = (Ty::I64, self.b.f.val_ty(src));
+        let signed = self.r.one_in(2);
+        let dst_ty = self.r.pick(&[Ty::I8, Ty::I8, Ty::I16, Ty::I32]);
+        let mut v = self.b.push(ty, |dst| Inst::FltToInt { dst, dst_ty: ty, src_ty, signed, src });
+        let (lo, hi) = match (signed, self.r.below(6)) {
+            (_, 0) => (-7, 1 << 40),
+            (_, 1) => (100, 50),
+            (true, _) => (-1 << (dst_ty.bits() - 1), (1 << (dst_ty.bits() - 1)) - 1),
+            _ => (0, dst_ty.mask_u64() as i64),
+        };
+        let (less, more) = if signed { (ICmpOp::SLt, ICmpOp::SGt) } else { (ICmpOp::ULt, ICmpOp::UGt) };
+        let mut ends = vec![(more, hi)];
+        if signed {
+            // Rarely twice from the same side.
+            let op = if self.r.one_in(6) { more } else { less };
+            ends.insert(self.r.below(2) as usize, (op, lo));
+        }
+        for (op, k) in ends {
+            let end = self.b.konst(ty, k as u64);
+            let cond = self.b.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty, op, lhs: v, imm: k as u64 });
+            v = self.b.push(ty, |dst| Inst::Select { dst, ty, cond, tval: end, fval: v });
+        }
+        self.b.push(dst_ty, |dst| Inst::Trunc { dst, dst_ty, src_ty: ty, src: v })
     }
 
     /// `if c { .. } else { .. }` with values and accumulators that join after it.
@@ -613,9 +667,12 @@ fn latch_of(f: &SsaFn, exit: BlockId, entry: BlockId) -> BlockId {
 fn fill(r: &mut Rng, ty: Ty, out: &mut [u8]) {
     for c in out.chunks_mut(ty.bytes() as usize) {
         let v = match (ty, r.below(8)) {
-            (Ty::F32, 0) => f32::NAN.to_bits() as u64,
+            (Ty::F32, 0) => {
+                let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3e9, -3e9, 5e9, 1e20, -1e20];
+                odd[r.below(8) as usize].to_bits() as u64
+            }
             (Ty::F32, _) => ((r.below(64) as f32 - 30.0) / 4.0).to_bits() as u64,
-            (Ty::F64, 0) => f64::INFINITY.to_bits(),
+            (Ty::F64, 0) => [f64::INFINITY, f64::NAN, 3e9, -3e9, 5e9, 1e30, -1e30, 1e19][r.below(8) as usize].to_bits(),
             (Ty::F64, _) => ((r.below(64) as f64 - 30.0) / 4.0).to_bits(),
             (_, 0) => u64::MAX,
             (_, 1) => 1 << (ty.bits() - 1),
@@ -695,11 +752,26 @@ fn needed(regions: &[Region], seen: &[(u64, usize, bool)]) -> Vec<Region> {
     out
 }
 
+/// Says which case it was if the vectorizer itself panics.
+struct Which(u64, usize);
+
+impl Drop for Which {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("CASE={}/{}", self.0, self.1);
+        }
+    }
+}
+
 /// Vectorizes `cases` random loops with `uf` vectors per round and compares. Returns how many were vectorized and why
 /// the others were not.
 fn compare(seed: u64, cases: usize, target: OptTarget, uf: Option<u32>) -> (usize, BTreeMap<&'static str, usize>) {
     let mut done = 0;
     let mut whys = BTreeMap::new();
+    // `CASES=20` runs twenty times as many, `SEED=1` others.
+    let env = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let cases = cases * env("CASES").unwrap_or(1) as usize;
+    let seed = seed + 1000 * env("SEED").unwrap_or(0);
     for c in 0..cases {
         let mut r = Rng(seed ^ (c as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut case = random_case(&mut r);
@@ -708,6 +780,10 @@ fn compare(seed: u64, cases: usize, target: OptTarget, uf: Option<u32>) -> (usiz
             crate::sccp::run(&mut case.f);
         }
         case.f.verify().unwrap_or_else(|e| panic!("case {c}: {e}\n{}", crate::dump::text(&case.f)));
+        if std::env::var("CASE").is_ok_and(|n| n == format!("{seed}/{c}")) {
+            eprintln!("{}", crate::dump::text(&case.f));
+        }
+        let _which = Which(seed, c);
         let mut v = case.f.clone();
         let n = vectorize_loops(&mut v, target, uf, &mut |_, _, why| {
             if let Some(w) = why {

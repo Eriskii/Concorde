@@ -101,7 +101,8 @@ pub struct HeaderIv {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Check {
     /// `dist`, start of the second access - start of the first, is none that clashes ([`super::deps::clashing`]) for as
-    /// many lanes as the vector loop has. `first` and `second` are the bytes they touch per iteration.
+    /// many lanes as the vector loop has. `first` and `second` are the bytes they touch per iteration, or the bytes from
+    /// the first to the last of several accesses close together.
     Distance { dist: Lin, step: i64, first: i64, second: i64 },
     /// The bytes that two accesses touch in all iterations do not overlap: (group, first offset, end offset) on
     /// iteration 0.
@@ -644,13 +645,13 @@ impl<'a> Build<'a> {
                 // Widening first is exact. Of a wider number the low half has to say it all: narrowing the converted
                 // number would round twice.
                 let small = self.g.umax(x) <= i32::MAX as u64;
-                let signed = signed || small;
                 let sext = matches!(self.g.at(x), Node::Conv { op: Conv::SExt, .. });
                 if e.bits() > elem.bits() && !(small || signed && sext) {
                     return None;
                 }
                 let x = self.g.resize(x, elem.to_int(), signed);
-                let op = if signed { Conv::IntToFltS } else { Conv::IntToFltU };
+                // (A number that is not negative is the same either way.)
+                let op = if signed || small { Conv::IntToFltS } else { Conv::IntToFltU };
                 self.g.conv(elem.to_int(), elem, op, x)
             }
             Inst::FltToInt { src_ty, signed, src, .. } => {

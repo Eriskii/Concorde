@@ -1593,8 +1593,9 @@ impl Gen<'_> {
                 let (op, a) = match g.at(n) {
                     Node::Conv { op: op @ (Conv::ZExt | Conv::SExt), a, .. } => (op, a),
                     // The low half has all of a small number (and no sign bit, if that would be extended).
-                    Node::Conv { op: Conv::Trunc, to, a, .. }
-                        if g.umax(a) <= lane_mask(to) >> (signed == Some(true)) as u32 =>
+                    Node::Conv { op: Conv::Trunc, from, to, a }
+                        if from.bits() <= r.elem.bits()
+                            && g.umax(a) <= lane_mask(to) >> (signed == Some(true)) as u32 =>
                     {
                         (Conv::ZExt, a)
                     }

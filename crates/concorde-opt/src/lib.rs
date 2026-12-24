@@ -38,6 +38,7 @@ impl<T> DisjointMut<T> {
 }
 
 pub mod attrs;
+pub mod classes;
 pub mod clone;
 pub mod cond;
 pub mod dump;
@@ -612,6 +613,10 @@ where
             if !bisect.skip_gvn {
                 gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
             }
+        }
+        // Last of all: nothing below reads what a comparison is about.
+        if cfg.opt_mode >= 2 && !f.is_cold {
+            classes::finish(f);
         }
         if !bisect.skip_layout {
             layout::order_blocks_with_cold(f, cold_fns_ref, imports_ref);

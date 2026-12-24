@@ -81,9 +81,26 @@ fn all_ops() -> Vec<VecOp> {
     .to_vec();
     v.extend(
         [
-            U::Abs, U::Neg, U::Not, U::ExtLoS, U::ExtLoU, U::ExtHiS, U::ExtHiU, U::FExtLo, U::FExtHi, U::Popcnt,
-            U::AddPairsWideS, U::AddPairsWideU, U::FSqrt, U::Reverse, U::Clz, U::Bswap, U::IntToFltS, U::IntToFltU,
-            U::FltToIntS, U::FltToIntU,
+            U::Abs,
+            U::Neg,
+            U::Not,
+            U::ExtLoS,
+            U::ExtLoU,
+            U::ExtHiS,
+            U::ExtHiU,
+            U::FExtLo,
+            U::FExtHi,
+            U::Popcnt,
+            U::AddPairsWideS,
+            U::AddPairsWideU,
+            U::FSqrt,
+            U::Reverse,
+            U::Clz,
+            U::Bswap,
+            U::IntToFltS,
+            U::IntToFltU,
+            U::FltToIntS,
+            U::FltToIntU,
         ]
         .map(VecOp::Un),
     );
@@ -335,8 +352,10 @@ fn constants_and_splats() {
         (0, 1),
         (0x1234_5678_9ABC_DEF0, 0x1234_5678_9ABC_DEF0),
     ];
-    let mut fns: Vec<SsaFn> =
-        consts.iter().map(|&(lo, hi)| unary_fn(&|f, _| push(f, Ty::V128, |dst| Inst::VecConst { dst, lo, hi }))).collect();
+    let mut fns: Vec<SsaFn> = consts
+        .iter()
+        .map(|&(lo, hi)| unary_fn(&|f, _| push(f, Ty::V128, |dst| Inst::VecConst { dst, lo, hi })))
+        .collect();
     for e in ELEMS {
         for val in [0u64, 1, 2, 0x55, 0x80, 0x100, u64::MAX, 0x3F80_0000, 1.5f64.to_bits(), 0xFFFF_FFFE] {
             let ty = e.scalar_ty();

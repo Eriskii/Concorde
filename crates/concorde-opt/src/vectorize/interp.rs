@@ -29,10 +29,16 @@ pub struct Run {
     pub steps: u64,
 }
 
-pub struct Mem(pub Vec<Region>);
+/// The regions, and every access so far: address, length, whether it is a store.
+pub struct Mem(pub Vec<Region>, pub Vec<(u64, usize, bool)>);
 
 impl Mem {
+    pub fn new(regions: Vec<Region>) -> Mem {
+        Mem(regions, Vec::new())
+    }
+
     fn at(&mut self, addr: u64, len: usize, write: bool) -> Result<&mut [u8], String> {
+        self.1.push((addr, len, write));
         for r in &mut self.0 {
             let off = addr.wrapping_sub(r.base);
             if off <= r.data.len() as u64 && r.data.len() as u64 - off >= len as u64 {
@@ -223,7 +229,8 @@ pub fn vec_bin(e: VecElem, op: VecBinOp, a: u128, b: u128) -> u128 {
     let each = |f: &dyn Fn(u128, u128) -> u128| pack(e, &(0..n).map(|i| f(la[i], lb[i])).collect::<Vec<_>>());
     let test = |f: &dyn Fn(u128, u128) -> bool| each(&|x, y| if f(x, y) { u128::MAX } else { 0 });
     let int = |op| each(&|x, y| int_bin(ty, op, x, y).unwrap());
-    let cmp = |iop, fop| test(&|x, y| if e.is_float() { fcmp(fop, flt(ty, x), flt(ty, y)) } else { icmp(ty, iop, x, y) });
+    let cmp =
+        |iop, fop| test(&|x, y| if e.is_float() { fcmp(fop, flt(ty, x), flt(ty, y)) } else { icmp(ty, iop, x, y) });
     let clamp_s = |v: i128| v.clamp(-(1 << (bits - 1)), (1 << (bits - 1)) - 1) as u128;
     let clamp_u = |v: i128| v.clamp(0, (1 << bits) - 1) as u128;
     let sum = |x: u128, y: u128| {

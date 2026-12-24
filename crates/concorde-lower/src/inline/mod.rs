@@ -963,7 +963,7 @@ impl Fx<'_, '_, '_> {
         }
         let callee_ovf = match own_ovf {
             Some(o) => o,
-            None => self.cx.user_ovf || !self.cx.has_attr(d, "rustc_inherit_overflow_checks"),
+            None => self.cx.std_ovf(self.cx.user_ovf, |cx| Some(cx.has_attr(d, crate::cx::INHERIT_OVF))),
         };
         if callee_ovf != self.cx.ovf {
             return Ok(None);

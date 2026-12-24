@@ -392,7 +392,8 @@ fn main() {
         ("O3", &["-O3"]),
         ("Os", &["-Os"]),
         ("Oz", &["-Oz"]),
-        ("O4_superopt", &["-O4", "--superopt", "-C", "superopt-budget=200", "--superopt-stats"]),
+        // (Without the GPU until the superoptimizer's kernels have a bound: docs/GPU-SAFETY.md.)
+        ("O4_superopt", &["-O4", "--superopt", "-C", "superopt-budget=200", "--superopt-stats", "--units", "no-gpu"]),
     ];
 
     let mut baseline: Option<String> = None;

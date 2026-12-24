@@ -76,6 +76,7 @@ fn main() {
         let mut c = Command::new("python3");
         c.arg(root.join(p.script)).args(&p.args).env("PATH", &path);
         c.env("CONCORDE_TEST_OPT", &p.mode).env("CONCORDE_BIN", &concorde);
+        concorde_bench::no_gpu_for_superopt(&mut c, &p.mode);
         let ssh = format!("{}/.colima/ssh_config:colima", std::env::var("HOME").expect("HOME"));
         match p.target.as_str() {
             "x64" => drop(c.env("CONCORDE_TEST_TARGET", "x86_64-apple-darwin")),

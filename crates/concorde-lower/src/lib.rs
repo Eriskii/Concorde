@@ -75,6 +75,7 @@ pub(crate) mod unwind;
 pub(crate) mod wide;
 pub(crate) mod wide_ops;
 pub mod worklist;
+pub(crate) mod x86_rest;
 
 pub use ahead::Ahead;
 pub use concorde_load::TargetSpec;

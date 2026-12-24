@@ -768,7 +768,7 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(Some(self.load_v(out, &rtl)))
             }
-            _ => Ok(None),
+            _ => self.x86_rest_call(link, argn, ret),
         }
     }
 }

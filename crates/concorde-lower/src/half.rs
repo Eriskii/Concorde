@@ -59,6 +59,30 @@ impl Fx<'_, '_, '_> {
         self.cx.tkind(t) == tk::FLOAT && self.cx.ent(t)[1] == 0
     }
 
+    /// A call of compiler_builtins' `path` on the scalar in slot `a`; its result is a scalar of type `rty`. `None` when
+    /// the program has no such function.
+    fn half_call(&mut self, path: &str, aty: u8, a: Slot, rty: u8) -> Option<Slot> {
+        let def = self.cx.f.def(path)?;
+        let fid = self.cx.func_id(self.b.m, crate::inst::Key::item(def, vec![]));
+        let float = |ty| matches!(ty, TY_F32 | TY_F64);
+        let d = self.tmp(rty);
+        if self.cx.is_c_abi_def(def) {
+            // An `f16` travels as its bits in a general register, `f32` and `f64` in `xmm0`.
+            self.b.op(if float(aty) { OP_ARGF } else { OP_ARG }, aty, 0, 0, a, 0);
+            self.b.op(OP_CALL, TY_I64, 0, 0, fid.0, self.b.unwind);
+            self.b.op(if float(rty) { OP_RETVALF } else { OP_RETVAL }, rty, 0, d, 0, 0);
+        } else {
+            // Const evaluation calls it by the internal convention: every scalar as a zero-extended word.
+            let w = self.tmp(TY_I64);
+            let z = self.konst(TY_I64, 0);
+            self.b.copy(TY_I64, w, z);
+            self.b.copy(aty, w, a);
+            let r = crate::abi::emit_call_for(&mut self.b, true, fid, &[(TY_I64, w)], Some(TY_I64)).unwrap();
+            self.b.copy(rty, d, r);
+        }
+        Some(d)
+    }
+
     /// The `f16` in slot `s` as an `F32` or `F64` (exact).
     pub fn half_to(&mut self, s: Slot, fty: u8) -> Slot {
         if self.cx.target.arch == concorde_load::Arch::X86_64 {
@@ -67,13 +91,7 @@ impl Fx<'_, '_, '_> {
             } else {
                 "compiler_builtins::float::extend::__extendhfdf2"
             };
-            if let Some(def) = self.cx.f.def(path) {
-                let fid = self.cx.func_id(self.b.m, crate::inst::Key::item(def, vec![]));
-                let w = self.tmp(TY_I64);
-                self.b.op(OP_ZEXT, TY_I64, TY_I16 as u16, w, s, 0);
-                let r = crate::abi::emit_call_for(&mut self.b, true, fid, &[(TY_I64, w)], Some(TY_I64)).unwrap();
-                let d = self.tmp(fty);
-                self.b.copy(fty, d, r);
+            if let Some(d) = self.half_call(path, TY_I16, s, fty) {
                 return d;
             }
         }
@@ -93,17 +111,7 @@ impl Fx<'_, '_, '_> {
             } else {
                 "compiler_builtins::float::trunc::__truncdfhf2"
             };
-            if let Some(def) = self.cx.f.def(path) {
-                let fid = self.cx.func_id(self.b.m, crate::inst::Key::item(def, vec![]));
-                let w = self.tmp(TY_I64);
-                if fty == TY_F32 {
-                    let z = self.konst(TY_I64, 0);
-                    self.b.copy(TY_I64, w, z);
-                }
-                self.b.copy(fty, w, s);
-                let r = crate::abi::emit_call_for(&mut self.b, true, fid, &[(TY_I64, w)], Some(TY_I64)).unwrap();
-                let d = self.tmp(TY_I16);
-                self.b.op(OP_TRUNC, TY_I16, 0, d, r, 0);
+            if let Some(d) = self.half_call(path, fty, s, TY_I16) {
                 return d;
             }
         }

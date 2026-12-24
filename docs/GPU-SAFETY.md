@@ -333,9 +333,9 @@ Every command buffer holds one dispatch.
 | kernel | loops, all charged before they turn | most steps of a thread | threads then (M5 Pro) |
 | --- | --- | --- | --- |
 | `superopt_eval_batch` | 8 instructions read, 64 vectors x (4 inputs + 8 instructions + 1) | 841 | 262,144, never more |
-| `superopt_eval_super`, `superopt_fingerprint_super`, `superopt_score_super_batch` | 24 instructions read, 64 vectors x (8 inputs + 24 instructions + 1) | 2,137 | 15,360 |
+| `superopt_eval_super`, `superopt_fingerprint_super`, `superopt_score_super_batch` | 24 instructions read, 64 vectors x (8 inputs + 24 instructions + 1) | 2,137 | 10,240 |
 | the same on 128-bit vectors | an instruction with a loop over lanes counts its turns: 16 (bytes) or 8 (halves, the byte sum) | 25,177 | 5,120 |
-| `superopt_stoke_mutate_score` | 2 trials x (the seed copied, 3 mutations that move every instruction, 64 vectors x (inputs + instructions + 1), the comparison with the seed) | 2,858 | 5,120 |
+| `superopt_stoke_mutate_score` | 2 trials x (the seed copied, 3 mutations that move every instruction, 64 vectors x (inputs + instructions + 1), the comparison with the seed) | 2,858 | 2,560 |
 
 A batch of mutations asks for up to 4 trials of each program number. A thread does at most `bound::SHARE` (2) of them and
 the thread next to it the others, because the longest thread bounds the command buffer. Every trial has random numbers of
@@ -359,7 +359,7 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   one after the other. A thread's number decides its mutations, and it writes one word for each of its trials at its own
   place and nothing else, so the parts leave what the whole would, in any order; the host makes the programs of the hits
   it keeps again from their numbers.
-- **Time.** `bound::ms` = 12 ms for the delay any command buffer can meet (`bound::DELAY_MS`, measured below) +
+- **Time.** `bound::ms` = 17.05 ms for the delay any command buffer can meet (`bound::DELAY_MS`, measured below) +
   *longest thread* x (*L* + *n* x *t*) x 1.1 x the clock factor (`chip::slower`). *n* is the most SIMD groups of 32
   threads a core gets: the threadgroups divided by the cores (`chip::cores`), rounded up, times the SIMD groups of one.
   *L* is what a step takes when its SIMD group is alone on the core, *t* what each group of the core adds. Every thread is
@@ -387,12 +387,12 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
 
   | command buffer on 20 cores | steps of the longest | threads | work | with the delay |
   | --- | --- | --- | --- | --- |
-  | mutations of up to 12 instructions, 4 inputs, 16 vectors | 674 | 40,960 | 35.8 ms | 47.8 ms |
-  | mutations of up to 16 instructions, 4 inputs, 16 vectors | 842 | 30,720 | 34.7 ms | 46.7 ms |
-  | mutations of up to 16 instructions, 64 vectors (only the tests) | 2,858 | 5,120 | 32.2 ms | 44.2 ms |
-  | right programs on the other 48 vectors | 1,025 | 16,384 | 20.9 ms | 32.9 ms |
-  | scores of 24 instructions, 64 vectors | 2,137 | 15,360 | 35.5 ms | 47.5 ms |
-  | scores of 24 instructions, 16 vectors | 553 | 81,920 | 36.4 ms | 48.4 ms |
+  | mutations of up to 12 instructions, 4 inputs, 16 vectors | 674 | 35,840 | 31.8 ms | 48.8 ms |
+  | mutations of up to 16 instructions, 4 inputs, 16 vectors | 842 | 25,600 | 29.6 ms | 46.7 ms |
+  | mutations of up to 16 instructions, 64 vectors (only the tests) | 2,858 | 2,560 | 23.6 ms | 40.7 ms |
+  | right programs on the other 48 vectors | 1,025 | 16,384 | 20.9 ms | 38.0 ms |
+  | scores of 24 instructions, 64 vectors | 2,137 | 10,240 | 27.5 ms | 44.5 ms |
+  | scores of 24 instructions, 16 vectors | 553 | 66,560 | 30.1 ms | 47.2 ms |
 - **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify` in the process, and none beside the
   front end's or code generation's (the guard's turns); other batches wait on the host, at most 8 a session. Two that run
   side by side share the machine, and each one's time can hold the other's work, so a second one goes out only if the
@@ -454,6 +454,8 @@ work of both, and a cost per step taken from them is not that of one command buf
 buffer and take turns.)
 
 The fills meet it as often as the kernels, up to 10.8 ms over their median, so it is a fixed part and no cost of a step.
+Later on 2026-12-24 it was longer: 17.05 ms on plain fills between 05:50 and 06:07 (load 76 to 78), and about 12:07 12.8 ms
+on a command buffer that takes 0.10 ms. The longest one seen is what is charged; whether there are longer ones is not known.
 The medians lie on lines: 0.15 to 0.19 ms + 1.32 to 1.37 us a step of the longest thread for the mutations, 0.29 to 0.43
 ms + 0.21 to 0.36 ns a step of all threads for `superopt_eval_batch` (charged 1.04 ns). A pause before the
 command buffer changes a median by at most 12 %. Longer command buffers met the delay more often, so a full one may meet

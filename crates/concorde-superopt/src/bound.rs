@@ -21,9 +21,9 @@ const WHOLE: u32 = 1 + 24 + 64 * (8 + 24 + 1);
 pub const TRIALS: u32 = 4;
 pub const SHARE: u32 = 2;
 
-/// What the machine adds to any command buffer now and then, whatever is in it (ms): up to 10.8 was measured on chains of
-/// plain fills (`tests/kernels.rs`, `clock`).
-pub const DELAY_MS: f64 = 12.0;
+/// What the machine adds to any command buffer now and then, whatever is in it (ms): the longest seen on plain fills, on
+/// 2026-12-24 between 05:50 and 06:07 at a load of 76 to 78 (docs/GPU-SAFETY.md, "Time").
+pub const DELAY_MS: f64 = 17.05;
 
 /// Threads that run in step.
 const SIMD: usize = 32;
@@ -253,7 +253,7 @@ mod tests {
         // (What the search sends: docs/GPU-SAFETY.md.)
         let rooms = [(Kernel::Mutate, 674), (Kernel::Mutate, 842), (Kernel::Mutate, 2858), (Kernel::Score, 2137)]
             .map(|(k, cap)| MEASURED.room(k, cap));
-        assert_eq!(rooms, [40_960, 30_720, 5_120, 15_360]);
+        assert_eq!(rooms, [35_840, 25_600, 2_560, 10_240]);
         // (16 instructions and 4 inputs on the 48 vectors after the first 16.)
         let tried = MEASURED.work_ms(Kernel::Score, 1 + 16 + 48 * 21, crate::gpu_eval::Found::MOST);
         assert!((20.8..21.0).contains(&tried), "{tried}");

@@ -691,9 +691,10 @@ mod tests {
     #[test]
     fn two_batches_have_the_bound_of_one() {
         let ns = |ms: f64| (ms * 1e6) as u64;
-        assert_eq!(beside(0, ns(37.0)), Some(ns(37.0)));
-        assert_eq!(beside(ns(10.0), ns(27.0)), Some(ns(37.0)));
-        assert_eq!(beside(ns(10.0), ns(27.1)), None);
-        assert_eq!(beside(ns(37.0), 1), None);
+        let most = ns(bound::MS - bound::DELAY_MS);
+        assert_eq!(beside(0, most), Some(most));
+        assert_eq!(beside(ns(10.0), most - ns(10.0)), Some(most));
+        assert_eq!(beside(ns(10.0), most - ns(9.9)), None);
+        assert_eq!(beside(most, 1), None);
     }
 }

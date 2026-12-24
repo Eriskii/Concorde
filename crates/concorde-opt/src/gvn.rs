@@ -3302,6 +3302,23 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         changed = true;
                     }
                 }
+                // An index that is known by now: `a[i]` in a loop that is unrolled.
+                Inst::LoadIdx { dst, ty, base, idx, scale } => {
+                    if let Some(DefInfo::Const(c)) = defs.get(idx.index()).copied()
+                        && c < 1 << 24
+                    {
+                        inst = Inst::Load { dst, ty, ptr: base, off: (c << scale) as i32 };
+                        changed = true;
+                    }
+                }
+                Inst::StoreIdx { ty, base, idx, scale, val } => {
+                    if let Some(DefInfo::Const(c)) = defs.get(idx.index()).copied()
+                        && c < 1 << 24
+                    {
+                        inst = Inst::Store { ty, ptr: base, off: (c << scale) as i32, val };
+                        changed = true;
+                    }
+                }
                 Inst::Load { dst, ty, ptr, off: 0 } => {
                     if let Some(DefInfo::PtrIdx(base, idx, scale)) = defs.get(ptr.index()).copied()
                         && (scale == 0 || scale == ty.log2())
@@ -9983,6 +10000,8 @@ mod tests {
         run(&mut f, 3);
         crate::loop_opt::run(&mut f, &cfg);
         run(&mut f, 3);
+        // (That `cur` is not null in the loop is decided last.)
+        crate::sccp::simplify_cfg(&mut f);
         f.verify().expect("valid SSA");
 
         // The rotated loop body block (`loop_depth > 0` or self-looping block) MUST have ZERO `MAdd` and ZERO `Neg`!

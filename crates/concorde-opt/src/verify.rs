@@ -435,7 +435,7 @@ fn types(f: &SsaFn, inst: &Inst) -> Result<(), String> {
             all(&[dst_old, expected, desired], ty)
         }
         Inst::Fence { .. } => Ok(()),
-        Inst::VecSplat { dst, elem, src } => {
+        Inst::VecSplat { dst, elem, src } | Inst::VecLow { dst, elem, val: src } => {
             is(dst, Ty::V128)?;
             is(src, elem.scalar_ty())
         }

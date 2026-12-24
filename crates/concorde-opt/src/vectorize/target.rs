@@ -11,6 +11,8 @@ pub enum VecOp {
     Un(VecUnOp),
     /// `VecSplat`, `VecExtract`, `VecInsert`.
     Lane,
+    /// `VecLow`
+    Low,
     ReduceAdd,
     Reduce(VecRedOp),
     /// `VecConst`; the lane type has no effect.
@@ -64,11 +66,11 @@ fn defined(op: VecOp, elem: VecElem) -> bool {
 
 fn neon(op: VecOp, elem: VecElem) -> bool {
     use VecBinOp as B;
-    let no_i64 = match op {
-        VecOp::Bin(B::Mul | B::MinS | B::MaxS | B::MinU | B::MaxU | B::AbsDiffS | B::AbsDiffU) => true,
-        VecOp::Un(VecUnOp::Clz) => true,
-        _ => false,
-    };
+    let no_i64 = matches!(
+        op,
+        VecOp::Bin(B::Mul | B::MinS | B::MaxS | B::MinU | B::MaxU | B::AbsDiffS | B::AbsDiffU)
+            | VecOp::Un(VecUnOp::Clz)
+    );
     defined(op, elem) && !(no_i64 && elem == VecElem::I64)
 }
 

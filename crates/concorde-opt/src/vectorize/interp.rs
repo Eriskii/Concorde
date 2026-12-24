@@ -381,6 +381,12 @@ pub fn eval(f: &SsaFn, i: &Inst, get: &dyn Fn(Val) -> u128) -> Option<u128> {
         Inst::FpTrunc { src, .. } => Some(narrow(get(src))),
         Inst::PtrIdx { dst, base, idx, scale } => ok(dst, get(base).wrapping_add(get(idx) << scale)),
         Inst::VecSplat { elem, src, .. } => Some(pack(elem, &vec![get(src); elem.lanes() as usize])),
+        // (Something that is easily noticed in the undefined lanes.)
+        Inst::VecLow { elem, val, .. } => {
+            let mut l = vec![0xA5A5_A5A5_A5A5_A5A5 >> (64 - elem.bits()); elem.lanes() as usize];
+            l[0] = get(val);
+            Some(pack(elem, &l))
+        }
         Inst::VecBin { elem, op, lhs, rhs, .. } => Some(vec_bin(elem, op, get(lhs), get(rhs))),
         Inst::VecUn { elem, op, src, .. } => Some(vec_un(elem, op, get(src))),
         Inst::VecBsl { mask, tval, fval, .. } => Some((get(mask) & get(tval)) | (!get(mask) & get(fval))),

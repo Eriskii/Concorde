@@ -633,7 +633,7 @@ pub fn select_fn(f: &SsaFn) -> Option<MFunc> {
     }
 
     // Helper closures for instruction selection.
-    let mut ctx = SelCx { f, mf: &mut mf, val_vreg: &val_vreg, val_hi: &val_hi, use_cnt: &use_cnt, def_loc: &def_loc, fused: &mut fused };
+    let mut ctx = SelCx { f, mf: &mut mf, val_vreg: &mut val_vreg, val_hi: &val_hi, use_cnt: &use_cnt, def_loc: &def_loc, fused: &mut fused };
 
     for bi in 0..n_blocks {
         // Pre-scan terminator for fusible single-use compare (`BrIf(ICmp/ICmpImm/FCmp/AndImm)`).
@@ -648,9 +648,9 @@ pub fn select_fn(f: &SsaFn) -> Option<MFunc> {
 pub(crate) struct SelCx<'a> {
     pub(crate) f: &'a SsaFn,
     pub(crate) mf: &'a mut MFunc,
-    val_vreg: &'a [VReg],
+    pub(crate) val_vreg: &'a mut [VReg],
     val_hi: &'a [VReg],
-    use_cnt: &'a [u32],
+    pub(crate) use_cnt: &'a [u32],
     pub(crate) def_loc: &'a [Option<(usize, usize)>],
     pub(crate) fused: &'a mut [Vec<bool>],
 }
@@ -1133,13 +1133,16 @@ impl<'a> SelCx<'a> {
                 Inst::Load { ty, ptr, off, .. } if *ty != Ty::I128 => {
                     self.premark_mem_addr(bi, *ptr, *off, *ty);
                 }
-                Inst::Store { ty, ptr, off, .. } if *ty != Ty::I128 => {
+                Inst::Store { ty, ptr, off, val } if *ty != Ty::I128 => {
+                    self.premark_lane_store(bi, *val);
                     self.premark_mem_addr(bi, *ptr, *off, *ty);
                 }
                 Inst::VecLoad { ptr, off, .. } | Inst::VecStore { ptr, off, .. } => {
                     self.premark_mem_addr(bi, *ptr, *off, Ty::V128);
                 }
-                inst @ Inst::VecBin { .. } => self.premark_vec(bi, inst),
+                inst @ (Inst::VecBin { .. } | Inst::VecSplat { .. } | Inst::VecLow { .. } | Inst::VecInsert { .. }) => {
+                    self.premark_vec(bi, inst)
+                }
                 _ => {}
             }
         }
@@ -2492,6 +2495,7 @@ impl<'a> SelCx<'a> {
             | Inst::VecBsl { .. }
             | Inst::VecExtract { .. }
             | Inst::VecInsert { .. }
+            | Inst::VecLow { .. }
             | Inst::VecReduceAdd { .. }
             | Inst::VecReduce { .. }
             | Inst::VecAnyTrue { .. }

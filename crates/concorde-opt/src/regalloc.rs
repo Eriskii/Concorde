@@ -1526,7 +1526,9 @@ pub fn allocate(mf: &mut MFunc) -> Option<()> {
                         }
                     }
                 }
-                MInst::NeonAcc { dst, acc, .. } if !dst.is_phys() && !acc.is_phys() => {
+                MInst::NeonAcc { dst, acc, .. } | MInst::VecInsert { dst, vec: acc, .. }
+                    if !dst.is_phys() && !acc.is_phys() =>
+                {
                     add_buddy(dst.index(), acc.0);
                     add_buddy(acc.index(), dst.0);
                 }

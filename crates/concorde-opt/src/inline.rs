@@ -3811,6 +3811,7 @@ fn clone_inst(
         | Inst::VecBsl { dst, .. }
         | Inst::VecExtract { dst, .. }
         | Inst::VecInsert { dst, .. }
+        | Inst::VecLow { dst, .. }
         | Inst::VecReduceAdd { dst, .. }
         | Inst::VecConst { dst, .. }
         | Inst::VecReduce { dst, .. }

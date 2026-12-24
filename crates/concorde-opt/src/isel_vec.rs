@@ -188,8 +188,47 @@ fn fuse(elem: VecElem, op: VecBinOp, inst: &Inst) -> Option<Fuse> {
 impl SelCx<'_> {
     /// Marks the operand of a vector operation that [`SelCx::select_vec`] merges into it.
     pub(crate) fn premark_vec(&mut self, bi: usize, inst: &Inst) {
-        let Inst::VecBin { elem, op, lhs, rhs, .. } = *inst else { return };
         let block = &self.f.blocks[bi];
+        let (elem, op, lhs, rhs) = match *inst {
+            Inst::VecBin { elem, op, lhs, rhs, .. } => (elem, op, lhs, rhs),
+            Inst::VecSplat { dst, elem, src } if elem.is_float() && self.const_bits(src).is_none() => {
+                // Multiplications take their factor from a lane.
+                let (Some((_, di)), uses) = (self.def_loc[dst.index()], self.use_cnt[dst.index()] as usize) else {
+                    return;
+                };
+                let is_factor = |i: &&Inst| match **i {
+                    Inst::VecBin { elem: e, op: VecBinOp::FMul, lhs, rhs, .. } if e == elem => {
+                        let other = if lhs == dst { rhs } else { lhs };
+                        (lhs == dst) != (rhs == dst) && !self.is_splat(other)
+                    }
+                    _ => false,
+                };
+                if (1..=4).contains(&uses) && block.insts[di + 1..].iter().filter(is_factor).take(uses).count() == uses
+                {
+                    self.mark_fused(bi, di);
+                }
+                return;
+            }
+            Inst::VecLow { dst, elem, val } if elem.is_float() => {
+                // A load can write the vector register itself: then there is nothing left to do here.
+                if let Some(li) = self.single_use_in_block(val, bi)
+                    && matches!(block.insts[li], Inst::Load { .. } | Inst::LoadIdx { .. } | Inst::SlotLoad { .. })
+                {
+                    self.val_vreg[val.index()] = self.val_vreg[dst.index()];
+                }
+                return;
+            }
+            Inst::VecInsert { elem, vec, lane: 1, .. } if elem.is_float() => {
+                // Two scalars side by side are one `zip1`.
+                if let Some(di) = self.single_use_in_block(vec, bi)
+                    && matches!(block.insts[di], Inst::VecLow { elem: e, .. } if e == elem)
+                {
+                    self.mark_fused(bi, di);
+                }
+                return;
+            }
+            _ => return,
+        };
         if op == VecBinOp::Or
             && let (Some(l), Some(r)) = (self.single_use_in_block(lhs, bi), self.single_use_in_block(rhs, bi))
             && is_shift_pair(elem, &block.insts[l], &block.insts[r])
@@ -208,6 +247,21 @@ impl SelCx<'_> {
                 return;
             }
         }
+    }
+
+    /// A floating-point store of lane 0 stores the low end of the vector register.
+    pub(crate) fn premark_lane_store(&mut self, bi: usize, val: Val) {
+        if let Some(di) = self.single_use_in_block(val, bi)
+            && let Inst::VecExtract { elem, vec, lane: 0, .. } = self.f.blocks[bi].insts[di]
+            && elem.is_float()
+        {
+            self.val_vreg[val.index()] = self.val_vreg[vec.index()];
+            self.mark_fused(bi, di);
+        }
+    }
+
+    fn is_splat(&self, v: Val) -> bool {
+        self.def_loc[v.index()].is_some_and(|(b, i)| matches!(self.f.blocks[b].insts[i], Inst::VecSplat { .. }))
     }
 
     fn fused_def(&self, v: Val, bi: usize) -> Option<&Inst> {
@@ -306,6 +360,28 @@ impl SelCx<'_> {
             Inst::VecExtract { dst, elem, vec, lane, .. } => {
                 out.push(MInst::VecExtract { dst: self.vreg(dst), elem, vec: self.vreg(vec), lane });
             }
+            Inst::VecLow { dst, elem, val } => {
+                let (dst, src) = (self.vreg(dst), self.vreg(val));
+                if !elem.is_float() {
+                    out.push(MInst::FMovGpr { dst, src, is64: elem.bits() == 64, to_fpr: true });
+                } else if dst != src {
+                    out.push(MInst::Mov { dst, src, class: RegClass::Fpr });
+                }
+            }
+            // Lane 1 of two is the first lane of the other operand of `zip1`.
+            Inst::VecInsert { dst, elem: VecElem::F64, vec, lane: 1, val } => {
+                let lhs = match self.fused_def(vec, bi) {
+                    Some(&Inst::VecLow { val, .. }) => val,
+                    _ => vec,
+                };
+                let word = 0x4EC0_3800; // zip1 .2d
+                out.push(MInst::Neon2 { dst: self.vreg(dst), lhs: self.vreg(lhs), rhs: self.vreg(val), word });
+            }
+            Inst::VecInsert { dst, elem: VecElem::F32, vec, lane: 1, val } if self.fused_def(vec, bi).is_some() => {
+                let Some(&Inst::VecLow { val: low, .. }) = self.fused_def(vec, bi) else { return None };
+                let word = 0x0E80_3800; // zip1 .2s
+                out.push(MInst::Neon2 { dst: self.vreg(dst), lhs: self.vreg(low), rhs: self.vreg(val), word });
+            }
             Inst::VecInsert { dst, elem, vec, lane, val } => {
                 out.push(MInst::VecInsert {
                     dst: self.vreg(dst),
@@ -380,6 +456,11 @@ impl SelCx<'_> {
         let d = self.vreg(dst);
         for (v, acc) in [(rhs, lhs), (lhs, rhs)] {
             let Some(inst) = self.fused_def(v, bi) else { continue };
+            if let Inst::VecSplat { src, .. } = *inst {
+                let word = 0x4F80_9000 | fsize(elem); // fmul by element 0
+                out.push(MInst::Neon2 { dst: d, lhs: self.vreg(acc), rhs: self.vreg(src), word });
+                return Some(());
+            }
             let acc = self.vreg(acc);
             if op == VecBinOp::Or
                 && let Inst::VecUn { op: VecUnOp::UShrImm(n), src, .. } = *inst

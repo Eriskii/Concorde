@@ -690,8 +690,8 @@ impl<'a> Tree<'a> {
                 continue;
             }
             for &a in &n.args {
-                let a = if let Kind::Perm(_) = self.nodes[a].kind { self.nodes[a].args[0] } else { a };
-                if let Kind::Bundle(_) = self.nodes[a].kind {
+                // (In another order, some lanes may be there twice and others not at all.)
+                if let Kind::Bundle(_) | Kind::Perm(_) = self.nodes[a].kind {
                     for l in &self.nodes[a].lanes {
                         if let Arg::Val(v) = *l {
                             inside.push((v, 1));

@@ -152,6 +152,29 @@ fn a_store_between_that_may_hit_keeps_the_loads_apart() {
     assert_eq!(check(&c.end(), OptTarget::Arm64Macos, 2, 0..64).1, 0);
 }
 
+#[test]
+fn a_lane_that_a_vector_in_another_order_leaves_out_is_there_for_others() {
+    // `[a * a, b * a, c * b, d * b]`, and one of `a` to `d` alone.
+    for ty in [Ty::F32, Ty::I32, Ty::I16] {
+        for alone in 0..4 {
+            let (mut c, p) = Code::new(1, &[Ty::Ptr, Ty::Ptr]);
+            let v: Vec<Val> = (0..4).map(|k| c.load(ty, p[0], k * ty.bytes() as i32)).collect();
+            for k in 0..4 {
+                let (lhs, rhs) = (v[k], v[k / 2]);
+                let val = c.def(ty, |dst| match ty.is_float() {
+                    true => Inst::FltBin { dst, ty, op: FltBinOp::FMul, lhs, rhs },
+                    false => Inst::IntBin { dst, ty, op: IntBinOp::Mul, lhs, rhs },
+                });
+                c.store(ty, p[1], k as i32 * ty.bytes() as i32, val);
+            }
+            c.store(ty, p[1], 64, v[alone]);
+            let f = c.end();
+            let trees = [OptTarget::Arm64Macos, OptTarget::X86_64Linux].map(|t| check(&f, t, -1000, 0..64).1);
+            assert!(trees[0] > 0, "{ty:?}");
+        }
+    }
+}
+
 const PARAMS: [Ty; 6] = [Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::I64, Ty::F64, Ty::F32];
 
 /// One function: a few places to read from, values built from them in lanes that often do the same, and stores.
@@ -204,8 +227,31 @@ fn random(seed: u64, packed: bool) -> SsaFn {
             let k = c.r.below(vals.len());
             c.store(ty, p[2], 80, vals[k]);
         }
+        if c.r.one_in(3) {
+            // Or something that has been loaded for them.
+            let loads: Vec<Val> = c.f.blocks[c.b.index()]
+                .insts
+                .iter()
+                .rev()
+                .take(40)
+                .filter_map(|i| match *i {
+                    Inst::Load { dst, ty: t, .. } if t == ty => Some(dst),
+                    _ => None,
+                })
+                .collect();
+            if !loads.is_empty() {
+                let v = c.r.pick(&loads);
+                c.store(ty, p[2], 88, v);
+            }
+        }
     }
-    c.end()
+    let mut f = c.end();
+    if seed % 3 != 0 {
+        // As in a program: what is loaded or computed twice is one value.
+        crate::gvn::run(&mut f, 3);
+        assert_eq!(f.verify(), Ok(()));
+    }
+    f
 }
 
 /// A value of type `ty` for lane `k`. `own` differs between lanes.
@@ -220,6 +266,7 @@ fn lane(c: &mut Code, ty: Ty, k: i32, bases: &[Val], p: &[Val], deep: u32, own: 
             let k = match c.r.below(8) {
                 0 => k ^ 1,
                 1 => 0,
+                2 => k / 2,
                 _ => k,
             };
             c.load(ty, base, (off + k + odd as i32) * size)

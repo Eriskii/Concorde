@@ -15,7 +15,7 @@
 //! The walk only reads the function. Its edits are applied at the end, so no fact is about a changed instruction.
 //! A signed comparison counts where both sides have a known sign.
 
-use crate::ir::{BlockId, DomTree, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, Phi, SsaFn, Terminator, Ty, Val};
+use crate::ir::{BlockId, DomTree, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, Phi, SsaFn, Terminator, Ty, Val};
 use crate::loops::{LoopForest, NONE};
 use crate::scev::{Atom, Defs, Lin, Scev};
 
@@ -861,6 +861,8 @@ impl<'a> Walk<'a> {
             Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => {
                 self.checked(b, i, (dst_val, dst_ovf), ty, op, lhs, rhs);
             }
+            // The address of a weak import is null when the symbol is missing.
+            Inst::GlobalAddr { dst, kind: GlobalKind::ExtDataGot(_) } => self.at_most(node(dst), i64::MAX as i128),
             // Not null, and in the lower half as every address of a process.
             Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
                 self.at_least(node(dst), 1);
@@ -1571,6 +1573,22 @@ mod tests {
         // That it is always read is known once it is known not to be null.
         ranges(&mut b.f);
         folds(b, &[1, 3])
+    }
+
+    #[test]
+    fn only_a_weak_import_may_have_no_address() {
+        let cases = [(GlobalKind::ExtDataGot(3), false), (GlobalKind::Data(8), true), (GlobalKind::Func(0), true)];
+        for (kind, decided) in cases {
+            let (mut b, _) = Build::new(1, 3);
+            let g = b.def(Ty::Ptr, |dst| Inst::GlobalAddr { dst, kind });
+            let g = b.def(Ty::I64, |dst| Inst::Bitcast { dst, dst_ty: Ty::I64, src: g });
+            b.br_imm(ICmpOp::Eq, g, 0, 1, 2);
+            for to in 1..3 {
+                b.to(to);
+                b.ret(&[g]);
+            }
+            assert_eq!(folds(b, &[0]), [decided], "{kind:?}");
+        }
     }
 
     #[test]

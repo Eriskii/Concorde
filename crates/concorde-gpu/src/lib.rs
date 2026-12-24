@@ -31,7 +31,7 @@ mod wrap;
 
 pub use buffer::{GpuBuffer, ensure_cap};
 pub use build::LibrarySpec;
-pub use context::{CommandBatch, MAX_IN_FLIGHT, MetalContext, PendingBatch, StartupReport};
+pub use context::{CommandBatch, MAX_IN_FLIGHT, MetalContext, PendingBatch, Place, StartupReport};
 pub use device::{DeviceDiagnostics, GpuCaps, all_device_diagnostics};
 pub use guard::{WaitWatch, lock_wait_ms, quiet_lock_wait, release_lock_when_idle};
 pub use len::Len;

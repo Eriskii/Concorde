@@ -94,9 +94,11 @@ resolution's CPU version (`cpu::resolve_cpu`) is a measurement tool, not a twin 
   `$TMPDIR/concorde-gpu.tripped` and aborts the process; while the tripwire exists every new context refuses to start.
   Only the lead deletes it.
 - **In flight:** a batch committed with `commit_notify` (a completion callback instead of a blocking wait) is watched
-  from its commit, still counts against `CONCORDE_GPU_MAX_MS` alone, and at most `MAX_IN_FLIGHT` (2) are pending per
-  context. Every command buffer of the process counts against `flight::MAX_LIVE` (16): a commit beyond waits (watched)
-  for the oldest to complete, whatever committed it.
+  from its commit, still counts against `CONCORDE_GPU_MAX_MS` alone, and at most `MAX_IN_FLIGHT` (2) are pending in the
+  process, over all its contexts. They take turns with everything else the process commits (`flight::take_turn`): a
+  search on one thread and a stage of the compiler on another never have command buffers in flight together, and the
+  stage goes before the next batch. Every command buffer of the process counts against `flight::MAX_LIVE` (16): a commit
+  beyond waits (watched) for the oldest to complete, whatever committed it.
 
 ### Queued or running (`crates/concorde-gpu/src/flight.rs`)
 
@@ -336,8 +338,9 @@ own tests and measurements): otherwise the kernels' CPU versions in `gpu_eval.rs
   takes their cases one after the other. Measured with 32 different programs of the slowest instructions side by side:
   0.62 us a step in `superopt_eval_batch`, 2.3 us in the others, 0.09 us for a turn over lanes; charged twice that (1.3,
   4.6, 0.2 us).
-- **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify`; other batches wait on the host, at
-  most 8 prepared or running. The session waits for its buffers before it goes away.
+- **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify` in the process, and none beside the
+  front end's or code generation's (the guard's turns); other batches wait on the host, at most 8 a session. The session
+  waits for its buffers before it goes away.
 
 Each kernel alone on the GPU, one full command buffer at a time (`tests/kernels.rs`, `alone`; M5 Pro, median of 5, the
 longest in brackets):

@@ -451,6 +451,38 @@ fn many_at_once() {
     assert_eq!(shared.lock().unwrap().gpu_dispatches(), 120);
 }
 
+/// The places on the GPU are the process's: while one session has both, another's batch waits, and the CPU does it in the
+/// end. Nothing fails, and the next batch goes to the GPU again.
+#[test]
+fn two_sessions() {
+    let (Some(mut a), Some(mut b)) = (gpu(), gpu()) else { return };
+    let (cands, vecs) = sample(77, 3, 64, 2, 8, 4);
+    let cap = cands.iter().map(|c| bound::super_steps(c, &vecs).1).max().unwrap();
+    let run = Run { n: 64, max_matches: 8192, cap, pad: 0 };
+    let job = Job {
+        kernel: Kernel::Score,
+        input: bytes(&cands),
+        vecs: bytes(std::slice::from_ref(&vecs)),
+        params: bytes(std::slice::from_ref(&run)),
+        out: 64 * 8,
+        threads: 64,
+        cap,
+        pool: 64 * cap,
+    };
+    let right = score_super_batch_cpu(&cands, &vecs);
+    let end = |s: &mut Session, t| {
+        let got = s.collect(t, |s| view::<GpuScore>(&s.out, 64).to_vec()).unwrap();
+        assert_eq!(got, right);
+        s.used[Kernel::Score as usize].cpu
+    };
+    let first = [(); 2].map(|()| a.submit(&job, 64).unwrap().unwrap());
+    let waits = b.submit(&job, 64).unwrap().unwrap();
+    assert_eq!(end(&mut b, waits), 1, "no place");
+    first.into_iter().for_each(|t| assert_eq!(end(&mut a, t), 0));
+    let next = b.submit(&job, 64).unwrap().unwrap();
+    assert_eq!(end(&mut b, next), 1, "on the GPU again");
+}
+
 /// Each kernel's own time on the GPU, one command buffer at a time: from one thread to a full command buffer. The
 /// longest thread decides while there are few, which gives the time of a step; every one of the 32 threads that run
 /// together has another program, so each step is as many cases of the evaluator's `switch` one after the other.

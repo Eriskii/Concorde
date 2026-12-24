@@ -9,7 +9,9 @@
 //!
 //! The same queue can run the CPU versions of the kernels instead ([`Session::twin`]): on every program the search meets,
 //! what the threads take is measured without a GPU (`CONCORDE_SUPEROPT_TWIN=1`).
-use concorde_gpu::{GpuBuffer, LibrarySpec, MAX_IN_FLIGHT, MetalContext, PendingBatch};
+use std::time::{Duration, Instant};
+
+use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, Place};
 
 use crate::bound;
 use crate::gpu_eval::{self, GpuStokeParams};
@@ -38,6 +40,8 @@ const REVIEWED: bool = false;
 
 /// Batches prepared or running at once.
 const SLOTS: usize = 8;
+/// How long a batch that is wanted now waits for a place on the GPU while other sessions of the process have all of them.
+const PATIENCE: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
@@ -149,6 +153,8 @@ pub struct Use {
     pub longest: f64,
     /// Batches done again because their pool was empty.
     pub again: u64,
+    /// Batches the CPU did because there was no place on the GPU.
+    pub cpu: u64,
 }
 
 pub struct Session {
@@ -242,24 +248,29 @@ impl Session {
                 self.finish(i);
             }
         }
-        while self.slots.iter().filter(|s| matches!(s.state, State::Running(_))).count() < MAX_IN_FLIGHT {
-            let queued = (0..self.slots.len()).filter(|&i| matches!(self.slots[i].state, State::Queued));
-            let Some(i) = queued.min_by_key(|&i| self.slots[i].id) else {
+        // (The places on the GPU are the process's: another session may have them.)
+        while let Some(i) = self.oldest(|s| matches!(s, State::Queued)) {
+            let place = if self.twin { None } else { Place::take() };
+            if place.is_none() && !self.twin {
                 break;
-            };
-            self.slots[i].state = self.start(i);
+            }
+            self.slots[i].state = self.start(i, place);
         }
     }
 
-    /// Commits slot `i`'s dispatch, or runs the CPU version.
-    fn start(&mut self, i: usize) -> State {
+    fn oldest(&self, which: impl Fn(&State) -> bool) -> Option<usize> {
+        (0..self.slots.len()).filter(|&i| which(&self.slots[i].state)).min_by_key(|&i| self.slots[i].id)
+    }
+
+    /// Commits slot `i`'s dispatch, or runs the CPU version if it has no place on the GPU.
+    fn start(&mut self, i: usize, place: Option<Place>) -> State {
         let s = &mut self.slots[i];
         s.fuel.as_mut_slice().copy_from_slice(&[s.pool, 0]);
-        if self.twin {
+        let Some(place) = place else {
             let most = &mut self.most[s.kernel as usize];
             *most = gpu_eval::twin(s.kernel, s).max(*most);
             return State::Done(self.account(i, 0.0));
-        }
+        };
         let commit = || {
             bound::check(s.kernel, s.cap, s.pool)?;
             let batch = self.ctx.begin_batch()?;
@@ -271,7 +282,7 @@ impl Session {
             batch.set_buffer(4, &s.params);
             batch.set_buffer(5, &s.fuel);
             batch.dispatch_threads(s.threads, s.kernel.group());
-            batch.commit_notify(|| {})
+            Ok(batch.commit_queued(place, || {}))
         };
         match commit() {
             Ok(p) => State::Running(p),
@@ -324,17 +335,23 @@ impl Session {
     }
 
     /// Waits until slot `i` is done and frees it (its buffers stay as they are until the next `submit`): the batches on
-    /// the GPU end one by one and make room for it.
+    /// the GPU end one by one and make room for it. If other sessions keep the places for long, the CPU does it.
     fn wait(&mut self, i: usize) -> Result<(), String> {
+        let start = Instant::now();
         loop {
             match std::mem::replace(&mut self.slots[i].state, State::Free) {
                 State::Done(end) => return end,
                 State::Free => return Err("no such batch".to_string()),
                 other => self.slots[i].state = other,
             }
-            let running = (0..self.slots.len()).filter(|&i| matches!(self.slots[i].state, State::Running(_)));
-            if let Some(oldest) = running.min_by_key(|&i| self.slots[i].id) {
+            if let Some(oldest) = self.oldest(|s| matches!(s, State::Running(_))) {
                 self.finish(oldest);
+            } else if start.elapsed() > PATIENCE {
+                self.used[self.slots[i].kernel as usize].cpu += 1;
+                self.slots[i].state = self.start(i, None);
+                continue;
+            } else {
+                std::thread::sleep(Duration::from_micros(200));
             }
             self.pump();
         }
@@ -370,7 +387,7 @@ impl Session {
             if u.buffers > 0 {
                 out += &format!(
                     "{}{}: {} buffers, {} threads, {:.1} steps a thread (most {most}), {:.1}M a buffer, worst case {:.1} \
-                     ms, {:.2} ms a buffer (longest {:.2}), {} done again\n",
+                     ms, {:.2} ms a buffer (longest {:.2}), {} done again, {} by the CPU\n",
                     k.name(),
                     if self.twin { " (CPU)" } else { "" },
                     u.buffers,
@@ -381,6 +398,7 @@ impl Session {
                     u.ms / u.buffers as f64,
                     u.longest,
                     u.again,
+                    u.cpu,
                 );
             }
         }

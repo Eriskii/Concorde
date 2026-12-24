@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use block2::RcBlock;
@@ -38,9 +39,30 @@ pub struct StartupReport {
     pub boot: bool,
 }
 
-/// How many batches committed with `CommandBatch::commit_notify` may be in flight at once, per context (a guard: the
-/// GPU never holds more than this many of them queued, and each still counts against `CONCORDE_GPU_MAX_MS` alone).
+/// How many batches committed with `CommandBatch::commit_notify` may be in flight at once in the process, over all its
+/// contexts (a guard: the GPU never holds more than this many of them queued, nor any other work of the process beside
+/// them, and each still counts against `CONCORDE_GPU_MAX_MS` alone).
 pub const MAX_IN_FLIGHT: usize = 2;
+
+/// `commit_notify` batches committed and not yet waited on (or dropped).
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the `MAX_IN_FLIGHT` places. A batch committed with it (`CommandBatch::commit_queued`) has it until it was waited
+/// on or dropped.
+pub struct Place(());
+
+impl Place {
+    /// A free place; `None` while the process has `MAX_IN_FLIGHT` such batches.
+    pub fn take() -> Option<Place> {
+        IN_FLIGHT.try_update(Relaxed, Relaxed, |n| (n < MAX_IN_FLIGHT).then_some(n + 1)).ok().map(|_| Place(()))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Relaxed);
+    }
+}
 
 pub struct MetalContext {
     device: Option<Retained<ProtocolObject<dyn MTLDevice>>>,
@@ -48,8 +70,6 @@ pub struct MetalContext {
     libs: Libraries,
     startup: StartupReport,
     pub(crate) pool: SharedPool,
-    /// `commit_notify` batches committed and not yet waited on (or dropped).
-    in_flight: Rc<Cell<usize>>,
     /// Start events no batch uses (`flight`).
     marks: MarkPool,
 }
@@ -62,7 +82,6 @@ pub struct CommandBatch {
     pub(crate) leases: RefCell<BatchLeases>,
     dispatches: Cell<u32>,
     committed: Cell<bool>,
-    in_flight: Rc<Cell<usize>>,
     /// The pipelines bound so far, by address (`flight`: the watchdog's report names them).
     kernels: RefCell<Vec<usize>>,
     /// The event this command buffer signals when the GPU starts it, and the pool it goes back to.
@@ -92,7 +111,7 @@ pub struct PendingBatch {
     dispatches: u32,
     /// `commit_notify` batches: watched from the commit on, and counted in the context's in-flight depth.
     watch: Option<guard::WaitWatch>,
-    in_flight: Option<Rc<Cell<usize>>>,
+    in_flight: Option<Place>,
     /// Its record in `flight` (what the watchdog names), and its start event (back to the pool when dropped).
     pub(crate) flight: u64,
     mark: Option<StartMark>,
@@ -112,9 +131,7 @@ impl Drop for PendingBatch {
                 flight::retire(self.flight);
             }
         }
-        if let Some(n) = self.in_flight.take() {
-            n.set(n.get().saturating_sub(1));
-        }
+        self.in_flight = None;
         if let Some(m) = self.mark.take() {
             if self.finished || self.is_complete() {
                 flight::return_mark(&self.marks, m);
@@ -202,9 +219,16 @@ impl CommandBatch {
     /// Ends encoding and submits to the GPU without waiting; the CPU is free until `PendingBatch::wait`. Scratch
     /// buffers of the batch stay leased until then.
     pub fn commit(self) -> PendingBatch {
+        self.submit(None)
+    }
+
+    fn submit(self, in_flight: Option<Place>) -> PendingBatch {
         self.enc.endEncoding();
         let mark = self.mark.take();
-        let flight = flight::register(&self.cmd, self.kernels.take(), "", mark.as_ref());
+        let flight = match in_flight {
+            Some(_) => flight::register_queued(&self.cmd, self.kernels.take(), mark.as_ref()),
+            None => flight::register(&self.cmd, self.kernels.take(), "", mark.as_ref()),
+        };
         self.cmd.commit();
         self.committed.set(true);
         PendingBatch {
@@ -213,7 +237,7 @@ impl CommandBatch {
             leases: self.leases.take(),
             dispatches: self.dispatches.get(),
             watch: None,
-            in_flight: None,
+            in_flight,
             flight,
             mark,
             marks: self.marks.clone(),
@@ -228,12 +252,19 @@ impl CommandBatch {
     ///   after `CONCORDE_GPU_ABORT_MS`, the watchdog aborts the process (and sets the tripwire) like any wait.
     /// - `wait` (immediate once `done` ran, and watched too) still turns more than `CONCORDE_GPU_MAX_MS` of this
     ///   batch's own GPU time into an error.
-    /// - At most `MAX_IN_FLIGHT` such batches of a context may be pending (committed and not yet waited on or
+    /// - At most `MAX_IN_FLIGHT` such batches of the process may be pending (committed and not yet waited on or
     ///   dropped); one more is an error and is not submitted.
+    /// - They take turns with everything else the process commits, from any context: this waits while other command
+    ///   buffers are in flight, and a `commit` waits while such batches are (`flight::take_turn`).
     pub fn commit_notify(self, done: impl FnOnce() + Send + 'static) -> Result<PendingBatch, String> {
-        if self.in_flight.get() >= MAX_IN_FLIGHT {
+        let Some(place) = Place::take() else {
             return Err(format!("{MAX_IN_FLIGHT} batches are in flight already (MAX_IN_FLIGHT)"));
-        }
+        };
+        Ok(self.commit_queued(place, done))
+    }
+
+    /// `commit_notify` with a place taken before.
+    pub fn commit_queued(self, place: Place, done: impl FnOnce() + Send + 'static) -> PendingBatch {
         let done = Mutex::new(Some(done));
         let handler = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             if let Some(f) = done.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -242,12 +273,9 @@ impl CommandBatch {
         });
         // SAFETY: Metal copies (retains) the block; it only captures `Send` state and is called once.
         unsafe { self.cmd.addCompletedHandler(RcBlock::as_ptr(&handler)) };
-        let n = self.in_flight.clone();
-        n.set(n.get() + 1);
-        let mut p = self.commit();
+        let mut p = self.submit(Some(place));
         p.watch = Some(guard::WaitWatch::start(p.flight));
-        p.in_flight = Some(n);
-        Ok(p)
+        p
     }
 
     /// Commit to GPU, block until completion, and return hardware GPU execution time in milliseconds.
@@ -363,7 +391,6 @@ impl MetalContext {
             libs: Libraries::default(),
             startup: StartupReport::default(),
             pool: Rc::default(),
-            in_flight: Rc::default(),
             marks: Rc::default(),
         }
     }
@@ -390,7 +417,6 @@ impl MetalContext {
             libs: Libraries::default(),
             startup,
             pool: Rc::default(),
-            in_flight: Rc::default(),
             marks: Rc::default(),
         }
     }
@@ -602,7 +628,6 @@ impl MetalContext {
             leases: RefCell::default(),
             dispatches: Cell::new(0),
             committed: Cell::new(false),
-            in_flight: self.in_flight.clone(),
             kernels: RefCell::default(),
             mark: RefCell::new(mark),
             marks: self.marks.clone(),

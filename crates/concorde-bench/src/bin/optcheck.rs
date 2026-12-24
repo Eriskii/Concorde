@@ -82,7 +82,7 @@ fn main() {
         }
         let t = Instant::now();
         if p.script.is_empty() {
-            let cargo = p.name.starts_with("cargo");
+            let cargo = p.name.ends_with("-cargo");
             let check = if cargo { project::check } else { libs::check };
             let r = check(&Target::new(&p.target), &p.mode, &concorde, &out.join(&p.name), &path);
             let _ = std::fs::write(out.join(format!("{}.log", p.name)), format!("{r:?}"));

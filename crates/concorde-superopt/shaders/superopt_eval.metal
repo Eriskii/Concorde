@@ -1,5 +1,58 @@
-#include <metal_stdlib>
-using namespace metal;
+// Time (docs/GPU-SAFETY.md, concorde-superopt): `FUEL_MSL` comes before this file. Every kernel pays for every step of
+// every loop from the command buffer's pool before it takes it (`so_pay`); the host sizes a dispatch so that the pool and
+// the longest thread stay under 50 ms in the conservative class (src/bound.rs, the same formulas). A thread without fuel
+// leaves its loops, counts itself in `fuel[1]`, and the host does the batch again in smaller parts or on the CPU.
+
+struct SoRun {
+    uint n;
+    uint max_matches;
+    uint cap;
+    uint pad;
+};
+
+// Takes `n` steps (at least one), prepaying from the pool when the current run is too short.
+__attribute__((always_inline)) static inline bool so_pay(thread GpuFuel& f, uint n) {
+    if (f.run >= n) {
+        f.run -= n;
+        return true;
+    }
+    uint had = f.run;
+    f.chunk = max(f.chunk, n - had);
+    if (!fuel_refill(f)) {
+        return false;
+    }
+    // (The refill took one step of the new run.)
+    f.run += had + 1u;
+    if (f.run < n) {
+        fuel_drain(f);
+        return false;
+    }
+    f.run -= n;
+    return true;
+}
+
+// The steps of a thread that evaluates a program on every vector: its instructions read once, then per vector the
+// inputs, the instructions (each as many steps as its lanes are looped over) and the comparison.
+static inline uint so_need(uint n_insts, uint per_vec, uint n_vecs) {
+    return 1u + n_insts + n_vecs * per_vec;
+}
+
+// All of a thread's steps at once: one charge of the pool (two where the lanes are not known yet).
+__attribute__((always_inline)) static inline GpuFuel so_begin(device atomic_uint* pool, uint cap, uint need) {
+    GpuFuel f = fuel_begin_chunk(pool, cap, 0u, need);
+    f.chunk = need;
+    return f;
+}
+
+static inline uint so_weight(uint op) {
+    if (op == 87u || op == 91u || (op >= 103u && op <= 107u) || op == 123u) {
+        return 16u;
+    }
+    if (op == 88u || op == 92u || op == 96u || op == 124u) {
+        return 8u;
+    }
+    return 1u;
+}
 
 // ============================================================================
 // Legacy 8-Op Scalar Evaluator (`superopt_eval_batch`, kept 100% intact)
@@ -159,13 +212,13 @@ static inline ulong eval_one_inst(GpuInst inst, thread const ulong* regs, consta
 kernel void superopt_eval_batch(
     device const GpuCand* cands      [[buffer(0)]],
     constant GpuVecs& vecs           [[buffer(1)]],
-    device atomic_uint* match_count  [[buffer(2)]],
-    device uint* match_indices       [[buffer(3)]],
-    constant uint& n_cands           [[buffer(4)]],
-    constant uint& max_matches       [[buffer(5)]],
+    device uint* match_indices       [[buffer(2)]],
+    device atomic_uint* match_count  [[buffer(3)]],
+    device const SoRun& run          [[buffer(4)]],
+    device atomic_uint* fuel         [[buffer(5)]],
     uint tid                         [[thread_position_in_grid]]
 ) {
-    if (tid >= n_cands) {
+    if (tid >= run.n) {
         return;
     }
     GpuCand cand = cands[tid];
@@ -174,9 +227,16 @@ kernel void superopt_eval_batch(
     uint n_in    = min(vecs.n_inputs, 4u);
     uint n_vecs  = min(vecs.n_vecs, 64u);
     ulong mask   = vecs.mask;
+    uint per_vec = n_in + n_insts + 1u;
+    GpuFuel f = so_begin(fuel, run.cap, so_need(n_insts, per_vec, n_vecs));
+    bool dry = !so_pay(f, 1u + n_insts);
 
     ulong regs[12];
-    for (uint v = 0u; v < n_vecs; ++v) {
+    for (uint v = 0u; v < n_vecs && !dry; ++v) {
+        if (!so_pay(f, per_vec)) {
+            dry = true;
+            break;
+        }
         for (uint i = 0u; i < n_in; ++i) {
             regs[i] = vecs.inputs[v][i] & mask;
         }
@@ -188,9 +248,13 @@ kernel void superopt_eval_batch(
             return;
         }
     }
+    if (dry) {
+        atomic_fetch_add_explicit(&fuel[1], 1u, memory_order_relaxed);
+        return;
+    }
 
     uint slot = atomic_fetch_add_explicit(match_count, 1u, memory_order_relaxed);
-    if (slot < max_matches) {
+    if (slot < run.max_matches) {
         match_indices[slot] = tid;
     }
 }
@@ -319,6 +383,19 @@ static inline ulong vec_op_words(ulong a, ulong b, uint mode, uint sh_amt) {
     return ((ulong)r0) | (((ulong)r1) << 32);
 }
 
+// The low half of the product without carries, with no loop: every fourth bit of the factors at a time, so that the
+// carries of the ordinary product (at most 15 ones a column below the top one) end in the bits between.
+static inline ulong clmul_low(ulong x, ulong y) {
+    const ulong m0 = 0x1111111111111111ul, m1 = m0 << 1, m2 = m0 << 2, m3 = m0 << 3;
+    ulong x0 = x & m0, x1 = x & m1, x2 = x & m2, x3 = x & m3;
+    ulong y0 = y & m0, y1 = y & m1, y2 = y & m2, y3 = y & m3;
+    ulong z0 = (x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1);
+    ulong z1 = (x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2);
+    ulong z2 = (x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3);
+    ulong z3 = (x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0);
+    return (z0 & m0) | (z1 & m1) | (z2 & m2) | (z3 & m3);
+}
+
 static inline GpuVal128 eval_neon_super(uint op, GpuVal128 a, GpuVal128 b, GpuVal128 c, uint imm32, constant GpuSuperVecs& vecs) {
     switch (op) {
         case 3u:   return GpuVal128 { as_type<ulong>((long)(int)imm32), 0ul }; // ConstVec (small)
@@ -383,18 +460,10 @@ static inline GpuVal128 eval_neon_super(uint op, GpuVal128 a, GpuVal128 b, GpuVa
             return GpuVal128 { (ulong)sum, 0ul };
         }
         case 126u: return GpuVal128 { a.lo ^ b.lo ^ c.lo, a.hi ^ b.hi ^ c.hi };
-        case 127u: {
-            ulong acc_lo = 0ul, acc_hi = 0ul;
-            for (uint bit = 0u; bit < 64u; ++bit) {
-                if (((b.lo >> bit) & 1ul) != 0ul) {
-                    acc_lo ^= (a.lo << bit);
-                    if (bit > 0u) {
-                        acc_hi ^= (a.lo >> (64u - bit));
-                    }
-                }
-            }
-            return GpuVal128 { acc_lo, acc_hi };
-        }
+        case 127u: return GpuVal128 {
+            clmul_low(a.lo, b.lo),
+            reverse_bits(clmul_low(reverse_bits(a.lo), reverse_bits(b.lo))) >> 1
+        };
         default: return GpuVal128 { 0ul, 0ul };
     }
 }
@@ -523,14 +592,7 @@ static inline ulong eval_scalar_super(
             if (bits == 8u) {
                 res = ra;
             } else {
-                ulong o = 0ul;
-                uint nh = bits / 16u;
-                for (uint h = 0u; h < nh; ++h) {
-                    uint sh = h * 16u;
-                    ulong v = (ra >> sh) & 0xFFFFul;
-                    o |= (((v & 0xFFul) << 8) | ((v >> 8) & 0xFFul)) << sh;
-                }
-                res = o;
+                res = ((ra & 0x00FF00FF00FF00FFul) << 8) | ((ra >> 8) & 0x00FF00FF00FF00FFul);
             }
             break;
         }
@@ -687,13 +749,13 @@ static inline GpuVal128 eval_super_one(GpuSuperInst inst, thread const GpuVal128
 kernel void superopt_eval_super(
     device const GpuSuperCand* cands [[buffer(0)]],
     constant GpuSuperVecs& vecs      [[buffer(1)]],
-    device atomic_uint* match_count  [[buffer(2)]],
-    device uint* match_indices       [[buffer(3)]],
-    constant uint& n_cands           [[buffer(4)]],
-    constant uint& max_matches       [[buffer(5)]],
+    device uint* match_indices       [[buffer(2)]],
+    device atomic_uint* match_count  [[buffer(3)]],
+    device const SoRun& run          [[buffer(4)]],
+    device atomic_uint* fuel         [[buffer(5)]],
     uint tid                         [[thread_position_in_grid]]
 ) {
-    if (tid >= n_cands) {
+    if (tid >= run.n) {
         return;
     }
     uint header  = cands[tid].header;
@@ -702,6 +764,23 @@ kernel void superopt_eval_super(
     uint n_in    = min(vecs.n_inputs, 8u);
     uint n_vecs  = min(vecs.n_vecs, 64u);
     ulong mask   = vecs.mask;
+    // The instructions are read once, to copy them or for the lanes they loop over. A thread without fuel for that leaves
+    // before any loop.
+    uint per_vec = n_in + n_insts + 1u;
+    GpuFuel f = so_begin(fuel, run.cap, so_need(n_insts, per_vec, (vecs.ty == 4u) ? 0u : n_vecs));
+    if (!so_pay(f, 1u + n_insts)) {
+        atomic_fetch_add_explicit(&fuel[1], 1u, memory_order_relaxed);
+        return;
+    }
+    if (vecs.ty == 4u) {
+        uint work = 0u;
+        for (uint k = 0u; k < n_insts; ++k) {
+            work += so_weight(cands[tid].insts[k].word0 & 0xFFu);
+        }
+        per_vec = n_in + work + 1u;
+        f.chunk = n_vecs * per_vec;
+    }
+    bool dry = false;
 
     if (vecs.ty != 4u) {
         uint bits = min(vecs.bits, 64u);
@@ -713,7 +792,11 @@ kernel void superopt_eval_super(
                 linsts[k] = dinsts[k];
             }
             ulong regs[16];
-            for (uint v = 0u; v < n_vecs; ++v) {
+            for (uint v = 0u; v < n_vecs && !dry; ++v) {
+                if (!so_pay(f, per_vec)) {
+                    dry = true;
+                    break;
+                }
                 for (uint i = 0u; i < n_in; ++i) {
                     regs[i] = vecs.inputs[v][i].lo & mask;
                 }
@@ -726,7 +809,11 @@ kernel void superopt_eval_super(
             }
         } else {
             ulong regs[32];
-            for (uint v = 0u; v < n_vecs; ++v) {
+            for (uint v = 0u; v < n_vecs && !dry; ++v) {
+                if (!so_pay(f, per_vec)) {
+                    dry = true;
+                    break;
+                }
                 for (uint i = 0u; i < n_in; ++i) {
                     regs[i] = vecs.inputs[v][i].lo & mask;
                 }
@@ -741,7 +828,11 @@ kernel void superopt_eval_super(
     } else {
         device const GpuSuperInst* dinsts = cands[tid].insts;
         GpuVal128 regs[32];
-        for (uint v = 0u; v < n_vecs; ++v) {
+        for (uint v = 0u; v < n_vecs && !dry; ++v) {
+            if (!so_pay(f, per_vec)) {
+                dry = true;
+                break;
+            }
             for (uint i = 0u; i < n_in; ++i) {
                 regs[i] = vecs.inputs[v][i];
             }
@@ -755,9 +846,13 @@ kernel void superopt_eval_super(
             }
         }
     }
+    if (dry) {
+        atomic_fetch_add_explicit(&fuel[1], 1u, memory_order_relaxed);
+        return;
+    }
 
     uint slot = atomic_fetch_add_explicit(match_count, 1u, memory_order_relaxed);
-    if (slot < max_matches) {
+    if (slot < run.max_matches) {
         match_indices[slot] = tid;
     }
 }
@@ -768,10 +863,11 @@ kernel void superopt_fingerprint_super(
     device const GpuSuperCand* cands [[buffer(0)]],
     constant GpuSuperVecs& vecs      [[buffer(1)]],
     device GpuFingerprint* out_fps   [[buffer(2)]],
-    constant uint& n_cands           [[buffer(3)]],
+    device const SoRun& run          [[buffer(4)]],
+    device atomic_uint* fuel         [[buffer(5)]],
     uint tid                         [[thread_position_in_grid]]
 ) {
-    if (tid >= n_cands) {
+    if (tid >= run.n) {
         return;
     }
     uint header  = cands[tid].header;
@@ -783,6 +879,23 @@ kernel void superopt_fingerprint_super(
 
     ulong h0 = 0x9E3779B97F4A7C15ul ^ (ulong)n_vecs;
     ulong h1 = 0xC2B2AE3D27D4EB4Ful ^ ((ulong)n_vecs * 0x9E3779B97F4A7C15ul);
+    // The instructions are read once, to copy them or for the lanes they loop over. A thread without fuel for that leaves
+    // before any loop.
+    uint per_vec = n_in + n_insts + 1u;
+    GpuFuel f = so_begin(fuel, run.cap, so_need(n_insts, per_vec, (vecs.ty == 4u) ? 0u : n_vecs));
+    if (!so_pay(f, 1u + n_insts)) {
+        atomic_fetch_add_explicit(&fuel[1], 1u, memory_order_relaxed);
+        return;
+    }
+    if (vecs.ty == 4u) {
+        uint work = 0u;
+        for (uint k = 0u; k < n_insts; ++k) {
+            work += so_weight(cands[tid].insts[k].word0 & 0xFFu);
+        }
+        per_vec = n_in + work + 1u;
+        f.chunk = n_vecs * per_vec;
+    }
+    bool dry = false;
 
     if (vecs.ty != 4u) {
         uint bits = min(vecs.bits, 64u);
@@ -794,7 +907,11 @@ kernel void superopt_fingerprint_super(
                 linsts[k] = dinsts[k];
             }
             ulong regs[16];
-            for (uint v = 0u; v < n_vecs; ++v) {
+            for (uint v = 0u; v < n_vecs && !dry; ++v) {
+                if (!so_pay(f, per_vec)) {
+                    dry = true;
+                    break;
+                }
                 for (uint i = 0u; i < n_in; ++i) {
                     regs[i] = vecs.inputs[v][i].lo & mask;
                 }
@@ -810,7 +927,11 @@ kernel void superopt_fingerprint_super(
             }
         } else {
             ulong regs[32];
-            for (uint v = 0u; v < n_vecs; ++v) {
+            for (uint v = 0u; v < n_vecs && !dry; ++v) {
+                if (!so_pay(f, per_vec)) {
+                    dry = true;
+                    break;
+                }
                 for (uint i = 0u; i < n_in; ++i) {
                     regs[i] = vecs.inputs[v][i].lo & mask;
                 }
@@ -828,7 +949,11 @@ kernel void superopt_fingerprint_super(
     } else {
         device const GpuSuperInst* dinsts = cands[tid].insts;
         GpuVal128 regs[32];
-        for (uint v = 0u; v < n_vecs; ++v) {
+        for (uint v = 0u; v < n_vecs && !dry; ++v) {
+            if (!so_pay(f, per_vec)) {
+                dry = true;
+                break;
+            }
             for (uint i = 0u; i < n_in; ++i) {
                 regs[i] = vecs.inputs[v][i];
             }
@@ -842,6 +967,9 @@ kernel void superopt_fingerprint_super(
             h0 = h0 + h1;
             h1 = rotl64_fp(h1, 23u) ^ h0;
         }
+    }
+    if (dry) {
+        atomic_fetch_add_explicit(&fuel[1], 1u, memory_order_relaxed);
     }
     out_fps[tid] = GpuFingerprint { h0, h1 };
 }
@@ -858,10 +986,11 @@ kernel void superopt_score_super_batch(
     device const GpuSuperCand* cands [[buffer(0)]],
     constant GpuSuperVecs& vecs      [[buffer(1)]],
     device GpuScore* out_scores      [[buffer(2)]],
-    constant uint& n_cands           [[buffer(3)]],
+    device const SoRun& run          [[buffer(4)]],
+    device atomic_uint* fuel         [[buffer(5)]],
     uint tid                         [[thread_position_in_grid]]
 ) {
-    if (tid >= n_cands) {
+    if (tid >= run.n) {
         return;
     }
     uint header  = cands[tid].header;
@@ -873,6 +1002,23 @@ kernel void superopt_score_super_batch(
 
     uint bit_err = 0u;
     uint vec_mismatches = 0u;
+    // The instructions are read once, to copy them or for the lanes they loop over. A thread without fuel for that leaves
+    // before any loop.
+    uint per_vec = n_in + n_insts + 1u;
+    GpuFuel f = so_begin(fuel, run.cap, so_need(n_insts, per_vec, (vecs.ty == 4u) ? 0u : n_vecs));
+    if (!so_pay(f, 1u + n_insts)) {
+        atomic_fetch_add_explicit(&fuel[1], 1u, memory_order_relaxed);
+        return;
+    }
+    if (vecs.ty == 4u) {
+        uint work = 0u;
+        for (uint k = 0u; k < n_insts; ++k) {
+            work += so_weight(cands[tid].insts[k].word0 & 0xFFu);
+        }
+        per_vec = n_in + work + 1u;
+        f.chunk = n_vecs * per_vec;
+    }
+    bool dry = false;
 
     if (vecs.ty != 4u) {
         uint bits = min(vecs.bits, 64u);
@@ -884,7 +1030,11 @@ kernel void superopt_score_super_batch(
                 linsts[k] = dinsts[k];
             }
             ulong regs[16];
-            for (uint v = 0u; v < n_vecs; ++v) {
+            for (uint v = 0u; v < n_vecs && !dry; ++v) {
+                if (!so_pay(f, per_vec)) {
+                    dry = true;
+                    break;
+                }
                 for (uint i = 0u; i < n_in; ++i) {
                     regs[i] = vecs.inputs[v][i].lo & mask;
                 }
@@ -906,7 +1056,11 @@ kernel void superopt_score_super_batch(
             }
         } else {
             ulong regs[32];
-            for (uint v = 0u; v < n_vecs; ++v) {
+            for (uint v = 0u; v < n_vecs && !dry; ++v) {
+                if (!so_pay(f, per_vec)) {
+                    dry = true;
+                    break;
+                }
                 for (uint i = 0u; i < n_in; ++i) {
                     regs[i] = vecs.inputs[v][i].lo & mask;
                 }
@@ -930,7 +1084,11 @@ kernel void superopt_score_super_batch(
     } else {
         device const GpuSuperInst* dinsts = cands[tid].insts;
         GpuVal128 regs[32];
-        for (uint v = 0u; v < n_vecs; ++v) {
+        for (uint v = 0u; v < n_vecs && !dry; ++v) {
+            if (!so_pay(f, per_vec)) {
+                dry = true;
+                break;
+            }
             for (uint i = 0u; i < n_in; ++i) {
                 regs[i] = vecs.inputs[v][i];
             }
@@ -947,6 +1105,9 @@ kernel void superopt_score_super_batch(
                 bit_err += ham * 4u;
             }
         }
+    }
+    if (dry) {
+        atomic_fetch_add_explicit(&fuel[1], 1u, memory_order_relaxed);
     }
     out_scores[tid] = GpuScore { bit_err, vec_mismatches };
 }
@@ -971,6 +1132,10 @@ struct GpuStokeParams {
     uint shifts[16];
     uint n_trials;
     uint target_max_words;
+    // The first thread's number: a batch done again in parts gives the same programs.
+    uint base;
+    // The most steps a thread may take.
+    uint cap;
 };
 
 struct GpuStokeHit {
@@ -1124,9 +1289,10 @@ __attribute__((noinline)) bool stoke_eq_seed(
 kernel void superopt_stoke_mutate_score(
     device const GpuSuperCand* seeds      [[buffer(0)]],
     constant GpuSuperVecs& vecs           [[buffer(1)]],
-    device const GpuStokeParams* params   [[buffer(2)]],
+    device GpuStokeHit* out_hits          [[buffer(2)]],
     device atomic_uint* hit_counts        [[buffer(3)]],
-    device GpuStokeHit* out_hits          [[buffer(4)]],
+    device const GpuStokeParams* params   [[buffer(4)]],
+    device atomic_uint* fuel              [[buffer(5)]],
     uint tid                              [[thread_position_in_grid]],
     uint lid                              [[thread_index_in_threadgroup]]
 ) {
@@ -1149,7 +1315,8 @@ kernel void superopt_stoke_mutate_score(
     ulong mask = vecs.mask;
     uint n_vecs = min(vecs.n_vecs, 64u);
 
-    uint seed_idx = tid % params->n_seeds;
+    uint id = params->base + tid;
+    uint seed_idx = id % params->n_seeds;
     uint header = seeds[seed_idx].header;
     uint orig_n_insts = min(header & 0xFFu, eff_max_ops);
     uint orig_out_reg = min((header >> 8) & 0xFFu, n_in + orig_n_insts);
@@ -1162,18 +1329,25 @@ kernel void superopt_stoke_mutate_score(
     device const GpuSuperInst* dseed = seeds[seed_idx].insts;
     threadgroup GpuSuperInst* linsts = tg_insts[lid];
     uint max_keep = params->max_keep_dist;
-    uint n_trials = clamp(params->n_trials, 1u, 8u);
+    uint n_trials = clamp(params->n_trials, 1u, 4u);
     uint target_words = (params->target_max_words > 0u) ? min(params->target_max_words, eff_max_ops) : orig_n_insts;
     uint island_bin = seed_idx & 7u;
-    ulong rng = params->rng_seed ^ ((ulong)tid * 0x9E3779B97F4A7C15ul) ^ 0xD1B54A32D192ED03ul;
+    ulong rng = params->rng_seed ^ ((ulong)id * 0x9E3779B97F4A7C15ul) ^ 0xD1B54A32D192ED03ul;
     ulong regs[20];
+    GpuFuel f = fuel_begin_chunk(fuel, params->cap, 0u, 512u);
+    f.chunk = 64u;
+    bool dry = false;
 
     // Multi-trial per-thread loop reusing L1-cached `vecs`, `params`, and `dseed` across `2-4`
     // independent mutations per GPU thread (2x-4x sustained Metal throughput with zero extra dispatch overhead!).
     #pragma clang loop unroll(disable)
-    for (uint trial = 0u; trial < n_trials; ++trial) {
+    for (uint trial = 0u; trial < n_trials && !dry; ++trial) {
         uint n_insts = orig_n_insts;
         uint out_reg = orig_out_reg;
+        if (!so_pay(f, 1u + n_insts)) {
+            dry = true;
+            break;
+        }
         #pragma clang loop unroll(disable)
         for (uint k = 0u; k < n_insts; ++k) {
             linsts[k] = dseed[k];
@@ -1186,6 +1360,11 @@ kernel void superopt_stoke_mutate_score(
 
         #pragma clang loop unroll(disable)
         for (uint step = 0u; step < n_steps; ++step) {
+            // (A mutation moves at most all instructions.)
+            if (!so_pay(f, 1u + n_insts)) {
+                dry = true;
+                break;
+            }
             ulong r_mv = stoke_rng_next(rng);
             uint mv = (uint)(r_mv % 7u);
             if (n_insts == 0u) {
@@ -1366,6 +1545,9 @@ kernel void superopt_stoke_mutate_score(
                 }
             }
         }
+        if (dry) {
+            break;
+        }
         if (!changed) {
             continue;
         }
@@ -1381,6 +1563,10 @@ kernel void superopt_stoke_mutate_score(
         bool passed = true;
         #pragma clang loop unroll(disable)
         for (uint v = 0u; v < fast_vecs; ++v) {
+            if (!so_pay(f, n_in + n_insts + 1u)) {
+                dry = true;
+                break;
+            }
             #pragma clang loop unroll(disable)
             for (uint i = 0u; i < n_in; ++i) {
                 regs[i] = vecs.inputs[v][i].lo & mask;
@@ -1407,6 +1593,9 @@ kernel void superopt_stoke_mutate_score(
                 }
             }
         }
+        if (dry) {
+            break;
+        }
         if (!passed) {
             continue;
         }
@@ -1421,6 +1610,10 @@ kernel void superopt_stoke_mutate_score(
             if (n_vecs > fast_vecs) {
                 #pragma clang loop unroll(disable)
                 for (uint v = fast_vecs; v < n_vecs; ++v) {
+                    if (!so_pay(f, n_in + n_insts + 1u)) {
+                        dry = true;
+                        break;
+                    }
                     #pragma clang loop unroll(disable)
                     for (uint i = 0u; i < n_in; ++i) {
                         regs[i] = vecs.inputs[v][i].lo & mask;
@@ -1434,6 +1627,9 @@ kernel void superopt_stoke_mutate_score(
                         passed = false;
                         break;
                     }
+                }
+                if (dry) {
+                    break;
                 }
                 if (!passed) {
                     continue;
@@ -1455,6 +1651,10 @@ kernel void superopt_stoke_mutate_score(
                     }
                 }
             } else if (eff_words == target_words) {
+                if (!so_pay(f, 1u + n_insts)) {
+                    dry = true;
+                    break;
+                }
                 if (n_insts == orig_n_insts && out_reg == orig_out_reg && stoke_eq_seed(linsts, dseed, n_insts)) {
                     continue;
                 }
@@ -1465,7 +1665,7 @@ kernel void superopt_stoke_mutate_score(
                     }
                 }
             }
-        } else if (n_insts <= target_words || (trial == 0u && (tid & 3u) == 0u)) {
+        } else if (n_insts <= target_words || (trial == 0u && (id & 3u) == 0u)) {
             uint cnt_idx = 2u + island_bin;
             if (atomic_load_explicit(&hit_counts[cnt_idx], memory_order_relaxed) < 24u) {
                 uint s = atomic_fetch_add_explicit(&hit_counts[cnt_idx], 1u, memory_order_relaxed);
@@ -1474,17 +1674,26 @@ kernel void superopt_stoke_mutate_score(
                 }
             }
         }
+        // (Paid for whether there is room for the hit or not, so that a thread's steps do not depend on the others.)
+        if (!so_pay(f, 1u + n_insts)) {
+            dry = true;
+            break;
+        }
         if (dst_slot < 512u) {
             out_hits[dst_slot].seed_idx = seed_idx;
             out_hits[dst_slot].bit_err = bit_err;
             out_hits[dst_slot].vec_mismatches = vec_mismatches;
             out_hits[dst_slot].approx_words = eff_words;
             out_hits[dst_slot].cand.header = (n_insts & 0xFFu) | ((out_reg & 0xFFu) << 8);
-            out_hits[dst_slot].cand.pad = 0u;
+            // Which thread and trial it came from: the host sorts by it.
+            out_hits[dst_slot].cand.pad = id * 8u + trial;
             #pragma clang loop unroll(disable)
             for (uint k = 0u; k < n_insts; ++k) {
                 out_hits[dst_slot].cand.insts[k] = linsts[k];
             }
         }
+    }
+    if (dry) {
+        atomic_fetch_add_explicit(&fuel[1], 1u, memory_order_relaxed);
     }
 }

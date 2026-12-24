@@ -31,7 +31,7 @@ use concorde_cpu::{FxMap, FxSet};
 
 use crate::bench_oracle::{BenchOracle, OracleConfig, is_hardware_oracle_supported};
 use crate::egraph::{self, LearnedLemma, SaturationCfg};
-use crate::gpu_eval::{Evaluator, SharedEvaluator, gpu_disabled_by_env};
+use crate::gpu_eval::{Evaluator, SharedEvaluator, gpu_disabled_by_env, twin_by_env};
 use crate::isa::{
     AppleCost, AppleCostModel, MAX_SUPER_INPUTS, MAX_SUPER_OPS, SuperInst, SuperOp, SuperProg,
     SuperType, Val128, VecBank, eval_prog_cpu, matches_bank,
@@ -2191,7 +2191,7 @@ impl ConcretePortfolioEngines {
         } else {
             None
         };
-        let gpu = if cfg.use_gpu && !gpu_disabled_by_env() {
+        let gpu = if twin_by_env() || cfg.use_gpu && !gpu_disabled_by_env() {
             let mut ev = Evaluator::new(true);
             if ev.has_gpu() {
                 Some(Arc::new(Mutex::new(ev)))

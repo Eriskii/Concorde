@@ -10,8 +10,10 @@
 //!   100% bit-exact CPU fallback.
 
 pub mod bench_oracle;
+pub mod bound;
 pub mod egraph;
 pub mod gpu_eval;
+pub mod gpu_run;
 pub mod isa;
 pub mod lemma_db;
 pub mod mcts;

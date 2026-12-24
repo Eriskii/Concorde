@@ -244,10 +244,18 @@ fn ssa_opt_mode_for(cfg: &Cfg, no_ssa_env: bool, allow_bs_env: bool) -> Option<(
             concorde_opt::OptTarget::Arm64Linux
         }
         (concorde_load::Arch::X86_64, concorde_load::Os::Linux) => concorde_opt::OptTarget::X86_64Linux,
+        (concorde_load::Arch::X86_64, concorde_load::Os::MacOs) => concorde_opt::OptTarget::X86_64Macos,
         _ => return None,
     };
     let mode = ssa_opt_mode(cfg.opt_mode);
     (mode > 0).then_some((mode, opt_target))
+}
+
+/// The CPU features optimized x86_64 code may use: the target's baseline changed by `-C target-feature`.
+fn x64_features(cfg: &Cfg, baseline: concorde_opt::x64::X64Features) -> concorde_opt::x64::X64Features {
+    use concorde_opt::x64::X64Features;
+    let on = cfg.target_features_on.iter().fold(baseline, |f, n| f.with(X64Features::named(n)));
+    cfg.target_features_off.iter().fold(on, |f, n| f.without(X64Features::named(n)))
 }
 
 #[inline]
@@ -392,7 +400,8 @@ pub(crate) fn codegen(
             let ssa_opt_note = if let Some((mode, opt_target)) = should_run_ssa_opt(cfg) {
                 let t_opt = Instant::now();
                 let _s = trace::span("codegen: concorde-opt (SSA + Fat-LTO + Native Backend)");
-                let ocfg = concorde_opt::OptConfig::for_mode_target(mode, opt_target);
+                let mut ocfg = concorde_opt::OptConfig::for_mode_target(mode, opt_target);
+                ocfg.x64_features = x64_features(cfg, ocfg.x64_features);
                 let st = if run_superopt {
                     let default_budget = if matches!(cfg.opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250) {
                         concorde_superopt::BudgetSpec::Duration(std::time::Duration::from_secs(10))
@@ -688,7 +697,7 @@ mod tests {
         assert_eq!(ssa_opt_mode_for(&cfg_for("aarch64-unknown-linux-gnu", &["--fast"]), false, false), None);
 
         let x86_mac = cfg_for("x86_64-apple-darwin", &["-O3"]);
-        assert_eq!(ssa_opt_mode_for(&x86_mac, false, false), None);
+        assert_eq!(ssa_opt_mode_for(&x86_mac, false, false), Some((3, OptTarget::X86_64Macos)));
     }
 
     #[test]

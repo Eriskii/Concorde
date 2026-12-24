@@ -15,13 +15,14 @@ use concorde_cpu::{FxMap, FxSet};
 
 use crate::cpu::emit::{EmitCtx, emit_op_id};
 use crate::cpu::{
-    CompileError, CpuBackend, CpuImage, CpuTimes, Sink, block_heads, is_bit, measure_op_at,
-    par_chunks, reloc, sha256, write_file,
+    BAD_ID_MSG, CompileError, CpuBackend, CpuImage, CpuTimes, NO_FIT_MSG, NO_STENCIL_MSG, Sink, block_heads, is_bit,
+    measure_op_at, par_chunks, reloc, sha256, write_file,
 };
 use crate::ir::{
     FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, NativeCallSite, NativeFn, NativeReloc, NativeUnwind, Op, RelocTarget,
     is_near_call, safe_far_reach, with_far_call, with_short_branch,
 };
+use crate::macho_fixups::TLV_DESC;
 use crate::opcodes::*;
 use crate::strip::Funcs;
 use crate::unwind::{
@@ -284,6 +285,7 @@ fn hash_native_base(nf: &NativeFn) -> u64 {
             NativeReloc::X64Rel32JumpTable { off, jmptab } => (14u64, off as u64, jmptab as u64),
             NativeReloc::X64TlsLocalExec { off, tlv } => (15u64, off as u64, tlv as u64),
             NativeReloc::X64TlsDescGot { off, tlv } => (16u64, off as u64, tlv as u64),
+            NativeReloc::X64TlvDesc { off, tlv } => (17u64, off as u64, tlv as u64),
         };
         h = fx_mix(h, (tag << 56) ^ (a << 24) ^ b);
     }
@@ -1115,7 +1117,8 @@ pub(crate) fn patch_native_words_tls(
             | NativeReloc::X64Rel32Data { .. }
             | NativeReloc::X64Rel32JumpTable { .. }
             | NativeReloc::X64TlsLocalExec { .. }
-            | NativeReloc::X64TlsDescGot { .. } => {
+            | NativeReloc::X64TlsDescGot { .. }
+            | NativeReloc::X64TlvDesc { .. } => {
                 return Err(format!("unsupported x86_64 NativeReloc {r:?} in ARM64 linker"));
             }
         }
@@ -2049,11 +2052,12 @@ pub(crate) fn emit_x64_native_bytes(
     tls_tpoffs: &[u32],
     tlsdesc_slot_of: &[Option<usize>],
     out_text: &mut [u8],
-) -> Result<(), String> {
+) -> Result<(), CompileError> {
     let text_vm = l[LF_TEXT_VM as usize];
     let rodata_vm = l[LF_RODATA_VM as usize];
     let got_vm = l[LF_GOT_VM as usize];
     let data_vm = l[LF_DATA_VM as usize];
+    let tvars_vm = data_vm + l[LF_TVARS_REL as usize];
     let ops = m.ops();
     let n_ops = m.n_ops;
     let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
@@ -2062,6 +2066,8 @@ pub(crate) fn emit_x64_native_bytes(
     let tab = crate::x86::table::X86Tables::global();
     let out_base = out_text.as_mut_ptr() as usize;
     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    // Ops of stencil functions that cannot be emitted; the driver replaces their functions and links again.
+    let bad_ops: std::sync::Mutex<Vec<(u32, &'static str)>> = std::sync::Mutex::new(Vec::new());
 
     par_chunks(pool, layout.order.len(), 64, &|lo, hi| {
         let ctx = crate::x86::emit::X86EmitCtx {
@@ -2125,7 +2131,10 @@ pub(crate) fn emit_x64_native_bytes(
                                 Err(format!("X64TlsDescGot tlv {tlv} has no GOT descriptor"))
                             }
                         }
-                        other => Err(format!("unsupported non-x86_64 NativeReloc {other:?} in x86_64 ELF linker")),
+                        NativeReloc::X64TlvDesc { off, tlv } => {
+                            patch_x64_rel32(dst, off, tvars_vm + TLV_DESC as u64 * tlv as u64, fn_vaddr)
+                        }
+                        other => Err(format!("unsupported non-x86_64 NativeReloc {other:?} in x86_64 linker")),
                     };
                     if let Err(e) = res {
                         let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
@@ -2139,25 +2148,30 @@ pub(crate) fn emit_x64_native_bytes(
                 for idx in s..e {
                     let op = &ops[idx];
                     let sz = crate::x86::emit::measure_op(tab, op) as usize;
-                    if sz == 0 {
-                        continue;
-                    }
                     let op_b = layout.op_byte_off[idx] as usize - b0;
                     let pc = fn_vaddr + op_b as u64;
                     let st = crate::x86::emit::emit_op(&ctx, op, &mut dst[op_b..op_b + sz], pc);
-                    if st.no_stencil || st.bad || st.bad_id {
-                        let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                        if g.is_none() {
-                            *g = Some(format!("x86_64 stencil fallback func {fid} op {idx} ({op:?}) failed: {st:?}"));
-                        }
-                        return;
-                    }
+                    let why = if st.bad_id {
+                        BAD_ID_MSG
+                    } else if st.no_stencil {
+                        NO_STENCIL_MSG
+                    } else if st.bad {
+                        NO_FIT_MSG
+                    } else {
+                        continue;
+                    };
+                    bad_ops.lock().unwrap_or_else(|e| e.into_inner()).push((idx as u32, why));
                 }
             }
         }
     });
     if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Err(e);
+        return Err(CompileError::Other(e));
+    }
+    let mut bad = bad_ops.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !bad.is_empty() {
+        bad.sort_unstable();
+        return Err(CompileError::Ops(bad));
     }
 
     // Fill 16-byte alignment gaps with x86_64 `nop` (`0x90`).
@@ -2206,10 +2220,125 @@ pub(crate) fn x86_cfi_for_native(u: NativeUnwind) -> Vec<u8> {
     cfi
 }
 
+/// `UNWIND_X86_64_MODE_RBP_FRAME`: `saved` (bits 0..=4: rbx, r12, r13, r14, r15) stored below `rbp` in that order. The
+/// encoding lists them from the lowest address, three bits each.
+pub(crate) fn x86_rbp_frame_unwind(saved: u16) -> u32 {
+    let lowest_first = (0..5u32).rev().filter(|b| (saved >> b) & 1 != 0).map(|b| b + 1);
+    lowest_first.enumerate().fold(0x0100_0000 | saved.count_ones() << 16, |acc, (i, r)| acc | r << (3 * i))
+}
+
+/// Compact unwind encoding (`mach-o/compact_unwind_encoding.h`) of a byte-coded x86_64 [`NativeUnwind`], or `0` ("no
+/// unwind information") for a frameless function whose stack size does not fit the immediate form. Such a function
+/// makes no calls, so nothing ever unwinds through it.
+fn x86_compact_unwind_for_native(u: NativeUnwind, has_lsda: bool) -> u32 {
+    let n = u.saved_gpr_mask.count_ones();
+    let enc = if u.frameless && !u.has_fp_lr {
+        let words = (u.frame_bytes >> 3) + n + 1;
+        if words > 0xFF {
+            return 0;
+        }
+        // `UNWIND_X86_64_MODE_STACK_IMMD`: the saved registers as a permutation number, each renumbered among those
+        // not listed before it.
+        let regs: Vec<u32> = (0..5u32).rev().filter(|b| (u.saved_gpr_mask >> b) & 1 != 0).map(|b| b + 1).collect();
+        const RADIX: [&[u32]; 6] = [&[], &[1], &[5, 1], &[20, 4, 1], &[60, 12, 3, 1], &[120, 24, 6, 2, 1]];
+        let perm: u32 = regs
+            .iter()
+            .enumerate()
+            .map(|(i, &r)| (r - 1 - regs[..i].iter().filter(|&&p| p < r).count() as u32) * RADIX[regs.len()][i])
+            .sum();
+        0x0200_0000 | (words << 16) | (n << 10) | perm
+    } else {
+        x86_rbp_frame_unwind(u.saved_gpr_mask)
+    };
+    if has_lsda { enc | ENC_LSDA | ENC_PERSONALITY1 } else { enc }
+}
+
+/// Unwind information of one placed function of an [`X64NativeLayout`].
+pub(crate) struct X64FnEh {
+    /// Byte offset and length in the code.
+    pub off: u64,
+    pub len: u64,
+    /// DWARF CFI instructions, for `__eh_frame`.
+    pub cfi: Vec<u8>,
+    /// The frame of an optimized function; `None` for a stencil function (its prologue op describes it).
+    pub native: Option<NativeUnwind>,
+    /// The function's `OP_PROLOGUE` index if it is a stencil function.
+    pub prologue: u32,
+    /// Offset of its LSDA in the exception table, `u32::MAX` without one.
+    pub lsda_off: u32,
+    pub fid: u32,
+}
+
+impl X64FnEh {
+    /// Compact unwind encoding, with the bits of an LSDA if it has one, for `__unwind_info`. An object file leaves the
+    /// personality (`ENC_PERSONALITY1`) to the linker.
+    pub fn compact_unwind(&self, ops: &[Op]) -> u32 {
+        let has_lsda = self.lsda_off != u32::MAX;
+        match self.native {
+            Some(u) => x86_compact_unwind_for_native(u, has_lsda),
+            None => {
+                let enc = crate::libout::compact_unwind_encoding(true, ops[self.prologue as usize], has_lsda);
+                if has_lsda { enc | ENC_LSDA | ENC_PERSONALITY1 } else { enc }
+            }
+        }
+    }
+}
+
+/// Unwind information of every placed function, in code order, and the exception table (LSDAs) it refers to.
+/// `visit` sees each placed function: its [`NativeFn`], or the op range of a stencil function.
+pub(crate) fn x64_eh_tables(
+    m: &ModuleBuf,
+    layout: &X64NativeLayout,
+    fs: Option<&Funcs>,
+    mut visit: impl FnMut(Result<&NativeFn, &[Op]>),
+) -> Result<(Vec<X64FnEh>, Vec<u8>), String> {
+    let ops = m.ops();
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let has_pers = m.personality.is_some();
+    let mut table: Vec<u8> = Vec::new();
+    let mut dedup: FxMap<Vec<u8>, u32> = FxMap::default();
+    let mut fns = Vec::with_capacity(layout.order.len());
+    for &fid in &layout.order {
+        let i = fid as usize;
+        let (off, len) = (layout.fn_byte_off[i], layout.fn_byte_len[i]);
+        if len == 0 {
+            continue;
+        }
+        let (cfi, native, prologue, lsda) = if let Some(Some(nf)) = m.native_fns.get(i) {
+            visit(Ok(nf));
+            let lsda =
+                (has_pers && !nf.call_sites.is_empty()).then(|| build_x64_native_lsda_bytes(len, &nf.call_sites));
+            (x86_cfi_for_native(nf.unwind), Some(nf.unwind), u32::MAX, lsda)
+        } else if let Some((s, e)) = stencil_op_range(ffo, ops, m.n_ops, fs, i) {
+            visit(Err(&ops[s..e]));
+            let lsda = if has_pers { build_x64_stencil_lsda_bytes(m, layout, s, e, off, len)? } else { None };
+            (crate::x86::macho_x86::x86_cfi_for_prologue(ops[s]).to_vec(), None, s as u32, lsda)
+        } else {
+            continue;
+        };
+        let lsda_off = match lsda {
+            None => u32::MAX,
+            Some(bytes) => match dedup.get(&bytes) {
+                Some(&at) if m.compact_eh => at,
+                _ => {
+                    let at = table.len() as u32;
+                    table.extend_from_slice(&bytes);
+                    if m.compact_eh {
+                        dedup.insert(bytes, at);
+                    }
+                    at
+                }
+            },
+        };
+        fns.push(X64FnEh { off: off as u64, len: len as u64, cfi, native, prologue, lsda_off, fid });
+    }
+    Ok((fns, table))
+}
+
 /// Builds a gap-free GCC LSDA (`.gcc_except_table`) covering `[0 .. bytes_len)` for a byte-coded x86_64 [`NativeFn`].
 /// `cs.call_word` stores the byte offset of `call_end - 1` (`[start, start + 1)` matches `return_ip - 1`) and
 /// `cs.lpad_word` stores the exact landing-pad byte offset.
-pub(crate) fn build_x64_native_lsda_bytes(bytes_len: u32, call_sites: &[NativeCallSite]) -> Vec<u8> {
+fn build_x64_native_lsda_bytes(bytes_len: u32, call_sites: &[NativeCallSite]) -> Vec<u8> {
     let fn_bytes = bytes_len as u64;
     let owned;
     let sorted: &[NativeCallSite] = if call_sites.is_sorted_by_key(|c| c.call_word) {
@@ -2260,7 +2389,7 @@ pub(crate) fn build_x64_native_lsda_bytes(bytes_len: u32, call_sites: &[NativeCa
 }
 
 /// Builds exact GCC LSDA bytes for an x86_64 stencil-fallback function inside `X64NativeLayout`.
-pub(crate) fn build_x64_stencil_lsda_bytes(
+fn build_x64_stencil_lsda_bytes(
     m: &ModuleBuf,
     layout: &X64NativeLayout,
     s: usize,
@@ -2325,6 +2454,55 @@ mod tests {
     use super::*;
     use crate::ir::Caps;
     use concorde_gpu::MetalContext;
+
+    /// The registers a compact unwind encoding restores, lowest address first, and the stack size of a frameless
+    /// function, decoded the way libunwind's `CompactUnwinder_x86_64` does.
+    fn decode_compact(enc: u32) -> (Vec<u32>, Option<u32>) {
+        if enc >> 24 & 0xF == 1 {
+            let n = enc >> 16 & 0xFF;
+            return ((0..5).map(|i| enc >> (3 * i) & 7).take(n as usize).collect(), None);
+        }
+        assert_eq!(enc >> 24 & 0xF, 2);
+        let (n, mut perm) = (enc >> 10 & 7, enc & 0x3FF);
+        let radix: &[u32] = match n {
+            5 => &[120, 24, 6, 2, 1],
+            4 => &[60, 12, 3, 1],
+            3 => &[20, 4, 1],
+            2 => &[5, 1],
+            1 => &[1],
+            _ => &[],
+        };
+        let mut regs: Vec<u32> = vec![];
+        for r in radix {
+            let nth = (perm / r) as usize;
+            perm %= r;
+            regs.push((1..7).filter(|u| !regs.contains(u)).nth(nth).expect("a register"));
+        }
+        (regs, Some((enc >> 16 & 0xFF) * 8))
+    }
+
+    #[test]
+    fn x86_compact_unwind_decodes_to_the_pushed_registers() {
+        for mask in 0..32u16 {
+            // Pushed in the order rbx, r12..r15 (1..=5), so the last one is lowest.
+            let pushed: Vec<u32> = (0..5).filter(|b| mask >> b & 1 != 0).map(|b| b + 1).collect();
+            let want: Vec<u32> = pushed.iter().rev().copied().collect();
+            let mut u = NativeUnwind {
+                frame_bytes: 24,
+                saved_gpr_mask: mask,
+                saved_fpr_mask: 0,
+                has_fp_lr: true,
+                frameless: false,
+            };
+            assert_eq!(decode_compact(x86_compact_unwind_for_native(u, false)), (want.clone(), None));
+            (u.has_fp_lr, u.frameless) = (false, true);
+            let size = 24 + 8 * pushed.len() as u32 + 8;
+            assert_eq!(decode_compact(x86_compact_unwind_for_native(u, false)), (want, Some(size)));
+            assert_eq!(x86_compact_unwind_for_native(u, true) & ENC_LSDA, ENC_LSDA);
+            u.frame_bytes = 1 << 20;
+            assert_eq!(x86_compact_unwind_for_native(u, false), 0, "too large to encode");
+        }
+    }
 
     #[test]
     fn parallel_native_unwind_dedup_and_symtab_match_reference() {

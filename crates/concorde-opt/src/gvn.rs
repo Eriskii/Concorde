@@ -10091,7 +10091,7 @@ mod tests {
         );
 
         // 2. x86_64 full backend (`x64::isel -> x64::regalloc -> x64::peep`):
-        let mut xf = crate::x64::isel::select_fn(&f).expect("x64 isel");
+        let mut xf = crate::x64::isel::select_fn(&f, &crate::x64::X64Target::LINUX).expect("x64 isel");
         crate::x64::regalloc::allocate(&mut xf);
         crate::x64::peep::run(&mut xf);
         let lp_x64 = &xf.blocks[b_lp.index()].insts;

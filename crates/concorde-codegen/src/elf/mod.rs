@@ -1016,10 +1016,10 @@ mod tests {
                 Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
                 Op { code: OP_RET, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 },
                 // f1 (stencil_bridge, ops 2..6): stays stencil, calls f2 (ICF alias -> f3 NativeFn) & f3 (NativeFn)
-                Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
+                Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 16, b: 0 },
                 Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 2, b: 0 },
                 Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 3, b: 0 },
-                Op { code: OP_RET, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 },
+                Op { code: OP_RET, ty: 0, flags: 0, d: 0, a: 0, b: 0 },
                 // f3 (native_leaf, ops 6..8): canonical NativeFn; f2 shares ffo = 6 (pre-opt ICF alias!)
                 Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
                 Op { code: OP_RET, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 },

@@ -3,7 +3,8 @@
 //! Emits a signed `CPU_TYPE_X86_64` (`0x0100_0007`), `CPU_SUBTYPE_X86_64_ALL` (`3`) Mach-O executable with 4 KiB
 //! segment pages, `LC_DYLD_CHAINED_FIXUPS` (4 KiB page chains for `__DATA_CONST,__got` and `__DATA`),
 //! `LC_SYMTAB`, `__TEXT,__eh_frame` + `__TEXT,__gcc_except_tab`, Darwin `__DATA,__thread_vars` TLV descriptors,
-//! and ad-hoc SHA-256 `LC_CODE_SIGNATURE`. Uses the shared `x86` GPU or CPU twin backend byte-for-byte.
+//! and ad-hoc SHA-256 `LC_CODE_SIGNATURE`. Uses the shared `x86` GPU or CPU twin backend byte-for-byte, or the native
+//! x86_64 linker (`native.rs`) when the module has optimized functions.
 
 use std::path::Path;
 use std::time::Instant;
@@ -12,16 +13,19 @@ use concorde_cpu::{FxMap, shared_pool};
 use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuTimes, write_file};
-use crate::elf::{build_dwarf_cies, fde_byte_len, patch_lsda_offsets, write_eh_frame_section};
+use crate::elf::{
+    build_dwarf_cies, fde_byte_len, patch_lsda_offsets, write_eh_frame_section, write_eh_frame_section_cfi,
+};
 use crate::ir::{ModuleBuf, Op, RelocTarget};
 use crate::libout::{Buf, align_up, build_chained_fixups, plan_macho_data, push_section, push_segment, write_adhoc_codesig};
 use crate::macho::check_ids;
 use crate::macho_fixups::{import_table, par_copy_bytes};
+use crate::native::{X64FnEh, X64NativeLayout, emit_x64_native_bytes, plan_x64_native_layout, x64_eh_tables};
 use crate::opcodes::*;
 use crate::strip::Funcs;
 use crate::unwind::{lsda_shape_eq, lsda_shape_hash, push_lsda_bounded};
 
-use super::gpu::{X86GpuBackend, emit_x86_cpu, plan_x86_cpu};
+use super::gpu::{X86CodePlan, X86GpuBackend, emit_x86_cpu, plan_x86_cpu};
 
 const VM_BASE: u64 = 0x1_0000_0000;
 const PAGE4K: u64 = 0x1000;
@@ -70,6 +74,35 @@ pub(crate) fn x86_cfi_for_prologue(op: Op) -> &'static [u8] {
     }
 }
 
+/// Where the code of the module goes: every function a stencil function, or optimized functions among them.
+enum CodeLayout {
+    Stencil(X86CodePlan),
+    Native(X64NativeLayout),
+}
+
+impl CodeLayout {
+    fn total_bytes(&self) -> u32 {
+        match self {
+            CodeLayout::Stencil(p) => p.total_bytes,
+            CodeLayout::Native(p) => p.total_bytes,
+        }
+    }
+
+    fn entry_byte_off(&self) -> u64 {
+        match self {
+            CodeLayout::Stencil(p) => p.entry_byte_off as u64,
+            CodeLayout::Native(p) => p.entry_off as u64,
+        }
+    }
+
+    fn func_byte_off(&self, f: u32) -> u64 {
+        match self {
+            CodeLayout::Stencil(p) => p.func_byte_off[f as usize] as u64,
+            CodeLayout::Native(p) => p.reloc_func_off[f as usize] as u64,
+        }
+    }
+}
+
 /// Compile `m` to a signed `x86_64-apple-darwin` Mach-O executable (on Metal GPU when `gpu` is `Some`, else CPU twin).
 pub fn compile_macho_inner(
     m: &ModuleBuf,
@@ -95,13 +128,20 @@ pub fn compile_macho_inner(
 
     // 1. Measure & place x86_64 code (GPU or CPU twin).
     let t = Instant::now();
+    let use_native = m.has_native_fns() || !m.func_order.is_empty();
     let gpu_be = match gpu.as_deref_mut() {
-        Some(ctx) => Some(X86GpuBackend::new(ctx).map_err(CompileError::Other)?),
-        None => None,
+        Some(ctx) if !use_native => Some(X86GpuBackend::new(ctx).map_err(CompileError::Other)?),
+        _ => None,
     };
     let plan = match (&gpu_be, gpu.as_deref()) {
-        (Some(be), Some(ctx)) => be.plan_x86_gpu(ctx, m, fr).map_err(CompileError::Other)?,
-        _ => plan_x86_cpu(m, fr),
+        _ if use_native => {
+            let nl = plan_x64_native_layout(pool, m, dead_strip, fr).map_err(CompileError::Other)?;
+            tm.funcs = m.n_funcs;
+            tm.kept_funcs = nl.order.len();
+            CodeLayout::Native(nl)
+        }
+        (Some(be), Some(ctx)) => CodeLayout::Stencil(be.plan_x86_gpu(ctx, m, fr).map_err(CompileError::Other)?),
+        _ => CodeLayout::Stencil(plan_x86_cpu(m, fr)),
     };
     tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
 
@@ -112,7 +152,9 @@ pub fn compile_macho_inner(
 
     // Live functions for `__eh_frame`, `__gcc_except_tab`, and `LC_SYMTAB`.
     let mut live_fns: Vec<(u32, u32, bool, Op, u32)> = Vec::new(); // (start_op, end_op, has_pads, prologue, lsda_off)
-    if let Some(fs) = fr {
+    if use_native {
+        // `x64_eh_tables` below lists them, with their unwind information.
+    } else if let Some(fs) = fr {
         for r in 0..fs.starts.len() {
             if fs.live[r] {
                 let s = fs.starts[r];
@@ -132,7 +174,12 @@ pub fn compile_macho_inner(
     let has_pers = m.personality.is_some();
     let mut lsda = Vec::new();
     let mut lsda_recs = Vec::new();
-    if has_pers {
+    let mut native_eh: Vec<X64FnEh> = Vec::new();
+    if let CodeLayout::Native(nl) = &plan {
+        (native_eh, lsda) = x64_eh_tables(m, nl, fr, |_| {}).map_err(CompileError::Other)?;
+    } else if let CodeLayout::Stencil(plan) = &plan
+        && has_pers
+    {
         let mut sites = Vec::new();
         let dedup = m.compact_eh;
         let mut lsda_dedup: FxMap<(u64, u32), Vec<(u32, u32, u32)>> = FxMap::default();
@@ -182,10 +229,14 @@ pub fn compile_macho_inner(
     }
     let (cie_bytes, cie1_off, pers_field_off) = build_dwarf_cies(true, has_pers);
     let mut eh_frame_size = cie_bytes.len();
-    let mut fde_offs = Vec::with_capacity(live_fns.len());
+    let mut fde_offs = Vec::with_capacity(live_fns.len() + native_eh.len());
     for lf in &live_fns {
         fde_offs.push(eh_frame_size as u32);
         eh_frame_size += fde_byte_len(x86_cfi_for_prologue(lf.3), has_pers && lf.4 != u32::MAX);
+    }
+    for f in &native_eh {
+        fde_offs.push(eh_frame_size as u32);
+        eh_frame_size += fde_byte_len(&f.cfi, has_pers && f.lsda_off != u32::MAX);
     }
     eh_frame_size += 4; // 0 terminator
 
@@ -210,7 +261,7 @@ pub fn compile_macho_inner(
     let nsect = n_tsect + n_gsect + n_dsect;
     let size_cmds = 72 * 5 + 80 * nsect + 16 + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + extra_dylibs + 16;
     let text_off = align_up(32 + size_cmds as u64, 16);
-    let code_bytes = plan.total_bytes as u64;
+    let code_bytes = plan.total_bytes() as u64;
     let ro_off = align_up(text_off + code_bytes, 16);
     let eh_off = align_up(ro_off + m.rodata.len() as u64, 8);
     let lsda_off = align_up(eh_off + eh_frame_size as u64, 4);
@@ -229,24 +280,42 @@ pub fn compile_macho_inner(
     let mut syms_str = vec![0u8];
     let mut nsyms = 0u32;
     if !strip_syms {
-        let mut first_name: Vec<Option<&str>> = vec![None; live_fns.len()];
-        for (fid, &first) in ffo.iter().enumerate() {
-            let Some(name) = m.names.get(fid) else { break };
-            if name.is_empty() {
-                continue;
+        // `(name, code offset)` of each function, in code order.
+        let mut named: Vec<(&str, u64)> = Vec::new();
+        match &plan {
+            CodeLayout::Native(_) => {
+                for f in &native_eh {
+                    if let Some(name) = m.names.get(f.fid as usize) {
+                        named.push((name.as_ref(), f.off));
+                    }
+                }
             }
-            if let Ok(idx) = live_fns.binary_search_by_key(&first, |lf| lf.0) {
-                if first_name[idx].is_none() {
-                    first_name[idx] = Some(name.as_ref());
+            CodeLayout::Stencil(plan) => {
+                let mut first_name: Vec<Option<&str>> = vec![None; live_fns.len()];
+                for (fid, &first) in ffo.iter().enumerate() {
+                    let Some(name) = m.names.get(fid) else { break };
+                    if !name.is_empty()
+                        && let Ok(idx) = live_fns.binary_search_by_key(&first, |lf| lf.0)
+                        && first_name[idx].is_none()
+                    {
+                        first_name[idx] = Some(name.as_ref());
+                    }
+                }
+                for (lf, nm) in live_fns.iter().zip(first_name) {
+                    if let Some(name) = nm {
+                        named.push((name, plan.op_byte_off[lf.0 as usize] as u64));
+                    }
                 }
             }
         }
-        for (idx, nm) in first_name.into_iter().enumerate() {
-            let Some(s) = nm else { continue };
+        for (s, off) in named {
+            if s.is_empty() {
+                continue;
+            }
             let strx = syms_str.len() as u32;
             syms_str.extend_from_slice(s.as_bytes());
             syms_str.push(0);
-            let addr = VM_BASE + text_off + plan.op_byte_off[live_fns[idx].0 as usize] as u64;
+            let addr = VM_BASE + text_off + off;
             syms_nlist.extend_from_slice(&strx.to_le_bytes());
             syms_nlist.push(0x0E); // N_SECT
             syms_nlist.push(1); // section 1 (__TEXT,__text)
@@ -288,13 +357,11 @@ pub fn compile_macho_inner(
     layout[LF_DATA_VM as usize] = VM_BASE + data_off;
     layout[LF_TVARS_REL as usize] = dplan.tvars_off as u64;
 
-    match (&gpu_be, gpu.as_deref()) {
-        (Some(be), Some(ctx)) => {
-            be.emit_x86_gpu(ctx, m, &plan, &layout, &mut out[text_off as usize..text_off as usize + code_bytes as usize])?;
-        }
-        _ => {
-            emit_x86_cpu(m, &plan, &layout, &mut out[text_off as usize..text_off as usize + code_bytes as usize])?;
-        }
+    let code_out = &mut out[text_off as usize..text_off as usize + code_bytes as usize];
+    match (&plan, &gpu_be, gpu.as_deref()) {
+        (CodeLayout::Native(p), _, _) => emit_x64_native_bytes(pool, m, fr, p, &layout, &[], &[], code_out)?,
+        (CodeLayout::Stencil(p), Some(be), Some(ctx)) => be.emit_x86_gpu(ctx, m, p, &layout, code_out)?,
+        (CodeLayout::Stencil(p), _, _) => emit_x86_cpu(m, p, &layout, code_out)?,
     }
     tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
 
@@ -377,7 +444,7 @@ pub fn compile_macho_inner(
 
     hdr.u32(0x8000_0028); // LC_MAIN
     hdr.u32(24);
-    hdr.u64(text_off + plan.entry_byte_off as u64);
+    hdr.u64(text_off + plan.entry_byte_off());
     hdr.u64(0);
 
     hdr.u32(0xC); // LC_LOAD_DYLIB libSystem
@@ -408,29 +475,45 @@ pub fn compile_macho_inner(
     par_copy_bytes(&mut out[ro_off as usize..ro_off as usize + m.rodata.len()], &m.rodata);
 
     // Unwind: `__gcc_except_tab` + `__eh_frame`
-    let op_byte = |i: u32| -> u64 {
-        plan.op_byte_off.get(i as usize).copied().unwrap_or(plan.total_bytes) as u64
-    };
-    if !lsda.is_empty() {
-        patch_lsda_offsets(&mut lsda, &lsda_recs, op_byte);
-        out[lsda_off as usize..lsda_off as usize + lsda.len()].copy_from_slice(&lsda);
+    let eh_out = &mut out[eh_off as usize..eh_off as usize + eh_frame_size];
+    let pers_vm = m.personality.map(|(f, _)| VM_BASE + text_off + plan.func_byte_off(f.0));
+    match &plan {
+        CodeLayout::Native(_) => write_eh_frame_section_cfi(
+            eh_out,
+            &cie_bytes,
+            cie1_off,
+            pers_field_off,
+            pers_vm,
+            VM_BASE + eh_off,
+            VM_BASE + lsda_off,
+            &fde_offs,
+            native_eh.iter().map(|f| (VM_BASE + text_off + f.off, f.len, f.cfi.as_slice(), f.lsda_off)),
+        ),
+        CodeLayout::Stencil(plan) => {
+            let op_byte =
+                |i: u32| -> u64 { plan.op_byte_off.get(i as usize).copied().unwrap_or(plan.total_bytes) as u64 };
+            if !lsda.is_empty() {
+                patch_lsda_offsets(&mut lsda, &lsda_recs, op_byte);
+            }
+            write_eh_frame_section(
+                eh_out,
+                &cie_bytes,
+                cie1_off,
+                pers_field_off,
+                pers_vm,
+                VM_BASE + eh_off,
+                VM_BASE + lsda_off,
+                &fde_offs,
+                live_fns.iter().enumerate().map(|(idx, lf)| {
+                    let s_b = op_byte(lf.0);
+                    let e_b = live_fns.get(idx + 1).map_or(plan.total_bytes as u64, |next| op_byte(next.0));
+                    (VM_BASE + text_off + s_b, e_b.saturating_sub(s_b), lf.3, lf.4)
+                }),
+                true,
+            );
+        }
     }
-    write_eh_frame_section(
-        &mut out[eh_off as usize..eh_off as usize + eh_frame_size],
-        &cie_bytes,
-        cie1_off,
-        pers_field_off,
-        m.personality.map(|(f, _)| VM_BASE + text_off + plan.func_byte_off[f.0 as usize] as u64),
-        VM_BASE + eh_off,
-        VM_BASE + lsda_off,
-        &fde_offs,
-        live_fns.iter().enumerate().map(|(idx, lf)| {
-            let s_b = op_byte(lf.0);
-            let e_b = live_fns.get(idx + 1).map_or(plan.total_bytes as u64, |next| op_byte(next.0));
-            (VM_BASE + text_off + s_b, e_b.saturating_sub(s_b), lf.3, lf.4)
-        }),
-        true,
-    );
+    out[lsda_off as usize..lsda_off as usize + lsda.len()].copy_from_slice(&lsda);
 
     // GOT chained bind entries (512 entries per 4 KiB page, stride 4 -> next = 2)
     const GOT_PER_PAGE_4K: usize = (PAGE4K / 8) as usize;
@@ -445,7 +528,7 @@ pub fn compile_macho_inner(
     par_copy_bytes(&mut out[data_off as usize..data_off as usize + dplan.bytes.len()], &dplan.bytes);
     for &(at, next, r) in &dplan.rebases {
         let target = match r.target {
-            RelocTarget::Func(f) => VM_BASE + text_off + plan.func_byte_off[f.0 as usize] as u64,
+            RelocTarget::Func(f) => VM_BASE + text_off + plan.func_byte_off(f.0),
             RelocTarget::Rodata(o) => VM_BASE + ro_off + o as u64,
             RelocTarget::Data(o) => VM_BASE + data_off + o as u64,
         } + r.addend as u64;

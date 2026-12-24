@@ -18,8 +18,8 @@
 use concorde_cpu::FxMap;
 
 use super::mir::{
-    CALLEE_SAVED_GPR_MASK, CALLER_SAVED_GPR_MASK, RBP, RCX, RSP, SCRATCH_GPR, X64AluOp, X64CallTarget, X64Cc, X64Func,
-    X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64ShiftOp, X64UnaryOp,
+    CALLEE_SAVED_GPR_MASK, CALLER_SAVED_GPR_MASK, RBP, RCX, RSP, SCRATCH_GPR, SCRATCH_XMM, X64AluOp, X64CallTarget, X64Cc,
+    X64Func, X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64ShiftOp, X64UnaryOp,
 };
 
 /// True if `inst` consumes EFLAGS set by an earlier instruction.
@@ -63,8 +63,9 @@ fn invalidate_state(
     zext32_gprs: &mut u16,
     spill_cache: &mut FxMap<i32, (X64Reg, X64MemSize)>,
 ) {
-    let mut gpr_mask = inst.clobber_gpr_mask();
-    let mut xmm_mask = inst.clobber_xmm_mask();
+    let scratch = inst.scratch_use();
+    let mut gpr_mask = inst.clobber_gpr_mask() | (scratch.0 as u16) << SCRATCH_GPR;
+    let mut xmm_mask = inst.clobber_xmm_mask() | (scratch.1 as u16) << SCRATCH_XMM;
 
     let is_xmm_def = matches!(
         inst,
@@ -191,7 +192,7 @@ fn preserves_flags(inst: &X64Inst) -> bool {
 
 /// True if `inst` reads or writes physical GPR `r` (either explicitly or via implicit clobbers).
 fn inst_touches_gpr(inst: &X64Inst, r: u8) -> bool {
-    if (inst.clobber_gpr_mask() & (1u16 << r)) != 0 {
+    if (inst.clobber_gpr_mask() & (1u16 << r)) != 0 || (r == SCRATCH_GPR && inst.scratch_use().0) {
         return true;
     }
     let mut hit = false;
@@ -284,7 +285,7 @@ fn x64_is_xmm_def(inst: &X64Inst) -> bool {
 
 #[inline]
 fn x64_gpr_def_mask(inst: &X64Inst) -> u16 {
-    let mut mask = inst.clobber_gpr_mask();
+    let mut mask = inst.clobber_gpr_mask() | (inst.scratch_use().0 as u16) << SCRATCH_GPR;
     if let X64Inst::Call { ret_gpr_mask, .. } = *inst {
         mask |= ret_gpr_mask;
     } else if !x64_is_xmm_def(inst) {
@@ -531,6 +532,7 @@ fn rewrite_safe_gpr_uses_x64(inst: &mut X64Inst, copy_src: &[u8; 16]) {
             sub(lhs);
             sub_mem(mem);
         }
+        X64Inst::CmpMemImm { mem, .. } => sub_mem(mem),
         X64Inst::Cmp { lhs, rhs, .. }
         | X64Inst::Test { lhs, rhs, .. }
         | X64Inst::MemCpy { dst: lhs, src: rhs, .. }
@@ -2157,6 +2159,7 @@ fn prep_entry_shrink_wrap_x64(mf: &mut X64Func) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::SlotId;
     use crate::x64::mir::{RAX, RCX, RDX, X64Block};
 
     fn make_func(blocks: Vec<X64Block>) -> X64Func {
@@ -2176,6 +2179,30 @@ mod tests {
             has_fp: false,
             frameless: true,
         }
+    }
+
+    #[test]
+    fn constant_is_reloaded_after_an_expansion_that_uses_the_scratch_register() {
+        let five = X64Inst::MovImm { dst: X64Reg::phys(SCRATCH_GPR), is64: true, val: 5 };
+        let store = |off| X64Inst::Store {
+            src: X64Reg::phys(SCRATCH_GPR),
+            size: X64MemSize::U64,
+            mem: X64Mem::BaseDisp { base: X64Reg::phys(RDX), disp: off },
+        };
+        let run_with = |middle: X64Inst| {
+            let mut mf = make_func(vec![X64Block {
+                insts: vec![five.clone(), store(0), middle, five.clone(), store(8), X64Inst::Ret { ret_gpr_mask: 0, ret_xmm_mask: 0 }],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: false,
+            }]);
+            run(&mut mf);
+            mf.blocks[0].insts.iter().filter(|i| matches!(i, X64Inst::MovImm { val: 5, .. })).count()
+        };
+        let copy = X64Inst::MemCpy { dst: X64Reg::phys(RAX), src: X64Reg::phys(RCX), len: 5 };
+        assert_eq!(run_with(copy), 2);
+        assert_eq!(run_with(X64Inst::SlotCopy { dst_slot: SlotId(0), dst_off: 0, src_slot: SlotId(1), src_off: 0, len: 5 }), 2);
+        assert_eq!(run_with(X64Inst::Test { is64: true, lhs: X64Reg::phys(RAX), rhs: X64Reg::phys(RAX) }), 1);
     }
 
     #[test]
@@ -2581,7 +2608,7 @@ mod tests {
             default: def,
             cases,
         };
-        let mf_sw = super::super::isel::select_fn(&s).expect("x64 isel sparse switch");
+        let mf_sw = super::super::isel::select_fn(&s, &super::super::X64Target::MACOS).expect("x64 isel sparse switch");
         assert!(
             mf_sw.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::Jcc { cc: X64Cc::B, .. })),
             "8-case sparse x64 switch must lower via O(log N) binary search (jb): {:?}",

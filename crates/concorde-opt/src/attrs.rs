@@ -3440,6 +3440,10 @@ pub fn analyze(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<FnAttrs> {
 /// removing stale incoming predecessor entries from landing-pad `Phi` nodes and running `sccp::simplify_cfg` to
 /// delete newly-unreachable cleanup pads. Returns the number of call landing pads pruned.
 pub fn prune_nounwind_lpads_fn(f: &mut SsaFn, attrs: &[FnAttrs]) -> usize {
+    crate::check::pass(f, "attrs.prune_lpads", |f| prune_nounwind_lpads_fn_pass(f, attrs))
+}
+
+fn prune_nounwind_lpads_fn_pass(f: &mut SsaFn, attrs: &[FnAttrs]) -> usize {
     let mut pruned = 0usize;
     let mut touched_lpads: Vec<(BlockId, BlockId)> = Vec::new();
 

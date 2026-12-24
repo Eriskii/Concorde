@@ -43,6 +43,10 @@ pub fn order_blocks(f: &mut SsaFn) {
 /// (`grow_amortized`, `lock_contended`, `unlock_slow`, `reserve_rehash`, `panic_*`, `abort`, `__Unwind_Resume`)
 /// out of hot loops and straight-line fast paths.
 pub(crate) fn order_blocks_with_cold(f: &mut SsaFn, cold_fns: &[bool], imports: &[String]) {
+    crate::check::pass(f, "layout", |f| order_blocks_with_cold_pass(f, cold_fns, imports))
+}
+
+fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[String]) {
     let n = f.blocks.len();
     if n <= 1 {
         return;
@@ -950,7 +954,8 @@ mod tests {
             lpad: Some(b_lpad),
             lpad_catch: false,
         }))];
-        f.blocks[b_body.index()].term = Terminator::BrIf { cond: p, then_bb: b_oob, else_bb: b_hdr };
+        f.blocks[b_body.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: p, imm: 0, then_bb: b_oob, else_bb: b_hdr };
         f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, p)]);
 
         order_blocks(&mut f);

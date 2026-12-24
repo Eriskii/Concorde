@@ -1073,8 +1073,20 @@ impl SsaFn {
         post
     }
 
-    /// Verifies basic SSA well-formedness (valid block/val/slot IDs, unique defs, valid phi predecessors).
+    /// Verifies the function: ids in range and one definition per value (`verify_ids`), then the rules of `verify.rs`
+    /// (dominance, phi arguments, types, register classes, slot bounds).
     pub fn verify(&self) -> Result<(), String> {
+        self.verify_ids()?;
+        crate::verify::check(self, true)
+    }
+
+    /// [`verify`](Self::verify) between the steps of a pass, where phis may still have arguments of removed edges.
+    pub(crate) fn verify_step(&self) -> Result<(), String> {
+        self.verify_ids()?;
+        crate::verify::check(self, false)
+    }
+
+    fn verify_ids(&self) -> Result<(), String> {
         let nb = self.blocks.len();
         let nv = self.val_ty.len();
         let ns = self.slots.len();

@@ -531,8 +531,8 @@ pub fn random_case(r: &mut Rng) -> Case {
     let accs: Vec<Val> = inits.iter().map(|&v| b.phi(head, b.f.val_ty(v), vec![(pre, v)])).collect();
     let mut ptrs = Vec::new();
     if bumped {
-        for a in 0..arrays.len() {
-            ptrs.push(b.phi(head, Ty::Ptr, vec![(pre, params[a])]));
+        for &p in &params[..arrays.len()] {
+            ptrs.push(b.phi(head, Ty::Ptr, vec![(pre, p)]));
         }
     }
     let mut leaves: Vec<(BlockId, Vec<Val>)> = Vec::new();
@@ -904,8 +904,6 @@ fn compare(
     uf: Option<u32>,
     search: bool,
 ) -> (usize, BTreeMap<&'static str, usize>) {
-    // Searches read whole blocks.
-    let size = if search { 128 } else { 64 };
     let mut done = 0;
     let mut whys = BTreeMap::new();
     // `CASES=20` runs twenty times as many, `SEED=1` others.
@@ -942,26 +940,83 @@ fn compare(
             if c % 8 != 0 && r.below(4) != 0 {
                 continue;
             }
-            let base = 0x10_0000 + if search { r.below(128) } else { 0 };
-            let (mut regions, args) = setup(&mut r, &case, n, base);
-            if search {
-                widen(&mut r, &mut regions, size);
-            }
-            let mut a = Mem::new(regions.clone());
-            let want = run(&case.f, &args, &mut a, 100_000);
-            let mut b = Mem::new(needed(&regions, &a.1, size));
-            let after = needed(&a.0, &a.1, size);
-            let got = run(&v, &args, &mut b, 200_000);
-            let show =
-                || format!("case {c}, n {n}, seed {seed}\n{}\n{}", crate::dump::text(&case.f), crate::dump::text(&v));
-            let want = want.unwrap_or_else(|e| panic!("the loop itself: {e}\n{}", show()));
-            let got = got.unwrap_or_else(|e| panic!("vectorized: {e}\n{}", show()));
-            assert_eq!(want.end, End::Ret(Vec::new()));
-            assert_eq!(want.end, got.end, "{}", show());
-            assert!(after == b.0, "memory differs, {}", show());
+            same(&mut r, &case, &v, n, search, &format!("case {c}, seed {seed}"));
         }
     }
     (done, whys)
+}
+
+/// Runs the loop and `v`, made from it, with `n` iterations on the same random memory.
+fn same(r: &mut Rng, case: &Case, v: &SsaFn, n: u64, search: bool, name: &str) {
+    // Searches read whole blocks.
+    let size = if search { 128 } else { 64 };
+    let base = 0x10_0000 + if search { r.below(128) } else { 0 };
+    let (mut regions, args) = setup(r, case, n, base);
+    if search {
+        widen(r, &mut regions, size);
+    }
+    let mut a = Mem::new(regions.clone());
+    let want = run(&case.f, &args, &mut a, 100_000);
+    let mut b = Mem::new(needed(&regions, &a.1, size));
+    let after = needed(&a.0, &a.1, size);
+    let got = run(v, &args, &mut b, 200_000);
+    let show = || format!("{name}, n {n}\n{}\n{}", crate::dump::text(&case.f), crate::dump::text(v));
+    let want = want.unwrap_or_else(|e| panic!("the loop itself: {e}\n{}", show()));
+    let got = got.unwrap_or_else(|e| panic!("vectorized: {e}\n{}", show()));
+    assert_eq!(want.end, End::Ret(Vec::new()));
+    assert_eq!(want.end, got.end, "{}", show());
+    assert!(after == b.0, "memory differs, {}", show());
+}
+
+/// `for i in 0..n { p[i] = 4; if x == 5 { p[i] = -1 } }`, with the conditional store first if `before`.
+fn stores_twice(ty: Ty, before: bool) -> Case {
+    let mut b = Builder { f: SsaFn::new(0, "twice".into()), cur: BlockId::ENTRY };
+    let (entry, head, then, join, exit) = (b.block(), b.block(), b.block(), b.block(), b.block());
+    let tys = [Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::I64, Ty::I64, Ty::Ptr, Ty::I64];
+    let params: Vec<Val> = tys.iter().map(|&t| b.f.new_val(t)).collect();
+    b.f.params = params.iter().enumerate().map(|(i, &v)| (AbiReg::Gpr(i as u8), tys[i], v)).collect();
+    b.f.blocks[0].insts = b.f.params.iter().map(|&(reg, ty, dst)| Inst::Param { dst, ty, reg }).collect();
+    let (n, x) = (params[4], params[7]);
+    let zero = b.konst(Ty::I64, 0);
+    b.end(Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: n, imm: 0, then_bb: exit, else_bb: head }, head);
+    let i = b.phi(head, Ty::I64, vec![(entry, zero)]);
+    let imm = ty.bytes() as u64;
+    let o = b.push(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Mul, lhs: i, imm });
+    let ptr = b.push(Ty::Ptr, |dst| Inst::PtrIdx { dst, base: params[0], idx: o, scale: 0 });
+    let (always, some) = (b.konst(ty, 4), b.konst(ty, u64::MAX));
+    if !before {
+        b.out(Inst::Store { ty, ptr, off: 0, val: always });
+    }
+    b.end(Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: x, imm: 5, then_bb: then, else_bb: join }, then);
+    b.out(Inst::Store { ty, ptr, off: 0, val: some });
+    b.end(Terminator::Jump(join), join);
+    if before {
+        b.out(Inst::Store { ty, ptr, off: 0, val: always });
+    }
+    let next = b.push(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: i, imm: 1 });
+    b.f.blocks[head.index()].phis[0].args.push((join, next));
+    b.end(Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: next, rhs: n, then_bb: exit, else_bb: head }, exit);
+    b.f.blocks[exit.index()].term = Terminator::Ret(Vec::new());
+    Case { f: b.f, arrays: vec![Array { ty, step: 1, lo: 0, hi: 0, written: true }] }
+}
+
+#[test]
+fn the_tail_hides_no_conditional_store() {
+    // The last vector does some iterations again. If only the store without a condition were repeated for them, the
+    // other one would be lost.
+    let mut r = Rng(99);
+    for (ty, before, uf) in
+        INTS.iter().flat_map(|&t| [false, true].map(|b| (t, b))).flat_map(|(t, b)| [1, 2, 4].map(|u| (t, b, u)))
+    {
+        let case = stores_twice(ty, before);
+        case.f.verify().unwrap();
+        let mut v = case.f.clone();
+        let name = format!("{ty:?}, before: {before}, {uf} vectors");
+        assert_eq!(vectorize_loops(&mut v, OptTarget::Arm64Macos, Some(uf), &mut |_, _, _| ()), 1, "{name}");
+        v.verify().unwrap();
+        // (`setup` picks 5 for `x` one time in six.)
+        (0..68).chain(0..68).chain(0..68).for_each(|n| same(&mut r, &case, &v, n, false, &name));
+    }
 }
 
 #[test]

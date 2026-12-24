@@ -86,8 +86,8 @@ pub fn find(p: &mut Plan) -> Result<(), &'static str> {
                 stores[((a.off - off) / size(a)) as usize] = Some(i as u32);
             }
         }
-        for j in 0..n as usize {
-            p.bundles[b as usize].stores[j] = stores[j].ok_or("stores with gaps between them")?;
+        for (to, s) in p.bundles[b as usize].stores.iter_mut().zip(&stores[..n as usize]) {
+            *to = s.ok_or("stores with gaps between them")?;
         }
     }
     for b in 0..p.bundles.len() {

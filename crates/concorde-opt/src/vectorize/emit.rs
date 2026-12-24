@@ -176,10 +176,8 @@ fn generate(
     let merged = g.merge_state(second, &[(first, &start)]);
     let body0 = g.f.blocks.len();
     g.cur = second;
-    let left = match known {
-        // All of it goes through the second loop for now.
-        _ => g.int_imm(IntBinOp::And, n, !(vf as u64 - 1)),
-    };
+    // All of it goes through the second loop for now.
+    let left = g.int_imm(IntBinOp::And, n, !(vf as u64 - 1));
     let left_at = g.f.blocks[second.index()].insts.len() - 1;
     let after2 = g.vloop(vf, second, left, &merged, true);
     if g.bad {
@@ -196,7 +194,6 @@ fn generate(
     // The second loop leaves to the tail, or to the end.
     let tail = (vf >= 8 || force.is_some()) && can_tail(p, &seen, target, int_of(128 / vf));
     let end = new_block(g.f);
-    let guard2;
     if uf > 1 {
         let main = new_block(g.f);
         g.cur = main;
@@ -208,15 +205,13 @@ fn generate(
         // What is left for the second loop.
         let Inst::IntBinImm { imm, .. } = &mut g.f.blocks[second.index()].insts[left_at] else { unreachable!() };
         *imm = (vl - 1) as u64 & !(vf as u64 - 1);
-        guard2 = true;
     } else {
         g.f.blocks[first.index()].term = Terminator::Jump(second);
-        guard2 = false;
     }
     let (st2, last2) = after2;
     let mut into_end = vec![(last2, &st2)];
     g.f.blocks[last2.index()].term = Terminator::Jump(end);
-    if guard2 {
+    if uf > 1 {
         // `vloop` made `second` jump into the loop; it may have nothing to do.
         let Terminator::Jump(l) = g.f.blocks[second.index()].term else { unreachable!() };
         g.f.blocks[second.index()].term = br_imm(ICmpOp::Eq, left, 0, end, l);
@@ -610,8 +605,8 @@ impl<'a> Gen<'a> {
 
     fn check(&mut self, c: &Check, lanes: u32, n: Val) -> Val {
         let icmp = |g: &mut Self, op, lhs, rhs| g.push(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I64, op, lhs, rhs });
-        match c {
-            &Check::Distance { dist, step, first, second } => {
+        match *c {
+            Check::Distance { dist, step, first, second } => {
                 let (lo, hi) = clashing(lanes, step, first, second);
                 let d = dist.sub(&Lin::konst_of(64, lo as u64)).expect("no new terms");
                 let d = self.lin(&d, Ty::I64);
@@ -623,7 +618,7 @@ impl<'a> Gen<'a> {
                     imm: (hi - lo) as u64,
                 })
             }
-            &Check::Apart { a, b } => {
+            Check::Apart { a, b } => {
                 let mut ends = |(group, lo, hi): (u32, i64, i64)| {
                     let gr = &self.p.groups[group as usize];
                     let at = |g: &mut Self, off: i64| {

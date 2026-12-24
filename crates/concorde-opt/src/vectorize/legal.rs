@@ -9,8 +9,8 @@
 //! A loop that only looks for something also has exits that no count describes ([`Search`]).
 //!
 //! Conditions inside the body become masks. A load under a condition is only done when the same iteration also accesses
-//! that address unconditionally; a store under one, when the iteration also loads that address unconditionally (then no
-//! other thread may write it, and writing the old value back is invisible).
+//! that address unconditionally; so is a store under one: if the iteration also loads that address or stores to it, no
+//! other thread may write it, and writing the old value back is invisible.
 
 use concorde_cpu::FxMap;
 
@@ -114,6 +114,7 @@ pub enum Check {
 }
 
 /// A value computed in the loop and used after it.
+#[allow(clippy::large_enum_variant)] // (a handful per loop)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveOut {
     /// By its recurrence, on the last iteration.

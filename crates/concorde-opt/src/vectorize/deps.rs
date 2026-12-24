@@ -68,9 +68,7 @@ fn group(p: &mut Plan) {
 fn conditional(p: &Plan) -> Result<(), &'static str> {
     for a in p.accesses.iter().filter(|a| a.used && p.graph.at(a.mask) != Node::True) {
         let covers = |b: &Access| {
-            p.graph.at(b.mask) == Node::True
-                && !(a.store && b.store)
-                && (b.group, b.off, b.elem.bits()) == (a.group, a.off, a.elem.bits())
+            p.graph.at(b.mask) == Node::True && (b.group, b.off, b.elem.bits()) == (a.group, a.off, a.elem.bits())
         };
         if !p.accesses.iter().any(covers) {
             return Err(if a.store { "a conditional store" } else { "a conditional load" });
@@ -96,6 +94,7 @@ fn gaps(p: &mut Plan) {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // (one at a time, on the stack)
 enum Pair {
     /// This many lanes are safe.
     Lanes(u32),
@@ -110,7 +109,7 @@ pub fn size(a: &Access) -> i64 {
 
 /// Whether accesses of any two iterations of a round may change places: `Err` if some touch the same bytes, else what
 /// has to be checked for it.
-pub fn unordered(p: &Plan, a: &Access, b: &Access) -> Result<Option<Check>, ()> {
+pub(super) fn unordered(p: &Plan, a: &Access, b: &Access) -> Result<Option<Check>, ()> {
     if a.step == b.step
         && let Some(d) = b.start.sub(&a.start).and_then(|d| d.sconst())
         && d.unsigned_abs() < 1 << 40

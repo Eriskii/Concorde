@@ -295,7 +295,7 @@ impl Out<'_> {
             self.push(ty, |dst| Inst::IntUn { dst, ty, op: IntUnOp::Popcnt, src: x })
         } else {
             // Sums of pairs, of fours, of bytes; the product adds up all bytes in its highest one.
-            let every = |byte: u64| byte * 0x0101_0101_0101_0101 & ty.mask_u64();
+            let every = |byte: u64| (byte * 0x0101_0101_0101_0101) & ty.mask_u64();
             let half = self.imm(ty, B::LShr, x, 1);
             let odd = self.imm(ty, B::And, half, every(0x55));
             let pairs = self.bin(ty, B::Sub, x, odd);

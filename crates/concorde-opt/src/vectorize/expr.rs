@@ -310,7 +310,7 @@ impl Graph {
         }
     }
 
-    fn from_tri(&mut self, elem: VecElem, p: Pair, vals: [u64; 3]) -> Id {
+    fn three_way(&mut self, elem: VecElem, p: Pair, vals: [u64; 3]) -> Id {
         let v = vals.map(|x| x & lane_mask(elem));
         if v[0] == v[1] && v[1] == v[2] {
             return self.konst(elem, v[0]);
@@ -321,11 +321,11 @@ impl Graph {
         // Two different values: one comparison.
         let t = v[2];
         let f = if v[0] != t { v[0] } else { v[1] };
-        let (mask, t, f) = (self.from_mask_tri(p, v.map(|x| x == t)), self.konst(elem, t), self.konst(elem, f));
+        let (mask, t, f) = (self.three_way_mask(p, v.map(|x| x == t)), self.konst(elem, t), self.konst(elem, f));
         self.select_raw(elem, mask, t, f)
     }
 
-    fn from_mask_tri(&mut self, (a, b, signed): Pair, m: [bool; 3]) -> Id {
+    fn three_way_mask(&mut self, (a, b, signed): Pair, m: [bool; 3]) -> Id {
         let elem = self.elem(a).expect("a value");
         let (gt, ge) = if signed { (Cmp::Gt, Cmp::Ge) } else { (Cmp::GtU, Cmp::GeU) };
         let (op, a, b) = match m {
@@ -371,7 +371,7 @@ impl Graph {
     fn mask_pair_fold(&mut self, a: Id, b: Id, or: bool) -> Option<Id> {
         let p = self.pair(a, 4).or_else(|| self.pair(b, 4))?;
         let (x, y) = (self.mask_tri(a, p)?, self.mask_tri(b, p)?);
-        Some(self.from_mask_tri(p, std::array::from_fn(|i| if or { x[i] || y[i] } else { x[i] && y[i] })))
+        Some(self.three_way_mask(p, std::array::from_fn(|i| if or { x[i] || y[i] } else { x[i] && y[i] })))
     }
 
     pub fn and(&mut self, a: Id, b: Id) -> Id {
@@ -460,7 +460,7 @@ impl Graph {
                         let m = if swapped { self.cmp(elem, op, y, v) } else { self.cmp(elem, op, v, y) };
                         self.at(m) == Node::True
                     });
-                    return self.from_mask_tri((a, b, signed), r);
+                    return self.three_way_mask((a, b, signed), r);
                 }
             }
             if let Some((from, op2, x, y)) = self.both_narrow(a, b) {
@@ -548,7 +548,7 @@ impl Graph {
         if let Some(p) = self.pair(mask, 4)
             && let (Some(m), Some(x), Some(y)) = (self.mask_tri(mask, p), self.tri_of(t, p), self.tri_of(f, p))
         {
-            return self.from_tri(elem, p, std::array::from_fn(|i| if m[i] { x[i] } else { y[i] }));
+            return self.three_way(elem, p, std::array::from_fn(|i| if m[i] { x[i] } else { y[i] }));
         }
         // Minimum and maximum. For equal lanes both arms are the same, so `>` and `>=` make no difference.
         if let Node::Cmp { elem: e, op, a, b } = self.at(mask)
@@ -670,7 +670,7 @@ impl Graph {
             }
             Node::Tri { a, b, signed, vals, .. } => {
                 let v = [g(vals[0])?, g(vals[1])?, g(vals[2])?];
-                Some(self.from_tri(to, (a, b, signed), v))
+                Some(self.three_way(to, (a, b, signed), v))
             }
             _ => None,
         }
@@ -730,7 +730,7 @@ impl Graph {
             && let (Some(x), Some(y)) = (self.tri_of(a, p), self.tri_of(b, p))
             && let [Some(l), Some(e), Some(g)] = std::array::from_fn(|i| fold_bin(elem, op, x[i], y[i]))
         {
-            return Some(self.from_tri(elem, p, [l, e, g]));
+            return Some(self.three_way(elem, p, [l, e, g]));
         }
         let ones = lane_mask(elem);
         let sh = |k: u64| (k % elem.bits() as u64) as u8;
@@ -754,6 +754,18 @@ impl Graph {
             (B::AShr, _, Some(k)) => return Some(self.un(elem, VecUnOp::SShrImm(sh(k)), a)),
             (B::And | B::Or | B::MinS | B::MinU | B::MaxS | B::MaxU, ..) if a == b => return Some(a),
             (B::Sub | B::Xor, ..) if a == b => return Some(self.konst(elem, 0)),
+            // The difference of extended values fits in the narrow type as an unsigned number.
+            (B::AbsDiffS | B::AbsDiffU, ..) => match self.both_narrow(a, b) {
+                Some((from, Conv::ZExt, x, y)) => {
+                    let n = self.bin(from, B::AbsDiffU, x, y);
+                    return Some(self.conv(from, elem, Conv::ZExt, n));
+                }
+                Some((from, _, x, y)) if op == B::AbsDiffS => {
+                    let n = self.bin(from, op, x, y);
+                    return Some(self.conv(from, elem, Conv::ZExt, n));
+                }
+                _ => {}
+            },
             _ => {}
         }
         if matches!(op, B::And | B::Or | B::Xor)
@@ -1130,7 +1142,7 @@ pub mod tests {
         const TYPES: [VecElem; 3] = [VecElem::I8, VecElem::I16, VecElem::I32];
         const CMPS: [Cmp; 5] = [Cmp::Eq, Cmp::Gt, Cmp::Ge, Cmp::GtU, Cmp::GeU];
         use VecBinOp as B;
-        const BINS: [B; 15] = [
+        const BINS: [B; 17] = [
             B::Add,
             B::Sub,
             B::And,
@@ -1146,6 +1158,8 @@ pub mod tests {
             B::AShr,
             B::Sub,
             B::Add,
+            B::AbsDiffS,
+            B::AbsDiffU,
         ];
         let mut r = 0x1234_5678_9ABC_DEF1u64;
         let mut rnd = move |n: usize| {
@@ -1214,7 +1228,7 @@ pub mod tests {
                         let (c, p, q) =
                             (g.cmp(e, op, x.0, y.0), g.bin(e, B::Sub, x.0, y.0), g.bin(e, B::Sub, y.0, x.0));
                         vals.push((g.select(e, c, p, q), e, want));
-                        if let Some(w) = e.widen().filter(|w| w.bits() <= 32) {
+                        for w in TYPES.into_iter().filter(|w| w.bits() > e.bits()) {
                             let (a, b) = (g.resize(x.0, w, signed), g.resize(y.0, w, signed));
                             let d = g.bin(w, B::Sub, a, b);
                             vals.push((g.un(w, VecUnOp::Abs, d), w, want));
@@ -1245,6 +1259,28 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn differences_of_bytes_are_bytes() {
+        // |a - b| in `u32`: one operation on bytes, extended afterwards.
+        let (e, w) = (VecElem::I8, VecElem::I32);
+        for signed in [false, true] {
+            let mut g = Graph::new();
+            let (a, b) = (leaf(&mut g, e, 0), leaf(&mut g, e, 1));
+            let (x, y) = (g.resize(a, w, signed), g.resize(b, w, signed));
+            let d = g.bin(w, VecBinOp::Sub, x, y);
+            let r = g.un(w, VecUnOp::Abs, d);
+            let op = if signed { VecBinOp::AbsDiffS } else { VecBinOp::AbsDiffU };
+            let narrow = g.bin(e, op, a, b);
+            assert_eq!(r, g.resize(narrow, w, false));
+        }
+        // As unsigned numbers, two values with their signs extended may be far apart.
+        let mut g = Graph::new();
+        let (a, b) = (leaf(&mut g, e, 0), leaf(&mut g, e, 1));
+        let (x, y) = (g.resize(a, w, true), g.resize(b, w, true));
+        let r = g.bin(w, VecBinOp::AbsDiffU, x, y);
+        assert!(matches!(g.at(r), Node::Bin { op: VecBinOp::AbsDiffU, elem: VecElem::I32, .. }), "{:?}", g.at(r));
     }
 
     #[test]

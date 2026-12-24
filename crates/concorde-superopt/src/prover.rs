@@ -41,6 +41,11 @@ pub fn given_up() -> u64 {
 
 static GIVEN_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// When what this thread does has to end.
+pub fn until() -> Option<std::time::Instant> {
+    PROOFS_UNTIL.get()
+}
+
 impl Drop for Until {
     fn drop(&mut self) {
         PROOFS_UNTIL.set(self.before);

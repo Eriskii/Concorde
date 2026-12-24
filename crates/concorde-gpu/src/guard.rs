@@ -24,7 +24,7 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static LOCK_FILE: OnceLock<Option<File>> = OnceLock::new();
@@ -174,6 +174,69 @@ pub fn try_lock() -> bool {
     }
     ensure_flock(&mut st);
     true
+}
+
+/// Who waits for the lock in [`wait_for_lock`], and whether a thread stands in the queue for them.
+struct Queue {
+    waiting: usize,
+    queued: bool,
+    /// The lock is there for those who wait.
+    got: bool,
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { waiting: 0, queued: false, got: false });
+static GOT: Condvar = Condvar::new();
+
+/// Waits until this process has the GPU lock, or it is `until` (`false`). It waits in one queue with the processes that
+/// wait in [`take_lock`]: who only asks again and again ([`try_lock`]) never gets the lock while many others want it.
+/// Other threads can use everything here meanwhile. Follow it with [`release_lock_when_idle`], also if nothing was
+/// committed.
+pub fn wait_for_lock(until: Option<Instant>) -> bool {
+    if try_lock() {
+        return true;
+    }
+    let start = Instant::now();
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.waiting == 0 {
+        q.got = false;
+    }
+    q.waiting += 1;
+    if !q.queued {
+        q.queued = true;
+        std::thread::spawn(queue);
+    }
+    while !q.got {
+        let left = until.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
+        if left.is_zero() {
+            break;
+        }
+        q = GOT.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    q.waiting -= 1;
+    LOCK_WAIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    q.got
+}
+
+/// Stands in the queue for the lock, and gives it back if nobody waits for it any more.
+fn queue() {
+    if let Some(fd) = lock_fd() {
+        while !try_lock() {
+            // SAFETY: as in `ensure_flock`. The lock belongs to the open file, not to the thread: another thread may take it
+            // and give it back between this call and `try_lock`, which therefore asks for it again and is the only one
+            // that says it is held.
+            while unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+        }
+    }
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    (q.queued, q.got) = (false, true);
+    if q.waiting == 0 {
+        release_lock_when_idle();
+    }
+    GOT.notify_all();
 }
 
 /// Holds the GPU lock across `flight::register` until the command buffer is recorded in `FLIGHTS.live`.
@@ -411,7 +474,27 @@ mod tests {
         if lock_fd().is_some() {
             let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             assert_eq!(rc, 0, "expected flock to be released immediately after release_lock_when_idle");
+            // `wait_for_lock` waits for it, and keeps nobody from asking how things are meanwhile. (Another process of the
+            // machine may get the lock in between.)
+            std::thread::scope(|s| {
+                assert!(!wait_for_lock(Some(Instant::now() + Duration::from_millis(5))));
+                let waiter = s.spawn(|| assert!(wait_for_lock(None)));
+                std::thread::sleep(Duration::from_millis(30));
+                assert!(!waiter.is_finished() && !lock_is_held() && !try_lock());
+                assert_eq!(lock_held().now, Duration::ZERO);
+                unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+            });
+            assert!(LOCK_STATE.lock().unwrap().held);
+            release_lock_when_idle();
+            assert!(!LOCK_STATE.lock().unwrap().held);
+            // Who has stopped waiting when the lock comes does not keep it.
+            assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX) }, 0);
+            assert!(!wait_for_lock(Some(Instant::now() + Duration::from_millis(5))));
             unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+            while QUEUE.lock().unwrap().queued {
+                std::thread::yield_now();
+            }
+            assert!(!LOCK_STATE.lock().unwrap().held);
         }
     }
 

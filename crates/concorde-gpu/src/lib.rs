@@ -35,6 +35,7 @@ pub use context::{CommandBatch, MAX_IN_FLIGHT, MetalContext, PendingBatch, Place
 pub use device::{DeviceDiagnostics, GpuCaps, all_device_diagnostics};
 pub use guard::{
     LockHeld, WaitWatch, lock_held, lock_wait_ms, quiet_lock_wait, release_lock_when_idle, take_lock, try_lock,
+    wait_for_lock,
 };
 pub use len::Len;
 pub use registry::{LibraryReport, PipelineReport, format_report};

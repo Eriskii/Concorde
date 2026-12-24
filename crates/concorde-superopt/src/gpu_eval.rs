@@ -8,7 +8,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::bound::{self, Fuel, Part};
-use crate::gpu_run::{Job, Kernel, Run, Session, Slot, Ticket, bytes, view, view_mut};
+use crate::gpu_run::{Job, Kernel, OUT_OF_TIME, Run, Session, Slot, Ticket, bytes, view, view_mut};
+use crate::prover::until;
 use crate::slice::{Inst, MAX_CAND_INSTS, MAX_INPUTS, Program, Width, eval_inst, op};
 
 /// Thread-safe handle to a single shared Metal GPU [`Evaluator`] fed concurrently by CPU workers.
@@ -1010,7 +1011,9 @@ impl Evaluator {
 
     /// A batch that failed is a bug or a GPU in trouble: the rest runs on the CPU.
     fn failed<T>(&mut self, r: Result<T, String>) -> Result<T, String> {
-        if let Err(e) = &r {
+        if let Err(e) = &r
+            && e != OUT_OF_TIME
+        {
             self.gpu = None;
             self.gpu_init_err = Some(e.clone());
         }
@@ -1327,10 +1330,23 @@ fn read_prints(s: &Slot, n: usize, out: &mut Vec<u128>) {
 /// Waits for a batch without keeping the others from the evaluator.
 fn wait_unlocked(gpu_ref: &SharedEvaluator, ticket: Ticket) -> Result<(), String> {
     for poll in 0..4096u32 {
-        if gpu_ref.lock().map_err(|_| "GPU evaluator mutex poisoned".to_string())?.is_ready(ticket) {
+        let mut ev = gpu_ref.lock().map_err(|_| "GPU evaluator mutex poisoned".to_string())?;
+        if ev.is_ready(ticket) {
             break;
         }
-        if poll < 8 {
+        let kept_out = ev.gpu.as_ref().is_some_and(Session::kept_out);
+        drop(ev);
+        if kept_out {
+            // Another process has the GPU. This one queues up for it, and the next look here sends what waits.
+            let got = concorde_gpu::wait_for_lock(until());
+            if let Ok(mut ev) = gpu_ref.lock() {
+                ev.is_ready(ticket);
+                if !got && ev.gpu.as_mut().is_some_and(|gpu| gpu.forget(ticket)) {
+                    return Err(OUT_OF_TIME.to_string());
+                }
+            }
+            concorde_gpu::release_lock_when_idle();
+        } else if poll < 8 {
             std::thread::yield_now();
         } else {
             std::thread::sleep(std::time::Duration::from_micros(30));

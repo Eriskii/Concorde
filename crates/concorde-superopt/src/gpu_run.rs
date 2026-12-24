@@ -18,6 +18,7 @@ use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, Place};
 
 use crate::bound;
 use crate::gpu_eval::{self, GpuStokeParams};
+use crate::prover::until;
 
 const SOURCES: &[(&str, &str)] = &[
     ("prelude", "#include <metal_stdlib>\nusing namespace metal;\n"),
@@ -40,6 +41,9 @@ pub const SPEC: LibrarySpec<'static> = LibrarySpec {
 /// Whether the bounds of these kernels have been reviewed. Until then they run only for whoever asks for them with
 /// `CONCORDE_SUPEROPT_GPU=1` (their own tests and measurements); -O4 and a plain `cargo test` use the CPU.
 const REVIEWED: bool = false;
+
+/// Another process had the GPU until it was too late for the batch.
+pub const OUT_OF_TIME: &str = "no time left to wait for the GPU";
 
 /// Batches prepared or running at once.
 const SLOTS: usize = 8;
@@ -214,6 +218,8 @@ pub struct Session {
     stop: Option<String>,
     /// Until then the GPU is for other processes.
     pause: Option<Instant>,
+    /// Whether batches wait only because another process has the GPU.
+    kept_out: bool,
 }
 
 /// Whether a command buffer whose work may take `work` ms took longer than a measured one may: the delay any command
@@ -253,7 +259,7 @@ impl Session {
 
     fn with(ctx: MetalContext, twin: bool) -> Self {
         let strict = !twin && std::env::var_os("CONCORDE_SUPEROPT_USE").is_some();
-        Session { ctx, twin, slots: vec![], next: 1, used: Default::default(), most: [0; 5], strict, stop: None, pause: None }
+        Session { ctx, twin, slots: vec![], next: 1, used: Default::default(), most: [0; 5], strict, stop: None, pause: None, kept_out: false }
     }
 
     /// Puts a batch into the queue; `None` when all slots are taken.
@@ -335,6 +341,7 @@ impl Session {
     /// A place on the GPU for `work` ms, if there is one now: beside the process's other batches, and between those of
     /// other processes. Batch after batch would keep these away for good: so after a [`STRETCH`] there is a [`BREAK`].
     fn place(&mut self, work: f64) -> Option<(Place, Beside)> {
+        self.kept_out = false;
         if concorde_gpu::lock_held().now > STRETCH {
             self.pause = Some(Instant::now() + BREAK);
         }
@@ -342,7 +349,19 @@ impl Session {
             return None;
         }
         let place = (Place::take()?, Beside::take(work)?);
-        concorde_gpu::try_lock().then_some(place)
+        self.kept_out = !concorde_gpu::try_lock();
+        (!self.kept_out).then_some(place)
+    }
+
+    /// Whether nothing moves until this process gets the GPU lock (`concorde_gpu::wait_for_lock`).
+    pub fn kept_out(&self) -> bool {
+        self.kept_out && self.oldest(|s| matches!(s, State::Running(..))).is_none()
+    }
+
+    /// Takes a batch that nobody waits for any more out of the queue, if it is still there.
+    pub fn forget(&mut self, t: Ticket) -> bool {
+        let slot = self.slots.get_mut(t.slot).filter(|s| s.id == t.id && matches!(s.state, State::Queued));
+        slot.map(|s| s.state = State::Free).is_some()
     }
 
     fn oldest(&self, which: impl Fn(&State) -> bool) -> Option<usize> {
@@ -458,6 +477,14 @@ impl Session {
             }
             if let Some(oldest) = self.oldest(|s| matches!(s, State::Running(..))) {
                 self.finish(oldest);
+            } else if self.kept_out {
+                if !concorde_gpu::wait_for_lock(until()) {
+                    self.slots[i].state = State::Free;
+                    return Err(OUT_OF_TIME.to_string());
+                }
+                self.pump();
+                concorde_gpu::release_lock_when_idle();
+                continue;
             } else if start.elapsed() > PATIENCE {
                 self.used[self.slots[i].kernel as usize].cpu += 1;
                 self.slots[i].state = self.start(i, None);

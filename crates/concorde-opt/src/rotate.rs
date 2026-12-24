@@ -35,11 +35,20 @@ fn rotate_all(f: &mut SsaFn) -> usize {
     let tests: Vec<(usize, Vec<BlockId>)> =
         (0..forest.loops.len()).map(|l| (l, tests(f, &forest, &preds, l))).filter(|t| !t.1.is_empty()).collect();
     let mut clones: Vec<Cloned> = Vec::new();
+    // The new headers of loops the vectorizer is done with.
+    let mut done: Vec<BlockId> = Vec::new();
     for (l, tests) in tests.iter().take(MAX_LOOPS) {
+        let old = &f.blocks[forest.loops[*l].header.index()];
+        if old.phis.iter().any(|p| f.vec_done.contains(&p.dst)) {
+            done.push(BlockId(f.blocks.len() as u32));
+        }
         clones.push(rotate(f, &mut forest, *l, tests));
     }
     if !clones.is_empty() {
         repair(f, &definitions(&clones));
+    }
+    for head in done {
+        f.vec_done.extend(f.blocks[head.index()].phis.iter().map(|p| p.dst));
     }
     clones.len()
 }

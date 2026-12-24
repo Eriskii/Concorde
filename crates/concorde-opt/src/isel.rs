@@ -678,6 +678,11 @@ impl<'a> SelCx<'a> {
     /// Returns `true` if the ARM64 instruction defining `val` unconditionally zeroes all upper bits `>= bits`
     /// across the entire 64-bit physical register (eliminating redundant `uxtb`/`uxth`/`mov w, w`).
     fn is_known_zext(&self, val: Val, bits: u32) -> bool {
+        self.is_known_zext_within(val, bits, 4)
+    }
+
+    /// The same, looking through up to `depth` instructions that put clean values together.
+    fn is_known_zext_within(&self, val: Val, bits: u32, depth: u32) -> bool {
         if !val.is_valid() {
             return false;
         }
@@ -699,6 +704,21 @@ impl<'a> SelCx<'a> {
                 let w = ty.bits();
                 let sh = (imm as u32) & (w - 1);
                 w - sh <= bits
+            }
+            // Flags put together: `a < b && c < d`, `(a < b) != (a < c)`.
+            Inst::IntBin { ty: Ty::I8 | Ty::I16, op, lhs, rhs, .. } if depth > 0 => {
+                let clean = |v: Val| self.is_known_zext_within(v, bits, depth - 1);
+                match op {
+                    IntBinOp::And => clean(lhs) || clean(rhs),
+                    IntBinOp::Or | IntBinOp::Xor => clean(lhs) && clean(rhs),
+                    _ => false,
+                }
+            }
+            Inst::IntBinImm { ty: Ty::I8 | Ty::I16, op: IntBinOp::Or | IntBinOp::Xor, lhs, imm: 1, .. } if depth > 0 => {
+                self.is_known_zext_within(lhs, bits, depth - 1)
+            }
+            Inst::Select { ty: Ty::I8 | Ty::I16, tval, fval, .. } if depth > 0 => {
+                [tval, fval].iter().all(|&v| self.is_known_zext_within(v, bits, depth - 1))
             }
             Inst::ZExt { dst_ty, src_ty, .. } => dst_ty != Ty::I128 && src_ty.bits() <= bits,
             Inst::IntOvf { dst_ovf, .. } => val == dst_ovf,
@@ -3071,5 +3091,38 @@ impl<'a> SelCx<'a> {
             }
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AbiReg, Block, SsaFn};
+
+    /// `(a < b) != (a < c)` picks a value: the flags are clean bytes, and so is what `^` makes of them. A sum of two
+    /// bytes is not.
+    #[test]
+    fn flags_put_together_need_no_extension() {
+        let extensions = |op: IntBinOp| {
+            let mut f = SsaFn::new(0, "f".into());
+            let b = f.new_block();
+            let p: Vec<Val> = (0..3).map(|_| f.new_val(Ty::I64)).collect();
+            let v: Vec<Val> = (0..3).map(|_| f.new_val(Ty::I8)).collect();
+            let r = f.new_val(Ty::I64);
+            let mut insts: Vec<Inst> = Vec::new();
+            for (n, &dst) in p.iter().enumerate() {
+                insts.push(Inst::Param { dst, ty: Ty::I64, reg: AbiReg::Gpr(n as u8) });
+            }
+            insts.push(Inst::ICmp { dst: v[0], ty: Ty::I64, op: ICmpOp::ULt, lhs: p[0], rhs: p[1] });
+            insts.push(Inst::ICmp { dst: v[1], ty: Ty::I64, op: ICmpOp::ULt, lhs: p[0], rhs: p[2] });
+            insts.push(Inst::IntBin { dst: v[2], ty: Ty::I8, op, lhs: v[0], rhs: v[1] });
+            insts.push(Inst::Select { dst: r, ty: Ty::I64, cond: v[2], tval: p[1], fval: p[2] });
+            let term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+            f.blocks[b.index()] = Block { insts, term, ..Block::empty() };
+            f.verify().expect("valid");
+            let mf = select_fn(&f).expect("selected");
+            mf.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MInst::Extend { .. })).count()
+        };
+        assert_eq!([IntBinOp::Xor, IntBinOp::Or, IntBinOp::And, IntBinOp::Add].map(extensions), [0, 0, 0, 1]);
     }
 }

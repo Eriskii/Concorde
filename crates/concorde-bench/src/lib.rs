@@ -1,4 +1,4 @@
-//! What the `perf` and `optcheck` tools share: paths, arguments, running programs.
+//! What the `perf`, `optcheck` and `optfuzz` tools share: paths, arguments, running programs.
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;

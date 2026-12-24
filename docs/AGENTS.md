@@ -127,6 +127,9 @@ non-negotiable.
     same programs and the fuzzer's at -O2/-O3 with both compilers (ARM64, and x86-64 macOS under Rosetta) and compares
     what they print; `--bin perf` compares their speed with rustc's -O3 builds, `--bin perf -- --compile` times our
     builds.
+    `cargo run --release -p concorde-bench --bin optfuzz -- --seeds 0:100 --modes O1,O3` does the same with random
+    programs, each run several times over scribbled memory, and names the pass behind a failure (`--file F.rs`: for
+    one program). The switches it uses are in `crates/concorde-opt/src/check.rs`.
   - **Tests** of the crates you touch, run serially.
 - **Docs:** when a design or contract changes, update `docs/*.md` or the crate's `FORMAT.md`. Edit
   `ARCHITECTURE.md` only for facts in your area.

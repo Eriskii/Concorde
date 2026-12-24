@@ -82,6 +82,15 @@ pub fn into_native_fn(c: X64CompiledFn) -> NativeFn {
 
 /// Compiles one optimized `SsaFn` directly to a linker-ready x86_64 [`NativeFn`] (`None` -> stencil fallback).
 pub fn compile_fn(f: &SsaFn, t: &X64Target) -> Option<NativeFn> {
+    compile_fn_with(f, t, None)
+}
+
+/// [`compile_fn`], told what the calls in `f` overwrite.
+pub(crate) fn compile_fn_with(
+    f: &SsaFn,
+    t: &X64Target,
+    _clobbers: Option<&crate::ipra::Clobbers>,
+) -> Option<NativeFn> {
     compile_fn_raw(f, t).map(into_native_fn)
 }
 

@@ -42,6 +42,7 @@ pub mod check;
 pub mod emit_a64;
 pub mod gvn;
 pub mod inline;
+pub mod ipra;
 pub mod ir;
 pub mod isel;
 pub mod layout;
@@ -641,7 +642,15 @@ where
     let target = cfg.target;
     let run_peep = !bisect.skip_peep;
     let run_sched = !bisect.skip_sched && cfg.opt_mode >= 2;
-    pool.for_each_claimed(n_funcs, 4, |fid| {
+    // Small callees first, so that a caller's register allocation knows what their code overwrites.
+    let ipra = (cfg.opt_mode >= 2).then(|| {
+        let canon = inline::compute_canon_of(m, fns_ref);
+        let order = ipra::Order::of_program(pool, fns_ref, &canon);
+        let clobbers = ipra::Clobbers::new(&order, canon);
+        (order, clobbers)
+    });
+    let clobbers = ipra.as_ref().map(|(_, c)| c);
+    let compile = |fid: usize| {
         if !bisect.allow_native_fid(fid) {
             return;
         }
@@ -649,15 +658,16 @@ where
         let _t = timing::function("5: back end", f);
         let compiled = match target {
             OptTarget::Arm64Macos => {
-                emit_a64::compile_fn_for_target_with_opts(f, emit_a64::A64Target::Macos, run_peep, run_sched)
+                emit_a64::compile_fn_for_target_with_opts(f, emit_a64::A64Target::Macos, run_peep, run_sched, clobbers)
             }
             OptTarget::Arm64Linux => {
                 let t = if cfg.elf_lib { emit_a64::A64Target::LinuxLib } else { emit_a64::A64Target::Linux };
-                emit_a64::compile_fn_for_target_with_opts(f, t, run_peep, run_sched)
+                emit_a64::compile_fn_for_target_with_opts(f, t, run_peep, run_sched, clobbers)
             }
             OptTarget::X86_64Linux | OptTarget::X86_64Macos => {
                 let macos = target == OptTarget::X86_64Macos;
-                x64::compile_fn(f, &x64::X64Target { macos, lib: cfg.elf_lib && !macos, features: cfg.x64_features })
+                let t = x64::X64Target { macos, lib: cfg.elf_lib && !macos, features: cfg.x64_features };
+                x64::compile_fn_with(f, &t, clobbers)
             }
         };
         if let Some(nf) = compiled {
@@ -667,7 +677,11 @@ where
                 *nat_raw.get_mut(fid) = Some(nf);
             }
         }
-    });
+    };
+    match &ipra {
+        Some((order, _)) => order.run(pool, |fid| compile(fid as usize)),
+        None => pool.for_each_claimed(n_funcs, 4, compile),
+    }
     stats.native_fns = native_cnt.load(Ordering::Relaxed);
     stats.fallback_fns = n_funcs.saturating_sub(stats.native_fns);
     stats.backend_ms = t_back.elapsed().as_secs_f64() * 1000.0;

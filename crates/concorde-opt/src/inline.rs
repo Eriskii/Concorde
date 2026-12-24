@@ -208,7 +208,7 @@ pub(crate) fn compute_fn_op_ranges(m: &ModuleBuf) -> Vec<(u32, u32)> {
 
 /// Maps every `FuncId` sharing a valid `OP_PROLOGUE` start (from pre-opt `strip::fold_identical`) to its
 /// canonical lifted `FuncId`, matching [`crate::lift::LiftView::canon_of`] 1:1.
-fn compute_canon_of(m: &ModuleBuf, fns: &[Option<SsaFn>]) -> Vec<u32> {
+pub(crate) fn compute_canon_of(m: &ModuleBuf, fns: &[Option<SsaFn>]) -> Vec<u32> {
     let n = fns.len().min(m.n_funcs);
     let mut canon_of: Vec<u32> = (0..fns.len() as u32).collect();
     if n == 0 || m.n_ops == 0 {

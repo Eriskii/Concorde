@@ -18,7 +18,7 @@ pub fn compile_fn(f: &SsaFn) -> Option<NativeFn> {
 
 /// Target-aware native ARM64 backend entrypoint (`A64Target::Macos` or `A64Target::Linux`).
 pub fn compile_fn_for_target(f: &SsaFn, target: A64Target) -> Option<NativeFn> {
-    compile_fn_for_target_with_opts(f, target, true, true)
+    compile_fn_for_target_with_opts(f, target, true, true, None)
 }
 
 /// Target-aware native ARM64 backend entrypoint with optional peephole/scheduler bisect toggles.
@@ -27,6 +27,7 @@ pub(crate) fn compile_fn_for_target_with_opts(
     target: A64Target,
     run_peep: bool,
     run_sched: bool,
+    _clobbers: Option<&crate::ipra::Clobbers>,
 ) -> Option<NativeFn> {
     let t = scope("a64.isel");
     let mut mf = crate::isel::select_fn(f)?;

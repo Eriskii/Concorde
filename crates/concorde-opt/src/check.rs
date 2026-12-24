@@ -95,7 +95,9 @@ fn checked<R: Default>(s: &Switches, f: &mut SsaFn, name: &'static str, run: imp
     }
     let before = (s.dump && named(s, f.func_id)).then(|| format!("{f:#?}"));
     // (A step of a pass has a dot in its name.)
-    let verify = |f: &SsaFn| if name.contains('.') { f.verify_step() } else { f.verify() };
+    let verify = |f: &SsaFn| {
+        if name.contains('.') { f.verify_step() } else { f.verify() }.and_then(|()| crate::verify::escapes(f))
+    };
     let was_good = s.verify && verify(f).is_ok();
     let r = run(f);
     if was_good && let Err(e) = verify(f) {
@@ -120,7 +122,7 @@ fn report(s: &Switches, f: &SsaFn, name: &str, e: &str) {
 pub(crate) fn made(f: &SsaFn, by: &'static str) {
     let s = switches();
     if s.verify
-        && let Err(e) = f.verify()
+        && let Err(e) = f.verify().and_then(|()| crate::verify::escapes(f))
     {
         report(s, f, by, &e);
     }

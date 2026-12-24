@@ -6,7 +6,9 @@
 //! `gates.sh` builds the test programs unoptimized. This builds the same programs (`tests/m1`..`m12`) and the fuzzer's
 //! with the optimizer on, by both compilers at the same level, and compares what they print. The parts are independent
 //! and run `--jobs` at a time (Concorde's GPU stages still queue on the GPU lock). `x64` is x86_64-apple-darwin under
-//! Rosetta. One line per part; exits 1 if any failed.
+//! Rosetta. `linux-arm64` runs its programs in colima's Linux VM, which must be started, and `linux-x64` in a container
+//! there (`docker run -d --rm --platform linux/amd64 --name concorde-x64 --network none -v $PWD:$PWD debian:stable-slim
+//! sleep infinity`). One line per part; exits 1 if any failed.
 use std::process::{Command, exit};
 use std::time::Instant;
 
@@ -15,7 +17,7 @@ use concorde_bench::*;
 struct Part {
     name: String,
     mode: String,
-    x64: bool,
+    target: String,
     script: &'static str,
     args: Vec<String>,
 }
@@ -31,17 +33,16 @@ fn main() {
     for mode in modes.split(',') {
         for target in targets.split(',') {
             for set in sets.split(',') {
-                let x64 = target == "x64";
                 let mut add = |tag: String, script, args: Vec<String>| {
                     let name = format!("{target}-{mode}-{tag}");
                     let dir = out.join(&name).display().to_string();
                     let args = args.into_iter().chain(["--out".into(), dir]).collect();
-                    parts.push(Part { name, mode: mode.into(), x64, script, args });
+                    parts.push(Part { name, mode: mode.into(), target: target.into(), script, args });
                 };
                 let runner = "crates/concorde-driver/tests/run_m1.py";
                 match set {
                     // NEON and SVE programs.
-                    "m5" if x64 => {}
+                    "m5" if target != "arm64" => {}
                     "fuzz" => {
                         let a = ["--seeds", &seeds, "--jobs", "2", "--quiet"].map(String::from).to_vec();
                         add("fuzz".into(), "crates/concorde-driver/tools/fuzz/fuzz.py", a);
@@ -75,8 +76,17 @@ fn main() {
         let mut c = Command::new("python3");
         c.arg(root.join(p.script)).args(&p.args).env("PATH", &path);
         c.env("CONCORDE_TEST_OPT", &p.mode).env("CONCORDE_BIN", &concorde);
-        if p.x64 {
-            c.env("CONCORDE_TEST_TARGET", "x86_64-apple-darwin");
+        let ssh = format!("{}/.colima/ssh_config:colima", std::env::var("HOME").expect("HOME"));
+        match p.target.as_str() {
+            "x64" => drop(c.env("CONCORDE_TEST_TARGET", "x86_64-apple-darwin")),
+            "linux-arm64" => {
+                c.env("CONCORDE_TEST_TARGET", "aarch64-unknown-linux-gnu").env("CONCORDE_TEST_SSH", ssh);
+            }
+            "linux-x64" => {
+                c.env("CONCORDE_TEST_TARGET", "x86_64-unknown-linux-gnu");
+                c.env("CONCORDE_TEST_SSH", format!("{ssh}:concorde-x64"));
+            }
+            _ => {}
         }
         let t = Instant::now();
         let (rc, text, err) = run(&mut c);

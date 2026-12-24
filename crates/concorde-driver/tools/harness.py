@@ -3,7 +3,7 @@ program's output with rustc's build of it.
 
 Imported by `tests/run_m1.py` and the tools beside this file (`sys.path` gets this directory).
 """
-import glob, hashlib, os, re, shutil, statistics, subprocess, time
+import glob, hashlib, os, re, shlex, shutil, statistics, subprocess, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -259,3 +259,22 @@ def opt_args():
     if target:
         mine += ["--target", target]
     return mine, ref
+
+
+def run_built(exe, args=(), timeout=20, env=None, cwd=None):
+    """Runs a program Concorde built. With `CONCORDE_TEST_SSH=<ssh_config>:<host>[:<container>]` it runs on that host (or
+    in its docker container), which sees this machine's files under the same paths: colima's Linux VM, for Linux
+    `CONCORDE_TEST_TARGET`s. `env` is then passed by its differences from ours, and a death by a signal is reported as
+    subprocess does (`-N`, the shell says 128+N)."""
+    ssh = os.environ.get("CONCORDE_TEST_SSH")
+    if not ssh:
+        return run([exe] + list(args), timeout, env=env, cwd=cwd)
+    config, host, container = (ssh.split(":") + [""])[:3]
+    extra = ["%s=%s" % kv for kv in (env or {}).items() if os.environ.get(kv[0]) != kv[1]]
+    cwd, prog = cwd or os.getcwd(), ["env"] + extra + [os.path.abspath(exe)] + list(args)
+    if container:
+        cmd = shlex.join(["docker", "exec", "-w", cwd, container] + prog)
+    else:
+        cmd = "cd %s && exec %s" % (shlex.quote(cwd), shlex.join(prog))
+    rc, out, err, ms = run(["ssh", "-F", config, host, cmd], timeout)
+    return (128 - rc if isinstance(rc, int) and 128 < rc < 160 else rc), out, err, ms

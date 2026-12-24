@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
-from harness import CONCORDE, ROOT, died_at_launch, first_diff, first_error, launch_noise, norm_err, opt_args, run, tool_path
+from harness import CONCORDE, ROOT, died_at_launch, first_diff, first_error, launch_noise, norm_err, opt_args, run, run_built, tool_path
 
 GEN = os.path.join(HERE, "gen.py")
 RUSTC = tool_path("rustc")
@@ -77,7 +77,7 @@ def check(src, work, name="p.rs"):
         stubs = re.findall(r"reachable stub: (.*)", cerr.decode(errors="replace"))
         detail["stubs"] = [re.sub(r" \[in \S+ at byte \[\d+, \d+\]\]", "", x) for x in stubs]
         for _ in range(3):
-            mrc, mout, merr, _ = run([mine], RUN_TIMEOUT, cwd=work)
+            mrc, mout, merr, _ = run_built(mine, (), RUN_TIMEOUT, cwd=work)
             # (a crash with no output at all is a launch crash too)
             if not (isinstance(mrc, int) and mrc < 0 and not mout and launch_noise(merr)):
                 break

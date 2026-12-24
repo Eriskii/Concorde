@@ -54,6 +54,7 @@ pub mod emit_a64;
 #[cfg(test)]
 mod exec;
 pub mod gvn;
+pub mod idiom;
 pub mod inline;
 pub mod ir;
 pub mod isel;

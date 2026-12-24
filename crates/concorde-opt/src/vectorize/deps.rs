@@ -7,7 +7,7 @@
 //! of Q - start of P`, that is `D - size of P < d * s < D + size of Q`.
 
 use super::expr::Node;
-use super::legal::{Access, Check, Group, MAX_LANES, Plan, Stride};
+use super::legal::{Access, Check, Group, MAX_LANES, Plan};
 use crate::scev::Lin;
 
 const MAX_CHECKS: usize = 8;
@@ -15,7 +15,8 @@ const MAX_CHECKS: usize = 8;
 pub fn check(p: &mut Plan) -> Result<(), &'static str> {
     group(p);
     conditional(p)?;
-    gaps(p)?;
+    super::bundle::find(p)?;
+    gaps(p);
     for j in 0..p.accesses.len() {
         for i in 0..j {
             let (a, b) = (&p.accesses[i], &p.accesses[j]);
@@ -77,24 +78,20 @@ fn conditional(p: &Plan) -> Result<(), &'static str> {
 }
 
 /// Loads of every n-th element also read what lies between, up to the next element the loop is known to load.
-fn gaps(p: &mut Plan) -> Result<(), &'static str> {
-    for a in p.accesses.iter().filter(|a| a.used) {
-        if let Stride::Every(n) = a.stride {
-            let size = a.elem.bits() as i64 / 8;
-            // The bytes up to `n` elements on belong to this iteration's own loads, or to the next complete iteration's,
-            // which there must be then.
-            let end = a.off + (n as i64 - 1) * size;
-            let whole = p.accesses.iter().any(|b| {
-                b.group == a.group && b.off >= end && p.graph.at(b.mask) == Node::True && b.elem.bits() == a.elem.bits()
-            });
-            if !whole {
-                p.direct = None;
-                p.live_outs.clear();
-                p.keep = 1;
-            }
+fn gaps(p: &mut Plan) {
+    for b in p.bundles.iter().filter(|b| !b.store) {
+        // The bytes up to the last element belong to this iteration's own accesses, or to the next complete
+        // iteration's, which there must be then.
+        let last = b.off + (b.n as i64 - 1) * (b.elem.bits() as i64 / 8);
+        let whole = p.accesses.iter().any(|a| {
+            a.group == b.group && a.off >= last && p.graph.at(a.mask) == Node::True && a.elem.bits() == b.elem.bits()
+        });
+        if !whole {
+            p.direct = None;
+            p.live_outs.clear();
+            p.keep = 1;
         }
     }
-    Ok(())
 }
 
 enum Pair {
@@ -105,16 +102,22 @@ enum Pair {
     Ranges,
 }
 
-fn size(a: &Access) -> i64 {
+pub fn size(a: &Access) -> i64 {
     a.elem.bits() as i64 / 8
 }
 
-/// Bytes an access reads per element, gaps included.
-fn reach(a: &Access) -> i64 {
-    match a.stride {
-        Stride::Every(n) => size(a) * n as i64,
-        _ => size(a),
+/// Whether accesses of any two iterations of a round may change places: `Err` if some touch the same bytes, else what
+/// has to be checked for it.
+pub fn unordered(p: &Plan, a: &Access, b: &Access) -> Result<Option<Check>, ()> {
+    if a.step == b.step
+        && let Some(d) = b.start.sub(&a.start).and_then(|d| d.sconst())
+        && d.unsigned_abs() < 1 << 40
+    {
+        let lanes = p.max_lanes as i64;
+        let clash = |k: i64| d - size(a) < k * a.step && k * a.step < d + size(b);
+        return if (1 - lanes..lanes).any(clash) { Err(()) } else { Ok(None) };
     }
+    Ok(Some(range(p, a, b)))
 }
 
 fn pair(p: &Access, q: &Access, lanes: u32) -> Result<Pair, &'static str> {
@@ -123,7 +126,7 @@ fn pair(p: &Access, q: &Access, lanes: u32) -> Result<Pair, &'static str> {
     }
     let s = p.step;
     let dist: Lin = q.start.sub(&p.start).ok_or("addresses with too many parts")?;
-    let (sp, sq) = (reach(p), reach(q));
+    let (sp, sq) = (size(p), size(q));
     if let Some(d) = dist.sconst() {
         // Far apart: no overlap whatever the lanes are. Also keeps the products small.
         if d.unsigned_abs() > 1 << 40 {
@@ -150,7 +153,7 @@ fn range(p: &Plan, a: &Access, b: &Access) -> Check {
     let whole = |a: &Access| {
         let same = || p.accesses.iter().filter(|x| x.used && x.group == a.group);
         let lo = same().map(|x| x.off).min().unwrap_or(a.off);
-        let hi = same().map(|x| x.off + reach(x)).max().unwrap_or(a.off + reach(a));
+        let hi = same().map(|x| x.off + size(x)).max().unwrap_or(a.off + size(a));
         (a.group, lo, hi)
     };
     let (x, y) = (whole(a), whole(b));

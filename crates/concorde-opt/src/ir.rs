@@ -192,6 +192,8 @@ pub enum IntUnOp {
     Clz,
     Rbit,
     Bswap,
+    /// The number of set bits, of an `I32` or `I64`. Only for targets that have an instruction for it (`idiom.rs`).
+    Popcnt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

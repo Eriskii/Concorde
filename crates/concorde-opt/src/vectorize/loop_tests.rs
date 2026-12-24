@@ -160,6 +160,61 @@ impl Body<'_> {
         self.b.out(Inst::Store { ty, ptr, off, val });
     }
 
+    /// Stores all (or now and then not all) fields of a struct, computed alike or not, with other accesses in between.
+    fn store_struct(&mut self, pool: &mut Pool) {
+        let l: Vec<usize> = (0..self.arrays.len()).filter(|&a| self.arrays[a].step >= 2).collect();
+        if l.is_empty() {
+            return self.store(pool);
+        }
+        let a = self.r.pick(&l);
+        let (ty, n) = (self.arrays[a].ty, self.arrays[a].step);
+        let from = self.r.pick(&l);
+        let first = if self.r.one_in(2) { 0 } else { self.r.below(3) as i64 - 1 };
+        let (like, k) = (self.r.one_in(2), self.get(pool, ty));
+        let mut order: Vec<i64> = (0..n).collect();
+        if self.r.one_in(3) {
+            order.reverse();
+        }
+        let ptr = self.at[a];
+        let mut vals = Vec::new();
+        for &j in &order {
+            let val = if like && (self.arrays[from].ty, self.arrays[from].step) == (ty, n) {
+                self.arrays[from].hi = self.arrays[from].hi.max(j);
+                let (ptr, off) = (self.at[from], (j * ty.bytes() as i64) as i32);
+                let x = self.b.push(ty, |dst| Inst::Load { dst, ty, ptr, off });
+                let c = self.b.konst(ty, if ty.is_float() { 0 } else { j as u64 * 3 + 1 });
+                if ty.is_float() {
+                    let y = self.b.push(ty, |dst| Inst::FltBin { dst, ty, op: FltBinOp::FMul, lhs: x, rhs: k });
+                    self.b.push(ty, |dst| Inst::FltBin { dst, ty, op: FltBinOp::FAdd, lhs: y, rhs: c })
+                } else {
+                    let (lhs, rhs) = if j & 1 == 0 { (x, k) } else { (k, x) };
+                    let y = self.b.push(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::Mul, lhs, rhs });
+                    self.b.push(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::Xor, lhs: y, rhs: c })
+                }
+            } else {
+                if self.r.one_in(3) {
+                    self.load(pool);
+                }
+                self.get(pool, ty)
+            };
+            vals.push(val);
+        }
+        let at_once = self.r.one_in(2);
+        for (&j, &val) in order.iter().zip(&vals) {
+            if self.r.one_in(40) {
+                continue;
+            }
+            if !at_once && self.r.one_in(4) {
+                self.load(pool);
+            }
+            let at = first + j;
+            self.arrays[a].lo = self.arrays[a].lo.min(at);
+            self.arrays[a].hi = self.arrays[a].hi.max(at);
+            self.b.out(Inst::Store { ty, ptr, off: (at * ty.bytes() as i64) as i32, val });
+        }
+        self.arrays[a].written = true;
+    }
+
     fn cond(&mut self, pool: &Pool) -> Val {
         let ty = if self.r.one_in(3) { self.r.pick(&INTS) } else { self.main };
         if ty.is_float() {
@@ -204,7 +259,9 @@ impl Body<'_> {
                 self.b.push(ty, |dst| Inst::FltUn { dst, ty, op: FltUnOp::FNeg, src })
             }
             5 => {
-                let (src, op) = (self.get(pool, ty), self.r.pick(&[IntUnOp::Neg, IntUnOp::Not]));
+                let ops = [IntUnOp::Neg, IntUnOp::Not, IntUnOp::Popcnt];
+                let ops = if ty.bits() < 32 { &ops[..2] } else { &ops };
+                let (src, op) = (self.get(pool, ty), self.r.pick(ops));
                 self.b.push(ty, |dst| Inst::IntUn { dst, ty, op, src })
             }
             6 | 7 => {
@@ -440,6 +497,7 @@ pub fn random_case(r: &mut Rng) -> Case {
     for _ in 0..1 + g.r.below(3) {
         match g.r.below(6) {
             0 | 1 => g.load(&mut pool),
+            2 if g.r.one_in(2) => g.store_struct(&mut pool),
             2 => g.store(&pool),
             3 => g.branch(&mut pool, &mut now),
             _ => {
@@ -458,7 +516,7 @@ pub fn random_case(r: &mut Rng) -> Case {
         pool.extend(now.first());
     }
     if g.r.one_in(2) || accs.is_empty() {
-        g.store(&pool);
+        if g.r.one_in(3) { g.store_struct(&mut pool) } else { g.store(&pool) }
     }
     for a in &mut now {
         if g.r.one_in(2) {

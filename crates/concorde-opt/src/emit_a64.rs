@@ -662,6 +662,7 @@ impl Emitter {
                         };
                         self.push(base | (s << 5) | d);
                     }
+                    IntUnOp::Popcnt => unreachable!("selected as vector instructions"),
                 }
             }
             MInst::Extend { dst, dst_64, src_bits, signed, src } => {

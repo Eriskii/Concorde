@@ -1614,6 +1614,8 @@ impl<'a> SelCx<'a> {
                             out.push(X64Inst::Unary { dst: d, is64, op: X64UnaryOp::Lzcnt, src: clean });
                         }
                     }
+                    // (Not in the baseline; `idiom.rs` does without.)
+                    IntUnOp::Popcnt => return None,
                     IntUnOp::Rbit => {
                         if matches!(ty, Ty::I8 | Ty::I16) {
                             return None;

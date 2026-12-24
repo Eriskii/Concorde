@@ -151,8 +151,13 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
         loops_dirty |= decide(f, &mut stats);
     }
 
-    // 5. Vectorization (`-O2`/`-O3`/`-O4`).
+    // 5. Vectorization (`-O2`/`-O3`/`-O4`), of loops that are innermost once bits are counted without one.
     if cfg.vectorize {
+        if crate::check::pass(f, "loop_opt.bits", |f| crate::idiom::run(f, cfg.target)) > 0 {
+            crate::sccp::simplify_cfg(f);
+            stats.changed = true;
+            loops_dirty = true;
+        }
         let n = crate::vectorize::run(f, cfg);
         if n > 0 {
             stats.vectorized_loops += n;

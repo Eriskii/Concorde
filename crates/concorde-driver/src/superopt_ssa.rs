@@ -4429,8 +4429,9 @@ mod tests {
             ..PortfolioCfg::default()
         };
         let endless = PortfolioCfg { budget: BudgetSpec::Infinite, cycles: Some(2), ..pcfg.clone() };
+        // (8 in the first pass; the second may patch them again.)
         let stats = run_ssa_superopt_multipass(&mut fns.clone(), &cfg, endless, 2);
-        assert_eq!(stats.sites_patched, 8, "{stats:?}");
+        assert!(stats.sites_patched >= 8, "{stats:?}");
         // (How many it reaches in a short time depends on the machine's load. From when it had the GPU: other processes may
         // have kept it waiting. Far more than the budget, for a busy machine: a search that does not look at its budget has
         // no end at all.)

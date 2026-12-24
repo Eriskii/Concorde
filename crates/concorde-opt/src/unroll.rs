@@ -459,6 +459,13 @@ impl Plan {
         self.count.stay == self.header
     }
 
+    /// Where the exit test leaves the loop now: `count.exit`, or the block that unrolling the loop there put before it.
+    fn exit(&self, f: &SsaFn) -> BlockId {
+        let mut exit = self.count.exit;
+        f.blocks[self.count.block.index()].term.for_each_succ(|s| exit = if self.blocks.contains(&s) { exit } else { s });
+        exit
+    }
+
     /// Whether [`group`] knows how to.
     fn can_group(&self, f: &SsaFn) -> bool {
         let pad = |b: &Block| matches!(b.insts.last(), Some(Inst::Call(ci)) if ci.lpad == Some(self.header));
@@ -488,6 +495,7 @@ fn stay(f: &SsaFn, b: BlockId, exit: BlockId) -> BlockId {
 /// Puts `times` iterations of a loop with a known count into one. The test that ends it says "go on" in all of them but
 /// one. `whole`: they are all iterations, and the loop goes.
 fn repeat(f: &mut SsaFn, p: &Plan, times: usize, whole: bool) -> Vec<Cloned> {
+    let exit = p.exit(f);
     let clones: Vec<Cloned> = (1..times).map(|_| clone_blocks(f, &p.blocks)).collect();
     let version = |i: usize, b: BlockId| if i == 0 { b } else { clones[i - 1].block(b) };
     for i in 0..times {
@@ -503,10 +511,10 @@ fn repeat(f: &mut SsaFn, p: &Plan, times: usize, whole: bool) -> Vec<Cloned> {
     for i in 0..times {
         let b = version(i, p.count.block);
         if i != last {
-            let on = stay(f, b, p.count.exit);
+            let on = stay(f, b, exit);
             resolve(f, b, on);
         } else if whole {
-            resolve(f, b, p.count.exit);
+            resolve(f, b, exit);
         }
     }
     if whole {
@@ -521,7 +529,7 @@ fn repeat(f: &mut SsaFn, p: &Plan, times: usize, whole: bool) -> Vec<Cloned> {
 /// Puts `times` (a power of two) iterations into one, in a loop of its own before `p`, which does the rest. Returns the
 /// copies and the counter of the new loop.
 fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
-    let h = p.header;
+    let (h, exit) = (p.header, p.exit(f));
     let before = entry(f, p);
     let clones: Vec<Cloned> = (0..times).map(|_| clone_blocks(f, &p.blocks)).collect();
     let head = |i: usize| clones[i].block(h);
@@ -531,7 +539,7 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
         }
         if i + 1 < times || !p.bottom_tested() {
             let b = clones[i].block(p.count.block);
-            let on = stay(f, b, p.count.exit);
+            let on = stay(f, b, exit);
             resolve(f, b, on);
         }
     }
@@ -572,7 +580,7 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
         f.blocks[last.index()].insts.push(dec);
         let test = std::mem::replace(&mut f.blocks[last.index()].term, ne(less, head(0), after));
         f.blocks[after.index()].term = test;
-        for a in f.blocks[p.count.exit.index()].phis.iter_mut().flat_map(|p| &mut p.args) {
+        for a in f.blocks[exit.index()].phis.iter_mut().flat_map(|p| &mut p.args) {
             a.0 = if a.0 == last { after } else { a.0 };
         }
         last
@@ -754,6 +762,40 @@ mod tests {
         b.to(2);
         b.ret(&[j]);
         b.f
+    }
+
+    /// Loops that double a number `n` times, each one the exit of the one before it, and all but the first with another
+    /// way in: unrolling one puts a block in front of it, which is where the one before it leaves to from then on.
+    #[test]
+    fn a_loop_right_after_a_loop() {
+        for loops in 2..5u32 {
+            let (mut b, ps) = Build::new(3, loops as usize + 2);
+            let (n, zero) = (ps[0], b.konst(0));
+            b.br_imm(ICmpOp::ULt, ps[1], 5, 1, 2);
+            let mut x = ps[2];
+            for l in 1..=loops {
+                b.to(l);
+                let mut ways = vec![(l - 1, zero)];
+                let mut from = vec![(l - 1, x)];
+                if l == 2 {
+                    ways = vec![(0, zero), (1, zero)];
+                    from = vec![(0, ps[2]), (1, x)];
+                }
+                let (i, v) = (b.phi(&ways), b.phi(&from));
+                x = b.bin(IntBinOp::Add, v, v);
+                let j = b.imm(IntBinOp::Add, i, 1);
+                b.arg(i, l, j);
+                b.arg(v, l, x);
+                b.br(ICmpOp::ULt, j, n, l, l + 1);
+            }
+            b.to(loops + 1);
+            b.ret(&[x]);
+            let before = b.f;
+            assert_eq!(before.verify(), Ok(()));
+            let mut f = before.clone();
+            assert_eq!(partial(&mut f, 3, &mut Vec::new()), loops as usize);
+            (0..40).for_each(|seed| check(&before, &f, seed));
+        }
     }
 
     fn loops(f: &SsaFn) -> usize {

@@ -8,6 +8,7 @@ use crate::ir::{
 };
 use crate::isel::{AluOp, Cond, CsOp, MCallTarget, MFunc, MInst, MemSize, RegClass, VReg};
 use crate::regalloc::{SCRATCH_FPR, SCRATCH_GPR};
+use crate::timing::scope;
 
 /// Top-level native ARM64 backend entrypoint: `isel -> regalloc -> peep_a64 -> emit_a64`.
 /// Returns `None` cleanly on any unsupported construct so `concorde-opt` falls back seamlessly to stencil emission.
@@ -27,11 +28,17 @@ pub(crate) fn compile_fn_for_target_with_opts(
     run_peep: bool,
     run_sched: bool,
 ) -> Option<NativeFn> {
+    let t = scope("a64.isel");
     let mut mf = crate::isel::select_fn(f)?;
+    drop(t);
+    let t = scope("a64.regalloc");
     crate::regalloc::allocate(&mut mf)?;
+    drop(t);
     if run_peep {
+        let _t = scope("a64.peep");
         crate::peep_a64::run_with_opts(&mut mf, run_sched);
     }
+    let _t = scope("a64.emit");
     emit_mfunc_for_target(&mf, target)
 }
 

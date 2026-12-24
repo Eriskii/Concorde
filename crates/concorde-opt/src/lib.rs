@@ -70,6 +70,7 @@ pub mod sccp;
 pub mod sched_a64;
 pub mod sink;
 pub mod sroa;
+pub mod timing;
 pub mod unroll;
 pub mod vectorize;
 mod verify;
@@ -247,7 +248,11 @@ where
     let prom_cnt = AtomicUsize::new(0);
     let fns_raw = DisjointMut::new(&mut fns);
     pool.for_each_claimed(n_funcs, 8, |fid| {
-        if let Some(mut f) = lift::lift_fn_from_view(&lift_view, fid as u32) {
+        let t = timing::scope("lift");
+        let lifted = lift::lift_fn_from_view(&lift_view, fid as u32);
+        drop(t);
+        if let Some(mut f) = lifted {
+            let _t = timing::function("1: clean up", &f);
             lifted_cnt.fetch_add(1, Ordering::Relaxed);
             check::made(&f, "lift");
             // `mem2reg` first promotes pointer temp slots so `sroa` sees direct `StackAddr -> Load/Store` SSA chains;
@@ -291,6 +296,9 @@ where
     stats.lifted_fns = lifted_cnt.load(Ordering::Relaxed);
     dump::all(&fns, "lift");
     stats.lift_ms = t_lift.elapsed().as_secs_f64() * 1000.0;
+    timing::phase("1 lift, clean up", t_lift);
+    timing::census("lifted", &fns);
+    let t_attrs = Instant::now();
     // Reuse `LiftView`'s precomputed `fn_ranges` across `ReadOnlyData`, `inline`, and `layout` (saving 5-6 full
     // scans of `m.ops`), while immediately releasing the immutable borrow on `m`!
     let fn_ranges = lift_view.fn_ranges;
@@ -323,6 +331,7 @@ where
             let has_data = f.blocks.iter().any(|b| {
                 b.insts.iter().any(|i| matches!(i, Inst::GlobalAddr { kind: ir::GlobalKind::Data(_), .. }))
             });
+            let _t = timing::function("1.6: constant data", f);
             if has_data && sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_ref) && !bisect.skip_gvn {
                 gvn::run_with_attrs(f, 1, fn_attrs_opt);
             }
@@ -333,6 +342,7 @@ where
     // At `-O3`/`-O4`, Round 1 runs true bottom-up CGSCC (`inline -> mem2reg -> sroa -> sccp -> gvn(1) -> resummarize`
     // at every SCC level so collapsed atomics, `Sharded`, `RawTable`, `Option::decode`, `DroplessArena`, `leb128`
     // cascade cleanly!), followed by root-simplification + Round 2 to inline newly devirtualized `eq` closures!
+    timing::phase("1.5 attributes, data", t_attrs);
     let t_inl = Instant::now();
     inline::mark_cold_fns(&mut fns, m);
     let mut ran_mid_round = false;
@@ -358,6 +368,9 @@ where
         let (inl1, inlined_r1, cgscc_simp) =
             inline::run_with_cgscc(&mut fns, m, &cfg, Some(fn_ranges_ref), Some(&cgscc_r1));
         stats.inlined_calls = inl1;
+        timing::phase("2 inline, round 1", t_inl);
+        timing::census("inlined once", &fns);
+        let t_mid = Instant::now();
         if inl1 > 0 && matches!(cfg.opt_mode, 3 | 4) {
             ran_mid_round = true;
             // Simplify top-level roots (`inlined_r1 && !cgscc_simp`) and `pruned_s15` functions (skipping functions
@@ -375,6 +388,7 @@ where
                     && !f.is_cold
                     && !inline::is_cold_diag_caller_name(&f.name);
                 let mut mid_ch = false;
+                let _t = timing::function("2: clean up", f);
                 if touched {
                     let has_live_slots = f.slots.iter().any(|s| !s.dead);
                     let mut p_tot = if bisect.skip_mem2reg || !has_live_slots { 0 } else { mem2reg::run(f) };
@@ -424,6 +438,8 @@ where
             });
             // Re-analyze `FnAttrs` & prune newly-`NO_UNWIND` cleanup landing pads BEFORE Round-2 inlining so
             // callers (`intern_predicate`/`intern_ty`/`mk_args`/`mk_type_list`) shed dead lpads and inline cleanly!
+            timing::phase("2 clean up", t_mid);
+            let t_r2 = Instant::now();
             if !bisect.skip_attrs {
                 let (mid_attrs, _, _) = attrs::analyze_and_prune_tracking_opts(&mut fns, m, false);
                 fn_attrs = mid_attrs;
@@ -444,6 +460,7 @@ where
             };
             let (inl2, mod2) = inline::run_round2_with_cgscc(&mut fns, m, &cfg, Some(fn_ranges_ref), Some(&cgscc_r2));
             stats.inlined_calls += inl2;
+            timing::phase("2 inline, round 2", t_r2);
             inlined_r1_vec = inlined_r1;
             inlined_r2 = mod2;
         }
@@ -451,6 +468,8 @@ where
     stats.inline_ms = t_inl.elapsed().as_secs_f64() * 1000.0;
     dump::all(&fns, "inline");
 
+    timing::census("inlined", &fns);
+    let t_attrs = Instant::now();
     // Finalize full `FnAttrs` (including interprocedural `no_capture` + `sret_copy` at `-O2`+) & prune dead lpads!
     if !bisect.skip_attrs {
         let (post_attrs, _, p_post) = attrs::analyze_and_prune_tracking_opts(&mut fns, m, cfg.opt_mode >= 2);
@@ -459,6 +478,7 @@ where
     }
 
     // Stage 3: Post-inline parallel mid-end + loop optimizations + intra-function block layout.
+    timing::phase("2.5 attributes", t_attrs);
     let t_mid = Instant::now();
     let vec_cnt = AtomicUsize::new(0);
     let bce_cnt = AtomicUsize::new(0);
@@ -486,6 +506,7 @@ where
         // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
         let slot = unsafe { fns_raw.get_mut(fid) };
         let Some(f) = slot.as_mut() else { return };
+        let _t = timing::function("3: middle", f);
         // Post-inline `mem2reg -> lower_mem_intrinsics -> (sroa(with copy-elision) -> mem2reg)x2` eliminates
         // `Arena::alloc` 56B/64B stack bounces AND unlocks cross-crate struct/slice/Option/Iter scalarization!
         // Only treat mid-round work as already done when `fid` actually ran mid-round (`touched_mid`) AND was not
@@ -603,6 +624,8 @@ where
     stats.bce_removed = bce_cnt.load(Ordering::Relaxed);
     stats.tce_applied = tce_cnt.load(Ordering::Relaxed);
     stats.mid_opt_ms = t_mid.elapsed().as_secs_f64() * 1000.0;
+    timing::phase("3 middle", t_mid);
+    timing::census("optimized", &fns);
 
     dump::all(&fns, "final");
     // Stage 3.5: Optional post-mid-end hook (Wave 65 SOTA superoptimizer directly on native `SsaFn`s).
@@ -628,6 +651,7 @@ where
             return;
         }
         let Some(f) = fns_ref[fid].as_ref() else { return };
+        let _t = timing::function("5: back end", f);
         let compiled = match target {
             OptTarget::Arm64Macos => {
                 emit_a64::compile_fn_for_target_with_opts(f, emit_a64::A64Target::Macos, run_peep, run_sched)
@@ -648,6 +672,8 @@ where
     stats.native_fns = native_cnt.load(Ordering::Relaxed);
     stats.fallback_fns = n_funcs.saturating_sub(stats.native_fns);
     stats.backend_ms = t_back.elapsed().as_secs_f64() * 1000.0;
+    timing::phase("5 back end", t_back);
+    timing::report();
 
     // Release 100k+ `SsaFn` heap graphs in parallel across `shared_pool()` instead of serially on the main thread!
     if n_funcs >= 256 {

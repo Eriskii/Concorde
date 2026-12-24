@@ -18,15 +18,23 @@ pub mod regalloc;
 use concorde_codegen::ir::{NativeCallSite, NativeFn, NativeReloc, NativeUnwind};
 
 use crate::ir::SsaFn;
+use crate::timing::scope;
 use mir::{X64CompiledFn, X64Reloc};
 
 /// Compiles one optimized `SsaFn` to raw [`X64CompiledFn`] bytes (`None` -> seamless fallback to stencils).
 pub fn compile_fn_raw(f: &SsaFn) -> Option<X64CompiledFn> {
+    let time = scope("x64.isel");
     let mut mf = isel::select_fn(f)?;
+    drop(time);
+    let time = scope("x64.regalloc");
     if !regalloc::allocate(&mut mf) {
         return None;
     }
+    drop(time);
+    let time = scope("x64.peep");
     peep::run(&mut mf);
+    drop(time);
+    let _time = scope("x64.emit");
     emit::emit_fn(&mf)
 }
 

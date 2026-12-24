@@ -355,8 +355,13 @@ fn compute_liveness(mf: &X64Func, n_vregs: usize, n_words: usize) -> (Vec<u64>, 
     let n_blocks = mf.blocks.len();
     let mut use_sets = vec![0u64; n_blocks * n_words];
     let mut def_sets = vec![0u64; n_blocks * n_words];
+    // (block, landing pad, vreg): the block sets the vreg only after its call with that landing pad (the values for the
+    // phis of the next block), so the landing pad gets the value that the vreg had on entry.
+    let mut after_call: Vec<(u32, u32, u32)> = Vec::new();
+    let mut lpads: Vec<u32> = Vec::new();
     for (bi, blk) in mf.blocks.iter().enumerate() {
         let base = bi * n_words;
+        lpads.clear();
         for inst in &blk.insts {
             for_each_vreg_use(inst, |v| {
                 let idx = v.index();
@@ -373,9 +378,17 @@ fn compute_liveness(mf: &X64Func, n_vregs: usize, n_words: usize) -> (Vec<u64>, 
                 if idx < n_vregs {
                     let w = idx >> 6;
                     let bit = 1u64 << (idx & 63);
+                    if ((def_sets[base + w] | use_sets[base + w]) & bit) == 0 {
+                        after_call.extend(lpads.iter().map(|&lp| (bi as u32, lp, v.0)));
+                    }
                     def_sets[base + w] |= bit;
                 }
             });
+            if let X64Inst::Call { lpad: Some(lp), .. } = *inst
+                && (lp as usize) < n_blocks
+            {
+                lpads.push(lp);
+            }
         }
     }
 
@@ -402,20 +415,29 @@ fn compute_liveness(mf: &X64Func, n_vregs: usize, n_words: usize) -> (Vec<u64>, 
             }
             for w in 0..n_words {
                 let old = live_in[base + w];
-                let nw = use_sets[base + w] | (live_out[base + w] & !def_sets[base + w]);
+                let nw = old | use_sets[base + w] | (live_out[base + w] & !def_sets[base + w]);
                 if nw != old {
                     live_in[base + w] = nw;
                     changed = true;
                 }
             }
         }
+        for &(bi, lp, v) in &after_call {
+            let (w, bit) = ((v >> 6) as usize, 1u64 << (v & 63));
+            let at = bi as usize * n_words + w;
+            if live_in[lp as usize * n_words + w] & bit != 0 && live_in[at] & bit == 0 {
+                live_in[at] |= bit;
+                changed = true;
+            }
+        }
     }
     (live_in, live_out)
 }
 
-/// Exact interference check between two virtual registers `a` and `b` using precomputed `live_out` bitsets.
+/// Exact interference check between two virtual registers `a` and `b` using precomputed `live_in` and `live_out` bitsets.
 fn vregs_interfere_indexed(
     mf: &X64Func,
+    live_in: &[u64],
     live_out: &[u64],
     n_words: usize,
     a: u32,
@@ -443,6 +465,17 @@ fn vregs_interfere_indexed(
             return true;
         }
         for inst in blk.insts.iter().rev() {
+            // Where a call unwinds to needs its values during the call, also those that are set anew after it.
+            if let X64Inst::Call { lpad: Some(lp), .. } = *inst
+                && (lp as usize) < mf.blocks.len()
+            {
+                let base = lp as usize * n_words;
+                la |= live_in[base + aw] & ab != 0;
+                lb |= live_in[base + bw] & bb != 0;
+                if la && lb {
+                    return true;
+                }
+            }
             match inst {
                 X64Inst::ParCopy(moves) => {
                     let (mut def_a, mut def_b, mut use_a, mut use_b) = (false, false, false, false);
@@ -1035,7 +1068,7 @@ fn coalesce_parcopies(mf: &mut X64Func, n_vregs: usize, n_words: usize, live_in:
         {
             continue;
         }
-        if vregs_interfere_indexed(mf, live_out, n_words, a, b, &vreg_blocks) {
+        if vregs_interfere_indexed(mf, live_in, live_out, n_words, a, b, &vreg_blocks) {
             continue;
         }
         uf[b as usize] = a;
@@ -3614,5 +3647,60 @@ mod tests {
             "look-ahead hint avoidance must keep R9 free so Lea emits directly into R9: {:?}",
             mf2.blocks[0].insts
         );
+    }
+
+    /// A loop: `b1` makes `next`, `b2` calls with landing pad `b3` and then sets `i = next`; `b3` returns `i` or `other`.
+    fn loop_with_landing_pad(pad_needs_i: bool) -> (X64Func, [X64Reg; 3]) {
+        let mut mf = empty_fn();
+        let [i, next, other] = [0; 3].map(|_| mf.new_vreg(X64RegClass::Gpr));
+        let copy = |dst, src| X64Inst::ParCopy(vec![X64CopyMove { dst, src, class: X64RegClass::Gpr }]);
+        let call = X64Inst::Call {
+            target: X64CallTarget::Direct(1),
+            arg_gpr_mask: 1 << RDI,
+            arg_xmm_mask: 0,
+            ret_gpr_mask: 0,
+            ret_xmm_mask: 0,
+            clobber_gpr: CALLER_SAVED_GPR_MASK,
+            clobber_xmm: CALLER_SAVED_XMM_MASK,
+            lpad: Some(3),
+            lpad_catch: false,
+        };
+        let blocks = [
+            (vec![copy(i, X64Reg::phys(RDI)), copy(other, X64Reg::phys(RSI)), X64Inst::Jmp(1)], vec![1]),
+            (
+                vec![X64Inst::Lea { dst: next, mem: X64Mem::BaseDisp { base: i, disp: 1 } }, X64Inst::Jmp(2)],
+                vec![2],
+            ),
+            (vec![copy(X64Reg::phys(RDI), next), call, copy(i, next), X64Inst::Jmp(1)], vec![3, 1]),
+            (
+                vec![
+                    copy(X64Reg::phys(RAX), if pad_needs_i { i } else { other }),
+                    X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
+                ],
+                vec![],
+            ),
+        ];
+        mf.has_calls = true;
+        mf.blocks = blocks.map(|(insts, succs)| X64Block { insts, succs, loop_depth: 0, is_cold: false }).into();
+        (mf, [i, next, other])
+    }
+
+    #[test]
+    fn a_landing_pad_gets_the_value_from_before_the_call() {
+        for pad_needs_i in [true, false] {
+            let (mut mf, [i, next, _]) = loop_with_landing_pad(pad_needs_i);
+            let (live_in, live_out) = compute_liveness(&mf, 3, 1);
+            // `i` is live from `b0` on, through `b2`, although `b2` sets it.
+            assert_eq!(live_in[2] >> i.0 & 1 != 0, pad_needs_i);
+            assert_eq!(live_out[1] >> i.0 & 1 != 0, pad_needs_i);
+            // `next` may take the register of `i` only if `b3` does not read `i`.
+            let blocks = [vec![0, 1, 2, 3], vec![1, 2], vec![0, 3]];
+            assert_eq!(vregs_interfere_indexed(&mf, &live_in, &live_out, 1, i.0, next.0, &blocks), pad_needs_i);
+            assert!(allocate(&mut mf));
+            assert_all_phys_and_tied(&mf);
+            let in_loop = mf.blocks[1].insts.iter().chain(&mf.blocks[2].insts);
+            let copies = in_loop.filter(|x| matches!(x, X64Inst::Mov { dst, .. } if *dst != X64Reg::phys(RDI))).count();
+            assert_eq!(copies, pad_needs_i as usize, "{:?}", mf.blocks);
+        }
     }
 }

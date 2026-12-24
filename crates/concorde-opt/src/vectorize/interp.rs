@@ -150,6 +150,7 @@ fn int_un(ty: Ty, op: IntUnOp, a: u128) -> u128 {
         IntUnOp::Clz => (a.leading_zeros() - (128 - bits)) as u128,
         IntUnOp::Rbit => a.reverse_bits() >> (128 - bits),
         IntUnOp::Bswap => a.swap_bytes() >> (128 - bits),
+        IntUnOp::Popcnt => a.count_ones() as u128,
     }
 }
 

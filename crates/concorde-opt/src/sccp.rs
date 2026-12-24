@@ -135,6 +135,7 @@ pub(crate) fn fold_int_un(ty: Ty, op: IntUnOp, src: u64) -> Option<u64> {
             Ty::I32 => (a as u32).swap_bytes() as u64,
             _ => a.swap_bytes(),
         },
+        IntUnOp::Popcnt => a.count_ones() as u64,
     };
     Some(res & mask)
 }

@@ -22,6 +22,7 @@
 
 use concorde_cpu::FxMap;
 
+use super::bundle::{Bundle, element};
 use super::deps::clashing;
 use super::expr::{Cmp, Conv, Graph, Id, Node, lane_mask};
 use super::legal::{Access, Check, LiveOut, Plan, Red, RedKind, Stride, identity};
@@ -53,7 +54,10 @@ struct Gen<'a> {
     consts: FxMap<(u64, u64), Val>,
     memo: FxMap<(Id, VecElem, u32), Val>,
     /// Vectors loaded for strided accesses, by group and offset.
-    raw: FxMap<(u32, i64), Val>,
+    /// The vectors of loaded bundles as they lie in memory, by bundle and number.
+    raw: FxMap<(u32, u32), Val>,
+    /// Shuffles done on them.
+    mixed: FxMap<(VecBinOp, VecElem, Val, Val), Val>,
     /// Recurrences needed as vectors.
     ivs: Vec<(u32, VecElem)>,
     /// Lanes of the loop being generated.
@@ -110,6 +114,8 @@ fn elem_of(n: Node) -> Option<VecElem> {
         | Node::Const { elem, .. }
         | Node::Iv { elem, .. }
         | Node::Load { elem, .. }
+        | Node::Raw { elem, .. }
+        | Node::Cycle { elem, .. }
         | Node::Acc { elem, .. }
         | Node::Un { elem, .. }
         | Node::Bin { elem, .. }
@@ -164,6 +170,7 @@ fn generate(
         consts: FxMap::default(),
         memo: FxMap::default(),
         raw: FxMap::default(),
+        mixed: FxMap::default(),
         ivs: Vec::new(),
         lanes: vf,
         st: State { ptrs: Vec::new(), ivs: Vec::new(), accs: Vec::new() },
@@ -359,7 +366,7 @@ fn can_tail(p: &Plan, seen: &[bool], target: OptTarget, e: VecElem) -> bool {
         ok &= has(VecOp::Un(VecUnOp::ExtLoS), e) && has(VecOp::Un(VecUnOp::ExtHiS), e);
         e = e.widen().expect("a wider type exists");
     }
-    ok && !p.reds.iter().any(|r| matches!(r.kind, RedKind::Ordered(_)))
+    ok && !p.reds.iter().any(|r| matches!(r.kind, RedKind::Ordered(_))) && !p.bundles.iter().any(|b| b.store)
 }
 
 fn br_imm(op: ICmpOp, lhs: Val, imm: u64, then_bb: BlockId, else_bb: BlockId) -> Terminator {
@@ -635,7 +642,10 @@ impl Gen<'_> {
     /// Finds the nodes that are the same on every iteration, and the recurrences needed.
     fn find_fixed(&mut self, seen: &[bool]) {
         for (i, &n) in self.p.graph.nodes.iter().enumerate() {
-            let mut fixed = !matches!(n, Node::Iv { .. } | Node::Load { .. } | Node::Acc { .. });
+            let mut fixed = !matches!(
+                n,
+                Node::Iv { .. } | Node::Load { .. } | Node::Acc { .. } | Node::Raw { .. } | Node::Cycle { .. }
+            );
             if let Node::Load { acc, .. } = n {
                 fixed = self.p.accesses[acc as usize].stride == Stride::Same;
             }
@@ -749,6 +759,7 @@ impl Gen<'_> {
         self.lanes = lanes;
         self.memo.clear();
         self.raw.clear();
+        self.mixed.clear();
         let head = new_block(self.f);
         self.f.blocks[from.index()].term = Terminator::Jump(head);
         self.cur = head;
@@ -848,7 +859,14 @@ impl Gen<'_> {
     fn accesses(&mut self) {
         for i in 0..self.p.accesses.len() {
             let a = &self.p.accesses[i];
-            if a.used && a.store {
+            if let Some(b) = a.bundle {
+                let bundle = &self.p.bundles[b as usize];
+                match bundle.store {
+                    _ if bundle.at != i as u32 => {}
+                    true => self.store_bundle(bundle),
+                    false => self.load_bundle(b, bundle),
+                }
+            } else if a.used && a.store {
                 self.store(a);
             } else if a.used && a.stride != Stride::Same {
                 self.load(a, i as u32);
@@ -862,6 +880,7 @@ impl Gen<'_> {
         self.lanes = vf;
         self.memo.clear();
         self.raw.clear();
+        self.mixed.clear();
         // Everything moves back by the iterations that are done twice.
         let vfs = self.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: vf as u64 });
         let back = self.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: vfs, rhs: left });
@@ -987,43 +1006,104 @@ impl Gen<'_> {
     }
 
     fn load(&mut self, a: &Access, acc: u32) {
-        let Stride::Every(n) = a.stride else {
-            for k in 0..self.parts(a.elem) {
-                let v = self.vload(a, k);
-                self.keep_load(a.elem, acc, k, v);
-            }
-            return;
-        };
-        // Members of one element share the loads: `[a0 b0 a1 b1 ..]` gives `[a0 a1 ..]` and `[b0 b1 ..]`.
-        let size = a.elem.bits() as i64 / 8;
-        let base = (self.p.accesses.iter())
-            .filter(|b| b.used && (b.group, b.stride, b.elem.bits()) == (a.group, a.stride, a.elem.bits()))
-            .map(|b| b.off)
-            .filter(|o| (0..n as i64 * size).contains(&(a.off - o)) && (a.off - o) % size == 0)
-            .min()
-            .expect("the access itself");
-        let stores = self.p.accesses.iter().any(|b| b.store && b.group == a.group);
-        let at = (a.off - base) / size;
         for k in 0..self.parts(a.elem) {
-            let mut v: Vec<Val> = (0..n)
-                .map(|j| {
-                    let off = base + ((k * n + j) * 16) as i64;
-                    if let Some(&v) = self.raw.get(&(a.group, off)).filter(|_| !stores) {
-                        return v;
-                    }
-                    let ptr = self.st.ptrs[a.group as usize];
-                    let v = self.push(Ty::V128, |dst| Inst::VecLoad { dst, ptr, off: off as i32 });
-                    self.raw.insert((a.group, off), v);
-                    v
-                })
-                .collect();
-            let mut at = at;
-            while v.len() > 1 {
-                let op = if at & 1 == 0 { VecBinOp::UnzipEven } else { VecBinOp::UnzipOdd };
-                v = v.chunks(2).map(|c| self.bin(a.elem, op, c[0], c[1])).collect();
-                at >>= 1;
+            let v = self.vload(a, k);
+            self.keep_load(a.elem, acc, k, v);
+        }
+    }
+
+    fn load_bundle(&mut self, id: u32, b: &Bundle) {
+        let ptr = self.st.ptrs[b.group as usize];
+        for r in 0..b.n * self.parts(b.elem) {
+            let off = (b.off + r as i64 * 16) as i32;
+            let v = self.push(Ty::V128, |dst| Inst::VecLoad { dst, ptr, off });
+            self.raw.insert((id, r), v);
+        }
+    }
+
+    /// Part `k` of element `at` of a loaded bundle.
+    fn unweave(&mut self, bundle: u32, at: u32, k: u32) -> Val {
+        let b = &self.p.bundles[bundle as usize];
+        let mut v: Vec<Val> = (0..b.n).map(|j| self.raw[&(bundle, k * b.n + j)]).collect();
+        if b.n == 3 {
+            let lanes = b.elem.lanes() as u32;
+            // Lane `i` is lane `3 * i + at` of the three vectors.
+            let pick = |j: u32| move |i: u32| Some(3 * i + at).filter(|l| l / lanes == j).map(|l| l % lanes);
+            return self.pick3(b.elem, &v, pick);
+        }
+        let mut at = at;
+        while v.len() > 1 {
+            let op = if at & 1 == 0 { VecBinOp::UnzipEven } else { VecBinOp::UnzipOdd };
+            v = v.chunks(2).map(|c| self.mix(b.elem, op, c[0], c[1])).collect();
+            at >>= 1;
+        }
+        v[0]
+    }
+
+    /// A vector whose lane `i` is lane `pick(j)(i)` of `v[j]`, for the one `j` that has it.
+    fn pick3<P: Fn(u32) -> Option<u32>>(&mut self, e: VecElem, v: &[Val], pick: impl Fn(u32) -> P) -> Val {
+        self.need(VecOp::Tbl, VecElem::I8);
+        let size = e.bits() / 8;
+        let mut out = None;
+        for (j, &table) in v.iter().enumerate() {
+            let p = pick(j as u32);
+            let byte = |b: u64| p(b as u32 / size).map_or(0xFF, |l| (l * size + b as u32 % size) as u64);
+            let idx = self.lanes_const(VecElem::I8, byte);
+            let x = self.push(Ty::V128, |dst| Inst::VecTbl { dst, table, idx });
+            out = Some(out.map_or(x, |o| self.bin(VecElem::I8, VecBinOp::Or, o, x)));
+        }
+        out.expect("three vectors")
+    }
+
+    fn mix(&mut self, e: VecElem, op: VecBinOp, a: Val, b: Val) -> Val {
+        if let Some(&v) = self.mixed.get(&(op, e, a, b)) {
+            return v;
+        }
+        let v = self.bin(e, op, a, b);
+        self.mixed.insert((op, e, a, b), v);
+        v
+    }
+
+    fn store_bundle(&mut self, b: &Bundle) {
+        let parts = self.parts(b.elem);
+        let mut out = Vec::new();
+        for r in 0..b.n * parts {
+            match b.row {
+                Some(row) => out.push(self.value(row, r)),
+                None if r % b.n == 0 => {
+                    let ids = b.stores.map(|s| self.p.accesses[s as usize].value);
+                    let v: Vec<Val> =
+                        ids[..b.n as usize].iter().map(|i| self.value(i.expect("a store"), r / b.n)).collect();
+                    out.extend(self.weave(b.elem, &v));
+                }
+                None => {}
             }
-            self.keep_load(a.elem, acc, k, v[0]);
+        }
+        let ptr = self.st.ptrs[b.group as usize];
+        for (r, val) in out.into_iter().enumerate() {
+            self.out(Inst::VecStore { ptr, off: (b.off + r as i64 * 16) as i32, val });
+        }
+    }
+
+    /// The lanes of `v[0]`, `v[1]`, .. in turns.
+    fn weave(&mut self, e: VecElem, v: &[Val]) -> Vec<Val> {
+        let mut zip = |a, b| [self.bin(e, VecBinOp::ZipLo, a, b), self.bin(e, VecBinOp::ZipHi, a, b)];
+        match *v {
+            [a, b] => zip(a, b).to_vec(),
+            [a, b, c, d] => {
+                let (x, y) = (zip(a, c), zip(b, d));
+                [zip(x[0], y[0]), zip(x[1], y[1])].concat()
+            }
+            _ => {
+                let lanes = e.lanes() as u32;
+                // Lane `i` of vector `r` is lane `l / 3` of `v[l % 3]`, with `l` its place in all three.
+                (0..3)
+                    .map(|r| {
+                        let pick = |j: u32| move |i: u32| Some(r * lanes + i).filter(|l| l % 3 == j).map(|l| l / 3);
+                        self.pick3(e, v, pick)
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -1160,6 +1240,15 @@ impl Gen<'_> {
     }
 
     fn un(&mut self, elem: VecElem, op: VecUnOp, src: Val) -> Val {
+        if op == VecUnOp::Popcnt && elem != VecElem::I8 {
+            // Bits per byte, added up to the width of the lanes.
+            let (mut e, mut v) = (VecElem::I8, self.un(VecElem::I8, op, src));
+            while e != elem {
+                v = self.un(e, VecUnOp::AddPairsWideU, v);
+                e = e.widen().expect("narrower than the lanes");
+            }
+            return v;
+        }
         self.need(VecOp::Un(op), elem);
         self.push(Ty::V128, |dst| Inst::VecUn { dst, elem, op, src })
     }
@@ -1208,9 +1297,17 @@ impl Gen<'_> {
                 let by = self.iv_step(iv, elem, k * elem.lanes() as u32);
                 self.bin(elem, B::Add, v, by)
             }
+            Node::Raw { bundle, .. } => self.raw[&(bundle, k)],
+            Node::Cycle { n, vals, .. } => {
+                let first = k as u64 * elem.lanes() as u64;
+                self.lanes_const(elem, |i| vals[((first + i) % n as u64) as usize])
+            }
             Node::Load { acc, .. } => {
-                // Only a load from one address gets here; the others were done in their place.
+                // The other loads were done in their place, but for taking bundles apart.
                 let a = &self.p.accesses[acc as usize];
+                if let Some(b) = a.bundle {
+                    return self.unweave(b, element(self.p, a), k);
+                }
                 let l = a.start;
                 let (ptr, ty) = (self.lin(&l, Ty::Ptr), elem.scalar_ty());
                 let v = self.push(ty, |dst| Inst::Load { dst, ty, ptr, off: 0 });
@@ -1452,7 +1549,17 @@ impl Gen<'_> {
         for &(t, neg) in &r.terms {
             let g = &self.p.graph;
             let (mut n, mut signed) = (t, None);
-            while let Node::Conv { op: op @ (Conv::ZExt | Conv::SExt), a, .. } = g.at(n) {
+            loop {
+                let (op, a) = match g.at(n) {
+                    Node::Conv { op: op @ (Conv::ZExt | Conv::SExt), a, .. } => (op, a),
+                    // The low half has all of a small number (and no sign bit, if that would be extended).
+                    Node::Conv { op: Conv::Trunc, to, a, .. }
+                        if g.umax(a) <= lane_mask(to) >> (signed == Some(true)) as u32 =>
+                    {
+                        (Conv::ZExt, a)
+                    }
+                    _ => break,
+                };
                 // Once zero-extended, the sign bit of the wider type is clear and either extension is the same.
                 let s = op == Conv::SExt;
                 if signed == Some(false) && s {
@@ -1471,6 +1578,16 @@ impl Gen<'_> {
                         v.push((self.only_active(m, e, k), 1));
                     }
                     (e, !neg, true, v)
+                }
+                // The bytes' counts are as good as the lanes'.
+                Node::Un { elem, op: VecUnOp::Popcnt, a } => {
+                    let mut v = Vec::new();
+                    for k in 0..self.parts(elem) {
+                        let x = self.value(a, k);
+                        let x = self.only_active(x, elem, k);
+                        v.push((self.un(VecElem::I8, VecUnOp::Popcnt, x), 8));
+                    }
+                    (VecElem::I8, neg, false, v)
                 }
                 _ => {
                     let e = g.elem(n).expect("a value");

@@ -827,7 +827,7 @@ impl<'a> Walk<'a> {
                     self.binary_of(b, i, dst, ty, op, x, y);
                 }
             }
-            Inst::IntUn { dst, ty, op: IntUnOp::Clz, .. } => self.at_most(node(dst), ty.bits() as i128),
+            Inst::IntUn { dst, ty, op: IntUnOp::Clz | IntUnOp::Popcnt, .. } => self.at_most(node(dst), ty.bits() as i128),
             Inst::ICmp { dst, ty, op, lhs, rhs } => {
                 let r = self.decide(ty, op, lhs, Ok(rhs));
                 self.flag(b, i, dst, r);

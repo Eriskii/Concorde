@@ -5,7 +5,7 @@
 //! register fields zero. Accumulating forms (`mla`, `smlal`, `uadalp`, `uaddw`, `usra`, `bic`, ..) are fused here from
 //! the plain operations.
 
-use crate::ir::{Inst, IntUnOp, Val, VecBinOp, VecElem, VecRedOp, VecUnOp};
+use crate::ir::{Inst, IntUnOp, Ty, Val, VecBinOp, VecElem, VecRedOp, VecUnOp};
 use crate::isel::{MInst, RegClass, SelCx, VReg};
 
 /// `size` field (bits 22-23) of an integer lane type.
@@ -243,6 +243,16 @@ impl SelCx<'_> {
     }
 
     /// Selects a `Vec*` instruction other than loads and stores. `None`: NEON has no such operation.
+    /// The number of set bits of an `I32` or `I64`: bits per byte, then the sum of the bytes.
+    pub(crate) fn select_popcnt(&mut self, dst: VReg, src: VReg, ty: Ty, out: &mut Vec<MInst>) {
+        let (x, n, sum) =
+            (self.mf.new_vreg(RegClass::Fpr), self.mf.new_vreg(RegClass::Fpr), self.mf.new_vreg(RegClass::Fpr));
+        out.push(MInst::FMovGpr { dst: x, src, is64: ty.is_64(), to_fpr: true });
+        out.push(MInst::Neon1 { dst: n, src: x, word: 0x0E20_5800 }); // cnt .8b
+        out.push(MInst::Neon1 { dst: sum, src: n, word: 0x0E31_B800 }); // addv b, .8b
+        out.push(MInst::FMovGpr { dst, src: sum, is64: false, to_fpr: false });
+    }
+
     pub(crate) fn select_vec(&mut self, bi: usize, inst: &Inst, out: &mut Vec<MInst>) -> Option<()> {
         match *inst {
             Inst::VecConst { dst, lo, hi } => {

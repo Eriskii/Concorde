@@ -12,6 +12,7 @@
 
 use concorde_cpu::FxMap;
 
+use super::bundle::Bundle;
 use super::expr::{Cmp, Conv, Graph, Id, Node};
 use crate::ir::*;
 use crate::loops::LoopForest;
@@ -31,7 +32,7 @@ pub enum Stride {
     Same,
     /// The next element, or with `true` the one before.
     Next(bool),
-    /// Every second or fourth element (loads only).
+    /// Every second, third or fourth element, in a [`Bundle`].
     Every(u32),
 }
 
@@ -52,6 +53,8 @@ pub struct Access {
     pub off: i64,
     /// The vector loop needs it.
     pub used: bool,
+    /// With [`Stride::Every`], once it is used.
+    pub bundle: Option<u32>,
 }
 
 /// Addresses that move together.
@@ -125,6 +128,7 @@ pub struct Plan {
     /// In program order.
     pub accesses: Vec<Access>,
     pub groups: Vec<Group>,
+    pub bundles: Vec<Bundle>,
     pub header_ivs: Vec<HeaderIv>,
     pub reds: Vec<Red>,
     pub counts: Vec<Count>,
@@ -225,6 +229,7 @@ pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: us
         ivs: b.ivs,
         accesses: b.accesses,
         groups: Vec::new(),
+        bundles: Vec::new(),
         header_ivs,
         reds,
         counts,
@@ -305,10 +310,10 @@ impl<'a> Build<'a> {
         let stride = match step {
             0 => Some(Stride::Same),
             s if s.abs() == size => Some(Stride::Next(s < 0)),
-            s if s == 2 * size || s == 4 * size => Some(Stride::Every((s / size) as u32)),
+            s if (2..=4).contains(&(s / size)) && s % size == 0 => Some(Stride::Every((s / size) as u32)),
             _ => None,
         };
-        if store.is_some() && !matches!(stride, Some(Stride::Next(_))) {
+        if store.is_some() && !matches!(stride, Some(Stride::Next(_) | Stride::Every(_))) {
             return Err("a store that is not to the next element");
         }
         let Some(stride) = stride else {
@@ -333,6 +338,7 @@ impl<'a> Build<'a> {
             group: 0,
             off: 0,
             used: store.is_some(),
+            bundle: None,
         });
         Ok(1)
     }
@@ -564,6 +570,7 @@ impl<'a> Build<'a> {
                     IntUnOp::Neg => self.g.un(elem, U::Neg, x),
                     IntUnOp::Not => self.g.un(elem, U::Not, x),
                     IntUnOp::Clz => self.g.un(elem, U::Clz, x),
+                    IntUnOp::Popcnt => self.g.un(elem, U::Popcnt, x),
                     IntUnOp::Bswap if elem != VecElem::I8 => self.g.un(elem, U::Bswap, x),
                     _ => return None,
                 }
@@ -925,7 +932,9 @@ impl Plan {
     pub fn for_each_root(&self, mut see: impl FnMut(Id)) {
         for a in self.accesses.iter().filter(|a| a.used) {
             see(a.mask);
-            if let Some(v) = a.value {
+            // (Of a bundle, either the row or the elements.)
+            let bundle = a.bundle.map(|b| &self.bundles[b as usize]);
+            if let Some(v) = bundle.and_then(|b| b.row).or(a.value) {
                 see(v);
             }
         }

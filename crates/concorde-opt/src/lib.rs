@@ -50,6 +50,7 @@ pub mod scev;
 pub mod check;
 pub mod emit_a64;
 pub mod gvn;
+pub mod idiom;
 pub mod inline;
 pub mod ir;
 pub mod isel;

@@ -58,6 +58,17 @@ pub enum Node {
         elem: VecElem,
         acc: u32,
     },
+    /// The lanes of loaded bundle `bundle` of the plan as they lie in memory: part `k` is its `k`-th vector.
+    Raw {
+        elem: VecElem,
+        bundle: u32,
+    },
+    /// Constants for the lanes in the order of memory, which start over after `n`.
+    Cycle {
+        elem: VecElem,
+        n: u8,
+        vals: [u64; 4],
+    },
     /// Header phi `phi` of the plan at the start of the iteration (a reduction's accumulator).
     Acc {
         elem: VecElem,
@@ -196,6 +207,8 @@ impl Graph {
             | Node::Const { elem, .. }
             | Node::Iv { elem, .. }
             | Node::Load { elem, .. }
+            | Node::Raw { elem, .. }
+            | Node::Cycle { elem, .. }
             | Node::Acc { elem, .. }
             | Node::Un { elem, .. }
             | Node::Bin { elem, .. }
@@ -920,6 +933,7 @@ impl Graph {
         match self.at(n) {
             Node::Const { bits, .. } => bits,
             Node::Tri { vals, .. } => vals.into_iter().max().unwrap(),
+            Node::Cycle { n, vals, .. } => vals[..n as usize].iter().copied().max().unwrap(),
             Node::Select { t, f, .. } => max(t).max(max(f)),
             Node::Conv { op: Conv::ZExt, a, .. } => max(a),
             Node::Conv { op: Conv::Trunc, a, .. } => within(Some(max(a))),
@@ -929,7 +943,7 @@ impl Graph {
             Node::Bin { op: B::Mul, a, b, .. } => within(max(a).checked_mul(max(b))),
             Node::Un { op: VecUnOp::ShlImm(k), a, .. } => within(max(a).checked_mul(1 << k)),
             Node::Un { op: VecUnOp::UShrImm(k), a, .. } => max(a) >> k,
-            Node::Un { op: VecUnOp::Popcnt, .. } => 8,
+            Node::Un { elem, op: VecUnOp::Popcnt, .. } => elem.bits() as u64,
             _ => all,
         }
     }
@@ -943,6 +957,7 @@ fn fold_un(e: VecElem, op: VecUnOp, x: u64) -> Option<u64> {
         VecUnOp::Neg => x.wrapping_neg(),
         VecUnOp::Not => !x,
         VecUnOp::Abs => sext(e, x).wrapping_abs() as u64,
+        VecUnOp::Popcnt => (x & lane_mask(e)).count_ones() as u64,
         VecUnOp::ShlImm(k) => x << k,
         VecUnOp::UShrImm(k) => (x & lane_mask(e)) >> k,
         VecUnOp::SShrImm(k) => (sext(e, x) >> k) as u64,
@@ -1151,7 +1166,8 @@ mod tests {
                     }
                     9 => {
                         let k = rnd(e.bits() as usize) as u8;
-                        let op = [VecUnOp::ShlImm(k), VecUnOp::UShrImm(k), VecUnOp::SShrImm(k), VecUnOp::Not][rnd(4)];
+                        use VecUnOp as U;
+                        let op = [U::ShlImm(k), U::UShrImm(k), U::SShrImm(k), U::Not, U::Popcnt][rnd(5)];
                         vals.push((g.un(e, op, x.0), e, x.2.map(|x| fold_un(e, op, x).unwrap() & lane_mask(e))));
                     }
                     _ => {

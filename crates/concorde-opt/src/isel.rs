@@ -1907,6 +1907,10 @@ impl<'a> SelCx<'a> {
                 if matches!(op, IntUnOp::Clz | IntUnOp::Rbit) && !matches!(ty, Ty::I32 | Ty::I64) {
                     return None;
                 }
+                if op == IntUnOp::Popcnt {
+                    self.select_popcnt(self.vreg(dst), self.vreg(src), ty, out);
+                    return Some(());
+                }
                 if op == IntUnOp::Bswap && ty == Ty::I8 {
                     out.push(MInst::Mov { dst: self.vreg(dst), src: self.vreg(src), class: RegClass::Gpr });
                     return Some(());

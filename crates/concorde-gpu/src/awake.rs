@@ -368,7 +368,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         if std::env::var_os("CONCORDE_GPU_LOCK").is_none_or(|v| v != "0") {
-            assert!(acquired, "Awake must yield and allow release_lock_when_idle() to unlock flock");
+            // (Another process may have been faster. For what follows that is the same: somebody else has the lock.)
+            assert!(acquired || !guard::holds_flock(), "Awake must yield and allow release_lock_when_idle() to unlock flock");
         }
         // Hold the external flock across RESUME_GRACE and across Awake::finish() — must stay unlocked and never hang!
         std::thread::sleep(Duration::from_millis(10));

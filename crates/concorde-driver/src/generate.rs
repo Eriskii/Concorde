@@ -402,6 +402,7 @@ pub(crate) fn codegen(
                 let _s = trace::span("codegen: concorde-opt (SSA + Fat-LTO + Native Backend)");
                 let mut ocfg = concorde_opt::OptConfig::for_mode_target(mode, opt_target);
                 ocfg.x64_features = x64_features(cfg, ocfg.x64_features);
+                ocfg.elf_lib = cfg.target.is_elf() && cfg.output_kind != crate::pipeline::OutputKind::Bin;
                 let st = if run_superopt {
                     let default_budget = if matches!(cfg.opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250) {
                         concorde_superopt::BudgetSpec::Duration(std::time::Duration::from_secs(10))

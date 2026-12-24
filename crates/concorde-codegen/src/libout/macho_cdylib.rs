@@ -21,8 +21,17 @@ use super::{
     push_section, push_segment, push_uleb, uleb_len, write_or_return,
 };
 
+/// The functions and statics `m` offers to other images: names, and the function or the offset in its data.
+pub(crate) fn live_exports(m: &ModuleBuf, is_live: impl Fn(u32) -> bool) -> [Vec<(String, u32)>; 2] {
+    let named = |items: &[(String, u32)], keep: &dyn Fn(u32) -> bool| -> Vec<(String, u32)> {
+        let keep = |e: &&(String, u32)| !e.0.is_empty() && !e.0.contains('\0') && keep(e.1);
+        items.iter().filter(keep).map(|(name, at)| (ensure_macho_sym(name), *at)).collect()
+    };
+    [named(&m.exports, &is_live), named(&m.data_exports, &|off| off as usize <= m.data.len())]
+}
+
 /// Build an exact `LC_DYLD_EXPORTS_TRIE` radix trie from `(symbol_name, image_offset)` pairs.
-fn build_export_trie_exact(items_in: &[(String, u64)]) -> Vec<u8> {
+pub(crate) fn build_export_trie_exact(items_in: &[(String, u64)]) -> Vec<u8> {
     if items_in.is_empty() {
         return Vec::new();
     }
@@ -450,18 +459,7 @@ pub(super) fn compile_macho_cdylib_inner(
     let extra_dylibs_size: u32 = m.dylibs.iter().map(|p| extra_len(p)).sum();
 
     // Collect live exports for `LC_DYLD_EXPORTS_TRIE` and `LC_SYMTAB`.
-    let mut live_fn_exports: Vec<(String, u32)> = Vec::new();
-    for (name, f) in &m.exports {
-        if !name.is_empty() && !name.contains('\0') && fn_is_live(*f) {
-            live_fn_exports.push((ensure_macho_sym(name), *f));
-        }
-    }
-    let mut live_data_exports: Vec<(String, u32)> = Vec::new();
-    for (name, off) in &m.data_exports {
-        if !name.is_empty() && !name.contains('\0') && (*off as usize) <= m.data.len() {
-            live_data_exports.push((ensure_macho_sym(name), *off));
-        }
-    }
+    let [live_fn_exports, live_data_exports] = live_exports(m, fn_is_live);
     let has_exports = !live_fn_exports.is_empty() || !live_data_exports.is_empty();
 
     let size_cmds: u32 = (72 + 80 * n_tsect)
@@ -620,7 +618,8 @@ pub(super) fn compile_macho_cdylib_inner(
     if dplan.tbss_size > 0 {
         push_section(&mut hdr, "__thread_bss", "__DATA", data_off + dplan.tbss_off as u64, dplan.tbss_size as u64, 0, 4, 0x12);
     }
-    push_segment(&mut hdr, "__LINKEDIT", le_off, le_vmsize, le_off, le_size, 1, 0, 0);
+    // (`__DATA` may take more pages in memory than in the file: zeroed thread-locals.)
+    push_segment(&mut hdr, "__LINKEDIT", data_off + data_seg_size, le_vmsize, le_off, le_size, 1, 0, 0);
 
     hdr.u32(0x8000_0034); // LC_DYLD_CHAINED_FIXUPS
     hdr.u32(16);
@@ -727,7 +726,8 @@ pub(super) fn compile_macho_cdylib_inner(
     }
 
     // Data + chained rebase entries (`DYLD_CHAINED_PTR_64_OFFSET`)
-    par_copy_bytes(&mut out[data_off as usize..data_off as usize + dplan.bytes.len()], &dplan.bytes);
+    let in_file = &dplan.bytes[..dplan.tbss_off as usize];
+    par_copy_bytes(&mut out[data_off as usize..data_off as usize + in_file.len()], in_file);
     for &(at, next, r) in &dplan.rebases {
         let target = match r.target {
             RelocTarget::Func(f) => text_off + func_byte(f.0),

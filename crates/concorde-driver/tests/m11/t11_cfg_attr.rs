@@ -2,8 +2,8 @@
 // `should_panic` that hold or not, a test made one by `cfg_attr`, and a test fn named by a raw identifier.
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "not on macOS")]
-fn ignored_on_macos() {
+#[cfg_attr(target_family = "unix", ignore = "not on Unix")]
+fn ignored_on_unix() {
     panic!("ignored");
 }
 

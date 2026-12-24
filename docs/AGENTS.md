@@ -130,6 +130,8 @@ non-negotiable.
     `cargo run --release -p concorde-bench --bin optfuzz -- --seeds 0:100 --modes O1,O3` does the same with random
     programs, each run several times over scribbled memory, and names the pass behind a failure (`--file F.rs`: for
     one program). The switches it uses are in `crates/concorde-opt/src/check.rs`.
+    `optfuzz --passes --seeds 0:20 --modes O2,O3` runs nothing: the compiler interprets every function of the program
+    and of std before and after each pass on made-up inputs and names the pass that changed what one does.
   - **Tests** of the crates you touch, run serially.
 - **Docs:** when a design or contract changes, update `docs/*.md` or the crate's `FORMAT.md`. Edit
   `ARCHITECTURE.md` only for facts in your area.

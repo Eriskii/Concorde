@@ -264,17 +264,29 @@ def opt_args():
 def run_built(exe, args=(), timeout=20, env=None, cwd=None):
     """Runs a program Concorde built. With `CONCORDE_TEST_SSH=<ssh_config>:<host>[:<container>]` it runs on that host (or
     in its docker container), which sees this machine's files under the same paths: colima's Linux VM, for Linux
-    `CONCORDE_TEST_TARGET`s. `env` is then passed by its differences from ours, and a death by a signal is reported as
-    subprocess does (`-N`, the shell says 128+N)."""
+    `CONCORDE_TEST_TARGET`s. `env` is then passed by its differences from ours, a death by a signal is reported as
+    subprocess does (`-N`, the shell says 128+N), and a program that runs too long is stopped there."""
     ssh = os.environ.get("CONCORDE_TEST_SSH")
     if not ssh:
         return run([exe] + list(args), timeout, env=env, cwd=cwd)
     config, host, container = (ssh.split(":") + [""])[:3]
     extra = ["%s=%s" % kv for kv in (env or {}).items() if os.environ.get(kv[0]) != kv[1]]
-    cwd, prog = cwd or os.getcwd(), ["env"] + extra + [os.path.abspath(exe)] + list(args)
+    prog = shlex.join(["env"] + extra + [os.path.abspath(exe)] + list(args))
+    # No core files (qemu writes them into the current folder). `timeout` and the shells say on their stderr when a child
+    # was killed; only the program gets the real one.
+    cmd = "ulimit -c 0; cd %s || exit; exec 3>&2 2>/dev/null; %stimeout -s KILL %s sh -c %s" % (
+        shlex.quote(cwd or os.getcwd()), "exec " if container else "", timeout, shlex.quote("exec %s 2>&3 3>&-" % prog))
     if container:
-        cmd = shlex.join(["docker", "exec", "-w", cwd, container] + prog)
-    else:
-        cmd = "cd %s && exec %s" % (shlex.quote(cwd), shlex.join(prog))
-    rc, out, err, ms = run(["ssh", "-F", config, host, cmd], timeout)
+        cmd = shlex.join(["docker", "exec", container, "sh", "-c", cmd])
+    cmd += "; exit $?"
+    for _ in range(5):
+        rc, out, err, ms = run(["ssh", "-n", "-F", config, host, cmd], timeout + 20)
+        # A signal here killed ssh, not the program: a launch crash (`launch_noise`).
+        if not (isinstance(rc, int) and rc < 0):
+            break
+    if rc == 137 and ms >= timeout * 1e3:
+        return "timeout", b"", b"", ms
+    if container:
+        # The emulator's note about a program killed by a signal.
+        err = re.sub(rb"(?m)^qemu: uncaught target signal .*\n?", b"", err)
     return (128 - rc if isinstance(rc, int) and 128 < rc < 160 else rc), out, err, ms

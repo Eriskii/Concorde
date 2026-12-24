@@ -51,6 +51,7 @@ pub mod mem2reg;
 pub mod mem_opt;
 pub mod peep_a64;
 pub mod regalloc;
+pub mod runcheck;
 pub mod sccp;
 pub mod sched_a64;
 pub mod sroa;
@@ -98,6 +99,9 @@ pub struct OptConfig {
     pub stats: bool,
     /// CPU features x86_64 code may use (the baseline of `target` unless the driver says more).
     pub x64_features: x64::X64Features,
+    /// The code goes into an ELF library (`.so`, `.a`): thread-locals through descriptors, since where they are is
+    /// known only when the library is loaded or linked.
+    pub elf_lib: bool,
 }
 
 impl OptConfig {
@@ -115,6 +119,7 @@ impl OptConfig {
             hot_cold_layout: opt_mode >= 1,
             stats,
             x64_features: x64::X64Target::baseline(target).map(|t| t.features).unwrap_or_default(),
+            elf_lib: false,
         }
     }
 }
@@ -232,6 +237,7 @@ where
     // Stage 1: Parallel lift + initial SROA/Mem2Reg/pre-inline cleanup.
     let t_lift = Instant::now();
     let lift_view = lift::LiftView::from_module(m);
+    check::begin(m, &lift_view);
     let vtable_fns = if bisect.skip_rodata { Default::default() } else { sccp::build_vtable_fn_map(m) };
     let vt_opt = (!vtable_fns.is_empty()).then_some(&vtable_fns);
     let rodata_opt = (!bisect.skip_rodata && !m.rodata.is_empty()).then_some(m.rodata.as_slice());
@@ -619,7 +625,7 @@ where
 
     // Stage 3.5: Optional post-mid-end hook (Wave 65 SOTA superoptimizer directly on native `SsaFn`s).
     post_mid_hook(&mut fns, &cfg);
-    check::finish();
+    check::finish(&fns);
 
     // Stage 4: BOLT-style hot/cold `__TEXT.__text` function layout order.
     if cfg.hot_cold_layout && !bisect.skip_layout {
@@ -646,10 +652,12 @@ where
                 emit_a64::compile_fn_for_target_with_opts(f, emit_a64::A64Target::Macos, run_peep, run_sched)
             }
             OptTarget::Arm64Linux => {
-                emit_a64::compile_fn_for_target_with_opts(f, emit_a64::A64Target::Linux, run_peep, run_sched)
+                let t = if cfg.elf_lib { emit_a64::A64Target::LinuxLib } else { emit_a64::A64Target::Linux };
+                emit_a64::compile_fn_for_target_with_opts(f, t, run_peep, run_sched)
             }
             OptTarget::X86_64Linux | OptTarget::X86_64Macos => {
-                x64::compile_fn(f, &x64::X64Target { macos: target == OptTarget::X86_64Macos, features: cfg.x64_features })
+                let macos = target == OptTarget::X86_64Macos;
+                x64::compile_fn(f, &x64::X64Target { macos, lib: cfg.elf_lib && !macos, features: cfg.x64_features })
             }
         };
         if let Some(nf) = compiled {

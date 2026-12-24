@@ -5,20 +5,21 @@ use std::time::Instant;
 
 use concorde_cpu::{FxMap, shared_pool};
 
-use crate::cpu::{CompileError, CpuTimes};
+use crate::cpu::{CompileError, CpuBackend, CpuTimes, is_bit, measure_op_at};
 use crate::elf::{
     ElfArch, ElfConfig, STB_GLOBAL, STB_WEAK, aarch64_cfi_for_prologue, build_dwarf_cies, collect_live_relocs,
     fde_byte_len, is_func_live, patch_lsda_offsets,
 };
-use crate::ir::{ModuleBuf, Op, Reloc, RelocTarget, with_far_call};
+use crate::ir::{ModuleBuf, NativeReloc, Op, Reloc, RelocTarget, with_far_call};
 use crate::macho::check_ids_opt;
+use crate::native::{self, NativeTlsMode, stencil_op_range};
 use crate::opcodes::*;
 use crate::strip::Funcs;
 use crate::x86::macho_x86::x86_cfi_for_prologue;
 
 use super::{
     DualCodePlan, align_up, align16, build_lsda_table, clear_arm64_adrp_pair, clear_arm64_tlsdesc_seq,
-    collect_live_fns, live_op_ranges, strip_leading_us, wrap_gnu_archive, write_or_return,
+    collect_live_fns, live_op_ranges, wrap_gnu_archive, write_or_return,
 };
 
 // ============================================================================
@@ -64,6 +65,234 @@ impl Drop for ElfStaticTlsGuard<'_> {
     }
 }
 
+/// What an address in the code refers to that only the linker knows.
+#[derive(Clone, Copy)]
+enum Ref {
+    /// The GOT entry of an import.
+    Got(u32),
+    Func(u32),
+    Data(u32),
+    Rodata(u32),
+    /// The TLSDESC descriptor of a thread-local.
+    Tls(u32),
+}
+
+/// The code of the object file, whichever way it was made.
+struct Code {
+    bytes: Vec<u8>,
+    /// Per `FuncId`: byte offset, `u32::MAX` if the function is not in the file.
+    func_off: Vec<u32>,
+    /// References by byte offset: of the `adrp` on ARM64, of the `disp32` (the last bytes of its instruction) on x86_64.
+    refs: Vec<(u64, Ref)>,
+    /// Offset, length, CFI instructions and exception table offset (`u32::MAX` without one) of each function.
+    eh: Vec<(u64, u64, Vec<u8>, u32)>,
+    lsda: Vec<u8>,
+}
+
+impl Code {
+    fn func_byte(&self, fid: u32) -> u64 {
+        self.func_off.get(fid as usize).copied().filter(|&o| o != u32::MAX).unwrap_or(0) as u64
+    }
+
+    fn has_func(&self, fid: u32) -> bool {
+        self.func_off.get(fid as usize).is_some_and(|&o| o != u32::MAX)
+    }
+}
+
+/// The reference of a stencil op emitted at byte `off`, if it has one (`far`: an ARM64 call through an address).
+fn stencil_ref(op: Op, far: bool, is_x86: bool, off: u64) -> Option<(u64, Ref)> {
+    let sub = with_far_call(op, far).flags & 7;
+    let (r, x86_at) = match op.code {
+        OP_CALLEXT => (Ref::Got(op.a), 7),
+        OP_GLOBALADDR if sub == 2 => (Ref::Got(op.a), 3),
+        OP_GLOBALADDR if sub == 1 => (Ref::Rodata(op.a), 3),
+        OP_GLOBALADDR if sub == 0 => (Ref::Data(op.a), 3),
+        OP_TLSADDR if sub == ELF_TLSDESC_SUB => (Ref::Tls(op.a), 3),
+        OP_FUNCADDR => (Ref::Func(op.a), 3),
+        OP_CALL if !is_x86 && sub == 1 => (Ref::Func(op.a), 0),
+        OP_TAILCALL if !is_x86 && sub == 1 => return Some((off + 8, Ref::Func(op.a))),
+        _ => return None,
+    };
+    Some((off + if is_x86 { x86_at } else { 0 }, r))
+}
+
+/// The reference of a relocation of an optimized function that starts at byte `off`; `None` for a call inside the
+/// code, which is already resolved.
+fn native_ref(r: NativeReloc, off: u64) -> Result<Option<(u64, Ref)>, CompileError> {
+    let word = |w: u32| off + 4 * w as u64;
+    let byte = |b: u32| off + b as u64;
+    Ok(Some(match r {
+        // The distance between two functions is the same wherever the code goes.
+        NativeReloc::CallFunc { .. } | NativeReloc::X64Rel32Func { .. } => return Ok(None),
+        NativeReloc::CallExt { word: w, import, .. } | NativeReloc::ExtDataGot { word: w, import } => {
+            (word(w), Ref::Got(import))
+        }
+        NativeReloc::FuncAddr { word: w, func } => (word(w), Ref::Func(func)),
+        NativeReloc::RodataAddr { word: w, off } | NativeReloc::JumpTable { word: w, jmptab: off } => {
+            (word(w), Ref::Rodata(off))
+        }
+        NativeReloc::DataAddr { word: w, off } => (word(w), Ref::Data(off)),
+        NativeReloc::Arm64TlsDescGot { word: w, tlv } => (word(w), Ref::Tls(tlv)),
+        NativeReloc::X64GotRel32Ext { off: b, import, .. } => (byte(b), Ref::Got(import)),
+        NativeReloc::X64Rel32Rodata { off: b, ro_off: o } | NativeReloc::X64Rel32JumpTable { off: b, jmptab: o } => {
+            (byte(b), Ref::Rodata(o))
+        }
+        NativeReloc::X64Rel32Data { off: b, data_off } => (byte(b), Ref::Data(data_off)),
+        NativeReloc::X64TlsDescGot { off: b, tlv } => (byte(b), Ref::Tls(tlv)),
+        NativeReloc::TlsAddr { .. }
+        | NativeReloc::Arm64TlsLocalExec { .. }
+        | NativeReloc::X64TlsLocalExec { .. }
+        | NativeReloc::X64TlvDesc { .. } => {
+            return Err(CompileError::Other(format!("{r:?} in an ELF static library: thread-locals need TLSDESC")));
+        }
+    }))
+}
+
+/// Places and emits a module of stencils only (`-O0`).
+fn stencil_code(m: &ModuleBuf, is_x86: bool, strip: bool, fr: Option<&Funcs>, tm: &mut CpuTimes) -> Result<Code, CompileError> {
+    let t = Instant::now();
+    let mut no_gpu = None;
+    let code = DualCodePlan::plan(m, is_x86, strip, fr, &mut no_gpu)?;
+    tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let t_emit = Instant::now();
+    let mut layout = [0u64; N_LAYOUT];
+    layout[LF_TEXT_WORDS as usize] = code.arm.as_ref().map_or(0, |p| p.total_words as u64);
+    let (bytes, kept_off, dead_rejects) = code.emit_bytes(m, fr, &layout, &no_gpu)?;
+    tm.dead_rejects = dead_rejects;
+    tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
+
+    let ops = m.ops();
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let op_byte_end = |i: u32| code.op_byte_or_end(fr, &kept_off, m.n_ops, i);
+
+    let mut live_fns = collect_live_fns(ops, fr);
+    let (mut lsda, lsda_recs) = build_lsda_table(m, &code, &mut live_fns)?;
+    if !lsda.is_empty() {
+        patch_lsda_offsets(&mut lsda, &lsda_recs, op_byte_end);
+    }
+    let eh = live_fns
+        .iter()
+        .filter_map(|lf| {
+            let s = op_byte_end(lf.start_op);
+            let len = op_byte_end(lf.next_live_op).saturating_sub(s);
+            (len > 0).then(|| (s, len, prologue_cfi(is_x86, lf.prologue), lf.lsda_off))
+        })
+        .collect();
+    let mut refs = Vec::new();
+    for (lo, hi) in live_op_ranges(fr, ops.len()) {
+        for (i, &op) in ops.iter().enumerate().take(hi).skip(lo) {
+            let far = code.arm.as_ref().is_some_and(|p| p.is_far_call(i));
+            refs.extend(stencil_ref(op, far, is_x86, code.op_byte(fr, &kept_off, i) as u64));
+        }
+    }
+    let func_off = (0..m.n_funcs as u32)
+        .map(|f| if is_func_live(fr, f, ffo[f as usize]) { code.func_byte(ffo, f) as u32 } else { u32::MAX })
+        .collect();
+    Ok(Code { bytes, func_off, refs, eh, lsda })
+}
+
+/// Places and emits a module with optimized functions (stencils for the rest) for ARM64.
+fn native_code_arm64(m: &ModuleBuf, strip: bool, fr: Option<&Funcs>, tm: &mut CpuTimes) -> Result<Code, CompileError> {
+    let t = Instant::now();
+    let be = CpuBackend::new().dead_strip(strip);
+    let nl = native::plan_native_layout(&be, m, strip, fr).map_err(CompileError::Other)?;
+    tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // Every address is 0 for now; the relocations below give the linker what it needs.
+    let t_emit = Instant::now();
+    let mut layout = [0u64; N_LAYOUT];
+    layout[LF_TEXT_WORDS as usize] = nl.total_words as u64;
+    let mut words = vec![0u32; nl.total_words as usize];
+    let descs = vec![Some(0); m.tlvs.len()];
+    native::emit_native_words_tls(&be, m, fr, &nl, &layout, None, NativeTlsMode::ElfTlsDesc(&descs), &mut words)
+        .map_err(CompileError::Other)?;
+    let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
+
+    let ops = m.ops();
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let blocks = &m.block_first_op.as_slice()[..m.n_blocks];
+    let has_pers = m.personality.is_some();
+    let (mut refs, mut eh, mut lsda) = (Vec::new(), Vec::with_capacity(nl.order.len()), Vec::new());
+    for &fid in &nl.order {
+        let i = fid as usize;
+        let (w0, len) = (nl.fn_word_off[i], nl.fn_word_len[i]);
+        if len == 0 {
+            continue;
+        }
+        let off = 4 * w0 as u64;
+        let (cfi, table) = if let Some(Some(nf)) = m.native_fns.get(i) {
+            for &r in &nf.relocs {
+                refs.extend(native_ref(r, off)?);
+            }
+            let table = (has_pers && !nf.call_sites.is_empty())
+                .then(|| native::build_native_lsda_bytes(len, &nf.call_sites));
+            (native::aarch64_cfi_for_native(nf.unwind), table)
+        } else if let Some((s, e)) = stencil_op_range(ffo, ops, m.n_ops, fr, i) {
+            let mut w = w0;
+            for idx in s..e {
+                let far = nl.stencil_far_calls || (!nl.stencil_far_bits.is_empty() && is_bit(&nl.stencil_far_bits, idx));
+                refs.extend(stencil_ref(ops[idx], far, false, 4 * w as u64));
+                w += measure_op_at(ops, &be.tables, &nl.stencil_bh, blocks, idx, s, e, far).1;
+            }
+            let table = if has_pers {
+                native::build_stencil_lsda_bytes(&be, m, &nl, s, e, len).map_err(CompileError::Other)?
+            } else {
+                None
+            };
+            (prologue_cfi(false, ops[s]), table)
+        } else {
+            continue;
+        };
+        let lsda_off = table.map_or(u32::MAX, |t| {
+            let at = lsda.len() as u32;
+            lsda.extend_from_slice(&t);
+            at
+        });
+        eh.push((off, 4 * len as u64, cfi, lsda_off));
+    }
+    // Far calls go through `adrp x16; add x16; br x16`.
+    refs.extend(nl.veneers.iter().map(|v| (4 * v.word_off as u64, Ref::Func(v.callee_fid))));
+    let func_off = nl.fn_word_off.iter().map(|&w| if w == u32::MAX { w } else { 4 * w }).collect();
+    Ok(Code { bytes, func_off, refs, eh, lsda })
+}
+
+/// Places and emits a module with optimized functions (stencils for the rest) for x86_64.
+fn native_code_x64(m: &ModuleBuf, strip: bool, fr: Option<&Funcs>, tm: &mut CpuTimes) -> Result<Code, CompileError> {
+    let pool = shared_pool();
+    let t = Instant::now();
+    let nl = native::plan_x64_native_layout(pool, m, strip, fr).map_err(CompileError::Other)?;
+    tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let t_emit = Instant::now();
+    let mut bytes = vec![0u8; nl.total_bytes as usize];
+    let descs = vec![Some(0); m.tlvs.len()];
+    native::emit_x64_native_bytes(pool, m, fr, &nl, &[0; N_LAYOUT], &[], &descs, &mut bytes)?;
+    tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
+
+    let ops = m.ops();
+    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
+    let mut refs = Vec::new();
+    for &fid in &nl.order {
+        let i = fid as usize;
+        if let Some(Some(nf)) = m.native_fns.get(i) {
+            for &r in &nf.relocs {
+                refs.extend(native_ref(r, nl.fn_byte_off[i] as u64)?);
+            }
+        } else if let Some((s, e)) = stencil_op_range(ffo, ops, m.n_ops, fr, i) {
+            refs.extend((s..e).filter_map(|idx| stencil_ref(ops[idx], false, true, nl.op_byte_off[idx] as u64)));
+        }
+    }
+    let (fns, lsda) = native::x64_eh_tables(m, &nl, fr, |_| {}).map_err(CompileError::Other)?;
+    let eh = fns.into_iter().map(|f| (f.off, f.len, f.cfi, f.lsda_off)).collect();
+    Ok(Code { bytes, func_off: nl.fn_byte_off, refs, eh, lsda })
+}
+
+fn prologue_cfi(is_x86: bool, prologue: Op) -> Vec<u8> {
+    if is_x86 { x86_cfi_for_prologue(prologue) } else { aarch64_cfi_for_prologue(prologue) }.to_vec()
+}
+
 pub(super) fn compile_elf_staticlib_inner(
     m: &mut ModuleBuf,
     cfg: ElfConfig,
@@ -85,24 +314,16 @@ pub(super) fn compile_elf_staticlib_inner(
     let m: &ModuleBuf = tls_guard.m;
     let fr: Option<&Funcs> = if cfg.dead_strip { owned_funcs.as_ref().or(m.strip_plan.as_deref()) } else { None };
 
-    let t = Instant::now();
-    let mut no_gpu = None;
-    let code = DualCodePlan::plan(m, is_x86, cfg.dead_strip, fr, &mut no_gpu)?;
-    tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
-
-    let code_bytes = code.code_bytes;
-    let t_emit = Instant::now();
-    let mut layout = [0u64; N_LAYOUT];
-    layout[LF_TEXT_WORDS as usize] = code.arm.as_ref().map_or(0, |p| p.total_words as u64);
-    let (mut code_buf, kept_off, dead_rejects) = code.emit_bytes(m, fr, &layout, &no_gpu)?;
-    tm.dead_rejects = dead_rejects;
-    tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
-
-    let ops = m.ops();
-    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
-    let op_byte = |i: usize| code.op_byte(fr, &kept_off, i) as u64;
-    let op_byte_end = |i: u32| code.op_byte_or_end(fr, &kept_off, m.n_ops, i);
-    let func_byte = |fid: u32| code.func_byte(ffo, fid);
+    let mut code = if !m.has_native_fns() && m.func_order.is_empty() {
+        stencil_code(m, is_x86, cfg.dead_strip, fr, &mut tm)?
+    } else if is_x86 {
+        native_code_x64(m, cfg.dead_strip, fr, &mut tm)?
+    } else {
+        native_code_arm64(m, cfg.dead_strip, fr, &mut tm)?
+    };
+    let mut code_buf = std::mem::take(&mut code.bytes);
+    let lsda = std::mem::take(&mut code.lsda);
+    let func_byte = |fid: u32| code.func_byte(fid);
 
     let (live_data_relocs, live_tdata_relocs) = collect_live_relocs(m, fr);
     let has_tdata = !m.tdata.is_empty() || m.tlvs.iter().any(|t| !t.zero);
@@ -113,22 +334,8 @@ pub(super) fn compile_elf_staticlib_inner(
 
     // Unwind tables (`.gcc_except_table` + `.eh_frame` + `.rela.eh_frame`).
     let has_pers = m.personality.is_some();
-    let mut live_fns = collect_live_fns(ops, fr);
-    let (mut lsda, lsda_recs) = build_lsda_table(m, &code, &mut live_fns)?;
-    if !lsda.is_empty() {
-        patch_lsda_offsets(&mut lsda, &lsda_recs, op_byte_end);
-    }
-    let eh_fns: Vec<(u64, u64, Op, u32)> = live_fns
-        .iter()
-        .filter_map(|lf| {
-            let s = op_byte_end(lf.start_op);
-            let e = op_byte_end(lf.next_live_op);
-            let len = e.saturating_sub(s);
-            (len > 0).then_some((s, len, lf.prologue, lf.lsda_off))
-        })
-        .collect();
     let has_lsda = !lsda.is_empty();
-    let has_eh = !eh_fns.is_empty();
+    let has_eh = !code.eh.is_empty();
 
     // Sections in ET_REL:
     // [0] NULL, [1] .text, [2] .rodata, [3] .data, [.tdata], [.tbss], [.gcc_except_table], [.eh_frame],
@@ -209,22 +416,16 @@ pub(super) fn compile_elf_staticlib_inner(
 
     let mut exported_names: Vec<String> = Vec::new();
     for (name, f) in &m.exports {
-        if !name.is_empty() && !name.contains('\0') {
-            if let Some(&first) = ffo.get(*f as usize) {
-                if is_func_live(fr, *f, first) {
-                    let raw = strip_leading_us(name).to_string();
-                    let noff = add_str(&raw);
-                    exported_names.push(raw);
-                    syms.push(ElfSym { name: noff, info: (1 << 4) | 2, shndx: SH_TEXT, value: func_byte(*f), size: 0 });
-                }
-            }
+        if !name.is_empty() && !name.contains('\0') && code.has_func(*f) {
+            let noff = add_str(name);
+            exported_names.push(name.clone());
+            syms.push(ElfSym { name: noff, info: (1 << 4) | 2, shndx: SH_TEXT, value: func_byte(*f), size: 0 });
         }
     }
     for (name, off) in &m.data_exports {
         if !name.is_empty() && !name.contains('\0') && (*off as usize) <= m.data.len() {
-            let raw = strip_leading_us(name).to_string();
-            let noff = add_str(&raw);
-            exported_names.push(raw);
+            let noff = add_str(name);
+            exported_names.push(name.clone());
             syms.push(ElfSym { name: noff, info: (1 << 4) | 1, shndx: SH_DATA, value: *off as u64, size: 0 });
         }
     }
@@ -234,72 +435,47 @@ pub(super) fn compile_elf_staticlib_inner(
         *imp_to_sym.entry(imp_idx).or_insert_with(|| {
             let idx = syms.len() as u32;
             let raw = m.imports.get(imp_idx as usize).map(String::as_str).unwrap_or("abort");
-            let noff = add_str(strip_leading_us(raw));
+            let noff = add_str(raw);
             let bind = if m.weak_imports.iter().any(|n| n == raw) { STB_WEAK } else { STB_GLOBAL };
             syms.push(ElfSym { name: noff, info: bind << 4, shndx: 0, value: 0, size: 0 });
             idx
         })
     };
 
-    let live_ranges = live_op_ranges(fr, ops.len());
-
     // Collect `.rela.text`, `.rela.data`, and `.rela.tdata` (`(offset, sym_idx, rtype, addend)`).
-    let mut rela_text: Vec<(u64, u32, u32, i64)> = Vec::new();
-    for &(lo, hi) in &live_ranges {
-        for i in lo..hi {
-            let op = ops[i];
-            let sub = (with_far_call(op, code.arm.as_ref().is_some_and(|p| p.is_far_call(i))).flags & 7) as u8;
-            let off = op_byte(i);
-            if !is_x86 {
-                let mut push_pair = |at: u64, sym: u32, hi_ty: u32, lo_ty: u32, add: i64| {
-                    clear_arm64_adrp_pair(&mut code_buf, at as usize);
-                    rela_text.push((at, sym, hi_ty, add));
-                    rela_text.push((at + 4, sym, lo_ty, add));
-                };
-                match op.code {
-                    OP_CALLEXT => push_pair(off, get_imp_sym(op.a, &mut syms), 311, 312, 0),
-                    OP_GLOBALADDR if sub == 2 => push_pair(off, get_imp_sym(op.a, &mut syms), 311, 312, 0),
-                    OP_GLOBALADDR if sub == 0 || sub == 1 => {
-                        push_pair(off, if sub == 0 { SYM_DATA } else { SYM_RODATA }, 275, 277, op.a as i64);
-                    }
-                    OP_TLSADDR if sub == ELF_TLSDESC_SUB as u8 => {
-                        if let Some(&sym) = sym_tlvs.get(op.a as usize) {
-                            clear_arm64_tlsdesc_seq(&mut code_buf, off as usize);
-                            rela_text.push((off, sym, 562, 0));      // R_AARCH64_TLSDESC_ADR_PAGE21
-                            rela_text.push((off + 4, sym, 563, 0));  // R_AARCH64_TLSDESC_LD64_LO12
-                            rela_text.push((off + 8, sym, 564, 0));  // R_AARCH64_TLSDESC_ADD_LO12
-                            rela_text.push((off + 12, sym, 569, 0)); // R_AARCH64_TLSDESC_CALL
-                        }
-                    }
-                    OP_FUNCADDR | OP_CALL if op.code == OP_FUNCADDR || sub == 1 => {
-                        push_pair(off, SYM_TEXT, 275, 277, func_byte(op.a) as i64);
-                    }
-                    OP_TAILCALL if sub == 1 => {
-                        push_pair(off + 8, SYM_TEXT, 275, 277, func_byte(op.a) as i64);
-                    }
-                    _ => {}
-                }
-            } else {
-                let mut push_x86 = |at: u64, sym: u32, rtype: u32, add: i64| {
-                    code_buf[at as usize..at as usize + 4].copy_from_slice(&0i32.to_le_bytes());
-                    rela_text.push((at, sym, rtype, add));
-                };
-                match op.code {
-                    OP_CALLEXT => push_x86(off + 7, get_imp_sym(op.a, &mut syms), 9, -4), // R_X86_64_GOTPCREL
-                    OP_GLOBALADDR if sub == 2 => push_x86(off + 3, get_imp_sym(op.a, &mut syms), 9, -4),
-                    OP_GLOBALADDR if sub == 0 || sub == 1 => {
-                        push_x86(off + 3, if sub == 0 { SYM_DATA } else { SYM_RODATA }, 2, op.a as i64 - 4);
-                    }
-                    OP_TLSADDR if sub == ELF_TLSDESC_SUB as u8 => {
-                        if let Some(&sym) = sym_tlvs.get(op.a as usize) {
-                            push_x86(off + 3, sym, 34, -4);        // R_X86_64_GOTPC32_TLSDESC
-                            rela_text.push((off + 7, sym, 35, 0)); // R_X86_64_TLSDESC_CALL
-                        }
-                    }
-                    OP_FUNCADDR => push_x86(off + 3, SYM_TEXT, 2, func_byte(op.a) as i64 - 4),
-                    _ => {}
-                }
+    let mut rela_text: Vec<(u64, u32, u32, i64)> = Vec::with_capacity(2 * code.refs.len());
+    for &(at, r) in &code.refs {
+        let (sym, add) = match r {
+            Ref::Got(import) => (get_imp_sym(import, &mut syms), 0),
+            Ref::Func(f) => (SYM_TEXT, func_byte(f) as i64),
+            Ref::Data(o) => (SYM_DATA, o as i64),
+            Ref::Rodata(o) => (SYM_RODATA, o as i64),
+            Ref::Tls(t) => match sym_tlvs.get(t as usize) {
+                Some(&sym) => (sym, 0),
+                None => return Err(CompileError::Other(format!("thread-local {t} does not exist"))),
+            },
+        };
+        let o = at as usize;
+        if is_x86 {
+            code_buf[o..o + 4].fill(0);
+            let rtype = match r {
+                Ref::Got(_) => 9,  // R_X86_64_GOTPCREL
+                Ref::Tls(_) => 34, // R_X86_64_GOTPC32_TLSDESC
+                _ => 2,            // R_X86_64_PC32
+            };
+            rela_text.push((at, sym, rtype, add - 4));
+            if let Ref::Tls(_) = r {
+                rela_text.push((at + 4, sym, 35, 0)); // R_X86_64_TLSDESC_CALL
             }
+        } else if let Ref::Tls(_) = r {
+            clear_arm64_tlsdesc_seq(&mut code_buf, o);
+            // R_AARCH64_TLSDESC_{ADR_PAGE21, LD64_LO12, ADD_LO12, CALL}
+            rela_text.extend([562, 563, 564, 569].iter().zip(0..).map(|(&ty, k)| (at + 4 * k, sym, ty, 0)));
+        } else {
+            clear_arm64_adrp_pair(&mut code_buf, o);
+            // R_AARCH64_{ADR_GOT_PAGE, LD64_GOT_LO12_NC} or R_AARCH64_{ADR_PREL_PG_HI21, ADD_ABS_LO12_NC}
+            let (hi, lo) = if let Ref::Got(_) = r { (311, 312) } else { (275, 277) };
+            rela_text.extend([(at, sym, hi, add), (at + 4, sym, lo, add)]);
         }
     }
 
@@ -329,11 +505,10 @@ pub(super) fn compile_elf_staticlib_inner(
     if has_eh {
         let prel32_type: u32 = if is_x86 { 2 } else { 261 }; // R_X86_64_PC32 | R_AARCH64_PREL32
         let (cie_bytes, cie1_off, pers_field_off) = build_dwarf_cies(is_x86, has_pers);
-        let mut fde_offs = Vec::with_capacity(eh_fns.len());
+        let mut fde_offs = Vec::with_capacity(code.eh.len());
         let mut eh_size = cie_bytes.len();
-        for &(_, _, prologue, lsda_off) in &eh_fns {
+        for &(_, _, ref cfi, lsda_off) in &code.eh {
             fde_offs.push(eh_size as u32);
-            let cfi = if is_x86 { x86_cfi_for_prologue(prologue) } else { aarch64_cfi_for_prologue(prologue) };
             eh_size += fde_byte_len(cfi, has_pers && lsda_off != u32::MAX);
         }
         eh_frame_buf.resize(eh_size, 0);
@@ -341,10 +516,9 @@ pub(super) fn compile_elf_staticlib_inner(
         if let Some((pers_fid, _)) = m.personality {
             rela_eh.push((pers_field_off as u64, SYM_TEXT, prel32_type, func_byte(pers_fid.0) as i64));
         }
-        for (idx, &(fn_off, fn_len, prologue, lsda_off)) in eh_fns.iter().enumerate() {
+        for (idx, &(fn_off, fn_len, ref cfi, lsda_off)) in code.eh.iter().enumerate() {
             let fde_off = fde_offs[idx] as usize;
             let has_fn_lsda = has_pers && lsda_off != u32::MAX;
-            let cfi = if is_x86 { x86_cfi_for_prologue(prologue) } else { aarch64_cfi_for_prologue(prologue) };
             let total = fde_byte_len(cfi, has_fn_lsda);
             eh_frame_buf[fde_off..fde_off + 4].copy_from_slice(&((total - 4) as u32).to_le_bytes());
             let cie_ptr = (fde_off as u32 + 4) - if has_fn_lsda { cie1_off } else { 0 };
@@ -492,7 +666,7 @@ pub(super) fn compile_elf_staticlib_inner(
 
     let ar = wrap_gnu_archive("concorde.o", &obj, &exported_names);
     tm.file_bytes = ar.len();
-    tm.text_bytes = code_bytes;
+    tm.text_bytes = code_buf.len();
     write_or_return(pool, out_path, ar, &mut tm, t_all)
 }
 

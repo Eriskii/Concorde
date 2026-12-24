@@ -198,11 +198,12 @@ def main():
         if isinstance(caux, str):
             fails.append((name, "BUILD: " + caux)); continue
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
-        # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
+        # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry. One
+        # killed by a signal too, whatever it printed before: the injector also hits later, in the middle of its warnings.
         for _ in range(3):
             rc, _, err, _ = run(["rustc", "--edition", edition] + REF_OPT + flags + extra + raux + [src, "-o", ref], 120,
                                 dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
-            if rc == 0 or err.strip():
+            if rc == 0 or err.strip() and not (isinstance(rc, int) and rc < 0):
                 break
         if rc != 0:
             fails.append((name, "rustc failed (%s): " % rc + err.decode()[-300:])); continue

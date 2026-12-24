@@ -14,10 +14,13 @@ use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuTimes, write_file};
 use crate::elf::{
-    build_dwarf_cies, fde_byte_len, patch_lsda_offsets, write_eh_frame_section, write_eh_frame_section_cfi,
+    build_dwarf_cies, fde_byte_len, is_func_live, patch_lsda_offsets, write_eh_frame_section, write_eh_frame_section_cfi,
 };
 use crate::ir::{ModuleBuf, Op, RelocTarget};
-use crate::libout::{Buf, align_up, build_chained_fixups, plan_macho_data, push_section, push_segment, write_adhoc_codesig};
+use crate::libout::{
+    Buf, align_up, build_chained_fixups, build_export_trie_exact, live_exports, plan_macho_data, push_section, push_segment,
+    write_adhoc_codesig,
+};
 use crate::macho::check_ids;
 use crate::macho_fixups::{import_table, par_copy_bytes};
 use crate::native::{X64FnEh, X64NativeLayout, emit_x64_native_bytes, plan_x64_native_layout, x64_eh_tables};
@@ -255,11 +258,21 @@ pub fn compile_macho_inner(
         + (dplan.tbss_size > 0) as u32;
     let n_tsect = 1 + ro_present as u32 + 1 /* __eh_frame */ + lsda_present as u32;
     let n_gsect = (got_bytes > 0) as u32;
+    // What libraries find in the program: C code linked into it (which becomes a library of its own), and plugins.
+    let [fn_exports, data_exports] = live_exports(m, |f| match &plan {
+        CodeLayout::Native(nl) => nl.live_ids.get(f as usize).copied().unwrap_or(false),
+        CodeLayout::Stencil(_) => ffo.get(f as usize).is_some_and(|&first| is_func_live(fr, f, first)),
+    });
+    let has_exports = !fn_exports.is_empty() || !data_exports.is_empty();
     let dylib_len = 56u32;
     let extra_len = |p: &String| 24 + (p.len() as u32 + 1).next_multiple_of(8);
     let extra_dylibs: u32 = m.dylibs.iter().map(extra_len).sum();
     let nsect = n_tsect + n_gsect + n_dsect;
-    let size_cmds = 72 * 5 + 80 * nsect + 16 + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + extra_dylibs + 16;
+    let size_cmds = 72 * 5
+        + 80 * nsect
+        + 16 // LC_DYLD_CHAINED_FIXUPS
+        + if has_exports { 16 } else { 0 }
+        + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + extra_dylibs + 16;
     let text_off = align_up(32 + size_cmds as u64, 16);
     let code_bytes = plan.total_bytes() as u64;
     let ro_off = align_up(text_off + code_bytes, 16);
@@ -274,6 +287,14 @@ pub fn compile_macho_inner(
 
     // Build chained fixups blob (5 segments: 0=__PAGEZERO, 1=__TEXT, 2=__DATA_CONST, 3=__DATA, 4=__LINKEDIT; `DYLD_CHAINED_PTR_64 = 2`).
     let fixups = build_chained_fixups(m, &dplan, &it, PAGE4K as u16, 5, 2, 3, 2, got_pages as u16, got_off, data_off);
+
+    // Offsets in the image, whose `__TEXT` starts at its first byte.
+    let mut exports: Vec<(String, u64)> = Vec::with_capacity(fn_exports.len() + data_exports.len());
+    exports.extend(fn_exports.into_iter().map(|(name, f)| (name, text_off + plan.func_byte_off(f))));
+    exports.extend(data_exports.into_iter().map(|(name, off)| (name, data_off + off as u64)));
+    let mut trie = build_export_trie_exact(&exports);
+    trie.resize(trie.len().next_multiple_of(8), 0);
+    let trie_off = align_up(fixups.len() as u64, 8);
 
     // Build local symbol table (`LC_SYMTAB`).
     let mut syms_nlist = Vec::new();
@@ -329,7 +350,7 @@ pub fn compile_macho_inner(
     }
     let str_padded = (syms_str.len() + 15) & !15;
     syms_str.resize(str_padded, 0);
-    let sym_off_in_le = fixups.len() as u64;
+    let sym_off_in_le = if has_exports { trie_off + trie.len() as u64 } else { fixups.len() as u64 };
     let str_off_in_le = sym_off_in_le + syms_nlist.len() as u64;
     let le_before_sig = str_off_in_le + syms_str.len() as u64;
 
@@ -368,7 +389,7 @@ pub fn compile_macho_inner(
     // 5. Write Mach-O header, rodata, unwind tables, GOT binds, data rebases, fixups, symtab, signature.
     let t_lay = Instant::now();
     let mut hdr = Buf(Vec::with_capacity(text_off as usize));
-    let ncmds = 14u32 + m.dylibs.len() as u32;
+    let ncmds = 14u32 + has_exports as u32 + m.dylibs.len() as u32;
     hdr.u32(0xFEED_FACF);
     hdr.u32(CPU_TYPE_X86_64);
     hdr.u32(CPU_SUBTYPE_X86_64_ALL);
@@ -411,6 +432,13 @@ pub fn compile_macho_inner(
     hdr.u32(16);
     hdr.u32(le_off as u32);
     hdr.u32(fixups.len() as u32);
+
+    if has_exports {
+        hdr.u32(0x8000_0033); // LC_DYLD_EXPORTS_TRIE
+        hdr.u32(16);
+        hdr.u32((le_off + trie_off) as u32);
+        hdr.u32(trie.len() as u32);
+    }
 
     hdr.u32(2); // LC_SYMTAB
     hdr.u32(24);
@@ -540,6 +568,7 @@ pub fn compile_macho_inner(
 
     // `__LINKEDIT`: fixups + symtab + strtab + ad-hoc SHA-256 CodeDirectory
     out[le_off as usize..le_off as usize + fixups.len()].copy_from_slice(&fixups);
+    out[(le_off + trie_off) as usize..][..trie.len()].copy_from_slice(&trie);
     if !syms_nlist.is_empty() {
         let s0 = (le_off + sym_off_in_le) as usize;
         out[s0..s0 + syms_nlist.len()].copy_from_slice(&syms_nlist);

@@ -1,0 +1,1711 @@
+//! Runs `SsaFn`s on made-up inputs, to find the pass that changes what a function does: [`differs`] runs the function
+//! before and after a pass on the same inputs and compares what the outside can see. `CONCORDE_OPT_RUN=1` does that
+//! after every pass on every function (`check.rs`); tests call it directly.
+//!
+//! The machine: every bit is defined or not (memory nobody wrote, the upper bits of a narrow argument). Stack slots
+//! and heap blocks have bounds. All other memory is there as soon as the function reads it, with contents made from
+//! the seed. Direct calls run the callee as it was lifted. What cannot be run (system calls, functions that were not
+//! lifted) is an event: its name, its arguments and all memory written so far; it returns made-up values, may unwind,
+//! and overwrites a byte behind each pointer it gets.
+//!
+//! The inputs: parameters the function reads or writes through are pointers, to objects of their own, to the same
+//! object, equal, overlapping or null; the others are lengths from 0 to 67, the edges of every width, the end of
+//! another parameter's object, or noise. Whatever a pass may take for granted beyond that has to be made true in
+//! `Run::param` (today: nobody else has a pointer to the return buffer).
+//!
+//! An input on which the function has undefined behavior before the pass says nothing and is skipped. Otherwise the
+//! function must do the same after the pass, and every bit that was defined must be defined and equal. It may not
+//! write bytes it did not write before, nor touch memory outside the objects: an object is as large as what the
+//! function before the pass touches of it, with these arguments and whatever contents of memory.
+
+use concorde_codegen::ir::{ModuleBuf, RelocTarget};
+use concorde_cpu::FxMap;
+use std::ops::Range;
+
+use crate::ir::*;
+
+/// What passes may take for granted about a parameter because of its Rust type.
+#[derive(Clone, Copy, Default)]
+pub struct Known {
+    /// Nobody else has a pointer to what it points to.
+    pub own: bool,
+    pub nonnull: bool,
+    /// Nothing is written through it.
+    pub readonly: bool,
+    /// So many bytes behind it can be read at any time.
+    pub deref: u32,
+}
+
+/// What the functions of a module refer to, as it was before the first pass.
+#[derive(Default)]
+pub struct World {
+    pub fns: Vec<Option<SsaFn>>,
+    pub imports: Vec<String>,
+    pub rodata: Vec<u8>,
+    pub data: Vec<u8>,
+    /// Offset in `data` -> address.
+    pub relocs: FxMap<u32, u64>,
+    pub names: Vec<Box<str>>,
+    /// Per function and register. Whoever gives passes such facts fills it in here, or true facts look like bugs.
+    pub known: FxMap<(u32, u8), Known>,
+}
+
+impl World {
+    pub fn new(m: &ModuleBuf, fns: Vec<Option<SsaFn>>) -> World {
+        let relocs = m.relocs.iter().map(|r| {
+            let to = match r.target {
+                RelocTarget::Func(f) => FUNC + f.0 as u64 * 16,
+                RelocTarget::Rodata(o) => RODATA + o as u64,
+                RelocTarget::Data(o) => DATA + o as u64,
+            };
+            (r.at, to + r.addend as u64)
+        });
+        World {
+            fns,
+            imports: m.imports.clone(),
+            rodata: m.rodata.clone(),
+            data: m.data.clone(),
+            relocs: relocs.collect(),
+            names: m.names.clone(),
+            known: FxMap::default(),
+        }
+    }
+}
+
+// The address space: bits 40.. say what an address is.
+const RODATA: u64 = 1 << 40;
+const DATA: u64 = 2 << 40;
+const FUNC: u64 = 3 << 40;
+/// Thread-local and imported statics, 64 KiB apart.
+const STATICS: u64 = 4 << 40;
+/// Heap blocks, 1 MiB apart.
+const HEAP: u64 = 5 << 40;
+/// Made-up memory.
+const WILD: u64 = 6 << 40;
+/// Stack arguments, 1 MiB per call.
+const ARGS: u64 = 7 << 40;
+/// Slots: 64 GiB per frame, 1 MiB per slot, the slot in the middle of it.
+const STACK: u64 = 1 << 46;
+const STACK_END: u64 = STACK << 1;
+const SLOT_AT: u64 = 1 << 18;
+const EXCEPTION: u64 = WILD + (1 << 39);
+/// The return buffer of the function under test.
+const RESULT: u64 = WILD + (1000 << 20) + (1 << 19);
+
+/// Up to 128 bits, and which of them are not defined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct V {
+    v: u128,
+    u: u128,
+}
+
+fn mask(bits: u32) -> u128 {
+    if bits >= 128 { !0 } else { (1 << bits) - 1 }
+}
+
+impl V {
+    fn new(v: u128, bits: u32) -> V {
+        V { v: v & mask(bits), u: 0 }
+    }
+    fn undef(bits: u32) -> V {
+        V { v: 0, u: mask(bits) }
+    }
+    fn cut(self, bits: u32) -> V {
+        V { v: self.v & mask(bits), u: self.u & mask(bits) }
+    }
+    fn sext(self, from: u32, to: u32) -> V {
+        let s = |x: u128| ((x << (128 - from)) as i128 >> (128 - from)) as u128 & mask(to);
+        V { v: s(self.v), u: s(self.u) }
+    }
+}
+
+fn is_stack(a: u64) -> bool {
+    (STACK..STACK_END).contains(&a) || a >> 40 == ARGS >> 40
+}
+
+/// Whether `a` may stand where `b` stood: equal where `b` is defined. Which slot an address on the stack names is the
+/// passes' business.
+fn may_replace(b: V, a: V) -> bool {
+    ((b.v ^ a.v) | a.u) & !b.u == 0 || (b.u | a.u == 0 && is_stack(b.v as u64) && is_stack(a.v as u64))
+}
+
+#[derive(Debug)]
+enum Stop {
+    /// Undefined behavior.
+    Ub(String),
+    /// Too long or too large.
+    Fuel,
+    /// Something this machine does not know.
+    Unknown,
+}
+
+type Res<T> = Result<T, Stop>;
+
+fn ub<T>(what: impl Into<String>) -> Res<T> {
+    Err(Stop::Ub(what.into()))
+}
+
+#[derive(Debug)]
+enum End {
+    Return(Vec<(AbiReg, V)>),
+    Unwind,
+    /// `abort`, `exit`, a trap.
+    Abort,
+}
+
+#[derive(Debug)]
+struct Event {
+    what: String,
+    vals: Vec<V>,
+    /// All memory outside the stack that was written so far.
+    mem: Vec<(u64, u64, u64)>,
+}
+
+struct Frame {
+    /// Where each slot's bytes start; one more for the end.
+    at: Vec<u32>,
+    size: Vec<u32>,
+    bytes: Vec<u8>,
+    undef: Vec<u8>,
+}
+
+struct HeapBlock {
+    size: u64,
+    zeroed: bool,
+    freed: bool,
+}
+
+/// The arguments of the function under test.
+#[derive(Clone, Copy)]
+enum Given {
+    /// Bit `r`: register `r` is a pointer. The others are 1. (To find out which are.)
+    Probe(u32),
+    /// The same, with values from the seed.
+    Seed(u32),
+}
+
+/// What memory was touched per object: from, to.
+type Touched = FxMap<u64, (u64, u64)>;
+
+struct Machine<'w> {
+    world: &'w World,
+    seed: u64,
+    given: Given,
+    /// What made-up memory holds everywhere, instead of contents from the seed.
+    fill: Option<u64>,
+    /// Other contents of memory with the same arguments.
+    other: u64,
+    touched: Touched,
+    /// The blocks of the function under test that ran.
+    reached: Vec<bool>,
+    fuel: u64,
+    /// Written memory outside the stack, by address / 8: value, undefined bits, a bit for each byte written.
+    mem: FxMap<u64, (u64, u64, u8)>,
+    /// The slots of the running calls.
+    frames: Vec<Frame>,
+    heap: Vec<HeapBlock>,
+    calls: u64,
+    opaque: u64,
+    events: Vec<Event>,
+}
+
+fn hash(a: u64, b: u64) -> u64 {
+    let mut x = a ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Object `k` of the made-up memory. Pointers go to its middle.
+fn object(k: u64) -> u64 {
+    WILD + (k << 20) + (1 << 19)
+}
+
+/// Objects behind the parameters that are pointers, from this one on; one more that several of them share.
+const PARAMS: u64 = 300;
+const SHARED: u64 = 320;
+
+/// Element sizes.
+const STEPS: [u64; 6] = [1, 2, 4, 8, 16, 24];
+
+#[rustfmt::skip]
+const EDGES: [u64; 20] = [
+    0, 1, !0, !1, 63, 64, 127, 128, 255, 256, 0x7FFF, 0x8000, 0xFFFF, i32::MAX as u64, 1 << 31, u32::MAX as u64,
+    1 << 32, i64::MAX as u64, 1 << 63, 0x8080_8080_8080_8080,
+];
+
+#[rustfmt::skip]
+const FLOATS: [f64; 16] = [
+    0.0, -0.0, 1.0, -1.0, -1.5, 0.1, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e300, 5e-324, 1e-40, 3e9,
+    -2147483648.0, 9.3e18, 16777217.0,
+];
+
+/// A number: a length, an edge, noise.
+fn number(h: u64) -> u64 {
+    let r = h >> 8;
+    match h % 16 {
+        0..3 => r % 4,
+        3..7 => r % 68,
+        7..13 => EDGES[r as usize % EDGES.len()],
+        13 => r % 1000,
+        14 => 0u64.wrapping_sub(r % 68),
+        _ => hash(h, 1),
+    }
+}
+
+/// A word of made-up memory: small numbers, pointers to other objects, edges, floats, noise.
+fn wild(h: u64) -> u64 {
+    let r = h >> 8;
+    let float = |k: u64| FLOATS[k as usize % FLOATS.len()];
+    match h % 100 {
+        0..40 => r % 9,
+        40..68 => object(r % 256) + ((r >> 9) % 4) * 16,
+        68..76 => number(r),
+        76..80 => float(r).to_bits(),
+        80..84 => (float(r) as f32).to_bits() as u64 | ((float(r >> 9) as f32).to_bits() as u64) << 32,
+        84..92 => r & 0x0303_0303_0303_0303,
+        92..95 => 0x0101_0101_0101_0101 * (r % 3),
+        _ => hash(h, 1),
+    }
+}
+
+impl<'w> Machine<'w> {
+    fn new(world: &'w World, seed: u64, given: Given, fuel: u64) -> Self {
+        Machine {
+            world,
+            seed,
+            given,
+            fill: None,
+            other: 0,
+            touched: Touched::default(),
+            reached: vec![],
+            fuel,
+            mem: FxMap::default(),
+            frames: vec![],
+            heap: vec![],
+            calls: 0,
+            opaque: 0,
+            events: vec![],
+        }
+    }
+
+    /// What memory outside the stack holds at `addr / 8` before anyone writes it.
+    fn first(&self, word: u64) -> (u64, u64) {
+        let addr = word * 8;
+        let image = |img: &[u8], base: u64| {
+            let at = (addr - base) as usize;
+            u64::from_le_bytes(std::array::from_fn(|k| img.get(at + k).copied().unwrap_or(0)))
+        };
+        match addr >> 40 {
+            1 => (image(&self.world.rodata, RODATA), 0),
+            2 => match self.world.relocs.get(&((addr - DATA) as u32)) {
+                Some(&to) => (to, 0),
+                None => (image(&self.world.data, DATA), 0),
+            },
+            5 if !self.heap.get((addr - HEAP) as usize >> 20).is_some_and(|b| b.zeroed) => (0, !0),
+            7 => (0, if addr < ARGS + (1 << 20) { 0 } else { !0 }),
+            5 => (0, 0),
+            4 => (wild(hash(self.seed, word)), 0),
+            _ => (self.fill.unwrap_or_else(|| self.contents(word)), 0),
+        }
+    }
+
+    /// The contents of made-up memory. Some objects hold the same kind of thing everywhere.
+    fn contents(&self, word: u64) -> u64 {
+        let seed = self.seed ^ self.other << 40;
+        let h = hash(seed, word);
+        let before = wild(hash(seed, word.wrapping_sub(1)));
+        match hash(seed ^ 5, word >> 17) % 16 {
+            0 => 0,
+            1 => h,
+            2 | 3 => h % 9,
+            4 => object((h >> 8) % 256),
+            // The end of what the word before points to: slices as two pointers.
+            _ if h % 16 == 9 && before >> 40 == WILD >> 40 => before + ((h >> 8) % 68) * STEPS[(h >> 20) as usize % 6],
+            _ => wild(h),
+        }
+    }
+
+    fn touch(&mut self, addr: u64, len: u32) {
+        let (mut from, end) = (addr, addr + len as u64);
+        while from < end && from >> 40 == WILD >> 40 {
+            // (An access may lie across two objects; a pass may split it there.)
+            let to = end.min(((from >> 20) + 1) << 20);
+            let t = self.touched.entry(from >> 20).or_insert((from, to));
+            *t = (t.0.min(from), t.1.max(to));
+            from = to;
+        }
+    }
+
+    /// What memory outside the stack holds now at `addr / 8`.
+    fn word(&self, word: u64) -> (u64, u64) {
+        self.mem.get(&word).map_or_else(|| self.first(word), |w| (w.0, w.1))
+    }
+
+    fn slot(&self, addr: u64, len: u32) -> Res<(usize, usize)> {
+        let (frame, slot) = (((addr - STACK) >> 36) as usize, ((addr >> 20) & 0xFFFF) as usize);
+        let Some(f) = self.frames.get(frame) else { return ub("access to a frame that is gone") };
+        let off = (addr & 0xF_FFFF).wrapping_sub(SLOT_AT);
+        match f.size.get(slot) {
+            Some(&size) if off < 1 << 20 && off + len as u64 <= size as u64 => {
+                Ok((frame, f.at[slot] as usize + off as usize))
+            }
+            _ => ub("access outside a stack slot"),
+        }
+    }
+
+    fn check(&self, addr: u64, len: u32, write: bool) -> Res<()> {
+        let end = addr.wrapping_add(len as u64);
+        let ok = match addr >> 40 {
+            1 => !write && end <= RODATA + self.world.rodata.len() as u64,
+            2 => end <= DATA + self.world.data.len() as u64,
+            5 => {
+                let at = addr - HEAP;
+                self.heap.get(at as usize >> 20).is_some_and(|b| !b.freed && (at & 0xF_FFFF) + len as u64 <= b.size)
+            }
+            4 | 6 | 7 => true,
+            _ => false,
+        };
+        if ok { Ok(()) } else { ub(format!("{} of {len} bytes at {addr:#x}", if write { "write" } else { "read" })) }
+    }
+
+    fn read(&mut self, addr: u64, len: u32) -> Res<V> {
+        let mut out = V::default();
+        if (STACK..STACK_END).contains(&addr) {
+            let (f, at) = self.slot(addr, len)?;
+            let f = &self.frames[f];
+            for k in 0..len as usize {
+                out.v |= (f.bytes[at + k] as u128) << (8 * k);
+                out.u |= (f.undef[at + k] as u128) << (8 * k);
+            }
+            return Ok(out);
+        }
+        self.check(addr, len, false)?;
+        self.touch(addr, len);
+        let mut done = 0;
+        while done < len {
+            let a = addr + done as u64;
+            let (v, u) = self.word(a >> 3);
+            let (skip, n) = ((a & 7) as u32, (8 - (a & 7) as u32).min(len - done));
+            out.v |= ((v >> (8 * skip)) as u128 & mask(8 * n)) << (8 * done);
+            out.u |= ((u >> (8 * skip)) as u128 & mask(8 * n)) << (8 * done);
+            done += n;
+        }
+        Ok(out)
+    }
+
+    fn write(&mut self, addr: u64, len: u32, val: V) -> Res<()> {
+        if (STACK..STACK_END).contains(&addr) {
+            let (f, at) = self.slot(addr, len)?;
+            let f = &mut self.frames[f];
+            for k in 0..len as usize {
+                f.bytes[at + k] = (val.v >> (8 * k)) as u8;
+                f.undef[at + k] = (val.u >> (8 * k)) as u8;
+            }
+            return Ok(());
+        }
+        self.check(addr, len, true)?;
+        self.touch(addr, len);
+        let mut done = 0;
+        while done < len {
+            let a = addr + done as u64;
+            let old = self.word(a >> 3);
+            let (skip, n) = ((a & 7) as u32, (8 - (a & 7) as u32).min(len - done));
+            let m = (mask(8 * n) as u64) << (8 * skip);
+            let put = |old: u64, new: u128| (old & !m) | (((new >> (8 * done)) as u64) << (8 * skip) & m);
+            let bytes = self.mem.get(&(a >> 3)).map_or(0, |w| w.2) | (mask(n) as u8) << skip;
+            self.mem.insert(a >> 3, (put(old.0, val.v), put(old.1, val.u), bytes));
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, dst: u64, src: u64, len: u64) -> Res<()> {
+        if len > 1 << 14 {
+            return Err(Stop::Fuel);
+        }
+        self.fuel = self.fuel.saturating_sub(len / 16);
+        let mut all = vec![];
+        for k in 0..len.div_ceil(16) {
+            all.push(self.read(src.wrapping_add(16 * k), (len - 16 * k).min(16) as u32)?);
+        }
+        for (k, v) in all.into_iter().enumerate() {
+            let k = k as u64;
+            self.write(dst.wrapping_add(16 * k), (len - 16 * k).min(16) as u32, v)?;
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, what: String, vals: Vec<V>, everything: bool) -> Res<()> {
+        if self.events.len() >= 40 {
+            return Err(Stop::Fuel);
+        }
+        let mut mem = vec![];
+        if everything {
+            mem = self
+                .mem
+                .iter()
+                .map(|(&a, &(v, u, _))| (a, v, u))
+                .filter(|x| shared(x.0) && x.0 >> 17 != RESULT >> 20)
+                .collect();
+            mem.sort_unstable();
+        }
+        self.events.push(Event { what, vals, mem });
+        Ok(())
+    }
+
+    /// Something outside runs: an import, a function that was not lifted (`callee`).
+    fn outside(
+        &mut self,
+        what: String,
+        args: &[(AbiReg, Ty, V)],
+        unwinds: Option<bool>,
+        callee: Option<u32>,
+    ) -> Res<End> {
+        let n = self.opaque;
+        self.opaque += 1;
+        let h = hash(self.seed ^ 77, n);
+        self.event(what, args.iter().map(|&(.., v)| v).collect(), true)?;
+        for (k, &(reg, ty, v)) in args.iter().enumerate() {
+            let a = v.v as u64;
+            if let (Some(f), AbiReg::Gpr(r)) = (callee, reg)
+                && self.world.known.get(&(f, r)).is_some_and(|k| k.readonly)
+            {
+                continue;
+            }
+            if ty.is_64() && v.u == 0 && (is_stack(a) || matches!(a >> 40, 5 | 6)) && self.read(a, 1).is_ok() {
+                self.write(a, 1, V::new(hash(h, k as u64) as u128, 8))?;
+            }
+        }
+        if unwinds.unwrap_or(h.is_multiple_of(4)) {
+            return Ok(End::Unwind);
+        }
+        let reg = |r: u8| wild(hash(h, 100 + r as u64)) as u128;
+        let gpr = (0..2).map(|r| (AbiReg::Gpr(r), V::new(reg(r), 64)));
+        Ok(End::Return(gpr.chain((0..4).map(|r| (AbiReg::Fpr(r), V::new(reg(r), 64)))).collect()))
+    }
+
+    /// A call of an imported function.
+    fn import(&mut self, id: u32, args: &[(AbiReg, Ty, V)]) -> Res<End> {
+        let name = self.world.imports.get(id as usize).map_or("?", |s| s.as_str());
+        let arg = |r: u8| -> Res<u64> {
+            match args.iter().find(|a| matches!(a.0, AbiReg::Gpr(q) | AbiReg::GprSext(q) if q == r)) {
+                Some(&(.., v)) if v.u == 0 => Ok(v.v as u64),
+                _ => ub(format!("argument {r} of {name} is not defined")),
+            }
+        };
+        let ret = |v: u64| Ok(End::Return(vec![(AbiReg::Gpr(0), V::new(v as u128, 64))]));
+        match name.trim_start_matches('_') {
+            "memcpy" | "memmove" => {
+                self.copy(arg(0)?, arg(1)?, arg(2)?)?;
+                ret(arg(0)?)
+            }
+            "memset" | "bzero" => {
+                let (byte, len) = if name.ends_with("memset") { (arg(1)? as u8, arg(2)?) } else { (0, arg(1)?) };
+                if len > 1 << 14 {
+                    return Err(Stop::Fuel);
+                }
+                for k in 0..len {
+                    self.write(arg(0)?.wrapping_add(k), 1, V::new(byte as u128, 8))?;
+                }
+                ret(arg(0)?)
+            }
+            "memcmp" | "bcmp" => {
+                let mut r = 0i32;
+                for k in 0..arg(2)? {
+                    self.burn(1)?;
+                    let (a, b) = (self.read(arg(0)?.wrapping_add(k), 1)?, self.read(arg(1)?.wrapping_add(k), 1)?);
+                    if a.u | b.u != 0 {
+                        return ub("memcmp of undefined bytes");
+                    }
+                    if a.v != b.v {
+                        r = if a.v < b.v { -1 } else { 1 };
+                        break;
+                    }
+                }
+                ret(r as u32 as u64)
+            }
+            "strlen" => {
+                for k in 0.. {
+                    self.burn(1)?;
+                    let c = self.read(arg(0)?.wrapping_add(k), 1)?;
+                    if c.u != 0 {
+                        return ub("strlen of undefined bytes");
+                    }
+                    if c.v == 0 {
+                        return ret(k);
+                    }
+                }
+                unreachable!()
+            }
+            "malloc" => ret(self.alloc(arg(0)?, false)?),
+            "calloc" => ret(self.alloc(arg(0)?.saturating_mul(arg(1)?), true)?),
+            "posix_memalign" => {
+                let p = self.alloc(arg(2)?, false)?;
+                self.write(arg(0)?, 8, V::new(p as u128, 64))?;
+                ret(0)
+            }
+            "realloc" => {
+                let (old, size) = (arg(0)?, arg(1)?);
+                let new = self.alloc(size, false)?;
+                if new != 0 && old != 0 {
+                    let had = self.block(old)?.size;
+                    self.copy(new, old, had.min(size))?;
+                    self.block(old)?.freed = true;
+                }
+                ret(new)
+            }
+            "free" => {
+                let p = arg(0)?;
+                if p != 0 {
+                    self.block(p)?.freed = true;
+                }
+                ret(0)
+            }
+            "abort" | "exit" => {
+                self.event(name.into(), vec![], true)?;
+                Ok(End::Abort)
+            }
+            "Unwind_Resume" => Ok(End::Unwind),
+            "Unwind_RaiseException" => self.outside(name.into(), &[], Some(true), None),
+            _ => {
+                let quiet = crate::attrs::classify_ext_import(name).is_nounwind();
+                self.outside(name.into(), args, quiet.then_some(false), None)
+            }
+        }
+    }
+
+    /// The live heap block that starts at `p`.
+    fn block(&mut self, p: u64) -> Res<&mut HeapBlock> {
+        match self.heap.get_mut(p.wrapping_sub(HEAP) as usize >> 20) {
+            Some(b) if p & 0xF_FFFF == 0 && !b.freed => Ok(b),
+            _ => ub("free of something that is no heap block"),
+        }
+    }
+
+    fn alloc(&mut self, size: u64, zeroed: bool) -> Res<u64> {
+        if size > 1 << 19 {
+            return Ok(0);
+        }
+        if self.heap.len() > 1000 {
+            return Err(Stop::Fuel);
+        }
+        self.heap.push(HeapBlock { size, zeroed, freed: false });
+        Ok(HEAP + ((self.heap.len() as u64 - 1) << 20))
+    }
+
+    fn burn(&mut self, n: u64) -> Res<()> {
+        if self.fuel < n {
+            return Err(Stop::Fuel);
+        }
+        self.fuel -= n;
+        Ok(())
+    }
+
+    fn call(&mut self, target: u32, args: Vec<(AbiReg, Ty, V)>) -> Res<End> {
+        let world = self.world;
+        let name = world.names.get(target as usize).map_or("", |s| &**s);
+        // Every panic ends in one of these; the machinery behind them is long and prints.
+        if name.contains("9panic_fmt") || name.contains("rust_panic_with_hook") {
+            return self.outside("panic".into(), &[], Some(true), None);
+        }
+        if name.contains("panic_nounwind") || name.contains("panic_cannot_unwind") || name.contains("panic_in_cleanup")
+        {
+            self.event("abort".into(), vec![], true)?;
+            return Ok(End::Abort);
+        }
+        if name.ends_with("21unreachable_unchecked") {
+            return ub("unreachable_unchecked");
+        }
+        match world.fns.get(target as usize) {
+            Some(Some(f)) => self.run(f, Some(args)),
+            _ => self.outside(format!("fn {target}"), &args, None, Some(target)),
+        }
+    }
+
+    /// Runs `f`; without `args`, on made-up ones.
+    fn run(&mut self, f: &SsaFn, args: Option<Vec<(AbiReg, Ty, V)>>) -> Res<End> {
+        let depth = self.frames.len();
+        if depth >= 24 || f.slots.len() > 0xFFFF {
+            return Err(Stop::Fuel);
+        }
+        let mut frame = Frame { at: vec![], size: vec![], bytes: vec![], undef: vec![] };
+        let mut n = 0u32;
+        for s in &f.slots {
+            let size = if s.dead { 0 } else { s.size };
+            if size > 1 << 18 || n > 1 << 20 {
+                return Err(Stop::Fuel);
+            }
+            frame.at.push(n);
+            frame.size.push(size);
+            n += size;
+        }
+        frame.bytes = vec![0xAA; n as usize];
+        frame.undef = vec![0xFF; n as usize];
+        let stack_args = ARGS + (self.calls << 20);
+        self.calls += 1;
+        self.frames.push(frame);
+        if let Some(args) = &args {
+            for &(reg, ty, v) in args {
+                if let AbiReg::Stack { off, .. } = reg {
+                    self.write(stack_args + off as u64, ty.bytes(), v)?;
+                }
+            }
+        }
+        let end =
+            Run { m: self, f, args, stack_args, frame: STACK + ((depth as u64) << 36), block: BlockId::ENTRY }.go();
+        self.frames.pop();
+        end
+    }
+}
+
+struct Run<'a, 'w> {
+    m: &'a mut Machine<'w>,
+    f: &'a SsaFn,
+    args: Option<Vec<(AbiReg, Ty, V)>>,
+    stack_args: u64,
+    frame: u64,
+    /// The block that runs.
+    block: BlockId,
+}
+
+/// What a call hands back to its block.
+enum Then {
+    Go,
+    To(BlockId),
+    End(End),
+}
+
+impl Run<'_, '_> {
+    fn go(mut self) -> Res<End> {
+        let f = self.f;
+        // (A value nobody has computed is undefined, not 0: that is what a use its definition does not reach gets.)
+        let mut vals = vec![V::undef(128); f.val_ty.len()];
+        let (mut at, mut from) = (BlockId::ENTRY, BlockId::INVALID);
+        let mut moves = vec![];
+        'blocks: loop {
+            let b = &f.blocks[at.index()];
+            self.block = at;
+            self.m.burn(1)?;
+            if self.args.is_none() {
+                self.m.reached.resize(f.blocks.len(), false);
+                self.m.reached[at.index()] = true;
+            }
+            moves.clear();
+            for p in &b.phis {
+                match p.args.iter().find(|a| a.0 == from) {
+                    Some(&(_, v)) => moves.push((p.dst, vals[v.index()])),
+                    None => return ub(format!("a phi of bb{} has no argument for bb{}", at.0, from.0)),
+                }
+            }
+            for &(d, v) in &moves {
+                vals[d.index()] = v;
+            }
+            for inst in &b.insts {
+                self.m.burn(1)?;
+                match self.step(inst, &mut vals)? {
+                    Then::Go => {}
+                    Then::To(pad) => {
+                        (from, at) = (at, pad);
+                        continue 'blocks;
+                    }
+                    Then::End(e) => return Ok(e),
+                }
+            }
+            let test = |c: V, a: BlockId, b: BlockId| match (c.v != 0, c.u != 0) {
+                (_, true) if a != b => ub("branch on an undefined value"),
+                (t, _) => Ok(if t { a } else { b }),
+            };
+            from = at;
+            at = match &b.term {
+                Terminator::Jump(b) => *b,
+                Terminator::BrIf { cond, then_bb, else_bb } => {
+                    let bits = f.val_ty(*cond).bits();
+                    test(icmp(ICmpOp::Ne, bits, vals[cond.index()], V::default()), *then_bb, *else_bb)?
+                }
+                Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
+                    test(icmp(*op, ty.bits(), vals[lhs.index()], vals[rhs.index()]), *then_bb, *else_bb)?
+                }
+                Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
+                    test(icmp(*op, ty.bits(), vals[lhs.index()], imm_of(*ty, *imm)), *then_bb, *else_bb)?
+                }
+                Terminator::Switch { val, ty, default, cases } => {
+                    let v = vals[val.index()].cut(ty.bits());
+                    if v.u != 0 {
+                        return ub("switch on an undefined value");
+                    }
+                    cases.iter().find(|c| V::new(c.0 as u128, ty.bits().min(64)).v == v.v).map_or(*default, |c| c.1)
+                }
+                Terminator::Ret(vs) => {
+                    // (The rest of the register is not specified.)
+                    let of = |ty: Ty, v: V| V { v: v.cut(ty.bits()).v, u: v.u | !mask(ty.bits()) };
+                    return Ok(End::Return(vs.iter().map(|&(r, ty, v)| (r, of(ty, vals[v.index()]))).collect()));
+                }
+                Terminator::TailCall { target, args } => {
+                    return self.target(*target, args, &vals);
+                }
+                Terminator::Trap => return Ok(End::Abort),
+                Terminator::Unreachable => return ub("the end of the unreachable"),
+            };
+        }
+    }
+
+    fn target(&mut self, target: CallTarget, args: &[(AbiReg, Ty, Val)], vals: &[V]) -> Res<End> {
+        let args: Vec<_> = args.iter().map(|&(r, ty, v)| (r, ty, vals[v.index()].cut(ty.bits()))).collect();
+        match target {
+            CallTarget::Direct(id) => self.m.call(id, args),
+            CallTarget::Ext(id) => self.m.import(id, &args),
+            CallTarget::Indirect(v) => {
+                let v = vals[v.index()];
+                let a = v.v as u64;
+                if v.u != 0 || a < 4096 {
+                    return ub("call of an undefined or null function");
+                }
+                match a >> 40 {
+                    3 if a & 15 == 0 && ((a - FUNC) >> 4) < self.m.world.fns.len() as u64 => {
+                        self.m.call(((a - FUNC) >> 4) as u32, args)
+                    }
+                    6 => self.m.outside(format!("a function pointer {a:#x}"), &args, None, None),
+                    _ => ub("call of something that is no function"),
+                }
+            }
+        }
+    }
+
+    /// The value of a register at the entry of the function.
+    fn param(&mut self, reg: AbiReg, ty: Ty) -> Res<V> {
+        let bits = ty.bits();
+        let Some(args) = &self.args else {
+            let v = match reg {
+                // The return buffer is the caller's, and nobody else has it.
+                AbiReg::Gpr(_)
+                    if self.f.has_sret && ty.is_64() && self.f.params.first().is_some_and(|p| p.0 == reg) =>
+                {
+                    RESULT as u128
+                }
+                AbiReg::Gpr(r) | AbiReg::GprSext(r) => self.gpr(r) as u128,
+                AbiReg::Fpr(r) => {
+                    let x = FLOATS[hash(self.m.seed, 2 << 32 | r as u64) as usize % FLOATS.len()];
+                    if ty == Ty::F32 { (x as f32).to_bits() as u128 } else { x.to_bits() as u128 }
+                }
+                AbiReg::Stack { off, .. } => {
+                    let word = |k: u64| match hash(self.m.seed, 3 << 32 | (off as u64 + k)) {
+                        h if h.is_multiple_of(3) => number(h >> 2),
+                        h => wild(h),
+                    };
+                    word(0) as u128 | (word(8) as u128) << 64
+                }
+            };
+            return Ok(V::new(v, bits));
+        };
+        let find = |want: AbiReg| {
+            args.iter().find_map(|&(r, t, v)| match (want, r) {
+                (AbiReg::Gpr(a) | AbiReg::GprSext(a), AbiReg::Gpr(b)) if a == b => {
+                    Some(V { v: v.v, u: v.u | !mask(t.bits()) })
+                }
+                (AbiReg::Gpr(a) | AbiReg::GprSext(a), AbiReg::GprSext(b)) if a == b => {
+                    let v = v.sext(t.bits(), t.bits().max(32));
+                    Some(V { v: v.v, u: v.u | !mask(t.bits().max(32)) })
+                }
+                (AbiReg::Fpr(a), AbiReg::Fpr(b)) if a == b => Some(V { v: v.v, u: v.u | !mask(t.bits()) }),
+                _ => None,
+            })
+        };
+        if let AbiReg::Stack { off, .. } = reg {
+            return self.m.read(self.stack_args + off as u64, ty.bytes());
+        }
+        let mut v = find(reg).unwrap_or(V::undef(128)).cut(bits);
+        if let (Ty::I128, AbiReg::Gpr(r)) = (ty, reg) {
+            let hi = find(AbiReg::Gpr(r + 1)).unwrap_or(V::undef(128)).cut(64);
+            v = V { v: v.v & mask(64) | hi.v << 64, u: v.u & mask(64) | hi.u << 64 };
+        }
+        Ok(v)
+    }
+
+    /// Register `r` of the function under test.
+    fn gpr(&self, r: u8) -> u64 {
+        let own = object(PARAMS + r as u64);
+        let pointers = match self.m.given {
+            Given::Probe(p) => return if p >> r & 1 != 0 { own } else { 1 },
+            Given::Seed(p) => p,
+        };
+        let h = hash(self.m.seed, 1 << 32 | r as u64);
+        let k = h >> 8;
+        let known = |r: u8| self.m.world.known.get(&(self.f.func_id, r)).copied().unwrap_or_default();
+        if pointers >> r & 1 != 0 {
+            let step = [0, 1, 4, 8, 16, 64, 160][k as usize % 7];
+            return match h % 32 {
+                _ if known(r).own => own,
+                0 if !known(r).nonnull => 0,
+                _ if hash(self.m.seed, 9).is_multiple_of(4) => object(SHARED) + step,
+                1 => own + step,
+                _ => own,
+            };
+        }
+        if h.is_multiple_of(8) && pointers != 0 {
+            // The end of what a pointer points to.
+            let of = (0..9).filter(|q| pointers >> q & 1 != 0).nth(k as usize % pointers.count_ones() as usize);
+            if let Some(of) = of
+                && !known(of).own
+            {
+                return self.gpr(of) + ((k >> 8) % 68) * STEPS[(k >> 20) as usize % 6];
+            }
+        }
+        number(k)
+    }
+
+    fn addr(&self, v: V, off: i64) -> Res<u64> {
+        if v.u & mask(64) != 0 {
+            ub("access through an undefined pointer")
+        } else {
+            Ok((v.v as u64).wrapping_add(off as u64))
+        }
+    }
+
+    fn in_slot(&self, s: SlotId, off: i64) -> u64 {
+        (self.frame + ((s.0 as u64) << 20) + SLOT_AT).wrapping_add(off as u64)
+    }
+
+    fn step(&mut self, inst: &Inst, vals: &mut [V]) -> Res<Then> {
+        let get = |v: Val| vals[v.index()];
+        let (dst, v) = match *inst {
+            Inst::Const { dst, ty, val } => (dst, imm_of(ty, val)),
+            Inst::Const128 { dst, lo, hi } => (dst, V::new(lo as u128 | (hi as u128) << 64, 128)),
+            Inst::Copy { dst, ty, src } => (dst, get(src).cut(ty.bits())),
+            Inst::Param { dst, ty, reg } if self.block == BlockId::ENTRY => (dst, self.param(reg, ty)?),
+            // A landing pad: the exception.
+            Inst::Param { dst, ty, .. } => (dst, V::new(EXCEPTION as u128, ty.bits())),
+            Inst::StackAddr { dst, slot, off } => (dst, V::new(self.in_slot(slot, off as i64) as u128, 64)),
+            Inst::GlobalAddr { dst, kind } => {
+                let a = match kind {
+                    GlobalKind::Data(o) => DATA + o as u64,
+                    GlobalKind::Rodata(o) => RODATA + o as u64,
+                    GlobalKind::Func(id) => FUNC + id as u64 * 16,
+                    GlobalKind::ExtDataGot(id) => STATICS + (1 << 38) + ((id as u64) << 16),
+                    GlobalKind::Tls(id) => STATICS + ((id as u64) << 16),
+                };
+                (dst, V::new(a as u128, 64))
+            }
+            Inst::ParamAddr { dst, off } => (dst, V::new((self.stack_args + off as u64) as u128, 64)),
+            Inst::IntBin { dst, ty, op, lhs, rhs } => (dst, int_bin(op, ty.bits(), get(lhs), get(rhs))?),
+            Inst::IntBinImm { dst, ty, op, lhs, imm } => (dst, int_bin(op, ty.bits(), get(lhs), imm_of(ty, imm))?),
+            Inst::IntUn { dst, ty, op, src } => (dst, int_un(op, ty.bits(), get(src))),
+            Inst::FltBin { dst, ty, op, lhs, rhs } => {
+                let r = float(
+                    ty,
+                    [get(lhs), get(rhs), V::default()],
+                    |[a, b, _]| flt_bin(op, a, b),
+                    |[a, b, _]| flt_bin(op, a, b),
+                );
+                (dst, r?)
+            }
+            Inst::FltUn { dst, ty, op: FltUnOp::FNeg, src } => {
+                let v = get(src);
+                (dst, V { v: v.v ^ 1 << (ty.bits() - 1), u: v.u })
+            }
+            Inst::FltUn { dst, ty, op: FltUnOp::FSqrt, src } => {
+                (dst, float(ty, [get(src), V::default(), V::default()], |[a, ..]| a.sqrt(), |[a, ..]| a.sqrt())?)
+            }
+            Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub } if ty.is_float() => {
+                let all = [get(lhs), get(rhs), get(acc)];
+                let r = float(
+                    ty,
+                    all,
+                    |[a, b, c]| if is_sub { (-a).mul_add(b, c) } else { a.mul_add(b, c) },
+                    |[a, b, c]| if is_sub { (-a).mul_add(b, c) } else { a.mul_add(b, c) },
+                );
+                (dst, r?)
+            }
+            Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub } => {
+                let p = int_bin(IntBinOp::Mul, ty.bits(), get(lhs), get(rhs))?;
+                (dst, int_bin(if is_sub { IntBinOp::Sub } else { IntBinOp::Add }, ty.bits(), get(acc), p)?)
+            }
+            Inst::ICmp { dst, ty, op, lhs, rhs } => (dst, icmp(op, ty.bits(), get(lhs), get(rhs))),
+            Inst::ICmpImm { dst, ty, op, lhs, imm } => (dst, icmp(op, ty.bits(), get(lhs), imm_of(ty, imm))),
+            Inst::FCmp { dst, ty, op, lhs, rhs } => {
+                let (a, b) = (get(lhs), get(rhs));
+                let r = if ty == Ty::F32 {
+                    fcmp(op, f32::from_bits(a.v as u32) as f64, f32::from_bits(b.v as u32) as f64)
+                } else {
+                    fcmp(op, f64::from_bits(a.v as u64), f64::from_bits(b.v as u64))
+                };
+                (dst, if a.u | b.u != 0 { V::undef(1) } else { V::new(r as u128, 8) })
+            }
+            Inst::Select { dst, ty, cond, tval, fval } => {
+                let c = icmp(ICmpOp::Ne, self.f.val_ty(cond).bits(), get(cond), V::default());
+                let (t, f) = (get(tval).cut(ty.bits()), get(fval).cut(ty.bits()));
+                (
+                    dst,
+                    if c.u != 0 {
+                        V { v: t.v, u: t.u | f.u | (t.v ^ f.v) }
+                    } else if c.v != 0 {
+                        t
+                    } else {
+                        f
+                    },
+                )
+            }
+            Inst::ZExt { dst, src_ty, src, .. } => (dst, get(src).cut(src_ty.bits())),
+            Inst::SExt { dst, dst_ty, src_ty, src } => (dst, get(src).sext(src_ty.bits(), dst_ty.bits())),
+            Inst::Trunc { dst, dst_ty, src, .. } => (dst, get(src).cut(dst_ty.bits())),
+            Inst::Bitcast { dst, dst_ty, src } => (dst, get(src).cut(dst_ty.bits())),
+            Inst::IntToFlt { dst, dst_ty, src_ty, signed, src } => {
+                let v = get(src).cut(src_ty.bits());
+                let s = v.sext(src_ty.bits(), 128).v as i128;
+                let r = match (dst_ty, signed) {
+                    (Ty::F32, true) => (s as f32).to_bits() as u128,
+                    (Ty::F32, false) => (v.v as f32).to_bits() as u128,
+                    (_, true) => (s as f64).to_bits() as u128,
+                    (_, false) => (v.v as f64).to_bits() as u128,
+                };
+                (dst, if v.u != 0 { V::undef(dst_ty.bits()) } else { V::new(r, dst_ty.bits()) })
+            }
+            Inst::FltToInt { dst, dst_ty, src_ty, signed, src } => {
+                let v = get(src);
+                let x = if src_ty == Ty::F32 { f32::from_bits(v.v as u32) as f64 } else { f64::from_bits(v.v as u64) };
+                // (The instruction converts to 32 or 64 bits.)
+                let r = match (dst_ty.is_64(), signed) {
+                    (true, true) => x as i64 as u128,
+                    (true, false) => x as u64 as u128,
+                    (false, true) => x as i32 as u128,
+                    (false, false) => x as u32 as u128,
+                };
+                (dst, if v.u != 0 { V::undef(dst_ty.bits()) } else { V::new(r, dst_ty.bits()) })
+            }
+            Inst::FpExt { dst, src } => {
+                let v = get(src);
+                let x = f32::from_bits(v.v as u32) as f64;
+                (dst, if v.u != 0 { V::undef(64) } else { V::new(nan64(x), 64) })
+            }
+            Inst::FpTrunc { dst, src } => {
+                let v = get(src);
+                let x = f64::from_bits(v.v as u64) as f32;
+                (dst, if v.u != 0 { V::undef(32) } else { V::new(nan32(x), 32) })
+            }
+            Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => {
+                let (v, o) = int_ovf(op, ty.bits(), get(lhs), get(rhs))?;
+                vals[dst_val.index()] = v;
+                (dst_ovf, o)
+            }
+            Inst::PtrIdx { dst, base, idx, scale } => (dst, self.index(get(base), get(idx), scale)?),
+            Inst::Load { dst, ty, ptr, off } => {
+                let a = self.addr(get(ptr), off as i64)?;
+                (dst, self.m.read(a, ty.bytes())?)
+            }
+            Inst::LoadIdx { dst, ty, base, idx, scale } => {
+                let a = self.addr(self.index(get(base), get(idx), scale)?, 0)?;
+                (dst, self.m.read(a, ty.bytes())?)
+            }
+            Inst::Store { ty, ptr, off, val } => {
+                let a = self.addr(get(ptr), off as i64)?;
+                self.m.write(a, ty.bytes(), get(val))?;
+                return Ok(Then::Go);
+            }
+            Inst::StoreIdx { ty, base, idx, scale, val } => {
+                let a = self.addr(self.index(get(base), get(idx), scale)?, 0)?;
+                self.m.write(a, ty.bytes(), get(val))?;
+                return Ok(Then::Go);
+            }
+            Inst::SlotLoad { dst, ty, slot, off } => (dst, self.m.read(self.in_slot(slot, off as i64), ty.bytes())?),
+            Inst::SlotStore { ty, slot, off, val } => {
+                self.m.write(self.in_slot(slot, off as i64), ty.bytes(), get(val))?;
+                return Ok(Then::Go);
+            }
+            Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+                let (d, s) = (self.in_slot(dst_slot, dst_off as i64), self.in_slot(src_slot, src_off as i64));
+                self.m.copy(d, s, len as u64)?;
+                return Ok(Then::Go);
+            }
+            Inst::MemCpy { dst, src, len } => {
+                if len > 0 {
+                    let (d, s) = (self.addr(get(dst), 0)?, self.addr(get(src), 0)?);
+                    self.m.copy(d, s, len as u64)?;
+                }
+                return Ok(Then::Go);
+            }
+            Inst::Call(ref ci) => {
+                return Ok(match self.target(ci.target, &ci.args, vals)? {
+                    End::Return(regs) => {
+                        for &(reg, ty, v) in &ci.rets {
+                            let bits = ty.bits();
+                            let find = |r: AbiReg| regs.iter().find(|x| x.0 == r).map(|x| x.1);
+                            let mut got = find(reg).unwrap_or(V::undef(bits)).cut(bits);
+                            if let (Ty::I128, AbiReg::Gpr(r)) = (ty, reg)
+                                && let Some(hi) = find(AbiReg::Gpr(r + 1))
+                            {
+                                got = V { v: got.v & mask(64) | hi.v << 64, u: got.u & mask(64) | hi.u << 64 };
+                            }
+                            vals[v.index()] = got;
+                        }
+                        Then::Go
+                    }
+                    End::Unwind => ci.lpad.map_or(Then::End(End::Unwind), Then::To),
+                    End::Abort => Then::End(End::Abort),
+                });
+            }
+            Inst::AtomicLoad { dst, ty, ptr, .. } => {
+                let a = self.addr(get(ptr), 0)?;
+                let v = self.m.read(a, ty.bytes())?;
+                self.atomic("atomic load", a, v)?;
+                (dst, v)
+            }
+            Inst::AtomicStore { ty, ptr, val, .. } => {
+                let a = self.addr(get(ptr), 0)?;
+                let v = get(val).cut(ty.bits());
+                self.m.write(a, ty.bytes(), v)?;
+                self.atomic("atomic store", a, v)?;
+                return Ok(Then::Go);
+            }
+            Inst::AtomicRmw { dst, ty, op, ptr, val, .. } => {
+                let a = self.addr(get(ptr), 0)?;
+                let (bits, old, v) = (ty.bits(), self.m.read(a, ty.bytes())?, get(val).cut(ty.bits()));
+                let pick = |op| {
+                    let c = icmp(op, bits, old, v);
+                    if c.u != 0 {
+                        V::undef(bits)
+                    } else if c.v != 0 {
+                        old
+                    } else {
+                        v
+                    }
+                };
+                let new = match op {
+                    AtomicRmwOp::Xchg => v,
+                    AtomicRmwOp::Add => int_bin(IntBinOp::Add, bits, old, v)?,
+                    AtomicRmwOp::Sub => int_bin(IntBinOp::Sub, bits, old, v)?,
+                    AtomicRmwOp::And => int_bin(IntBinOp::And, bits, old, v)?,
+                    AtomicRmwOp::Or => int_bin(IntBinOp::Or, bits, old, v)?,
+                    AtomicRmwOp::Xor => int_bin(IntBinOp::Xor, bits, old, v)?,
+                    AtomicRmwOp::Nand => int_un(IntUnOp::Not, bits, int_bin(IntBinOp::And, bits, old, v)?),
+                    AtomicRmwOp::SMax => pick(ICmpOp::SGt),
+                    AtomicRmwOp::SMin => pick(ICmpOp::SLt),
+                    AtomicRmwOp::UMax => pick(ICmpOp::UGt),
+                    AtomicRmwOp::UMin => pick(ICmpOp::ULt),
+                };
+                self.m.write(a, ty.bytes(), new)?;
+                self.atomic("atomic update", a, new)?;
+                (dst, old)
+            }
+            Inst::AtomicCas { dst_old, dst_ok, ty, ptr, expected, desired, .. } => {
+                let a = self.addr(get(ptr), 0)?;
+                let old = self.m.read(a, ty.bytes())?;
+                let ok = icmp(ICmpOp::Eq, ty.bits(), old, get(expected));
+                if ok.u != 0 {
+                    return ub("atomic compare of undefined values");
+                }
+                if ok.v != 0 {
+                    self.m.write(a, ty.bytes(), get(desired))?;
+                }
+                self.atomic("atomic exchange", a, get(desired).cut(ty.bits()))?;
+                vals[dst_old.index()] = old;
+                (dst_ok, ok)
+            }
+            Inst::Fence { .. } => return Ok(Then::Go),
+            Inst::VecSplat { dst, elem, src } => {
+                let v = get(src);
+                (dst, lanes(elem, |_| v))
+            }
+            Inst::VecLoad { dst, ptr, off } => {
+                let a = self.addr(get(ptr), off as i64)?;
+                (dst, self.m.read(a, 16)?)
+            }
+            Inst::VecStore { ptr, off, val } => {
+                let a = self.addr(get(ptr), off as i64)?;
+                self.m.write(a, 16, get(val))?;
+                return Ok(Then::Go);
+            }
+            Inst::VecBin { dst, elem, op, lhs, rhs } => {
+                let (a, b) = (get(lhs), get(rhs));
+                let mut bad = None;
+                let r = lanes(elem, |k| {
+                    vec_bin(op, elem.scalar_ty(), lane(elem, a, k), lane(elem, b, k)).unwrap_or_else(|e| {
+                        bad = Some(e);
+                        V::default()
+                    })
+                });
+                if let Some(e) = bad {
+                    return Err(e);
+                }
+                (dst, r)
+            }
+            Inst::VecUn { dst, elem, op, src } => {
+                let (v, bits) = (get(src), elem.scalar_ty().bits());
+                let shift = |op, x, n: u8| {
+                    let by = V::new(n as u128, 32);
+                    if (n as u32) < bits { int_bin(op, bits, x, by).unwrap_or_default() } else { V::undef(bits) }
+                };
+                let r = lanes(elem, |k| {
+                    let x = lane(elem, v, k);
+                    match op {
+                        VecUnOp::Not => int_un(IntUnOp::Not, bits, x),
+                        VecUnOp::Neg | VecUnOp::Abs if elem.scalar_ty().is_float() => {
+                            let sign = 1 << (bits - 1);
+                            V { v: if op == VecUnOp::Neg { x.v ^ sign } else { x.v & !sign }, u: x.u }
+                        }
+                        VecUnOp::Neg => int_un(IntUnOp::Neg, bits, x),
+                        VecUnOp::Abs if x.v >> (bits - 1) == 0 && x.u == 0 => x,
+                        VecUnOp::Abs => int_un(IntUnOp::Neg, bits, x),
+                        VecUnOp::ShlImm(n) => shift(IntBinOp::Shl, x, n),
+                        VecUnOp::SShrImm(n) => shift(IntBinOp::AShr, x, n),
+                        VecUnOp::UShrImm(n) => shift(IntBinOp::LShr, x, n),
+                    }
+                });
+                (dst, r)
+            }
+            Inst::VecBsl { dst, mask, tval, fval } => {
+                let (m, t, f) = (get(mask), get(tval), get(fval));
+                let u = m.u & (t.u | f.u | (t.v ^ f.v)) | !m.u & (m.v & t.u | !m.v & f.u);
+                (dst, V { v: m.v & t.v | !m.v & f.v, u })
+            }
+            Inst::VecExtract { dst, dst_ty, elem, vec, lane: k } => {
+                (dst, lane(elem, get(vec), k as u32).cut(dst_ty.bits()))
+            }
+            Inst::VecInsert { dst, elem, vec, lane: k, val } => {
+                let (v, x) = (get(vec), get(val));
+                (dst, lanes(elem, |i| if i == k as u32 { x } else { lane(elem, v, i) }))
+            }
+            Inst::VecReduceAdd { dst, dst_ty, elem, vec } => {
+                if elem.scalar_ty().is_float() {
+                    return Err(Stop::Unknown);
+                }
+                let (v, bits) = (get(vec), elem.scalar_ty().bits());
+                let sum = (1..elem.lanes() as u32)
+                    .try_fold(lane(elem, v, 0), |s, k| int_bin(IntBinOp::Add, bits, s, lane(elem, v, k)))?;
+                (dst, sum.cut(dst_ty.bits()))
+            }
+        };
+        vals[dst.index()] = v;
+        Ok(Then::Go)
+    }
+
+    fn atomic(&mut self, what: &str, a: u64, v: V) -> Res<()> {
+        self.m.event(what.into(), vec![V::new(a as u128, 64), v], false)
+    }
+
+    fn index(&self, base: V, idx: V, scale: u8) -> Res<V> {
+        let by = int_bin(IntBinOp::Shl, 64, idx, V::new(scale as u128, 64))?;
+        int_bin(IntBinOp::Add, 64, base, by)
+    }
+}
+
+fn imm_of(ty: Ty, imm: u64) -> V {
+    V::new(imm as u128, ty.bits())
+}
+
+fn nan64(x: f64) -> u128 {
+    if x.is_nan() { 0x7FF8 << 48 } else { x.to_bits() as u128 }
+}
+
+fn nan32(x: f32) -> u128 {
+    if x.is_nan() { 0x7FC0_0000 } else { x.to_bits() as u128 }
+}
+
+/// Which NaN an operation gives is not specified: here always the same.
+fn float(ty: Ty, a: [V; 3], f: impl Fn([f32; 3]) -> f32, d: impl Fn([f64; 3]) -> f64) -> Res<V> {
+    let undef = a.iter().any(|v| v.u != 0);
+    Ok(match ty {
+        Ty::F32 | Ty::F64 if undef => V::undef(ty.bits()),
+        Ty::F32 => V::new(nan32(f(a.map(|v| f32::from_bits(v.v as u32)))), 32),
+        Ty::F64 => V::new(nan64(d(a.map(|v| f64::from_bits(v.v as u64)))), 64),
+        _ => return Err(Stop::Unknown),
+    })
+}
+
+fn flt_bin<T>(op: FltBinOp, a: T, b: T) -> T
+where
+    T: std::ops::Add<Output = T> + std::ops::Sub<Output = T> + std::ops::Mul<Output = T> + std::ops::Div<Output = T>,
+{
+    match op {
+        FltBinOp::FAdd => a + b,
+        FltBinOp::FSub => a - b,
+        FltBinOp::FMul => a * b,
+        FltBinOp::FDiv => a / b,
+    }
+}
+
+fn fcmp(op: FCmpOp, a: f64, b: f64) -> bool {
+    match op {
+        FCmpOp::Eq => a == b,
+        FCmpOp::Ne => a != b,
+        FCmpOp::Lt => a < b,
+        FCmpOp::Le => a <= b,
+        FCmpOp::Gt => a > b,
+        FCmpOp::Ge => a >= b,
+    }
+}
+
+fn int_bin(op: IntBinOp, bits: u32, a: V, b: V) -> Res<V> {
+    let (a, b) = (
+        a.cut(bits),
+        b.cut(bits.max(if matches!(op, IntBinOp::Shl | IntBinOp::LShr | IntBinOp::AShr) { 8 } else { 0 })),
+    );
+    let all = V::undef(bits);
+    let s = |x: V| x.sext(bits, 128).v as i128;
+    Ok(match op {
+        IntBinOp::And => V { v: a.v & b.v, u: a.u & (b.v | b.u) | b.u & (a.v | a.u) },
+        IntBinOp::Or => V { v: a.v | b.v, u: a.u & (!b.v | b.u) | b.u & (!a.v | a.u) },
+        IntBinOp::Xor => V { v: a.v ^ b.v, u: a.u | b.u },
+        IntBinOp::Add | IntBinOp::Sub | IntBinOp::Mul => {
+            let r = match op {
+                IntBinOp::Add => a.v.wrapping_add(b.v),
+                IntBinOp::Sub => a.v.wrapping_sub(b.v),
+                _ => a.v.wrapping_mul(b.v),
+            };
+            // Undefined from the lowest undefined bit on.
+            let low = (a.u | b.u).trailing_zeros();
+            if low == 128 { V::new(r, bits) } else { V { v: r, u: !mask(low) }.cut(bits) }
+        }
+        IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem => {
+            let signed = matches!(op, IntBinOp::SDiv | IntBinOp::SRem);
+            if b.u != 0 || b.v == 0 {
+                return ub("division by zero or by an undefined value");
+            }
+            if a.u != 0 {
+                return Ok(all);
+            }
+            if signed && b.v == mask(bits) && a.v == 1 << (bits - 1) {
+                return ub("division overflow");
+            }
+            let r = match op {
+                IntBinOp::UDiv => a.v / b.v,
+                IntBinOp::URem => a.v % b.v,
+                IntBinOp::SDiv => (s(a) / s(b)) as u128,
+                _ => (s(a) % s(b)) as u128,
+            };
+            V::new(r, bits)
+        }
+        IntBinOp::Shl | IntBinOp::LShr | IntBinOp::AShr | IntBinOp::Ror => {
+            if b.u & (bits as u128 - 1) != 0 {
+                return Ok(all);
+            }
+            if bits < 32 && b.v & 31 >= bits as u128 {
+                // (The targets differ here. A pass may compute it early and leave the result unused.)
+                return Ok(all);
+            }
+            let n = (b.v & (bits as u128 - 1)) as u32;
+            let shift = |x: u128| match op {
+                IntBinOp::Shl => x << n,
+                IntBinOp::LShr => x >> n,
+                IntBinOp::AShr => (V { v: x, u: 0 }.sext(bits, 128).v as i128 >> n) as u128,
+                _ if n == 0 => x,
+                _ => x >> n | x << (bits - n),
+            };
+            V { v: shift(a.v), u: shift(a.u) }.cut(bits)
+        }
+        IntBinOp::MulHU | IntBinOp::MulHS => {
+            if bits > 64 {
+                return Err(Stop::Unknown);
+            }
+            if a.u | b.u != 0 {
+                return Ok(all);
+            }
+            let r = if op == IntBinOp::MulHU { a.v * b.v } else { (s(a) * s(b)) as u128 };
+            V::new(r >> bits, bits)
+        }
+    })
+}
+
+fn int_un(op: IntUnOp, bits: u32, a: V) -> V {
+    let a = a.cut(bits);
+    let up = 128 - bits;
+    match op {
+        IntUnOp::Not => V { v: !a.v, u: a.u }.cut(bits),
+        IntUnOp::Neg => int_bin(IntBinOp::Sub, bits, V::default(), a).unwrap_or_default(),
+        IntUnOp::Clz if a.u != 0 => V::undef(bits),
+        IntUnOp::Clz => V::new((a.v.leading_zeros() - up) as u128, bits),
+        IntUnOp::Rbit => V { v: a.v.reverse_bits() >> up, u: a.u.reverse_bits() >> up },
+        IntUnOp::Bswap => V { v: a.v.swap_bytes() >> up, u: a.u.swap_bytes() >> up },
+    }
+}
+
+fn icmp(op: ICmpOp, bits: u32, a: V, b: V) -> V {
+    let (a, b) = (a.cut(bits), b.cut(bits));
+    let u = a.u | b.u;
+    let r = match op {
+        // One defined bit can tell.
+        ICmpOp::Eq | ICmpOp::Ne if (a.v ^ b.v) & !u != 0 => op == ICmpOp::Ne,
+        _ if u != 0 => return V::undef(1),
+        ICmpOp::Eq => a.v == b.v,
+        ICmpOp::Ne => a.v != b.v,
+        ICmpOp::ULt => a.v < b.v,
+        ICmpOp::ULe => a.v <= b.v,
+        ICmpOp::UGt => a.v > b.v,
+        ICmpOp::UGe => a.v >= b.v,
+        _ => {
+            let (a, b) = (a.sext(bits, 128).v as i128, b.sext(bits, 128).v as i128);
+            match op {
+                ICmpOp::SLt => a < b,
+                ICmpOp::SLe => a <= b,
+                ICmpOp::SGt => a > b,
+                _ => a >= b,
+            }
+        }
+    };
+    V::new(r as u128, 8)
+}
+
+fn int_ovf(op: OvfOp, bits: u32, a: V, b: V) -> Res<(V, V)> {
+    let (a, b) = (a.cut(bits), b.cut(bits));
+    let plain = match op {
+        OvfOp::AddU | OvfOp::AddS => IntBinOp::Add,
+        OvfOp::SubU | OvfOp::SubS => IntBinOp::Sub,
+        OvfOp::MulU | OvfOp::MulS => IntBinOp::Mul,
+    };
+    let r = int_bin(plain, bits, a, b)?;
+    if a.u | b.u != 0 {
+        return Ok((r, V::undef(1)));
+    }
+    let (sa, sb) = (a.sext(bits, 128).v as i128, b.sext(bits, 128).v as i128);
+    let fits_u = |x: Option<u128>| x.is_some_and(|x| x <= mask(bits));
+    let fits_s = |x: Option<i128>| x.is_some_and(|x| V::new(x as u128, bits).sext(bits, 128).v as i128 == x);
+    let ok = match op {
+        OvfOp::AddU => fits_u(a.v.checked_add(b.v)),
+        OvfOp::SubU => a.v >= b.v,
+        OvfOp::MulU => fits_u(a.v.checked_mul(b.v)),
+        OvfOp::AddS => fits_s(sa.checked_add(sb)),
+        OvfOp::SubS => fits_s(sa.checked_sub(sb)),
+        OvfOp::MulS => fits_s(sa.checked_mul(sb)),
+    };
+    Ok((r, V::new(!ok as u128, 8)))
+}
+
+fn lane(elem: VecElem, v: V, k: u32) -> V {
+    let bits = elem.scalar_ty().bits();
+    V { v: v.v >> (bits * k), u: v.u >> (bits * k) }.cut(bits)
+}
+
+fn lanes(elem: VecElem, mut f: impl FnMut(u32) -> V) -> V {
+    let bits = elem.scalar_ty().bits();
+    (0..elem.lanes() as u32).fold(V::default(), |r, k| {
+        let x = f(k).cut(bits);
+        V { v: r.v | x.v << (bits * k), u: r.u | x.u << (bits * k) }
+    })
+}
+
+fn vec_bin(op: VecBinOp, ty: Ty, a: V, b: V) -> Res<V> {
+    let bits = ty.bits();
+    let int = |op| int_bin(op, bits, a, b);
+    let pick = |op| {
+        let c = icmp(op, bits, a, b);
+        Ok(if c.u != 0 {
+            V::undef(bits)
+        } else if c.v != 0 {
+            a
+        } else {
+            b
+        })
+    };
+    let cmp = |op| {
+        let c = icmp(op, bits, a, b);
+        Ok(if c.u != 0 { V::undef(bits) } else { V::new(if c.v != 0 { !0 } else { 0 }, bits) })
+    };
+    let flt = |op| float(ty, [a, b, V::default()], |[a, b, _]| flt_bin(op, a, b), |[a, b, _]| flt_bin(op, a, b));
+    match op {
+        VecBinOp::Add => int(IntBinOp::Add),
+        VecBinOp::Sub => int(IntBinOp::Sub),
+        VecBinOp::Mul => int(IntBinOp::Mul),
+        VecBinOp::And => int(IntBinOp::And),
+        VecBinOp::Or => int(IntBinOp::Or),
+        VecBinOp::Xor => int(IntBinOp::Xor),
+        VecBinOp::MinS => pick(ICmpOp::SLt),
+        VecBinOp::MaxS => pick(ICmpOp::SGt),
+        VecBinOp::MinU => pick(ICmpOp::ULt),
+        VecBinOp::MaxU => pick(ICmpOp::UGt),
+        VecBinOp::CmEq => cmp(ICmpOp::Eq),
+        VecBinOp::CmGtS => cmp(ICmpOp::SGt),
+        VecBinOp::CmLtS => cmp(ICmpOp::SLt),
+        VecBinOp::CmGtU => cmp(ICmpOp::UGt),
+        VecBinOp::FAdd => flt(FltBinOp::FAdd),
+        VecBinOp::FSub => flt(FltBinOp::FSub),
+        VecBinOp::FMul => flt(FltBinOp::FMul),
+        VecBinOp::FDiv => flt(FltBinOp::FDiv),
+        VecBinOp::FMin | VecBinOp::FMax => Err(Stop::Unknown),
+    }
+}
+
+/// How long the function before a pass may run.
+const FUEL: u64 = 10_000;
+
+/// Which registers a function reads or writes through.
+fn pointers(world: &World, f: &SsaFn) -> u32 {
+    let params = f.params.iter().filter_map(|p| match p.0 {
+        AbiReg::Gpr(r) if p.1.is_64() && r < 9 => Some(1u32 << r),
+        _ => None,
+    });
+    let all = params.clone().fold(0, |a, b| a | b);
+    let mut found = 0;
+    for guess in std::iter::once(all).chain(params) {
+        if guess & !found != 0 {
+            let mut m = Machine::new(world, 0, Given::Probe(guess | found), 1000);
+            let _ = m.run(f, None);
+            let used = |r: &u64| m.touched.contains_key(&(object(PARAMS + r) >> 20));
+            found |= (0..9).filter(used).fold(0, |a, r| a | 1 << r);
+        }
+    }
+    found & all
+}
+
+/// What the comparisons of [`differs`] covered.
+#[derive(Default)]
+pub struct Ran {
+    /// The inputs that could be compared.
+    pub inputs: u64,
+    /// The blocks of the function before the pass that ran on one of them.
+    pub blocks: Vec<bool>,
+}
+
+/// Runs `before` and `after` on the made-up inputs `inputs`. The first difference, if there is one.
+pub fn differs(world: &World, before: &SsaFn, after: &SsaFn, mut inputs: Range<u64>, ran: &mut Ran) -> Option<String> {
+    let given = Given::Seed(pointers(world, before));
+    inputs.find_map(|seed| {
+        let mut a = Machine::new(world, seed, given, FUEL);
+        let want = a.run(before, None).ok()?;
+        ran.inputs += 1;
+        ran.blocks.resize(before.blocks.len(), false);
+        ran.blocks.iter_mut().zip(&a.reached).for_each(|(all, &one)| *all |= one);
+        let mut b = Machine::new(world, seed, given, 8 * (FUEL - a.fuel) + 4000);
+        let why = match b.run(after, None) {
+            Ok(got) => compare(&a, &want, &b, &got).or_else(|| strays(before, &mut a, &b)),
+            Err(Stop::Ub(what)) => Some(what),
+            Err(Stop::Fuel) => Some("it runs much longer".into()),
+            Err(Stop::Unknown) => None,
+        };
+        why.map(|w| format!("on input {seed}: {w}"))
+    })
+}
+
+/// Whether `b` touched memory outside the objects.
+fn strays(before: &SsaFn, a: &mut Machine, b: &Machine) -> Option<String> {
+    let outside = |objects: &Touched| {
+        let mut all: Vec<_> = b.touched.iter().filter(|t| *t.0 != RESULT >> 20).collect();
+        all.sort_unstable();
+        all.into_iter().find_map(|(k, &(lo, hi))| match objects.get(k) {
+            Some(&(from, to)) if from <= lo && hi <= to => None,
+            Some(&(from, to)) => Some(format!("it touches {lo:#x}..{hi:#x} of the object {from:#x}..{to:#x}")),
+            None => Some(format!("it touches {lo:#x}..{hi:#x}, an object it did not touch before")),
+        })
+    };
+    outside(&a.touched)?;
+    // The same arguments, other contents: a search that ends elsewhere, a branch that goes the other way.
+    let mut objects = std::mem::take(&mut a.touched);
+    for (&(_, r), known) in a.world.known.iter().filter(|k| k.0.0 == before.func_id && k.1.own && k.1.deref > 0) {
+        let at = object(PARAMS + r as u64);
+        let t = objects.entry(at >> 20).or_insert((at, at));
+        *t = (t.0.min(at), t.1.max(at + known.deref as u64));
+    }
+    let fills = [Some(0), Some(!0), Some(1), Some(object(7)), None, None, None, None];
+    for (k, fill) in fills.into_iter().enumerate() {
+        let mut m = Machine::new(a.world, a.seed, a.given, FUEL);
+        (m.fill, m.other) = (fill, k as u64 + 1);
+        let _ = m.run(before, None);
+        for (o, (lo, hi)) in m.touched {
+            let t = objects.entry(o).or_insert((lo, hi));
+            *t = (t.0.min(lo), t.1.max(hi));
+        }
+    }
+    outside(&objects)
+}
+
+/// Undefined behavior of `f` on made-up inputs: with a branch on an undefined value, lowering is to blame or the input
+/// is one the program never has.
+pub fn undefined(world: &World, f: &SsaFn, mut inputs: Range<u64>) -> Option<String> {
+    let given = Given::Seed(pointers(world, f));
+    inputs.find_map(|seed| match Machine::new(world, seed, given, FUEL).run(f, None) {
+        Err(Stop::Ub(what)) if what.contains("undefined") => Some(format!("on input {seed}: {what}")),
+        _ => None,
+    })
+}
+
+/// Whether others can see what is at address `word * 8`.
+fn shared(word: u64) -> bool {
+    word >> 37 != ARGS >> 40
+}
+
+fn compare(a: &Machine, want: &End, b: &Machine, got: &End) -> Option<String> {
+    for (k, w) in a.events.iter().enumerate() {
+        let Some(g) = b.events.get(k) else { return Some(format!("`{}` is not reached", w.what)) };
+        if w.what != g.what {
+            return Some(format!("`{}` instead of `{}`", g.what, w.what));
+        }
+        if let Some(i) = (0..w.vals.len()).find(|&i| g.vals.get(i).is_none_or(|&g| !may_replace(w.vals[i], g))) {
+            return Some(format!("`{}` gets {:x?} instead of {:x?} (argument {i})", w.what, g.vals.get(i), w.vals[i]));
+        }
+        let find = |m: &[(u64, u64, u64)], at: u64| m.binary_search_by_key(&at, |x| x.0).ok().map(|i| (m[i].1, m[i].2));
+        for &(at, ..) in w.mem.iter().chain(&g.mem) {
+            let (w_, g_) = (find(&w.mem, at), find(&g.mem, at));
+            if let Some(e) = word_differs(at, w_.unwrap_or_else(|| a.first(at)), g_.unwrap_or_else(|| b.first(at))) {
+                return Some(format!("when `{}` runs, {e}", w.what));
+            }
+        }
+    }
+    if let Some(g) = b.events.get(a.events.len()) {
+        return Some(format!("one `{}` more", g.what));
+    }
+    match (want, got) {
+        (End::Return(w), End::Return(g)) => {
+            for &(reg, v) in w {
+                let g = g.iter().find(|x| x.0 == reg).map(|x| x.1);
+                if g.is_none_or(|g| !may_replace(v, g)) {
+                    return Some(format!("returns {g:x?} instead of {v:x?} in {reg:?}"));
+                }
+            }
+        }
+        (End::Unwind, End::Unwind) | (End::Abort, End::Abort) => {}
+        _ => return Some(format!("ends with {got:x?} instead of {want:x?}")),
+    }
+    let mut at: Vec<u64> = a.mem.keys().chain(b.mem.keys()).copied().filter(|&w| shared(w)).collect();
+    if !matches!(want, End::Return(_)) {
+        // Nobody reads the return buffer of a call that did not return.
+        at.retain(|w| w >> 17 != RESULT >> 20);
+    }
+    at.sort_unstable();
+    at.iter().find_map(|&w| {
+        let bytes = |m: &Machine| m.mem.get(&w).map_or(0, |x| x.2);
+        if w >> 17 != RESULT >> 20 && w >> 37 != HEAP >> 40 && bytes(b) & !bytes(a) != 0 {
+            return Some(format!("it writes bytes at {:#x} that it did not write", w * 8));
+        }
+        word_differs(w, a.word(w), b.word(w)).map(|e| format!("at the end, {e}"))
+    })
+}
+
+fn word_differs(at: u64, want: (u64, u64), got: (u64, u64)) -> Option<String> {
+    let v = |x: (u64, u64)| V { v: x.0 as u128, u: x.1 as u128 };
+    (!may_replace(v(want), v(got))).then(|| format!("{:#x} holds {:x?} instead of {:x?}", at * 8, v(got), v(want)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unary(ty: Ty, op: IntBinOp, imm: u64) -> SsaFn {
+        let mut f = SsaFn::new(0, "f".into());
+        f.new_block();
+        let (x, y) = (f.new_val(ty), f.new_val(ty));
+        f.params.push((AbiReg::Gpr(0), ty, x));
+        f.blocks[0].insts =
+            vec![Inst::Param { dst: x, ty, reg: AbiReg::Gpr(0) }, Inst::IntBinImm { dst: y, ty, op, lhs: x, imm }];
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty, y)]);
+        f
+    }
+
+    #[test]
+    fn arithmetic_is_told_apart() {
+        let w = World::default();
+        let same = |a: &SsaFn, b: &SsaFn| differs(&w, a, b, 0..40, &mut Ran::default()).is_none();
+        let (mul, shl, shr) =
+            (unary(Ty::I32, IntBinOp::Mul, 8), unary(Ty::I32, IntBinOp::Shl, 3), unary(Ty::I32, IntBinOp::LShr, 3));
+        assert!(same(&mul, &shl) && !same(&mul, &shr));
+        let (div, sar) = (unary(Ty::I8, IntBinOp::SDiv, 2), unary(Ty::I8, IntBinOp::AShr, 1));
+        assert!(!same(&div, &sar), "-1 / 2 is 0, -1 >> 1 is -1");
+    }
+
+    #[test]
+    fn undefined_bits_go_where_they_can() {
+        let (a, u) = (V::new(0xF0, 8), V::undef(4));
+        let bin = |op, a, b| int_bin(op, 8, a, b).unwrap();
+        assert_eq!(bin(IntBinOp::And, a, u), V::default());
+        assert_eq!(bin(IntBinOp::Or, a, u).u, 0x0F);
+        assert_eq!(bin(IntBinOp::Add, V::new(1, 8), V { v: 0, u: 0x10 }).u, 0xF0);
+        assert_eq!(icmp(ICmpOp::Eq, 8, a, u), V::default());
+        assert_eq!(icmp(ICmpOp::ULt, 8, a, u).u, 1);
+        assert_eq!(V { v: 0x80, u: 0 }.sext(8, 32).v, 0xFFFF_FF80);
+        assert_eq!(int_ovf(OvfOp::MulS, 8, V::new(0x80, 8), V::new(0xFF, 8)).unwrap(), (V::new(0x80, 8), V::new(1, 8)));
+    }
+
+    /// `slot = x; f(&slot)`, with and without the store.
+    #[test]
+    fn a_missing_store_is_seen_by_the_callee() {
+        let mut callee = SsaFn::new(1, "read".into());
+        callee.new_block();
+        let (p, v) = (callee.new_val(Ty::Ptr), callee.new_val(Ty::I64));
+        callee.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+        callee.blocks[0].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: v, ty: Ty::I64, ptr: p, off: 0 },
+        ];
+        callee.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v)]);
+        let mut f = unary(Ty::I64, IntBinOp::Add, 1);
+        let slot = f.new_slot(8, 8, 0);
+        let (a, r) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64));
+        f.blocks[0].insts.extend([
+            Inst::SlotStore { ty: Ty::I64, slot, off: 0, val: Val(1) },
+            Inst::StackAddr { dst: a, slot, off: 0 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, a)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ]);
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+        let w = World { fns: vec![None, Some(callee)], ..World::default() };
+        let mut ran = Ran::default();
+        assert_eq!(differs(&w, &f, &f, 0..40, &mut ran), None);
+        assert!(ran.inputs > 30);
+        let mut without = f.clone();
+        without.blocks[0].insts.remove(2);
+        assert!(differs(&w, &f, &without, 0..40, &mut Ran::default()).is_some());
+    }
+
+    /// `let x = *p; if c != 0 { x } else { 0 }`, with the load before the branch or behind it.
+    #[test]
+    fn a_load_nobody_asked_for_is_seen() {
+        let build = |early: bool| {
+            let mut f = unary(Ty::I64, IntBinOp::Add, 0);
+            let (p, x, z) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64), f.new_val(Ty::I64));
+            f.params.push((AbiReg::Gpr(1), Ty::Ptr, p));
+            let (yes, no) = (f.new_block(), f.new_block());
+            f.blocks[0].insts.insert(1, Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(1) });
+            let load = Inst::Load { dst: x, ty: Ty::I64, ptr: p, off: 0 };
+            f.blocks[if early { 0 } else { yes.index() }].insts.push(load);
+            f.blocks[no.index()].insts.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
+            f.blocks[0].term = Terminator::BrIf { cond: Val(0), then_bb: yes, else_bb: no };
+            f.blocks[yes.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, x)]);
+            f.blocks[no.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+            f
+        };
+        let (late, early) = (build(false), build(true));
+        let w = World::default();
+        assert_eq!(pointers(&w, &late), 2);
+        assert_eq!(differs(&w, &early, &late, 0..60, &mut Ran::default()), None);
+        assert!(differs(&w, &late, &early, 0..60, &mut Ran::default()).is_some());
+    }
+
+    /// `*p = 1; *q = 2; *p`, and what a pass makes of it that takes two parameters for different objects.
+    #[test]
+    fn equal_pointers_are_tried() {
+        let mut f = unary(Ty::I64, IntBinOp::Add, 0);
+        let (q, one, two, got) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64));
+        f.params.push((AbiReg::Gpr(1), Ty::Ptr, q));
+        f.blocks[0].insts.insert(1, Inst::Param { dst: q, ty: Ty::Ptr, reg: AbiReg::Gpr(1) });
+        f.blocks[0].insts.extend([
+            Inst::Const { dst: one, ty: Ty::I64, val: 1 },
+            Inst::Const { dst: two, ty: Ty::I64, val: 2 },
+            Inst::Store { ty: Ty::I64, ptr: Val(0), off: 0, val: one },
+            Inst::Store { ty: Ty::I64, ptr: q, off: 0, val: two },
+            Inst::Load { dst: got, ty: Ty::I64, ptr: Val(0), off: 0 },
+        ]);
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, got)]);
+        let mut wrong = f.clone();
+        wrong.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, one)]);
+        let w = World::default();
+        assert_eq!(pointers(&w, &f), 3);
+        assert!(differs(&w, &f, &wrong, 0..60, &mut Ran::default()).is_some());
+        // Unless the types say that nobody else has the pointer (`&mut`).
+        let mut w = World::default();
+        w.known.insert((f.func_id, 0), Known { own: true, nonnull: true, readonly: false, deref: 8 });
+        assert_eq!(differs(&w, &f, &wrong, 0..60, &mut Ran::default()), None);
+    }
+
+    /// A pass that leaves the use of a value where its definition was not run.
+    #[test]
+    fn a_value_nobody_computed_is_undefined() {
+        let good = unary(Ty::I64, IntBinOp::Mul, 0);
+        let mut wrong = good.clone();
+        wrong.blocks[0].insts.pop();
+        let w = World::default();
+        assert_eq!(differs(&w, &good, &good, 0..4, &mut Ran::default()), None);
+        assert!(differs(&w, &good, &wrong, 0..4, &mut Ran::default()).is_some());
+    }
+}

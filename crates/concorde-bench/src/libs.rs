@@ -1,0 +1,130 @@
+//! Linking and running what Concorde builds as a library (optcheck's set `lib`), and linking Linux programs on this Mac.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use crate::{HOST, Target, no_gpu_for_superopt, root, run, tail};
+
+fn ok((rc, out, err): (i32, String, String)) -> Result<String, String> {
+    if rc == 0 { Ok(out) } else { Err(format!("exit {rc}: {}", tail(&format!("{out}{err}"), 10))) }
+}
+
+/// What it takes to link programs for a Linux target here: the toolchain's `rust-lld`, the C libraries of the machine
+/// that runs them, and an entry point (`start.S`), since that machine has no C toolchain.
+pub struct LinuxLinker {
+    pub lld: PathBuf,
+    /// The folder with the C libraries, as `lib<name>.so`.
+    pub lib: PathBuf,
+    pub start: PathBuf,
+    pub loader: &'static str,
+}
+
+impl LinuxLinker {
+    /// Makes the files in `dir/lib` (the C libraries are copied there once). `path`: a `PATH` with `rustc`.
+    pub fn new(t: &Target, dir: &Path, path: &str) -> Result<LinuxLinker, String> {
+        let sysroot = ok(run(Command::new("rustc").env("PATH", path).args(["--print", "sysroot"])))?;
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).map_err(|e| e.to_string())?;
+        let (src, start) = (lib.join("start.S"), lib.join("start.o"));
+        std::fs::write(&src, include_str!("start.S")).map_err(|e| e.to_string())?;
+        ok(run(Command::new("cc").arg(format!("--target={}", t.triple)).arg("-c").arg(&src).arg("-o").arg(&start)))?;
+        let (arch, loader) = match t.triple.starts_with("x86_64") {
+            true => ("x86_64", "/lib64/ld-linux-x86-64.so.2"),
+            false => ("aarch64", "/lib/ld-linux-aarch64.so.1"),
+        };
+        for so in ["c.so.6", "m.so.6", "gcc_s.so.1", "dl.so.2", "pthread.so.0", "rt.so.1", "util.so.1"] {
+            let to = lib.join(format!("lib{}.so", so.split('.').next().unwrap_or(so)));
+            if !to.exists() {
+                let (from, to) = (format!("/usr/lib/{arch}-linux-gnu/lib{so}"), to.display().to_string());
+                ok(run(&mut t.command(Path::new("cp"), &lib, &["-L", &from, &to], &[], Duration::from_secs(60))))?;
+            }
+        }
+        let lld = PathBuf::from(sysroot.trim()).join(format!("lib/rustlib/{HOST}/bin/rust-lld"));
+        Ok(LinuxLinker { lld, lib, start, loader })
+    }
+
+    /// Links `inputs` to a program.
+    fn link(&self, inputs: &[&Path], exe: &Path) -> Result<(), String> {
+        let mut c = Command::new(&self.lld);
+        c.args([
+            "-flavor",
+            "gnu",
+            "-pie",
+            "--eh-frame-hdr",
+            "--as-needed",
+            "-z",
+            "now",
+            "-dynamic-linker",
+            self.loader,
+        ]);
+        c.arg(&self.start).args(inputs).arg("-L").arg(&self.lib);
+        c.args(["-lgcc_s", "-lm", "-lc", "-ldl", "-lpthread", "-o"]).arg(exe);
+        ok(run(&mut c)).map(drop)
+    }
+}
+
+/// Builds `tests/lib/library.rs` (std, thread-locals, threads, a caught panic) as a shared and as a static library with
+/// both compilers, calls each from the C program beside it, and compares what they print. The shared library is loaded
+/// with `dlopen`, as a plugin is. rustc's side always runs on this Mac: the output is the same everywhere.
+pub fn check(t: &Target, mode: &str, concorde: &str, dir: &Path, path: &str) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tests = root().join("crates/concorde-driver/tests/lib");
+    let (library, main) = (tests.join("library.rs"), tests.join("main.c"));
+    let host = Target::new(HOST);
+    let linux = if t.ssh.is_some() { Some(LinuxLinker::new(t, dir, path)?) } else { None };
+
+    // The program that calls the library `lib`: linked with it, or (`load`) opening the file it is given.
+    let program = |t: &Target, lib: &Path, load: bool, exe: &Path| -> Result<(), String> {
+        let mut c = Command::new("cc");
+        c.arg(format!("--target={}", if t.triple == HOST { "arm64-apple-macos11" } else { &t.triple }));
+        c.args(["-O1", "-w"]).args(load.then_some("-DLOAD")).arg(&main);
+        if let Some(l) = linux.as_ref().filter(|_| t.ssh.is_some()) {
+            let obj = exe.with_extension("o");
+            ok(run(c.args(["-fPIC", "-c", "-o"]).arg(&obj)))?;
+            return l.link(&[&obj, lib][..if load { 1 } else { 2 }], exe);
+        }
+        ok(run(c.args((!load).then_some(lib)).arg("-o").arg(exe))).map(drop)
+    };
+    let output = |t: &Target, exe: &Path, lib: &Path, load: bool| {
+        let lib = lib.display().to_string();
+        let args: &[&str] = if load { &[&lib] } else { &[] };
+        let go = || run(&mut t.command(exe, dir, args, &[], Duration::from_secs(60)));
+        let mut r = go();
+        // (A signal, or ssh dying, at launch: a thread injector on this Mac does that now and then.)
+        for _ in 0..3 {
+            if r.0 != -1 {
+                break;
+            }
+            r = go();
+        }
+        r
+    };
+    let mut wrong = vec![];
+    for (kind, ty, load) in [("shared", "cdylib", true), ("static", "staticlib", false)] {
+        let mut outs = vec![];
+        for (who, t) in [("rustc", &host), ("concorde", t)] {
+            let (lib, exe) = (dir.join(format!("{who}-{kind}.lib.a")), dir.join(format!("{who}-{kind}")));
+            let mut c = Command::new(if who == "rustc" { "rustc" } else { concorde });
+            c.env("PATH", path);
+            if who == "rustc" {
+                c.args(["-A", "warnings", "-C", &format!("opt-level={}", mode.trim_start_matches('O'))]);
+            } else {
+                c.args(["build", &format!("-{mode}"), "--target", &t.triple]).env("CONCORDE_OPT_VERIFY", "1");
+                no_gpu_for_superopt(&mut c, mode);
+            }
+            c.args(["--edition", "2024", "--crate-type", ty, "-o"]).arg(&lib).arg(&library);
+            let made = ok(run(&mut c)).map_err(|e| format!("{who} {kind}: build: {e}"))?;
+            drop(made);
+            program(t, &lib, load, &exe).map_err(|e| format!("{who} {kind}: link: {e}"))?;
+            let (rc, out, err) = output(t, &exe, &lib, load);
+            outs.push((rc, out, err));
+        }
+        if outs[0].0 != 0 {
+            return Err(format!("rustc {kind}: exit {}: {}", outs[0].0, tail(&outs[0].2, 5)));
+        }
+        if (outs[0].0, &outs[0].1) != (outs[1].0, &outs[1].1) {
+            wrong.push(format!("{kind}: exit {}, {:?} instead of {:?}", outs[1].0, outs[1].1, outs[0].1));
+        }
+    }
+    if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
+}

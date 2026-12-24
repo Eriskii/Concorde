@@ -1607,6 +1607,14 @@ impl<'a> Emitter<'a> {
                         self.relocs.push(X64Reloc::TlvDesc { off, tlv });
                         self.slice(&[0xFF, 0x17]); // call qword ptr [rdi]
                     }
+                    X64CallTarget::TlsDesc(tlv) => {
+                        self.slice(&[0x48, 0x8D, 0x05]); // lea rax, [rip + disp32]
+                        let off = self.pc() as u32;
+                        self.i32(0);
+                        self.relocs.push(X64Reloc::TlsDescGot { off, tlv });
+                        self.slice(&[0xFF, 0x10]); // call qword ptr [rax]
+                        self.slice(&[0x64, 0x48, 0x03, 0x04, 0x25, 0, 0, 0, 0]); // add rax, qword ptr fs:[0]
+                    }
                 }
                 if let Some(lp_bb) = lpad {
                     self.pending_cs.push(PendingCallSite {
@@ -1707,7 +1715,8 @@ impl<'a> Emitter<'a> {
                         self.b(0xFF);
                         self.modrm_rr(4, c);
                     }
-                    X64CallTarget::Tlv(_) => return None, // never in tail position: the address is used here
+                    // Never in tail position: the address is used here.
+                    X64CallTarget::Tlv(_) | X64CallTarget::TlsDesc(_) => return None,
                 }
             }
             X64Inst::Trap => {
@@ -3021,9 +3030,9 @@ mod tests {
     }
 
     #[test]
-    fn darwin_thread_local_calls_through_its_descriptor() {
-        let call = X64Inst::Call {
-            target: X64CallTarget::Tlv(5),
+    fn thread_locals_call_through_their_descriptors() {
+        let call = |target| X64Inst::Call {
+            target,
             arg_gpr_mask: 0,
             arg_xmm_mask: 0,
             ret_gpr_mask: 1 << RAX,
@@ -3031,11 +3040,17 @@ mod tests {
             lpad: None,
             lpad_catch: false,
         };
-        let out = emit_fn(&one_block(vec![call, X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 }])).unwrap();
-        // lea rdi, [rip + descriptor]; call [rdi]; ret
+        let ret = X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 };
+        let out = emit_fn(&one_block(vec![call(X64CallTarget::Tlv(5)), ret.clone()])).unwrap();
+        // Darwin: lea rdi, [rip + descriptor]; call [rdi]; ret
         assert_eq!(out.bytes, [0x48, 0x8D, 0x3D, 0, 0, 0, 0, 0xFF, 0x17, 0xC3]);
         assert!(matches!(out.relocs[..], [X64Reloc::TlvDesc { off: 3, tlv: 5 }]));
         assert!(out.call_sites.is_empty(), "nothing unwinds out of it");
+        let out = emit_fn(&one_block(vec![call(X64CallTarget::TlsDesc(6)), ret])).unwrap();
+        // Linux libraries: lea rax, [rip + descriptor]; call [rax]; add rax, fs:[0]; ret
+        assert_eq!(out.bytes[..9], [0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xFF, 0x10]);
+        assert_eq!(out.bytes[9..], [0x64, 0x48, 0x03, 0x04, 0x25, 0, 0, 0, 0, 0xC3]);
+        assert!(matches!(out.relocs[..], [X64Reloc::TlsDescGot { off: 3, tlv: 6 }]));
     }
 
     #[test]

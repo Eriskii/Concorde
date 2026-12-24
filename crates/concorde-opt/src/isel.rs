@@ -724,6 +724,12 @@ impl<'a> SelCx<'a> {
         }
     }
 
+    /// The register to pass `val` in. Functions of this program ignore what is above an `I8` or `I16`; C functions,
+    /// which an import or a function pointer may be, count on zeros there (Apple's rule for ARM64).
+    fn arg_reg(&mut self, out: &mut Vec<MInst>, target: &CallTarget, val: Val, ty: Ty) -> VReg {
+        if matches!(target, CallTarget::Direct(_)) { self.vreg(val) } else { self.clean_narrow(out, val, ty, false) }
+    }
+
     /// Helper: returns `Some((src, ext))` if `inst` is a fusible 64-bit extend or low-bit mask (`ZExt`/`SExt` from
     /// `I8`/`I16`/`I32`, or `AndImm` with `0xFF`/`0xFFFF`/`0xFFFF_FFFF`) for ARM64 `add/sub xd, xn, wm, ext [#shift]`.
     #[inline]
@@ -2327,8 +2333,9 @@ impl<'a> SelCx<'a> {
                                 arg_moves.push(CopyMove { dst: VReg::phys(r + 1), src: self.vhi(val), class: RegClass::Gpr });
                                 arg_gpr_mask |= (1u16 << r) | (1u16 << (r + 1));
                             } else {
-                                self.mf.set_hint(self.vreg(val), r);
-                                arg_moves.push(CopyMove { dst: VReg::phys(r), src: self.vreg(val), class: RegClass::Gpr });
+                                let src = self.arg_reg(out, &ci.target, val, ty);
+                                self.mf.set_hint(src, r);
+                                arg_moves.push(CopyMove { dst: VReg::phys(r), src, class: RegClass::Gpr });
                                 arg_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -3012,8 +3019,10 @@ impl<'a> SelCx<'a> {
                                 moves.push(CopyMove { dst: VReg::phys(r + 1), src: self.vhi(val), class: RegClass::Gpr });
                                 ret_gpr_mask |= (1u16 << r) | (1u16 << (r + 1));
                             } else {
-                                self.mf.set_hint(self.vreg(val), r);
-                                moves.push(CopyMove { dst: VReg::phys(r), src: self.vreg(val), class: RegClass::Gpr });
+                                // C callers count on zeros above an `I8` or `I16`.
+                                let src = self.clean_narrow(out, val, ty, false);
+                                self.mf.set_hint(src, r);
+                                moves.push(CopyMove { dst: VReg::phys(r), src, class: RegClass::Gpr });
                                 ret_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -3049,8 +3058,9 @@ impl<'a> SelCx<'a> {
                                 moves.push(CopyMove { dst: VReg::phys(r + 1), src: self.vhi(val), class: RegClass::Gpr });
                                 arg_gpr_mask |= (1u16 << r) | (1u16 << (r + 1));
                             } else {
-                                self.mf.set_hint(self.vreg(val), r);
-                                moves.push(CopyMove { dst: VReg::phys(r), src: self.vreg(val), class: RegClass::Gpr });
+                                let src = self.arg_reg(out, target, val, ty);
+                                self.mf.set_hint(src, r);
+                                moves.push(CopyMove { dst: VReg::phys(r), src, class: RegClass::Gpr });
                                 arg_gpr_mask |= 1u16 << r;
                             }
                         }

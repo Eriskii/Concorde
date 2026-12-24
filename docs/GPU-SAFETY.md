@@ -367,6 +367,13 @@ average; 1 to 5 in 100 of their batches needed more than their pool and were don
 
 ## Status: every default-path command buffer
 
+> **Known gap (2026-12-24, being fixed).** The 500 ns per step of the branchy class is too low when 32 threads side by
+> side each run another case of a big `switch`: measured 7 us per step for `syn_parse` (0.3 us when all run the same
+> case), up to 2.3 us for the search of `-O4`. The worst cases of the parser's units pass and body passes in this table
+> are therefore not 49 and 43 ms: a path of 32,768 such steps would take about 230 ms. All of rust-src stays under
+> 0.46 us a step. The resolver and the type stage are not measured yet. Until the fuel charges by the number of
+> different cases, "within 50 ms by construction" does not hold for these kernels.
+
 Worst case by construction in the conservative class, and what the std graph measured:
 
 | stage | command buffer | worst case | std: measured (margin) |

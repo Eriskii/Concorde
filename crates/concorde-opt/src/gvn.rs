@@ -1680,12 +1680,10 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
                         is_ptr_step_of[dst.index()] = Some(base_p);
                     }
                 }
-                Inst::PtrIdx { dst, base, idx, scale }
-                    if scale <= 4 && (bool_vals[idx.index()] || matches!(f.val_ty(base), Ty::Ptr)) =>
+                Inst::PtrIdx { dst, base, scale, .. }
+                    if scale <= 4 =>
                 {
-                    if bool_vals[idx.index()] {
-                        is_ptr_step_of[dst.index()] = ptr_origin[base.index()].or(Some(base));
-                    }
+                    is_ptr_step_of[dst.index()] = ptr_origin[base.index()].or(Some(base));
                 }
                 Inst::IntBinImm { dst, ty: Ty::Ptr | Ty::I64, op: IntBinOp::Add, lhs, imm }
                     if (1..=4095).contains(&imm)
@@ -2623,6 +2621,15 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 continue;
                             }
                             if cur_imm == 0 {
+                                // (The cast between pointer and integer around an `Option<&T>`.)
+                                if let Some(DefInfo::Bitcast(inner)) = defs.get(cur_lhs.index()).copied()
+                                    && cur_ty.bytes() == 8
+                                    && matches!(f.val_ty(inner), Ty::Ptr | Ty::I64)
+                                {
+                                    cur_ty = f.val_ty(inner);
+                                    cur_lhs = inner;
+                                    continue;
+                                }
                                 if let Some(DefInfo::Select(cond, tval, fval)) = defs.get(cur_lhs.index()).copied() {
                                     let f_zero = matches!(defs.get(fval.index()).copied(), Some(DefInfo::Const(0)));
                                     let t_zero = matches!(defs.get(tval.index()).copied(), Some(DefInfo::Const(0)));
@@ -4080,6 +4087,15 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                     continue;
                 }
                 if cur_imm == 0 {
+                    // (The cast between pointer and integer around an `Option<&T>`.)
+                    if let Some(DefInfo::Bitcast(inner)) = defs.get(cur_lhs.index()).copied()
+                        && cur_ty.bytes() == 8
+                        && matches!(f.val_ty(inner), Ty::Ptr | Ty::I64)
+                    {
+                        cur_ty = f.val_ty(inner);
+                        cur_lhs = inner;
+                        continue;
+                    }
                     if let Some(DefInfo::Select(cond, tval, fval)) = defs.get(cur_lhs.index()).copied() {
                         let f_zero = matches!(defs.get(fval.index()).copied(), Some(DefInfo::Const(0)));
                         let t_zero = matches!(defs.get(tval.index()).copied(), Some(DefInfo::Const(0)));

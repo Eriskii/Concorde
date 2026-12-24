@@ -349,6 +349,20 @@ impl Fx<'_, '_, '_> {
         })
     }
 
+    /// `base + idx * size` for any `idx`, wrapping around: `arith_offset`. The optimizer takes `OP_PTRIDX` for a step
+    /// inside of an object, which never ends at null, so this is plain arithmetic for it.
+    pub fn wrapping_ptr(&mut self, base: Slot, idx: Slot, size: u32) -> Slot {
+        if !self.nonnull {
+            return self.scaled_ptr(base, idx, size);
+        }
+        let d = self.tmp(TY_PTR);
+        let by = self.konst(TY_I64, size as u64);
+        let off = self.b.bin_new(OP_MUL, TY_I64, idx, by);
+        self.b.bin(OP_ADD, TY_I64, d, base, off);
+        d
+    }
+
+    /// The address of element `idx` behind `base`, which is in the same object as `base` or at its end.
     pub fn scaled_ptr(&mut self, base: Slot, idx: Slot, size: u32) -> Slot {
         let d = self.tmp(TY_PTR);
         if size.is_power_of_two() && size <= 16 {

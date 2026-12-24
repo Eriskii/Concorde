@@ -900,7 +900,11 @@ impl Run<'_, '_> {
             }
             Inst::ParamAddr { dst, off } => (dst, V::new((self.stack_args + off as u64) as u128, 64)),
             Inst::IntBin { dst, ty, op, lhs, rhs } => (dst, int_bin(op, ty.bits(), get(lhs), get(rhs))?),
-            Inst::IntBinImm { dst, ty, op, lhs, imm } => (dst, int_bin(op, ty.bits(), get(lhs), imm_of(ty, imm))?),
+            Inst::IntBinImm { dst, ty, op, lhs, imm } => {
+                let r = int_bin(op, ty.bits(), get(lhs), imm_of(ty, imm))?;
+                let step = ty == Ty::Ptr && op == IntBinOp::Add && imm < 4096;
+                (dst, if step { in_object(get(lhs), r) } else { r })
+            }
             Inst::IntUn { dst, ty, op, src } => (dst, int_un(op, ty.bits(), get(src))),
             Inst::FltBin { dst, ty, op, lhs, rhs } => {
                 let r = float(
@@ -999,7 +1003,9 @@ impl Run<'_, '_> {
                 vals[dst_val.index()] = v;
                 (dst_ovf, o)
             }
-            Inst::PtrIdx { dst, base, idx, scale } => (dst, self.index(get(base), get(idx), scale)?),
+            Inst::PtrIdx { dst, base, idx, scale } => {
+                (dst, in_object(get(base), self.index(get(base), get(idx), scale)?))
+            }
             Inst::Load { dst, ty, ptr, off } => {
                 let a = self.addr(get(ptr), off as i64)?;
                 (dst, self.m.read(a, ty.bytes())?)
@@ -1244,6 +1250,11 @@ fn fcmp(op: FCmpOp, a: f64, b: f64) -> bool {
         FCmpOp::Gt => a > b,
         FCmpOp::Ge => a >= b,
     }
+}
+
+/// `to`, where a step from pointer `from` ended. No object ends at address 0, so such a step has no value (`PtrIdx`).
+fn in_object(from: V, to: V) -> V {
+    if to.u == 0 && to.v == 0 && from.v != 0 { V::undef(64) } else { to }
 }
 
 fn int_bin(op: IntBinOp, bits: u32, a: V, b: V) -> Res<V> {

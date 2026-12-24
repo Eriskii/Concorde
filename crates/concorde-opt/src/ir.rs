@@ -478,7 +478,8 @@ pub enum Inst {
     /// Overflow-checked arithmetic producing `(dst_val: ty, dst_ovf: I8)`.
     IntOvf { dst_val: Val, dst_ovf: Val, ty: Ty, op: OvfOp, lhs: Val, rhs: Val },
 
-    /// `dst = base + (idx << scale)` (`scale in 0..=4`).
+    /// `dst = base + (idx << scale)` (`scale in 0..=4`), a step inside of the object `base` points into or to its end: so
+    /// `dst` is not 0 if `base` is not. Arithmetic that may leave the object is an `IntBin`.
     PtrIdx { dst: Val, base: Val, idx: Val, scale: u8 },
     Load { dst: Val, ty: Ty, ptr: Val, off: i32 },
     LoadIdx { dst: Val, ty: Ty, base: Val, idx: Val, scale: u8 },

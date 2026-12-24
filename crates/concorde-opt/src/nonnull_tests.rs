@@ -133,6 +133,45 @@ fn a_loop_over_chunks_of_a_reference_tests_no_pointer() {
     assert_eq!(left(&chunks(false), gvn), 1);
 }
 
+/// `zip`: `match if i < n { Some(xs + i) } else { None }`, in bounds of `xs` or by plain arithmetic, which may end at 0.
+#[test]
+fn a_step_inside_of_an_object_does_not_end_at_null() {
+    let build = |in_bounds: bool| {
+        let mut b = B::new(0, 4);
+        let (xs, n) = (b.param(Ty::Ptr), b.param(Ty::I64));
+        let zero = b.konst(0, 0);
+        b.jump(0, 1);
+        let [i, sum, next, next_sum] = [Ty::I64; 4].map(|t| b.val(t));
+        b.phi(1, i, &[(0, zero), (2, next)]);
+        b.phi(1, sum, &[(0, zero), (2, next_sum)]);
+        let (at, more, item, null) = (b.val(Ty::Ptr), b.val(Ty::I8), b.val(Ty::Ptr), b.val(Ty::Ptr));
+        if in_bounds {
+            b.push(1, Inst::PtrIdx { dst: at, base: xs, idx: i, scale: 3 });
+        } else {
+            let by = b.val(Ty::I64);
+            b.push(1, Inst::IntBinImm { dst: by, ty: Ty::I64, op: IntBinOp::Mul, lhs: i, imm: 8 });
+            b.push(1, Inst::IntBin { dst: at, ty: Ty::I64, op: IntBinOp::Add, lhs: xs, rhs: by });
+        }
+        b.push(1, Inst::Const { dst: null, ty: Ty::Ptr, val: 0 });
+        b.push(1, Inst::ICmp { dst: more, ty: Ty::I64, op: ICmpOp::ULt, lhs: i, rhs: n });
+        b.push(1, Inst::Select { dst: item, ty: Ty::Ptr, cond: more, tval: at, fval: null });
+        let word = b.cast(1, Ty::I64, item);
+        b.null_test(1, word, 3, 2);
+        let x = b.load(2, Ty::I64, item, 0);
+        b.push(2, Inst::IntBin { dst: next_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: sum, rhs: x });
+        b.push(2, Inst::IntBinImm { dst: next, ty: Ty::I64, op: IntBinOp::Add, lhs: i, imm: 1 });
+        b.jump(2, 1);
+        b.ret(3, sum);
+        b.f.nonnull.push(xs);
+        b.f
+    };
+    assert_eq!(left(&build(true), gvn), 0);
+    assert_eq!(left(&build(false), gvn), 1);
+    let mut f = build(true);
+    gvn(&mut f);
+    assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Select { .. })), "{f:?}");
+}
+
 /// `loop { while let Some(x) = it.next() { if *x == 0 { continue 'outer } } }`: two loops share the pointer.
 #[test]
 fn the_pointer_may_go_through_several_phis() {

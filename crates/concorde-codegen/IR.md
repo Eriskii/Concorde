@@ -140,7 +140,7 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `FuncAddr` | PTR | s | F | - | `d = &function` |
 | `Load` | any | s | s(ptr) | byte off | `d = *(ty*)(a + b)`; `b` multiple of access size < 4096 * size |
 | `Store` | any | s(ptr) | s | byte off | `*(ty*)(d + b) = a` |
-| `PtrIdx` | I64 | s | s(ptr) | s(idx) | `d = a + (b << sub)`, `sub` 0..4 |
+| `PtrIdx` | I64 | s | s(ptr) | s(idx) | `d = a + (b << sub)`, `sub` 0..4; for `concorde-opt` a step inside of the object `a` points into, or to its end (Rust's `ptr::add`): not 0 if `a` is not. Wrapping arithmetic is `Mul` and `Add` from `-O1` on |
 | `Add Sub Mul And Or Xor` | I8..I128 | s | s | s | wrapping; I128 included |
 | `Shl LShr AShr` | I8..I64 | s | s | s | shift amount must be < bit width (frontend inserts the Rust overflow check) |
 | `UDiv SDiv URem SRem` | I8..I64 | s | s | s | divisor must be non-zero (frontend checks and panics); I128 via `__udivti3` & co through `CallExt` |

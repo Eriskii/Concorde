@@ -55,12 +55,34 @@ impl Code {
     }
 }
 
+/// Whether every step along a pointer in `f`, which says that it stays inside of an object, is one that `before` takes or
+/// an address that it reads or writes.
+fn stays_inside(before: &SsaFn, f: &SsaFn) -> bool {
+    let steps = |f: &SsaFn, reached: bool| -> Vec<(Val, Val, u8)> {
+        let i = f.blocks.iter().flat_map(|b| &b.insts);
+        i.filter_map(|i| match *i {
+            Inst::PtrIdx { base, idx, scale, .. } => Some((base, idx, scale)),
+            Inst::LoadIdx { base, idx, scale, .. } | Inst::StoreIdx { base, idx, scale, .. } if reached => {
+                Some((base, idx, scale))
+            }
+            // (By an amount: the value and the amount.)
+            Inst::IntBinImm { ty: Ty::Ptr, lhs, imm, .. } => Some((lhs, Val(imm as u32), 255)),
+            Inst::IntBin { ty: Ty::Ptr, lhs, rhs, .. } => Some((lhs, rhs, 254)),
+            _ => None,
+        })
+        .collect()
+    };
+    let old = steps(before, true);
+    steps(f, false).iter().all(|s| old.contains(s))
+}
+
 /// Vectorizes with trees that save `least`, compares and returns how many there were.
 fn check(before: &SsaFn, target: OptTarget, least: i32, inputs: std::ops::Range<u64>) -> (SsaFn, usize, u64) {
     let mut f = before.clone();
     let n = straight(&mut f, target, least, &mut |_, _, _, _| {});
     crate::gvn::dce(&mut f);
     assert_eq!(f.verify(), Ok(()), "{}", crate::dump::text(&f));
+    assert!(stays_inside(before, &f), "{}\n{}", crate::dump::text(before), crate::dump::text(&f));
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         let op = match *i {
             Inst::VecBin { elem, op, .. } => (VecOp::Bin(op), elem),
@@ -99,6 +121,22 @@ fn three_floats_added_to_three() {
             assert_eq!(check(&f, t, 2, 0..64).1, 1);
         }
     }
+}
+
+#[test]
+fn elements_before_an_index_past_the_end() {
+    // `a[i - 4] += x`, .., `a[i - 1] += x`, where nobody says that `a + i` is in `a`.
+    let (mut c, p) = Code::new(1, &[Ty::Ptr, Ty::I64, Ty::F32]);
+    let (ty, scale) = (Ty::F32, 2);
+    for k in (1..=4u64).rev() {
+        let (lhs, imm) = (p[1], k.wrapping_neg());
+        let idx = c.def(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs, imm });
+        let v = c.def(ty, |dst| Inst::LoadIdx { dst, ty, base: p[0], idx, scale });
+        let val = c.def(ty, |dst| Inst::FltBin { dst, ty, op: FltBinOp::FAdd, lhs: v, rhs: p[2] });
+        c.put(Inst::StoreIdx { ty, base: p[0], idx, scale, val });
+    }
+    let (f, n, _) = check(&c.end(), OptTarget::Arm64Macos, 1, 0..4);
+    assert_eq!((n, vector_stores(&f)), (1, 1), "{}", crate::dump::text(&f));
 }
 
 #[test]

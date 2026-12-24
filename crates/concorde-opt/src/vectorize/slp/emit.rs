@@ -348,7 +348,16 @@ impl Writer<'_> {
                 if let Some(&p) = self.addrs.get(&(base, idx, scale)) {
                     return (p, off);
                 }
-                let p = self.push(Ty::Ptr, |dst| Inst::PtrIdx { dst, base, idx, scale });
+                // `base + (idx << scale)` may be outside of the object if nothing is read or written there: `a[i - 4]` for
+                // an `i` past the end. Then it is no step inside of it (see `Inst::PtrIdx`), but a sum.
+                let p = if off == 0 {
+                    self.push(Ty::Ptr, |dst| Inst::PtrIdx { dst, base, idx, scale })
+                } else {
+                    let ty = Ty::I64;
+                    let imm = scale as u64;
+                    let rhs = self.push(ty, |dst| Inst::IntBinImm { dst, ty, op: IntBinOp::Shl, lhs: idx, imm });
+                    self.push(Ty::Ptr, |dst| Inst::IntBin { dst, ty, op: IntBinOp::Add, lhs: base, rhs })
+                };
                 self.addrs.insert((base, idx, scale), p);
                 (p, off)
             }

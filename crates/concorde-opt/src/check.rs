@@ -23,11 +23,11 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use concorde_codegen::ir::{ModuleBuf, NativeFn};
+use concorde_codegen::ir::{ModuleBuf, NativeFn, RelocTarget};
 use concorde_cpu::shared_pool;
 
 use crate::runcheck::{Kept, Promises, Ran, World, code_differs, differs, differs_between, signature};
-use crate::ir::SsaFn;
+use crate::ir::{CallTarget, GlobalKind, Inst, SsaFn, Terminator};
 
 struct Switches {
     any: bool,
@@ -174,10 +174,6 @@ fn world() -> Option<Arc<World>> {
 }
 
 /// Compares what `f` does with what it did before.
-fn world() -> Option<Arc<World>> {
-    WORLD.read().unwrap().clone()
-}
-
 fn same(s: &Switches, old: &SsaFn, f: &SsaFn, by: &str) {
     let changed = old.blocks.len() != f.blocks.len()
         || old.blocks.iter().zip(&f.blocks).any(|(a, b)| a.phis != b.phis || a.insts != b.insts || a.term != b.term);
@@ -226,6 +222,39 @@ pub(crate) fn begin(m: &ModuleBuf, view: &crate::lift::LiftView) {
     }
 }
 
+/// The functions a program can still call. Nothing holds for the others: what "every caller" passes is said of none.
+fn callable(m: &ModuleBuf, fns: &[Option<SsaFn>]) -> Vec<bool> {
+    let relocs = m.relocs.iter().chain(&m.tdata_relocs);
+    let named = relocs.filter_map(|r| if let RelocTarget::Func(g) = r.target { Some(g.0) } else { None });
+    let mut open: Vec<u32> = named.chain([m.entry_func]).chain(m.exports.iter().map(|e| e.1)).collect();
+    open.extend(m.personality.iter().map(|p| p.0.0));
+    open.extend(fns.iter().flatten().filter(|f| f.is_exported).map(|f| f.func_id));
+    reached(open, fns)
+}
+
+/// What these functions call or name, and so on.
+fn reached(mut open: Vec<u32>, fns: &[Option<SsaFn>]) -> Vec<bool> {
+    let mut found = vec![false; fns.len()];
+    while let Some(g) = open.pop() {
+        let Some(new @ false) = found.get_mut(g as usize) else { continue };
+        *new = true;
+        for b in fns[g as usize].iter().flat_map(|f| &f.blocks) {
+            open.extend(b.insts.iter().filter_map(|i| match i {
+                Inst::GlobalAddr { kind: GlobalKind::Func(g), .. } => Some(*g),
+                Inst::Call(c) => match c.target {
+                    CallTarget::Direct(g) => Some(g),
+                    _ => None,
+                },
+                _ => None,
+            }));
+            if let Terminator::TailCall { target: CallTarget::Direct(g), .. } = b.term {
+                open.push(g);
+            }
+        }
+    }
+    found
+}
+
 /// After a step that changed many functions at once, and where they get arguments or put results: `fns` are what the
 /// passes start from now. `CONCORDE_OPT_RUN` compares every function whose own arguments and results stayed where they
 /// were, together with all it calls. (Those that moved are seen through their callers only.)
@@ -238,8 +267,9 @@ pub(crate) fn begin_again(m: &ModuleBuf, fns: &[Option<SsaFn>], by: &'static str
         (Some(a), Some(b)) if signature(&old, a) == signature(&new, b) => Some((a, b)),
         _ => None,
     };
+    let callable = callable(m, &old.fns);
     shared_pool().for_each_claimed(fns.len(), 8, |id| {
-        if let Some((a, b)) = stayed(id) {
+        if let Some((a, b)) = stayed(id).filter(|_| callable[id]) {
             compared(s, a, b, by, |inputs, ran| differs_between((&old, a), (&new, b), inputs, ran));
         }
     });
@@ -362,5 +392,35 @@ pub(crate) fn machine_code(m: &ModuleBuf, fns: &[Option<SsaFn>], native: &[Optio
     if n > 0 {
         eprintln!("[opt] {n} broken function(s)");
         std::process::exit(101);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{CallInfo, Ty};
+
+    /// 0 calls 1, which jumps to 2, which names 3; 4 calls 5, but nothing calls 4.
+    #[test]
+    fn functions_nothing_calls_are_not_reached() {
+        let mut fns: Vec<Option<SsaFn>> = (0..6).map(|id| Some(SsaFn::new(id, "f".into()))).collect();
+        for f in fns.iter_mut().flatten() {
+            f.new_block();
+        }
+        let call = |g: u32| {
+            let target = CallTarget::Direct(g);
+            Inst::Call(Box::new(CallInfo { target, args: vec![], rets: vec![], lpad: None, lpad_catch: false }))
+        };
+        let mut change = |id: usize, f: &mut dyn FnMut(&mut SsaFn)| f(fns[id].as_mut().unwrap());
+        change(0, &mut |f| f.blocks[0].insts.push(call(1)));
+        change(1, &mut |f| {
+            f.blocks[0].term = Terminator::TailCall { target: CallTarget::Direct(2), args: vec![] };
+        });
+        change(2, &mut |f| {
+            let dst = f.new_val(Ty::Ptr);
+            f.blocks[0].insts.push(Inst::GlobalAddr { dst, kind: GlobalKind::Func(3) });
+        });
+        change(4, &mut |f| f.blocks[0].insts.push(call(5)));
+        assert_eq!(reached(vec![0], &fns), [true, true, true, true, false, false]);
     }
 }

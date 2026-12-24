@@ -124,6 +124,9 @@ const ARGS: u64 = 7 << 40;
 const STACK: u64 = 1 << 46;
 const STACK_END: u64 = STACK << 1;
 const SLOT_AT: u64 = 1 << 18;
+/// Other places for all slots: in their mebibyte, with other numbers, in other frames. (Inlining changes all of these.)
+/// Almost every bit that is 0 in one is 1 in the other, so that a mask does not leave both as they are.
+const MOVED: [u64; 2] = [0x15 << 36 | 0x1555 << 20 | 0x5A5A0, 0x2A << 36 | 0x2AAA << 20 | 0x25A50];
 const EXCEPTION: u64 = WILD + (1 << 39);
 /// The return buffer of the function under test.
 const RESULT: u64 = WILD + (1000 << 20) + (1 << 19);
@@ -217,14 +220,23 @@ enum End {
 struct Event {
     what: String,
     vals: Vec<V>,
+    /// Per value: what lies in the slot it points to.
+    slots: Vec<Option<Seen>>,
     /// Where the callee gets `vals`.
     regs: Vec<(AbiReg, Ty)>,
     /// All memory outside the stack that was written so far.
     mem: Vec<(u64, u64, u64)>,
 }
 
+/// Memory from an address to the end of its slot, and the same for every word of it.
+#[derive(Debug)]
+struct Seen {
+    words: Vec<V>,
+    behind: Vec<Option<Seen>>,
+}
+
 struct Frame {
-    /// Where each slot's bytes start; one more for the end.
+    /// Where each slot's bytes start, in order.
     at: Vec<u32>,
     size: Vec<u32>,
     bytes: Vec<u8>,
@@ -509,15 +521,35 @@ impl<'w> Machine<'w> {
     }
 
     fn slot(&self, addr: u64, len: u32) -> Res<(usize, usize)> {
-        let (frame, slot) = (((addr - STACK) >> 36) as usize, ((addr >> 20) & 0xFFFF) as usize);
+        let at = addr.wrapping_sub(STACK + SLOT_AT + self.moved);
+        let (frame, slot, off) = ((at >> 36) as usize, ((at >> 20) & 0xFFFF) as usize, at & 0xF_FFFF);
         let Some(f) = self.frames.get(frame) else { return ub("access to a frame that is gone") };
-        let off = (addr & 0xF_FFFF).wrapping_sub(SLOT_AT + self.moved);
         match f.size.get(slot) {
-            Some(&size) if off < 1 << 20 && off + len as u64 <= size as u64 => {
-                Ok((frame, f.at[slot] as usize + off as usize))
-            }
+            Some(&size) if off + len as u64 <= size as u64 => Ok((frame, f.at[slot] as usize + off as usize)),
             _ => ub("access outside a stack slot"),
         }
+    }
+
+    /// What someone outside can read through `p`, if that points to a slot; `deep` more pointers may be followed.
+    fn seen(&self, p: V, deep: u32) -> Option<Seen> {
+        if p.u & mask(64) != 0 || !(STACK..STACK_END).contains(&(p.v as u64)) {
+            return None;
+        }
+        let (frame, at) = self.slot(p.v as u64, 0).ok()?;
+        let f = &self.frames[frame];
+        let next = f.at.iter().map(|&start| start as usize).find(|&start| start > at);
+        let end = next.unwrap_or(f.bytes.len()).min(at + 512);
+        let words: Vec<V> = (at..end)
+            .step_by(8)
+            .map(|w| {
+                (0..8).fold(V::default(), |all, k| {
+                    let (v, u) = if w + k < end { (f.bytes[w + k], f.undef[w + k]) } else { (0, 0xFF) };
+                    V { v: all.v | (v as u128) << (8 * k), u: all.u | (u as u128) << (8 * k) }
+                })
+            })
+            .collect();
+        let behind = words.iter().map(|&w| if deep == 0 { None } else { self.seen(w, deep - 1) }).collect();
+        Some(Seen { words, behind })
     }
 
     fn check(&self, addr: u64, len: u32, write: bool) -> Res<()> {
@@ -616,7 +648,8 @@ impl<'w> Machine<'w> {
                 .collect();
             mem.sort_unstable();
         }
-        self.events.push(Event { what, vals, regs: vec![], mem });
+        let slots = vals.iter().map(|&v| if everything { self.seen(v, 2) } else { None }).collect();
+        self.events.push(Event { what, vals, slots, regs: vec![], mem });
         Ok(())
     }
 
@@ -1807,10 +1840,12 @@ fn against(
         if why.is_some() {
             // What the outside sees may contain numbers made from the addresses of slots, which passes may change. If
             // `before` with other addresses is another function, this input says nothing.
-            let mut c = Machine::new(world, seed, given, &words, FUEL + 4000);
-            (c.plain, c.moved) = (code, 0x5A5A0);
-            if c.run(before, None).map_or(true, |got| compare(&a, &want, &c, &got).is_some()) {
-                return None;
+            for moved in MOVED {
+                let mut c = Machine::new(world, seed, given, &words, FUEL + 4000);
+                (c.plain, c.moved) = (code, moved);
+                if c.run(before, None).map_or(true, |got| compare(&a, &want, &c, &got).is_some()) {
+                    return None;
+                }
             }
         }
         ran.inputs += 1;
@@ -1879,6 +1914,11 @@ fn compare(a: &Machine, want: &End, b: &Machine, got: &End) -> Option<String> {
         if let Some(i) = (0..w.vals.len()).find(|&i| g.vals.get(i).is_none_or(|&g| !may_replace(w.vals[i], g))) {
             return Some(format!("`{}` gets {:x?} instead of {:x?} (argument {i})", w.what, g.vals.get(i), w.vals[i]));
         }
+        for (i, slot) in w.slots.iter().enumerate() {
+            if let Some(e) = slot.as_ref().and_then(|s| slot_differs(s, g.slots[i].as_ref())) {
+                return Some(format!("`{}` finds {e} (argument {i})", w.what));
+            }
+        }
         let find = |m: &[(u64, u64, u64)], at: u64| m.binary_search_by_key(&at, |x| x.0).ok().map(|i| (m[i].1, m[i].2));
         for &(at, ..) in w.mem.iter().chain(&g.mem) {
             let (w_, g_) = (find(&w.mem, at), find(&g.mem, at));
@@ -1925,7 +1965,24 @@ fn compare(a: &Machine, want: &End, b: &Machine, got: &End) -> Option<String> {
         if w >> 17 != RESULT >> 20 && w >> 37 != HEAP >> 40 && more != 0 && !back() {
             return Some(format!("it writes bytes at {:#x} that it did not write", w * 8));
         }
-        word_differs(w, a.word(w), b.word(w)).map(|e| format!("at the end, {e}"))
+        let mut want = a.word(w);
+        if w >> 17 == RESULT >> 20 {
+            // What a function leaves out of its result has no value. (A caller that reads it anyway runs with this
+            // function, before and after, when the caller is compared.)
+            want.1 |= (0..8).filter(|k| bytes(a) >> k & 1 == 0).fold(0, |u, k| u | 0xFF << (8 * k));
+        }
+        word_differs(w, want, b.word(w)).map(|e| format!("at the end, {e}"))
+    })
+}
+
+/// A word of a slot that someone outside gets a pointer to.
+fn slot_differs(want: &Seen, got: Option<&Seen>) -> Option<String> {
+    want.words.iter().enumerate().find_map(|(k, &w)| {
+        let g = got.and_then(|g| g.words.get(k)).copied().unwrap_or(V::undef(64));
+        if !may_replace(w, g) {
+            return Some(format!("{g:x?} instead of {w:x?} in byte {} of a slot", 8 * k));
+        }
+        want.behind[k].as_ref().and_then(|w| slot_differs(w, got?.behind[k].as_ref()))
     })
 }
 
@@ -2052,6 +2109,146 @@ mod tests {
             assert!(!differ(&stores(1, off), &stores(2, off)), "offset {off}");
         }
         assert!(differ(&stores(1, 0), &stores(1, 16)));
+    }
+
+    fn call(target: CallTarget, args: &[Val], rets: &[Val]) -> Inst {
+        let regs = |vs: &[Val], ty: Ty| vs.iter().enumerate().map(|(k, &v)| (AbiReg::Gpr(k as u8), ty, v)).collect();
+        let (args, rets) = (regs(args, Ty::Ptr), regs(rets, Ty::I64));
+        Inst::Call(Box::new(CallInfo { target, args, rets, lpad: None, lpad_catch: false }))
+    }
+
+    /// `slots[0] = 5; slots[1] = 7; let x = *(&slots[slot] & mask)`, read here, by a function of the program or by an
+    /// import; with `first` slots before these.
+    fn reads_a_slot(first: usize, slot: usize, mask: u64, by: Option<CallTarget>) -> SsaFn {
+        let mut f = SsaFn::new(0, "f".into());
+        f.new_block();
+        let [a, b] = [f.new_val(Ty::Ptr), f.new_val(Ty::Ptr)];
+        let [five, seven, x] = [(); 3].map(|()| f.new_val(Ty::I64));
+        let slots: Vec<SlotId> = (0..first + 2).map(|_| f.new_slot(8, 8, 0)).collect();
+        let slots = &slots[first..];
+        f.blocks[0].insts = vec![
+            Inst::Const { dst: five, ty: Ty::I64, val: 5 },
+            Inst::Const { dst: seven, ty: Ty::I64, val: 7 },
+            Inst::SlotStore { ty: Ty::I64, slot: slots[0], off: 0, val: five },
+            Inst::SlotStore { ty: Ty::I64, slot: slots[1], off: 0, val: seven },
+            Inst::StackAddr { dst: a, slot: slots[slot], off: 0 },
+            Inst::IntBinImm { dst: b, ty: Ty::Ptr, op: IntBinOp::And, lhs: a, imm: mask },
+            match by {
+                None => Inst::Load { dst: x, ty: Ty::I64, ptr: b, off: 0 },
+                Some(target) => call(target, &[b], &[x]),
+            },
+        ];
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, x)]);
+        f
+    }
+
+    /// `fn read(p) { *p }`
+    fn read() -> SsaFn {
+        let mut f = SsaFn::new(1, "read".into());
+        f.new_block();
+        let (p, v) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64));
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+        f.blocks[0].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: v, ty: Ty::I64, ptr: p, off: 0 },
+        ];
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v)]);
+        f
+    }
+
+    /// No program has a mask that removes some bits of an address (`-tag & address` with a tag that is not 0 or 1):
+    /// what it makes of a slot depends on the slot's number, which passes may change. The wrong slot is a mistake.
+    #[test]
+    fn a_masked_address_says_nothing_but_a_wrong_slot_does() {
+        let w = World { fns: vec![None, Some(read())], imports: vec!["write".into()], ..World::default() };
+        let differ = |a: &SsaFn, b: &SsaFn| differs(&w, a, b, 0..8, &mut Ran::default()).is_some();
+        for by in [None, Some(CallTarget::Direct(1)), Some(CallTarget::Ext(0))] {
+            let before = reads_a_slot(0, 0, !(1 << 20), by);
+            assert!(!differ(&before, &reads_a_slot(1, 0, !(1 << 20), by)), "a masked address, {by:?}");
+            let before = reads_a_slot(0, 1, !0, by);
+            for first in [0, 1, 6] {
+                assert!(!differ(&before, &reads_a_slot(first, 1, !0, by)), "other numbers, {by:?}");
+                assert!(differ(&before, &reads_a_slot(first, 0, !0, by)), "the wrong slot, {by:?}, {first}");
+            }
+            // Inlined, once right and once wrong.
+            assert!(!differ(&before, &reads_a_slot(3, 1, !0, None)) || by == Some(CallTarget::Ext(0)));
+            assert!(differ(&before, &reads_a_slot(3, 0, !0, None)));
+        }
+    }
+
+    /// An import gets a pointer to a slot with a pointer to another slot in it, whose store went missing.
+    #[test]
+    fn what_lies_behind_a_slot_is_compared() {
+        let build = |store: bool| {
+            let mut f = SsaFn::new(0, "f".into());
+            f.new_block();
+            let [a, b] = [f.new_val(Ty::Ptr), f.new_val(Ty::Ptr)];
+            let x = f.new_val(Ty::I64);
+            let [inner, outer] = [f.new_slot(8, 8, 0), f.new_slot(16, 8, 0)];
+            f.blocks[0].insts = vec![
+                Inst::Const { dst: x, ty: Ty::I64, val: 5 },
+                Inst::SlotStore { ty: Ty::I64, slot: inner, off: 0, val: x },
+                Inst::StackAddr { dst: a, slot: inner, off: 0 },
+                Inst::SlotStore { ty: Ty::Ptr, slot: outer, off: 8, val: a },
+                Inst::StackAddr { dst: b, slot: outer, off: 0 },
+                call(CallTarget::Ext(0), &[b], &[]),
+            ];
+            if !store {
+                f.blocks[0].insts.remove(1);
+            }
+            f.blocks[0].term = Terminator::Ret(vec![]);
+            f
+        };
+        let w = World { imports: vec!["write".into()], ..World::default() };
+        let differ = |a: bool, b: bool| differs(&w, &build(a), &build(b), 0..4, &mut Ran::default()).is_some();
+        assert!(!differ(true, true) && differ(true, false) && !differ(false, true));
+    }
+
+    /// `make` leaves the second word of its result out (the variant of an enum is smaller) and then stores something
+    /// there. Only a caller that reads that word is another one now.
+    #[test]
+    fn what_a_result_leaves_out_has_no_value() {
+        let make = |words: &[i32]| {
+            let mut f = SsaFn::new(1, "make".into());
+            f.new_block();
+            let (p, x) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64));
+            f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+            f.has_sret = true;
+            f.blocks[0].insts = vec![
+                Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: x, ty: Ty::I64, val: 5 },
+            ];
+            let stores = words.iter().map(|w| Inst::Store { ty: Ty::I64, ptr: p, off: 8 * w, val: x });
+            f.blocks[0].insts.extend(stores);
+            f.blocks[0].term = Terminator::Ret(vec![]);
+            f
+        };
+        // `slot = (_, 2); make(&slot); slot.word`
+        let caller = |word: u32| {
+            let mut f = SsaFn::new(0, "caller".into());
+            f.new_block();
+            let (a, two, x) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64), f.new_val(Ty::I64));
+            let slot = f.new_slot(16, 8, 0);
+            f.blocks[0].insts = vec![
+                Inst::Const { dst: two, ty: Ty::I64, val: 2 },
+                Inst::SlotStore { ty: Ty::I64, slot, off: 8, val: two },
+                Inst::StackAddr { dst: a, slot, off: 0 },
+                call(CallTarget::Direct(1), &[a], &[]),
+                Inst::SlotLoad { dst: x, ty: Ty::I64, slot, off: 8 * word },
+            ];
+            f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, x)]);
+            f
+        };
+        let world = |words: &[i32]| World { fns: vec![None, Some(make(words))], ..World::default() };
+        let (old, new, short) = (world(&[0]), world(&[0, 1]), world(&[1]));
+        let differ = |f: &SsaFn, g: &SsaFn, new: &World| {
+            differs_between((&old, f), (new, g), 0..4, &mut Ran::default()).is_some()
+        };
+        let made = |w: &World| w.fns[1].clone().unwrap();
+        assert!(!differ(&made(&old), &made(&new), &new), "one word more");
+        assert!(differ(&made(&old), &made(&short), &short), "a word of the result is missing");
+        assert!(!differ(&caller(0), &caller(0), &new), "a caller that reads what it gets");
+        assert!(differ(&caller(1), &caller(1), &new), "a caller that reads the other word, too");
     }
 
     #[test]
@@ -2187,21 +2384,22 @@ mod tests {
         assert!(differs(&w, &build(1), &build(3), 0..24, &mut Ran::default()).is_some());
     }
 
-    /// `f(p) = (*p + 24).is_null()`, or as if a sum were never 0.
+    /// `f(p) = p.wrapping_add(24).is_null()` with the pointer from memory, or as if such a sum were never 0. (A step inside
+    /// an object, of type `Ptr`, never is: `Inst::address_step`.)
     #[test]
     fn sums_that_are_0_are_tried() {
         let build = |never: bool| {
             let mut f = SsaFn::new(0, "f".into());
             f.new_block();
-            let [p, x, q, r] = [Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::I8].map(|t| f.new_val(t));
+            let [p, x, q, r] = [Ty::Ptr, Ty::I64, Ty::I64, Ty::I8].map(|t| f.new_val(t));
             f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
             f.blocks[0].insts = vec![
                 Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-                Inst::Load { dst: x, ty: Ty::Ptr, ptr: p, off: 0 },
-                Inst::IntBinImm { dst: q, ty: Ty::Ptr, op: IntBinOp::Add, lhs: x, imm: 24 },
+                Inst::Load { dst: x, ty: Ty::I64, ptr: p, off: 0 },
+                Inst::IntBinImm { dst: q, ty: Ty::I64, op: IntBinOp::Add, lhs: x, imm: 24 },
                 match never {
                     true => Inst::Const { dst: r, ty: Ty::I8, val: 0 },
-                    false => Inst::ICmpImm { dst: r, ty: Ty::Ptr, op: ICmpOp::Eq, lhs: q, imm: 0 },
+                    false => Inst::ICmpImm { dst: r, ty: Ty::I64, op: ICmpOp::Eq, lhs: q, imm: 0 },
                 },
             ];
             f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, r)]);

@@ -4080,6 +4080,7 @@ fn single_retargetable_gpr_dst_mut(inst: &mut MInst) -> Option<&mut VReg> {
 /// via backward fixed-point iteration, accurately handling conditional branches, jump-table
 /// `[Cbz, Jump.., Trap]` sequences, `Call::lpad` unwind edges, and `Ret`/`TailCall`/`Trap`.
 fn compute_live_in_gpr(mf: &MFunc) -> Vec<u32> {
+    let _t = crate::timing::scope("analysis: liveness (peep)");
     let nb = mf.blocks.len();
     let mut live_in = vec![0u32; nb];
     if nb == 0 {

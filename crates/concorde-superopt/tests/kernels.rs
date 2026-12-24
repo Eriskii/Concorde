@@ -430,8 +430,17 @@ fn many_at_once() {
     assert_eq!(shared.lock().unwrap().gpu_dispatches(), 120);
 }
 
-/// The places on the GPU are the process's: while one session has both, another's batch waits, and the CPU does it in the
-/// end. Nothing fails, and the next batch goes to the GPU again.
+/// Waits while another process has the GPU, as long as the session has a batch that waits for that.
+fn when_free(g: &mut Session) {
+    while g.kept_out() {
+        assert!(concorde_gpu::wait_for_lock(None));
+        g.pump();
+        concorde_gpu::release_lock_when_idle();
+    }
+}
+
+/// The places on the GPU are the process's: while others have both, a session's batch waits, and the CPU does it in the
+/// end. Nothing fails, and the next batch goes to the GPU again, beside another session's.
 #[test]
 fn two_sessions() {
     let (Some(mut a), Some(mut b)) = (gpu(), gpu()) else { return };
@@ -454,9 +463,12 @@ fn two_sessions() {
         assert_eq!(got, right);
         s.used[Kernel::Score as usize].cpu
     };
-    let first = [(); 2].map(|()| a.submit(&job, 64).unwrap().unwrap());
+    let both = [(); 2].map(|()| Place::take().expect("a free place"));
     let waits = b.submit(&job, 64).unwrap().unwrap();
+    assert_eq!((b.on_gpu(), b.kept_out()), (0, false));
     assert_eq!(end(&mut b, waits), 1, "no place");
+    drop(both);
+    let first = [(); 2].map(|()| a.submit(&job, 64).unwrap().unwrap());
     first.into_iter().for_each(|t| assert_eq!(end(&mut a, t), 0));
     let next = b.submit(&job, 64).unwrap().unwrap();
     assert_eq!(end(&mut b, next), 1, "on the GPU again");
@@ -482,6 +494,7 @@ fn large_batches_take_turns() {
     assert!(bound::DELAY_MS + 2.0 * bound::work_ms(Kernel::Score, cap, 1024 * cap) > bound::MS);
     let tickets = [(); 4].map(|()| {
         let t = g.submit(&job, 1024).unwrap().unwrap();
+        when_free(&mut g);
         assert_eq!(g.on_gpu(), 1);
         t
     });

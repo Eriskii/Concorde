@@ -107,6 +107,11 @@ impl Set {
         out.tidy()
     }
 
+    /// Whether it is two ranges that differ in one bit.
+    fn folds(&self) -> bool {
+        self.parts.len() == 2 && matches!(ask(self, &Set::all(self.max)), Some(How::Fold(..)))
+    }
+
     /// The set as it may look if values outside `possible` do not matter: with as few intervals as that allows.
     fn loosened(&self, possible: &Set) -> Set {
         let others = possible.and(&self.not());
@@ -339,6 +344,45 @@ impl How {
     }
 }
 
+/// What one instruction that always runs counts in [`expected`].
+const RUNS: usize = 64;
+
+/// What a branch counts, in instructions: itself, and how often it is guessed wrong.
+const BRANCH: usize = 3;
+
+/// The instructions that run in a chain of tests which take `costs`, if at each of them a quarter of all values leave.
+fn expected(costs: impl IntoIterator<Item = usize>) -> usize {
+    let mut runs = RUNS;
+    let mut sum = 0;
+    for c in costs {
+        sum += (c + BRANCH) * runs;
+        runs = (runs * 3 / 4).max(1);
+    }
+    sum
+}
+
+/// `s` as several sets that are easy to ask for: ranges that differ in one bit, what is left of single ones, or all of
+/// that together if it is many.
+fn in_pieces(s: &Set) -> Vec<Set> {
+    let set = |parts: Vec<(u64, u64)>| Set { parts, max: s.max };
+    let mut left = s.parts.clone();
+    let mut out = Vec::new();
+    while !left.is_empty() {
+        let (n, first) = (left.len(), left[0]);
+        let pair = |&i: &usize| set(vec![first, left[i]]).folds();
+        let with = (1..n).find(pair);
+        if with.is_none() && n >= 3 && !(1..n).any(|i| (i + 1..n).any(|j| set(vec![left[i], left[j]]).folds())) {
+            out.push(set(std::mem::take(&mut left)));
+            break;
+        }
+        let mut parts = vec![first];
+        parts.extend(with.map(|i| left.remove(i)));
+        left.remove(0);
+        out.push(set(parts));
+    }
+    out
+}
+
 /// Writes instructions into a list; constants that need more than one instruction go to `wide`.
 struct Emit<'a> {
     f: &'a mut SsaFn,
@@ -456,6 +500,10 @@ pub fn finish(f: &mut SsaFn) -> bool {
         let (changed, blocks) = run(f, &dom, &preds);
         if blocks {
             crate::sccp::compact_unreachable_blocks(f);
+        }
+        if changed {
+            // What the old tests computed.
+            crate::gvn::dce(f);
         }
         changed
     })
@@ -614,6 +662,17 @@ struct Test {
     branches: usize,
 }
 
+impl Test {
+    /// The instructions before the branch.
+    fn cost(&self) -> usize {
+        let set = &self.ways[0].1;
+        match plan(set, &Set::all(set.max)) {
+            Some(p) if self.branches == 1 => p.cost,
+            _ => 3,
+        }
+    }
+}
+
 fn test_of(f: &SsaFn, defs: &Defs, b: BlockId) -> Option<Test> {
     let (c, yes, no) = match f.blocks[b.index()].term {
         Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
@@ -691,10 +750,11 @@ fn chains(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
         let mut chain: Vec<(BlockId, Set)> = vec![(h, all.clone())];
         let mut places: Vec<Place> = Vec::new();
         let mut open: Vec<(BlockId, BlockId, Set)> = Vec::new();
-        let mut branches = 0;
+        let (mut branches, mut costs) = (0, Vec::new());
         let mut next = Some(first);
         while let Some(test) = next.take() {
             branches += test.branches;
+            costs.push(test.cost());
             let (b, possible) = chain.last().expect("a chain has a first block").clone();
             open.extend(test.ways.into_iter().map(|(to, set)| (b, to, possible.and(&set))));
             // The next block all of whose ways in are open edges.
@@ -747,17 +807,26 @@ fn chains(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
             let mut possible = all.clone();
             let mut plans: Vec<(usize, Plan)> = Vec::new();
             for i in (0..places.len()).filter(|&i| i != last) {
-                plans.push((i, plan(&places[i].set, &possible)?));
+                let ways = [vec![places[i].set.clone()], in_pieces(&places[i].set)];
+                let plans_of = |sets: Vec<Set>| {
+                    let mut possible = possible.clone();
+                    let one = |s: &Set| {
+                        let p = plan(s, &possible)?;
+                        possible = possible.and(&s.not());
+                        Some(p)
+                    };
+                    sets.iter().map(one).collect::<Option<Vec<Plan>>>()
+                };
+                let best = ways.into_iter().filter_map(plans_of).min_by_key(|p| expected(p.iter().map(|p| p.cost)))?;
+                plans.extend(best.into_iter().map(|p| (i, p)));
                 possible = possible.and(&places[i].set.not());
             }
             Some(plans)
         };
-        let cost = |plans: &[(usize, Plan)]| plans.iter().map(|p| p.1.cost).sum::<usize>();
+        let cost = |plans: &[(usize, Plan)]| expected(plans.iter().map(|p| p.1.cost));
         let best = (0..places.len()).rev().filter_map(|l| Some((l, order(l)?))).min_by_key(|(_, p)| cost(p));
         let Some((last, plans)) = best else { continue };
-        // Each branch saved is worth a few instructions.
-        let saved = branches - plans.len().min(branches);
-        if saved == 0 || cost(&plans) > 2 * branches + 2 * saved {
+        if plans.len() >= branches || cost(&plans) >= expected(costs) {
             continue;
         }
 
@@ -973,6 +1042,20 @@ mod tests {
         b.f.blocks[3].phis[0].args[0].1 = zero;
         let (_, blocks, now) = check(b.f);
         assert!(blocks && now <= left, "{now} instructions, {left} before");
+    }
+
+    #[test]
+    fn letters_and_a_few_others_are_two_questions() {
+        let of = |parts: &[(u8, u8)]| {
+            let parts = parts.iter().map(|&(a, b)| (a as u64, b as u64)).collect();
+            Set { parts, max: 255 }.tidy()
+        };
+        let word = of(&[(b'0', b'9'), (b'A', b'Z'), (b'_', b'_'), (b'a', b'z')]);
+        let pieces = in_pieces(&word);
+        let want = [of(&[(b'0', b'9')]), of(&[(b'A', b'Z'), (b'a', b'z')]), of(&[(b'_', b'_')])];
+        assert_eq!(pieces, want);
+        let brackets = of(&[(b'(', b')'), (b'[', b'['), (b']', b']'), (b'{', b'{'), (b'}', b'}')]);
+        assert!(in_pieces(&brackets).len() <= 3, "{:?}", in_pieces(&brackets));
     }
 
     #[test]

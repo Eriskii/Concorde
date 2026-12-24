@@ -39,7 +39,7 @@ use std::time::Instant;
 /// Binary magic for front-end prefix snapshots (`CCPK\x00\x01`).
 pub const SNAPSHOT_MAGIC: [u8; 6] = *b"CCPK\x00\x01";
 /// Current binary schema version.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 4;
 
 const FLAG_BODIES: u32 = 1 << 0;
 const FLAG_LAZY_STD_BODIES: u32 = 1 << 1;
@@ -2057,6 +2057,7 @@ fn decode_payload(
         attr_pending: meta.attr_pending,
         item_epoch: meta.item_epoch,
         quiescent_epoch: meta.quiescent_epoch,
+        use_nodes: meta.use_nodes,
     });
     Ok((ld, meta.map, ex))
 }
@@ -2098,6 +2099,7 @@ struct DecodedMeta {
     attr_pending: Vec<u32>,
     item_epoch: u64,
     quiescent_epoch: u64,
+    use_nodes: Vec<u32>,
     sym_index_n: usize,
 }
 
@@ -2362,6 +2364,7 @@ fn encode_meta_section(w: &mut BinWriter, ld: &Loaded, map: &CrateMap, ex: &Expa
     w.write_u32_slice(priv_st.attr_pending);
     w.write_u64(priv_st.item_epoch);
     w.write_u64(priv_st.quiescent_epoch);
+    w.write_u32_slice(&ex.use_nodes());
     w.write_u64(ex.syms.index_slots().map_or(0u64, |(_, n)| n as u64));
 }
 
@@ -2645,6 +2648,7 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
     let attr_pending = r.read_u32_vec()?;
     let item_epoch = r.read_u64()?;
     let quiescent_epoch = r.read_u64()?;
+    let use_nodes = r.read_u32_vec()?;
     let sym_index_n = r.read_u64()? as usize;
 
     Ok(DecodedMeta {
@@ -2684,6 +2688,7 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
         attr_pending,
         item_epoch,
         quiescent_epoch,
+        use_nodes,
         sym_index_n,
     })
 }

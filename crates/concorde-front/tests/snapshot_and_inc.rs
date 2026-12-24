@@ -557,11 +557,16 @@ fn front_snapshot_std_only_precompile_and_extend() {
     let user_root = dir.join("hello.rs");
     std::fs::write(
         &user_root,
+        // `thread_local!` calls the next macro by the path of a re-export in std (`$crate::thread::local_impl::..`): the
+        // `use`s of the snapshot's own crates must be known.
         r#"
+use std::cell::Cell;
+thread_local!(static PLAIN: Cell<i32> = const { Cell::new(4) });
+std::thread_local! { static LATE: String = String::from("late"); }
 fn main() {
     let v = vec![1, 2, 3];
-    let s = format!("sum={}", v.iter().sum::<i32>());
-    let _ = s.len();
+    let s = format!("sum={}", v.iter().sum::<i32>() + PLAIN.with(Cell::get));
+    let _ = s.len() + LATE.with(|l| l.len());
 }
 "#,
     )

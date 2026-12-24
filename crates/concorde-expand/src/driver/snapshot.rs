@@ -72,6 +72,8 @@ pub struct ExpanderSnapshotParts {
     pub attr_pending: Vec<u32>,
     pub item_epoch: u64,
     pub quiescent_epoch: u64,
+    /// `Expander::use_nodes`.
+    pub use_nodes: Vec<u32>,
 }
 
 impl Expander {
@@ -119,7 +121,7 @@ impl Expander {
                 body_attr_exps.insert(node);
             }
         }
-        Expander {
+        let ex = Expander {
             toks: p.toks,
             src: p.src,
             syms: p.syms,
@@ -180,7 +182,9 @@ impl Expander {
             bg_drops: BgDrops::default(),
             item_epoch: p.item_epoch,
             quiescent_epoch: p.quiescent_epoch,
-        }
+        };
+        ex.restore_uses(&p.use_nodes);
+        ex
     }
 
     /// Appends a newly loaded downstream crate on top of an already-expanded prefix.

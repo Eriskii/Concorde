@@ -353,6 +353,45 @@ impl Expander {
         }
     }
 
+    /// The nodes whose entries make up `renames`, for a snapshot: `restore_uses` makes an equal index from them. (Their
+    /// order matters only among the uses of one name in one crate, and is kept.)
+    pub fn use_nodes(&self) -> Vec<u32> {
+        let a = &self.arena;
+        let mut nodes: Vec<u32> = (0..a.len().min(self.dead.len()))
+            .filter(|&i| matches!(a.kind(i), k::EXTERN_CRATE | k::MOD) && !self.is_dead(i))
+            .map(|i| i as u32)
+            .collect();
+        self.with_renames(|r| {
+            for by_name in [&r.map, &r.plain] {
+                let mut lists: Vec<_> = by_name.iter().collect();
+                lists.sort_unstable_by_key(|l| l.0);
+                nodes.extend(lists.iter().flat_map(|l| l.1));
+            }
+            let mut globs: Vec<_> = r.globs.iter().collect();
+            globs.sort_unstable_by_key(|l| l.0);
+            nodes.extend(globs.iter().flat_map(|l| l.1));
+        });
+        nodes
+    }
+
+    /// Fills `renames` for all nodes there are, those of a snapshot, from its `use_nodes`. (Left empty, the index would
+    /// start with the crates that come on top, and no `use` of the snapshot's crates would be known.)
+    pub(in crate::driver) fn restore_uses(&self, nodes: &[u32]) {
+        const PART: usize = 512;
+        let _span = concorde_cpu::trace::span("pack: the index of uses");
+        let extracted = self.par_map_blocks(nodes.len().div_ceil(PART), 1, 256, |p| {
+            let mut memo = Default::default();
+            let part = &nodes[p * PART..nodes.len().min((p + 1) * PART)];
+            part.iter().filter_map(|&i| self.extract_use(i as usize, &mut memo)).collect::<Vec<_>>()
+        });
+        let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
+        for e in extracted.into_iter().flatten() {
+            self.insert_use(&mut r, e);
+        }
+        r.upto = self.arena.len().min(self.dead.len());
+        r.ahead = r.upto;
+    }
+
     /// Commits all reachable `EXTERN_CRATE`/`MOD`/`USE_TREE` candidates collected during the initial `ex.start()`
     /// `kill_scan` (crate roots + linked submodule waves), advancing `r.ahead` so `prescan_uses` never re-sweeps
     /// the entire loaded arena.

@@ -186,10 +186,17 @@ pub enum IntBinOp {
 }
 
 impl IntBinOp {
+    /// A quotient or a remainder.
+    pub fn divides(self) -> bool {
+        matches!(self, IntBinOp::UDiv | IntBinOp::URem | IntBinOp::SDiv | IntBinOp::SRem)
+    }
+
     /// Whether `x op imm` can stop the program for some `x`: a division by 0, and a signed one by -1, because x86-64 traps
     /// on `MIN / -1` too. Such an instruction runs only where the program runs it.
     pub fn may_trap_by(self, ty: Ty, imm: u64) -> bool {
         let imm = imm & ty.mask_u64();
+        // (128 bits are divided by a call, says the verifier. A `u64` could not tell -1 from 2^64 - 1 there.)
+        debug_assert!(ty != Ty::I128 || !self.divides(), "a division of 128 bits");
         match self {
             IntBinOp::UDiv | IntBinOp::URem => imm == 0,
             IntBinOp::SDiv | IntBinOp::SRem => imm == 0 || imm == ty.mask_u64(),

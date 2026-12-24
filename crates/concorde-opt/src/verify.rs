@@ -311,12 +311,14 @@ fn types(f: &SsaFn, inst: &Inst) -> Result<(), String> {
             need(!f.slots[slot.index()].dead, "the slot is dead")
         }
         Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => is(dst, Ty::Ptr),
-        Inst::IntBin { dst, ty, lhs, rhs, .. } => {
+        Inst::IntBin { dst, ty, op, lhs, rhs } => {
             need(ty.is_int(), "not an integer type")?;
+            need(ty != Ty::I128 || !op.divides(), "128 bits are divided by a call")?;
             all(&[dst, lhs, rhs], ty)
         }
-        Inst::IntBinImm { dst, ty, lhs, .. } => {
+        Inst::IntBinImm { dst, ty, op, lhs, .. } => {
             need(ty.is_int(), "not an integer type")?;
+            need(ty != Ty::I128 || !op.divides(), "128 bits are divided by a call")?;
             all(&[dst, lhs], ty)
         }
         Inst::IntUn { dst, ty, src, .. } => {

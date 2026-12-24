@@ -1073,6 +1073,49 @@ impl SsaFn {
         post
     }
 
+    /// Ends every block at its first call that can unwind. Between passes no such call sits inside a block: its landing
+    /// pad would be entered from the middle of the block, while dominators, phi arguments and memory facts are per block.
+    pub(crate) fn cut_after_unwinding_calls(&mut self) {
+        let mut bi = 0;
+        while bi < self.blocks.len() {
+            // (The new blocks go to the end, and are cut in their turn.)
+            let call = self.blocks[bi].insts.iter().position(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some()));
+            if let Some(at) = call
+                && at + 1 < self.blocks[bi].insts.len()
+            {
+                let (old, new) = (BlockId(bi as u32), BlockId(self.blocks.len() as u32));
+                let Inst::Call(ci) = &self.blocks[bi].insts[at] else { unreachable!() };
+                let lpad = ci.lpad;
+                let b = &mut self.blocks[bi];
+                let rest = Block {
+                    phis: Vec::new(),
+                    insts: b.insts.split_off(at + 1),
+                    term: std::mem::replace(&mut b.term, Terminator::Jump(new)),
+                    loop_depth: b.loop_depth,
+                    is_cold: b.is_cold,
+                };
+                let mut succs = Vec::new();
+                rest.for_each_succ(|s| {
+                    if !succs.contains(&s) {
+                        succs.push(s);
+                    }
+                });
+                self.blocks.push(rest);
+                for s in succs {
+                    for phi in &mut self.blocks[s.index()].phis {
+                        let Some(k) = phi.args.iter().position(|a| a.0 == old) else { continue };
+                        if lpad == Some(s) {
+                            phi.args.push((new, phi.args[k].1));
+                        } else {
+                            phi.args[k].0 = new;
+                        }
+                    }
+                }
+            }
+            bi += 1;
+        }
+    }
+
     /// Verifies the function: ids in range and one definition per value (`verify_ids`), then the rules of `verify.rs`
     /// (dominance, phi arguments, types, register classes, slot bounds).
     pub fn verify(&self) -> Result<(), String> {

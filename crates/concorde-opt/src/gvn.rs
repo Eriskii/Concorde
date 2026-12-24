@@ -6517,7 +6517,14 @@ fn is_speculable(inst: &Inst) -> bool {
 /// multi-way `if / else if / else` chains feeding a multi-predecessor merge block `M` — into branchless `Inst::Select`
 /// (`csel` on ARM64), unlocking NEON auto-vectorization and eliminating branch mispredicts.
 fn if_convert_diamonds(f: &mut SsaFn) -> bool {
-    crate::check::pass(f, "gvn.if_convert", if_convert_diamonds_pass)
+    crate::check::pass(f, "gvn.if_convert", |f| {
+        let changed = if_convert_diamonds_pass(f);
+        if changed {
+            // (A header may be nothing but a call and a branch on its result.)
+            f.cut_after_unwinding_calls();
+        }
+        changed
+    })
 }
 
 fn if_convert_diamonds_pass(f: &mut SsaFn) -> bool {
@@ -7336,7 +7343,14 @@ fn fold_switch_chains_with_preds_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> 
 /// merges, e.g. `matches!(kind, ...)`, `is_*()`, `bit_width()`, `precedence()`) into branchless contiguous
 /// range checks, 64-bit bitmask tests, 4-bit/8-bit packed 64-bit LUTs, or linear/affine expressions!
 fn fold_const_switches(f: &mut SsaFn) -> bool {
-    crate::check::pass(f, "gvn.const_switches", fold_const_switches_pass)
+    crate::check::pass(f, "gvn.const_switches", |f| {
+        let changed = fold_const_switches_pass(f);
+        if changed {
+            // (A header may be nothing but a call and a branch on its result.)
+            f.cut_after_unwinding_calls();
+        }
+        changed
+    })
 }
 
 fn fold_const_switches_pass(f: &mut SsaFn) -> bool {
@@ -9847,7 +9861,7 @@ mod tests {
 
         let (dom, preds) = DomTree::compute_with_preds(&f);
         dom_gvn(&mut f, None, &dom, &preds);
-        f.verify().expect("valid SSA after dom_gvn");
+        f.verify_step().expect("valid SSA after dom_gvn");
 
         // `b_lp`'s call arg 1 MUST NOT be `p_post` (defined after `Call` in `b0`)!
         let lp_call = f.blocks[b_lp.index()]

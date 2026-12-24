@@ -9084,7 +9084,7 @@ mod tests {
             f.blocks[b_lp.index()].term = Terminator::Trap;
 
             run_with_attrs(&mut f, None);
-            f.verify().expect("valid SSA");
+            f.verify_step().expect("valid SSA");
             // On unwind to `b_lp`, `drop`'s arg MUST be either `one` (pre-call value!) or a live `SlotLoad`, NEVER `zero`!
             let drop_arg = f.blocks[b_lp.index()]
                 .insts
@@ -10138,7 +10138,7 @@ mod tests {
         f2.blocks[bt.index()].term = Terminator::Unreachable;
 
         run_with_attrs(&mut f2, Some(&attrs));
-        f2.verify().expect("valid SSA");
+        f2.verify_step().expect("valid SSA");
         assert!(
             f2.blocks[bt.index()].insts.iter().any(|i| matches!(*i, Inst::Load { dst, .. } if dst == ld)),
             "post-call Store(p, 42) MUST NOT forward into shared non-returning trap block reachable via lpad!"

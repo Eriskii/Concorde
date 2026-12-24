@@ -1,5 +1,5 @@
-//! Random functions for tests: structured programs with loops of many shapes, bounds and overflow checks, switches and
-//! unwinding calls, built on stack slots and promoted by `mem2reg`. [`same`] compares two versions of one of them.
+//! Random functions for tests: programs with loops of many shapes, cycles with two entries, bounds and overflow checks,
+//! switches and unwinding calls, built on stack slots and promoted by `mem2reg`. [`same`] compares two versions of one of them.
 
 use crate::interp::{End, run_with};
 use crate::ir::{
@@ -441,6 +441,33 @@ impl Gen {
         self.go(exit);
     }
 
+    /// A cycle of two blocks that is entered at either of them, as an `await` in a loop makes it. It goes round up to a
+    /// few times, in half of the cases for one reason only.
+    fn cycle(&mut self) {
+        let (a, b, on, next) = (self.f.new_block(), self.f.new_block(), self.f.new_block(), self.f.new_block());
+        let (ty, slot) = (Ty::I64, self.f.new_slot(8, 8, u32::MAX));
+        let val = self.r.next() % 6;
+        let val = self.def(ty, |dst| Inst::Const { dst, ty, val });
+        self.push(Inst::SlotStore { ty, slot, off: 0, val });
+        self.branch(a, b);
+        self.go(a);
+        self.block();
+        self.branch(b, next);
+        self.go(b);
+        self.block();
+        if self.r.one_in(2) {
+            self.end(Terminator::Jump(on));
+        } else {
+            self.branch(on, next);
+        }
+        self.go(on);
+        let lhs = self.def(ty, |dst| Inst::SlotLoad { dst, ty, slot, off: 0 });
+        let val = self.def(ty, |dst| Inst::IntBinImm { dst, ty, op: IntBinOp::Sub, lhs, imm: 1 });
+        self.push(Inst::SlotStore { ty, slot, off: 0, val });
+        self.end(Terminator::BrICmpImm { ty, op: ICmpOp::Ne, lhs, imm: 0, then_bb: a, else_bb: next });
+        self.go(next);
+    }
+
     fn block(&mut self) {
         for _ in 0..1 + self.r.below(4) {
             if self.budget == 0 {
@@ -452,7 +479,7 @@ impl Gen {
     }
 
     fn statement(&mut self) {
-        match self.r.below(16) {
+        match self.r.below(17) {
             0..=3 => {
                 let j = self.r.below(self.vars.len());
                 let v = self.arith(self.vars[j].1);
@@ -508,6 +535,7 @@ impl Gen {
                 }
                 self.go(next);
             }
+            14 => self.cycle(),
             _ => {
                 let unwinds = self.r.one_in(2);
                 self.call(self.at as u32, unwinds);

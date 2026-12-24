@@ -7,12 +7,13 @@
 //!     ... --bin optfuzz -- --passes [--seeds 0:100] [--modes ..]     (every pass on made-up inputs, nothing is run)
 //!     ... --bin optfuzz -- --show SEED
 //!
-//! A seed always gives the same program (`generate.rs`). Every binary runs several times, with other garbage on the stack
-//! and in fresh and freed heap memory each time, so a read of memory nobody wrote or of a freed box shows; runs of one
-//! binary that differ are a failure too. A failure is traced to the pass that causes it (the switches of
-//! `concorde-opt/src/check.rs`: which function, then which of its passes), and the first of each pass is reduced to a
-//! small program. Results are in DIR (target/optfuzz): `<seed>-<target>-<mode>/{p.rs, info.txt, reduced.rs}`. Exits 1 if
-//! anything failed.
+//! A seed always gives the same program (`generate.rs`). Every binary runs several times, with other garbage on the
+//! stack and in fresh and freed heap memory each time, so a read of memory nobody wrote or of a freed box shows; runs
+//! of one binary that differ are a failure too. So is a report of the compiler's own checks (the verifier after every
+//! pass, the one of x86-64 machine code), whatever the program prints. A failure is traced to the pass that causes it
+//! (the switches of `concorde-opt/src/check.rs`: which function, then which of its passes), and the first of each pass
+//! is reduced to a small program. Results are in DIR (target/optfuzz): `<seed>-<target>-<mode>/{p.rs, info.txt,
+//! reduced.rs}`. Exits 1 if anything failed.
 //!
 //! `--passes` asks another question: the compiler runs every function of the program and of std in its own interpreter,
 //! before and after each pass, with other inputs for every seed (`concorde-opt/src/runcheck.rs`). That finds bugs in code
@@ -55,7 +56,7 @@ pub struct Tools {
 /// What went wrong with one build.
 #[derive(Clone, Debug)]
 pub struct Failure {
-    /// `build`, `crash`, `timeout`, `wrong` or `differs` (from run to run).
+    /// `check` (the compiler's own), `build`, `crash`, `timeout`, `wrong` or `differs` (from run to run).
     kind: &'static str,
     what: String,
 }
@@ -113,6 +114,17 @@ fn first_difference(got: &str, want: &str) -> String {
     }
 }
 
+/// The first report of the compiler's own checks in what it printed: the pass, the line.
+fn report(text: &str) -> Option<(&str, &str)> {
+    text.lines().find_map(|l| {
+        if l.starts_with("[x64 check] ") {
+            return Some(("x64 backend", l));
+        }
+        let (_, broken) = l.strip_prefix("[opt] fn ")?.split_once(" broken by ")?;
+        Some((broken.split(": ").next()?, l))
+    })
+}
+
 impl Tools {
     /// What the program prints when rustc builds it; `level` 0 is the fastest to build.
     fn rustc(&self, dir: &Path, level: u8) -> Result<String, String> {
@@ -133,7 +145,7 @@ impl Tools {
     fn concorde(&self, dir: &Path, way: &Way) -> Command {
         let mut c = Command::new(&self.concorde);
         c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target.triple]);
-        c.arg(format!("-{}", way.mode));
+        c.arg(format!("-{}", way.mode)).env("CONCORDE_OPT_VERIFY", "1").env("CONCORDE_X64_CHECK", "1");
         concorde_bench::no_gpu_for_superopt(&mut c, &way.mode);
         c
     }
@@ -151,8 +163,10 @@ impl Tools {
         let mut c = self.concorde(dir, way);
         c.arg("-o").arg(&exe).envs(env.iter().map(|(k, v)| (*k, v)));
         let rc = timed(&mut c, &out, BUILD_TIME);
-        let result = if rc != Some(0) || !exe.exists() {
-            let text = read(&out);
+        let text = read(&out);
+        let result = if let Some((_, line)) = report(&text) {
+            fail("check", line.chars().take(400).collect())
+        } else if rc != Some(0) || !exe.exists() {
             let line = text.lines().find(|l| l.contains("error") || l.contains("panicked"));
             fail("build", format!("status {rc:?}: {}", line.unwrap_or_else(|| text.lines().last().unwrap_or(""))))
         } else {
@@ -206,6 +220,9 @@ impl Tools {
     /// Finds what makes the program fail: (a short name to group by, the details).
     fn blame(&self, dir: &Path, way: &Way, want: &str, failure: &Failure) -> (String, String) {
         let kind = failure.kind;
+        if let Some((pass, _)) = report(&failure.what) {
+            return (pass.into(), "found by the compiler's own checks".into());
+        }
         let runs = if kind == "differs" { 24 } else { self.runs };
         // The line the program should have printed where it first went wrong. A program may be wrong in two places for
         // two reasons: only the first is looked for.
@@ -213,7 +230,7 @@ impl Tools {
         let same = |f: &Failure| match (kind, f.kind) {
             ("build", _) => true,
             // (A build that fails with a switch set says nothing about the program.)
-            (_, "build") => false,
+            (_, "build" | "check") => false,
             ("wrong", "wrong") => place(f) == place(failure),
             _ => true,
         };
@@ -398,7 +415,7 @@ fn passes(tools: &Tools, out: &Path, seeds: &[u64], functions: usize, ways: &[Wa
             let log = case.join(format!("{}-{}.txt", way.target.split('-').next().unwrap(), way.mode));
             let inputs = format!("{}..{}", seed * INPUTS, (seed + 1) * INPUTS);
             let mut c = tools.concorde(&case, way);
-            c.args(["-o", "built"]).env("CONCORDE_OPT_RUN", &inputs).env("CONCORDE_OPT_VERIFY", "1");
+            c.args(["-o", "built"]).env("CONCORDE_OPT_RUN", &inputs);
             let rc = timed(&mut c, &log, BUILD_TIME);
             let text = read(&log);
             // `[opt] fn 12 `name` broken by pass: what`

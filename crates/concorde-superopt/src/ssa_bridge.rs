@@ -1843,6 +1843,9 @@ pub fn parse_budget_spec(s: &str) -> Result<BudgetSpec, String> {
     Ok(BudgetSpec::Duration(Duration::from_millis(parse_u64(&raw)?)))
 }
 
+/// In place of a time limit where only the number of cycles ends the search.
+const NO_LIMIT: Duration = Duration::from_secs(24 * 3600);
+
 /// Adaptive window-widening schedule for hours-long runs (`4 -> 8 -> 12 -> 16 -> 24` ops).
 pub const DEFAULT_WINDOW_TIERS: &[usize] = &[4, 8, 12, 16, 24];
 
@@ -1850,6 +1853,9 @@ pub const DEFAULT_WINDOW_TIERS: &[usize] = &[4, 8, 12, 16, 24];
 #[derive(Clone, Debug)]
 pub struct PortfolioCfg {
     pub budget: BudgetSpec,
+    /// Ends the search after this many cycles. With an infinite budget the lookup of known rewrites and the e-graphs then
+    /// have no time limit either, so what they find does not depend on how busy the machine is.
+    pub cycles: Option<usize>,
     /// Optional persistent Lemma DB file (`~/.cache/concorde/superopt_lemmas.db` or `--superopt-cache`).
     pub cache_path: Option<PathBuf>,
     /// Enable live Apple Silicon `MAP_JIT` cycle-counter hardware oracle (`--superopt-oracle`).
@@ -1874,6 +1880,7 @@ impl Default for PortfolioCfg {
     fn default() -> Self {
         Self {
             budget: BudgetSpec::from_ms(500),
+            cycles: None,
             cache_path: None,
             enable_oracle: false,
             progress: false,
@@ -2364,7 +2371,7 @@ pub fn run_portfolio_live_with_engines(
     cfg: PortfolioCfg,
     engines: &mut ConcretePortfolioEngines,
 ) -> (Vec<SsaConePatch>, PortfolioStats) {
-    let long_run = matches!(cfg.budget, BudgetSpec::Infinite)
+    let long_run = (cfg.budget == BudgetSpec::Infinite && cfg.cycles.is_none())
         || matches!(cfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(5));
     let stop_flag = AtomicBool::new(false);
     if long_run {
@@ -2450,7 +2457,7 @@ impl PortfolioRunner {
         let mut stage1_spent = Duration::ZERO;
         let mut last_s1_lemmas = 0usize;
 
-        while !stopped(stop_flag, self.cfg.budget, start, &mut stats) {
+        while self.cfg.cycles.is_none_or(|n| cycle < n) && !stopped(stop_flag, self.cfg.budget, start, &mut stats) {
             let tier_ops = tiers[tier_idx.min(tiers.len() - 1)];
             let need_extract = tier_idx == 0 || (tier_idx < tiers.len() && tier_ops > stats.max_window_reached);
             if need_extract {
@@ -2836,7 +2843,7 @@ impl PortfolioRunner {
                 st.stopped_by_sigint = true;
                 return true;
             }
-            self.cfg.budget.is_expired(start)
+            self.cfg.cycles.is_some_and(|n| st.cycles_completed >= n) || self.cfg.budget.is_expired(start)
         };
 
         let pool = concorde_cpu::shared_pool();
@@ -3872,6 +3879,7 @@ impl PortfolioRunner {
     fn stage0_deadline(&self, start: Instant) -> Instant {
         let now = Instant::now();
         match self.cfg.budget.remaining(start) {
+            None if self.cfg.cycles.is_some() => now + NO_LIMIT,
             None => now + Duration::from_secs(2),
             Some(rem) => now + (rem / 10).max(Duration::from_millis(5)).min(rem),
         }
@@ -3884,6 +3892,7 @@ impl PortfolioRunner {
     fn stage1_deadline(&self, start: Instant, stage1_spent: Duration, remaining_tiers: usize) -> Option<Instant> {
         let now = Instant::now();
         match self.cfg.budget {
+            BudgetSpec::Infinite if self.cfg.cycles.is_some() => Some(now + NO_LIMIT),
             BudgetSpec::Infinite => Some(now + Duration::from_secs(3)),
             BudgetSpec::Duration(total) => {
                 let rem = total.saturating_sub(start.elapsed());
@@ -4347,7 +4356,9 @@ mod tests {
 
         let f = make_sample_fn();
         let cfg = PortfolioCfg {
-            budget: BudgetSpec::from_ms(120),
+            // (Two cycles, one for each size of window, however long they take.)
+            budget: BudgetSpec::Infinite,
+            cycles: Some(2),
             cache_path: Some(db_path.clone()),
             enable_oracle: true,
             progress: false,
@@ -4361,8 +4372,7 @@ mod tests {
         assert!(db_path.is_file(), "persistent LemmaDb must be flushed atomically to disk");
 
         // Second run on the same hot cones must get instant Lemma DB hit(s)!
-        // (The lookup has a tenth of the budget, and the tests beside this one take the processors.)
-        let (patches2, stats2) = run_portfolio_live(&[f], PortfolioCfg { budget: BudgetSpec::from_ms(1000), ..cfg });
+        let (patches2, stats2) = run_portfolio_live(&[f], cfg);
         assert!(!patches2.is_empty());
         assert!(stats2.lemma_hits >= 1, "expected persistent LemmaDb hit on second run: {stats2:?}");
         // Verify GPU telemetry formatting is present in `format_summary()`.

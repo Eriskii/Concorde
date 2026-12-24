@@ -753,7 +753,6 @@ impl Gen<'_> {
         self.f.blocks[from.index()].term = Terminator::Jump(head);
         self.cur = head;
         let left = self.phi(head, from, n);
-        self.f.vec_done.push(left);
         self.st = self.merge_state(head, &[(from, s)]);
         let head_phis = self.f.blocks[head.index()].phis.len();
         let mut accs: Vec<Vec<Val>> = self.st.accs.iter().map(|&a| vec![a]).collect();
@@ -824,6 +823,9 @@ impl Gen<'_> {
             let v = accs[r][nth[r]];
             self.f.blocks[head.index()].phis[head_phis + i].args.push((latch, v));
         }
+
+        let phis = self.f.blocks[head.index()].phis.iter().map(|p| p.dst);
+        self.f.vec_done.extend(phis);
 
         // Back to one accumulator per reduction.
         self.cur = after;

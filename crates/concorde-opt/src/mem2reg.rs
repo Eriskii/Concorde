@@ -579,9 +579,15 @@ mod tests {
     fn load(dst: u32, ty: Ty) -> Inst {
         Inst::SlotLoad { dst: Val(dst), ty, slot: S, off: 0 }
     }
+    fn reg(ty: Ty) -> AbiReg {
+        match ty {
+            Ty::F32 | Ty::F64 | Ty::V128 => AbiReg::Fpr(0),
+            Ty::I128 => AbiReg::Stack { off: 0, packed: false },
+            _ => AbiReg::Gpr(0),
+        }
+    }
     fn ret(ty: Ty, v: u32) -> Terminator {
-        let reg = if ty.is_float() { AbiReg::Fpr(0) } else { AbiReg::Gpr(0) };
-        Terminator::Ret(vec![(reg, ty, Val(v))])
+        Terminator::Ret(vec![(reg(ty), ty, Val(v))])
     }
     fn casts(f: &SsaFn) -> usize {
         let cast = |i: &&Inst| matches!(i, Inst::Bitcast { .. } | Inst::Trunc { .. } | Inst::ZExt { .. });
@@ -631,7 +637,7 @@ mod tests {
     fn widths_that_fit_are_promoted_and_no_others() {
         use Ty::{F32, F64, I8, I16, I32, I64, I128, Ptr, V128};
         let one = |size: u32, st: Ty, ld: Ty| {
-            let insts = vec![param(0, st, AbiReg::Gpr(0)), store(st, 0, 0), load(1, ld)];
+            let insts = vec![param(0, st, reg(st)), store(st, 0, 0), load(1, ld)];
             let mut f = func(size, &[st, ld], vec![(insts, ret(ld, 1))]);
             let n = run(&mut f);
             f.verify().unwrap();

@@ -91,6 +91,10 @@ pub(crate) fn back(
     let t = Instant::now();
     let span = trace::span("world");
     let mut world = front.into_world()?;
+    if !sched.caps.has_gpu() {
+        // `--units no-gpu`: the front end's names, which have no CPU version, were the last to use the GPU.
+        concorde_gpu::release_lock_when_idle();
+    }
     let cpu_body_parse = std::env::var_os("CONCORDE_BODY_PARSE").as_deref() == Some(std::ffi::OsStr::new("cpu"));
     let backend_gpu = backend_uses_gpu(sched.caps, cfg);
     if sched.caps.has_gpu() && !cpu_body_parse {

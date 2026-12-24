@@ -4,6 +4,7 @@
 //!         [--targets arm64,x64,linux-arm64,linux-x64] [--functions 30] [--runs 4] [--jobs 3] [--concorde PATH] [--out DIR]
 //!         [--no-reduce]
 //!     ... --bin optfuzz -- --file F.rs [--modes O3] [--targets arm64] [--runs 30]     (check one program, find the pass)
+//!     ... --bin optfuzz -- --passes [--seeds 0:100] [--modes ..]     (every pass on made-up inputs, nothing is run)
 //!     ... --bin optfuzz -- --show SEED
 //!
 //! A seed always gives the same program (`generate.rs`). Every binary runs several times, with other garbage on the stack
@@ -12,6 +13,10 @@
 //! `concorde-opt/src/check.rs`: which function, then which of its passes), and the first of each pass is reduced to a
 //! small program. Results are in DIR (target/optfuzz): `<seed>-<target>-<mode>/{p.rs, info.txt, reduced.rs}`. Exits 1 if
 //! anything failed.
+//!
+//! `--passes` asks another question: the compiler runs every function of the program and of std in its own interpreter,
+//! before and after each pass, with other inputs for every seed (`concorde-opt/src/runcheck.rs`). That finds bugs in code
+//! the programs never reach, names the function and the pass at once, and needs one build per program.
 //!
 //! Never more than three Concorde processes run at once, and none once the GPU watchdog's file is there.
 use std::collections::BTreeMap;
@@ -314,6 +319,9 @@ fn main() {
     let seeds = arg("--seeds", "0:100");
     let (a, b) = seeds.split_once(':').expect("--seeds A:B");
     let seeds: Vec<u64> = (a.parse().expect("--seeds A:B")..b.parse().expect("--seeds A:B")).collect();
+    if has("--passes") {
+        exit(passes(&tools, &out, &seeds, functions, &ways) as i32);
+    }
     let t = Instant::now();
     let work = out.join("work");
     let found = parallel(tools.jobs, &seeds, |&seed| {
@@ -370,6 +378,76 @@ fn main() {
         }
     }
     exit((bad > 0) as i32);
+}
+
+/// Has the compiler compare every function before and after each pass; true if one differs.
+fn passes(tools: &Tools, out: &Path, seeds: &[u64], functions: usize, ways: &[Way]) -> bool {
+    /// Inputs per function and pass. (Every seed has its own: std's functions are in every program.)
+    const INPUTS: u64 = 24;
+    let t = Instant::now();
+    let found = parallel(tools.jobs, seeds, |&seed| {
+        let case = out.join(format!("passes-{seed}"));
+        std::fs::create_dir_all(&case).expect("a case directory");
+        std::fs::write(case.join("p.rs"), generate::program(seed, functions).text()).expect("a program");
+        let mut found = vec![];
+        for way in ways {
+            if gpu_tripped() {
+                println!("optfuzz: the GPU watchdog's file is set: stopped");
+                exit(1);
+            }
+            let log = case.join(format!("{}-{}.txt", way.target.split('-').next().unwrap(), way.mode));
+            let inputs = format!("{}..{}", seed * INPUTS, (seed + 1) * INPUTS);
+            let mut c = tools.concorde(&case, way);
+            c.args(["-o", "built"]).env("CONCORDE_OPT_RUN", &inputs).env("CONCORDE_OPT_VERIFY", "1");
+            let rc = timed(&mut c, &log, BUILD_TIME);
+            let text = read(&log);
+            // `[opt] fn 12 `name` broken by pass: what`
+            for l in text.lines().filter(|l| l.starts_with("[opt] fn ")) {
+                if let Some((f, (pass, what))) =
+                    l.split_once(" broken by ").and_then(|(f, r)| Some((f, r.split_once(": ")?)))
+                {
+                    let id = f.split(' ').nth(2).unwrap_or("?");
+                    let name = f.split('`').nth(1).unwrap_or("?").to_string();
+                    found.push((pass.to_string(), name, format!("{what}\n      (seed {seed} -{}, fn {id})", way.mode)));
+                }
+            }
+            if rc != Some(0) && found.is_empty() {
+                let last = text.lines().last().unwrap_or("").to_string();
+                found.push(("no result".into(), format!("seed {seed} {}", way.mode), format!("status {rc:?}: {last}")));
+            }
+        }
+        let _ = std::fs::remove_file(case.join("built"));
+        if found.is_empty() {
+            let _ = std::fs::remove_dir_all(&case);
+        }
+        found
+    });
+    // Per pass, each function once.
+    let mut groups: BTreeMap<String, BTreeMap<String, (usize, String)>> = BTreeMap::new();
+    for (pass, name, what) in found.into_iter().flatten() {
+        groups.entry(pass).or_default().entry(name).or_insert((0, what)).0 += 1;
+    }
+    for (pass, functions) in &groups {
+        println!("{pass}: {} functions", functions.len());
+        for (name, (n, what)) in functions.iter().take(12) {
+            println!("  {name} ({n} times): {what}");
+        }
+    }
+    let secs = t.elapsed().as_secs();
+    let bad: usize = groups.values().map(BTreeMap::len).sum();
+    if bad > 0 {
+        println!("programs and full reports: {}/passes-SEED/", out.display());
+        println!(
+            "one function: CONCORDE_OPT_VERIFY=1 CONCORDE_OPT_RUN={INPUTS}*SEED..{INPUTS}*SEED+{INPUTS} CONCORDE_OPT_FN=FN"
+        );
+        println!("(CONCORDE_OPT_TRACE=1 names its passes, CONCORDE_OPT_DUMP=1 prints it after each)");
+    }
+    println!(
+        "optfuzz --passes: {} programs, {} builds, {bad} differences, {secs} s",
+        seeds.len(),
+        seeds.len() * ways.len()
+    );
+    bad > 0
 }
 
 /// Checks one program from a file; true if it fails.

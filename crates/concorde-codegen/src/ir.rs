@@ -261,6 +261,9 @@ pub struct ModuleBuf {
     /// Exported data symbols (`(name, data_off)`) for `#[no_mangle]`/`#[export_name]` statics in `m.data`.
     /// Empty on normal `bin` builds (zero overhead).
     pub data_exports: Vec<(String, u32)>,
+    /// In a library that has something to do when it is loaded: from this offset to its end, `data` holds pointers to
+    /// functions for the loader to call, in order. (A program does such things in its entry function.)
+    pub init_array: Option<u32>,
     /// The files of native libraries an ELF image is linked with, in order: an archive or object (`.a`, `.o`) is linked
     /// in, a shared library (`.so`) becomes a `DT_NEEDED` entry if it defines something the image imports.
     pub link_files: Vec<std::path::PathBuf>,
@@ -380,6 +383,7 @@ impl ModuleBuf {
             names: Vec::new(),
             exports: Vec::new(),
             data_exports: Vec::new(),
+            init_array: None,
             link_files: Vec::new(),
             strip_plan: None,
             vtable_method_relocs: Vec::new(),

@@ -594,6 +594,7 @@ pub(super) fn compile_inner(
         needed_offs.len()
             + usize::from(soname_off != 0) // DT_SONAME
             + 5 // DT_GNU_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT
+            + 2 * usize::from(m.init_array.is_some()) // DT_INIT_ARRAY, DT_INIT_ARRAYSZ
             + if n_relas > 0 { 3 } else { 0 } // DT_RELA, DT_RELASZ, DT_RELAENT
             + if n_relative > 0 { 1 } else { 0 } // DT_RELACOUNT
             + usize::from(!is_shared) // DT_FLAGS_1 (DF_1_PIE on executables only, never on `.so`!)
@@ -1174,6 +1175,10 @@ pub(super) fn compile_inner(
         push_dyn(DT_SYMTAB, base_vaddr + dynsym_off);
         push_dyn(DT_STRSZ, dynstr_size as u64);
         push_dyn(DT_SYMENT, SYM_SIZE);
+        if let Some(at) = m.init_array {
+            push_dyn(DT_INIT_ARRAY, data_vaddr + at as u64);
+            push_dyn(DT_INIT_ARRAYSZ, m.data.len() as u64 - at as u64);
+        }
         if n_relas > 0 {
             push_dyn(DT_RELA, base_vaddr + rela_off);
             push_dyn(DT_RELASZ, rela_size as u64);

@@ -341,8 +341,9 @@ pub(super) fn compile_elf_staticlib_inner(
     let has_eh = !code.eh.is_empty();
 
     // Sections in ET_REL:
-    // [0] NULL, [1] .text, [2] .rodata, [3] .data, [.tdata], [.tbss], [.gcc_except_table], [.eh_frame],
-    // .rela.text, .rela.data, [.rela.tdata], [.rela.eh_frame], .symtab, .strtab, .shstrtab
+    // [0] NULL, [1] .text, [2] .rodata, [3] .data, [.init_array] (the end of the data), [.tdata], [.tbss],
+    // [.gcc_except_table], [.eh_frame], .rela.text, .rela.data, [.rela.init_array], [.rela.tdata], [.rela.eh_frame],
+    // .symtab, .strtab, .shstrtab
     const SH_TEXT: u16 = 1;
     const SH_RODATA: u16 = 2;
     const SH_DATA: u16 = 3;
@@ -358,12 +359,14 @@ pub(super) fn compile_elf_staticlib_inner(
             s
         })
     };
+    let sh_init = alloc_sh(m.init_array.is_some());
     let sh_tdata = alloc_sh(has_tdata);
     let sh_tbss = alloc_sh(has_tbss);
     let sh_gcc_except = alloc_sh(has_lsda);
     let sh_eh_frame = alloc_sh(has_eh);
     let sh_rela_text = alloc_sh(true).unwrap();
     let sh_rela_data = alloc_sh(true).unwrap();
+    let sh_rela_init = alloc_sh(m.init_array.is_some());
     let sh_rela_tdata = alloc_sh(has_rela_tdata);
     let sh_rela_eh = alloc_sh(has_eh);
     let sh_symtab = alloc_sh(true).unwrap();
@@ -498,7 +501,10 @@ pub(super) fn compile_elf_staticlib_inner(
         }
         Ok(out)
     };
-    let rela_data = collect_elf_ptr_relocs(&live_data_relocs)?;
+    let data_len = m.init_array.map_or(m.data.len() as u64, u64::from);
+    let (mut rela_init, rela_data): (Vec<_>, Vec<_>) =
+        collect_elf_ptr_relocs(&live_data_relocs)?.into_iter().partition(|r| r.0 >= data_len);
+    rela_init.iter_mut().for_each(|r| r.0 -= data_len);
     let rela_tdata = if has_rela_tdata { collect_elf_ptr_relocs(&live_tdata_relocs)? } else { Vec::new() };
     let mut tdata_buf = vec![0u8; tdata_size as usize];
     if has_tdata {
@@ -562,6 +568,10 @@ pub(super) fn compile_elf_staticlib_inner(
     let n_gcc_except = has_lsda.then(|| add_sh(".gcc_except_table")).unwrap_or(0);
     let n_eh_frame = has_eh.then(|| add_sh(".eh_frame")).unwrap_or(0);
     let n_rela_tdata = has_rela_tdata.then(|| add_sh(".rela.tdata")).unwrap_or(0);
+    let [n_init, n_rela_init] = match sh_init {
+        Some(_) => [".init_array", ".rela.init_array"].map(&mut add_sh),
+        None => [0; 2],
+    };
     let n_rela_eh = has_eh.then(|| add_sh(".rela.eh_frame")).unwrap_or(0);
 
     let text_off = 64u64;
@@ -573,7 +583,8 @@ pub(super) fn compile_elf_staticlib_inner(
     let eh_frame_off = align_up(gcc_except_off + lsda.len() as u64, 8);
     let rela_text_off = align_up(eh_frame_off + eh_frame_buf.len() as u64, 8);
     let rela_data_off = rela_text_off + rela_text.len() as u64 * 24;
-    let rela_tdata_off = rela_data_off + rela_data.len() as u64 * 24;
+    let rela_init_off = rela_data_off + rela_data.len() as u64 * 24;
+    let rela_tdata_off = rela_init_off + rela_init.len() as u64 * 24;
     let rela_eh_off = rela_tdata_off + rela_tdata.len() as u64 * 24;
     let symtab_off = align_up(rela_eh_off + rela_eh.len() as u64 * 24, 8);
     let symtab_sz = syms.len() as u64 * 24;
@@ -610,6 +621,7 @@ pub(super) fn compile_elf_staticlib_inner(
     for (base, rels) in [
         (rela_text_off, &rela_text),
         (rela_data_off, &rela_data),
+        (rela_init_off, &rela_init),
         (rela_tdata_off, &rela_tdata),
         (rela_eh_off, &rela_eh),
     ] {
@@ -644,7 +656,11 @@ pub(super) fn compile_elf_staticlib_inner(
     };
     write_sh(&mut obj, SH_TEXT, n_text, 1, 6, text_off, code_buf.len() as u64, 0, 0, 16, 0);
     write_sh(&mut obj, SH_RODATA, n_rodata, 1, 2, rodata_off, m.rodata.len() as u64, 0, 0, 16, 0);
-    write_sh(&mut obj, SH_DATA, n_data, 1, 3, data_off, m.data.len() as u64, 0, 0, 16, 0);
+    write_sh(&mut obj, SH_DATA, n_data, 1, 3, data_off, data_len, 0, 0, 16, 0);
+    if let Some(idx) = sh_init {
+        // (14: SHT_INIT_ARRAY)
+        write_sh(&mut obj, idx, n_init, 14, 3, data_off + data_len, m.data.len() as u64 - data_len, 0, 0, 8, 8);
+    }
     if let Some(idx) = sh_tdata {
         write_sh(&mut obj, idx, n_tdata, 1, 0x403, tdata_off, tdata_size, 0, 0, 16, 0);
     }
@@ -660,6 +676,9 @@ pub(super) fn compile_elf_staticlib_inner(
     }
     write_sh(&mut obj, sh_rela_text, n_rela_text, 4, 0x40, rela_text_off, rela_text.len() as u64 * 24, sh_symtab as u32, SH_TEXT as u32, 8, 24);
     write_sh(&mut obj, sh_rela_data, n_rela_data, 4, 0x40, rela_data_off, rela_data.len() as u64 * 24, sh_symtab as u32, SH_DATA as u32, 8, 24);
+    if let (Some(idx), Some(init)) = (sh_rela_init, sh_init) {
+        write_sh(&mut obj, idx, n_rela_init, 4, 0x40, rela_init_off, rela_init.len() as u64 * 24, sh_symtab as u32, init as u32, 8, 24);
+    }
     if let Some(idx) = sh_rela_tdata {
         write_sh(&mut obj, idx, n_rela_tdata, 4, 0x40, rela_tdata_off, rela_tdata.len() as u64 * 24, sh_symtab as u32, sh_tdata.unwrap() as u32, 8, 24);
     }

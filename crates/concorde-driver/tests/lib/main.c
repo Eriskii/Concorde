@@ -13,6 +13,7 @@ u32 lib_calls(void);
 u64 lib_count(u64);
 int lib_try(int);
 u32 lib_threads(u32);
+void lib_loaded(void);
 typedef unsigned char u8;
 typedef signed char i8;
 typedef unsigned short u16;
@@ -54,6 +55,8 @@ int main(int argc, char **argv) {
     GET(lib_count);
     GET(lib_try);
     GET(lib_threads);
+    GET(lib_loaded);
+    p_lib_loaded();
     GET(lib_u8);
     GET(lib_i8);
     GET(lib_u16);

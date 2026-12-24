@@ -658,7 +658,8 @@ pub fn lower_all<'a>(
     }
     // Root `#[used]` and rooted-section (`__DATA,__mod_init_func`, `objc2` `__objc_*`, `no_dead_strip`) statics in the
     // base data image (outside `ModuleBuf::data_items`), so `strip.rs` preserves their relocations and referenced items.
-    for d in cx.used_rooted_statics_of(&used_cands) {
+    let args_ctor = if is_lib { cx.args_constructor() } else { None };
+    for d in cx.used_rooted_statics_of(&used_cands).into_iter().chain(args_ctor) {
         if let Ok(t) = cx.static_ty(d) {
             let _ = cx.static_data(&mut m, d, t);
         }
@@ -745,6 +746,17 @@ pub fn lower_all<'a>(
         let wrapper = m.declare_func();
         Fx::with_far_retry(&mut cx, &mut m, |cx, m| Fx::build_entry(cx, m, wrapper, entry, &inits))?;
         m.entry_func = wrapper.0;
+    }
+    if is_lib {
+        let ctors: Vec<u32> = args_ctor.into_iter().chain(cx.init_func_statics()).collect();
+        if !inits.is_empty() || !ctors.is_empty() {
+            let f = m.declare_func();
+            Fx::with_far_retry(&mut cx, &mut m, |cx, m| Fx::build_library_init(cx, m, f, &inits, &ctors))?;
+            // (Last in the data, and outside `data_items`: a root.)
+            let at = m.add_data(&[0; 8], 8);
+            m.add_reloc(at, concorde_codegen::ir::RelocTarget::Func(f), 0);
+            m.init_array = Some(at);
+        }
     }
     st.bodies = cx.sess.typed.len();
     let mut is_root = vec![false; m.n_funcs];

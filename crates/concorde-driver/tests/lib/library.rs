@@ -1,12 +1,32 @@
 //! A library called from C (main.c): std, thread-locals with and without a destructor, threads, a panic caught inside,
-//! integers of 8 and 16 bits (whose upper bits C counts on), and calls back into C.
+//! integers of 8 and 16 bits (whose upper bits C counts on), calls back into C, and constructors, which run when it is
+//! loaded.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Mutex;
 thread_local!(static CALLS: Cell<u32> = const { Cell::new(0) });
 thread_local!(static SEEN: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new()));
 
 #[unsafe(no_mangle)]
 pub static LIB_VERSION: u32 = 7;
+
+static LOADED: Mutex<Vec<&str>> = Mutex::new(vec![]);
+extern "C" fn first() {
+    LOADED.lock().unwrap().push("first");
+}
+extern "C" fn second() {
+    LOADED.lock().unwrap().push("second");
+}
+#[used]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+static ON_LOAD: [extern "C" fn(); 2] = [first, second];
+
+/// What the constructors did, and how many arguments the program has.
+#[unsafe(no_mangle)]
+pub extern "C" fn lib_loaded() {
+    println!("loaded {:?}, {} arguments", LOADED.lock().unwrap(), std::env::args().count());
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lib_sum(p: *const u32, n: usize) -> u64 {

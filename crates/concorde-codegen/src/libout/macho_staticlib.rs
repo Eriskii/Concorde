@@ -16,7 +16,7 @@ use crate::strip::Funcs;
 use crate::unwind::{ENC_LSDA, ENC_PERSONALITY1};
 
 use super::{
-    Buf, DualCodePlan, align_up, align16, build_lsda_table, clear_arm64_adrp_pair, collect_live_fns,
+    Buf, DualCodePlan, S_MOD_INIT_FUNC_POINTERS, align_up, align16, build_lsda_table, clear_arm64_adrp_pair, collect_live_fns,
     compact_unwind_encoding, ensure_macho_sym, live_op_ranges, push_section, push_section_rel, push_segment,
     wrap_bsd_archive, write_or_return,
 };
@@ -212,10 +212,11 @@ pub(super) fn compile_macho_staticlib_inner(
     };
 
     // Sections: 1 = __TEXT,__text; [__TEXT,__const]; [__TEXT,__gcc_except_tab]; [__DATA,__data];
-    // [__DATA,__thread_vars]; [__DATA,__thread_data]; [__LD,__compact_unwind]; [__DATA,__thread_bss]
+    // [__DATA,__mod_init_func] (the end of the data); [__DATA,__thread_vars]; [__DATA,__thread_data]; [__LD,__compact_unwind]; [__DATA,__thread_bss]
     let has_ro = !m.rodata.is_empty();
     let has_lsda = !lsda.is_empty();
-    let has_data = !m.data.is_empty();
+    let data_len = m.init_array.map_or(m.data.len() as u64, u64::from);
+    let has_data = data_len > 0;
     let has_tvars = !m.tlvs.is_empty();
     let has_tdata = has_tvars && !m.tdata.is_empty();
     let has_cu = !cu_fns.is_empty();
@@ -227,6 +228,7 @@ pub(super) fn compile_macho_staticlib_inner(
     let ro_sect = alloc_sect(has_ro);
     let lsda_sect = alloc_sect(has_lsda);
     let data_sect = alloc_sect(has_data);
+    alloc_sect(m.init_array.is_some());
     let tvars_sect = alloc_sect(has_tvars);
     let tdata_sect = alloc_sect(has_tdata);
     let _cu_sect = alloc_sect(has_cu);
@@ -618,7 +620,9 @@ pub(super) fn compile_macho_staticlib_inner(
     };
     let (live_data_relocs, live_tdata_relocs) = collect_live_relocs(m, fr);
     let mut data_buf = m.data.clone();
-    let data_relocs = if has_data { collect_macho_ptr_relocs(&mut data_buf, &live_data_relocs) } else { Vec::new() };
+    let (init_relocs, data_relocs): (Vec<_>, Vec<_>) =
+        collect_macho_ptr_relocs(&mut data_buf, &live_data_relocs).into_iter().partition(|r| r.0 as u64 >= data_len);
+    let init_relocs: Vec<(i32, u32)> = init_relocs.into_iter().map(|(at, info)| (at - data_len as i32, info)).collect();
     let tvars_buf = vec![0u8; tvars_size as usize];
     let mut tvars_relocs: Vec<(i32, u32)> = Vec::new();
     if let Some(boot_sym) = sym_tlv_boot {
@@ -668,7 +672,8 @@ pub(super) fn compile_macho_staticlib_inner(
 
     let text_reloff = align_up(text_file_off + seg_filesize, 8);
     let data_reloff = text_reloff + text_relocs.len() as u64 * 8;
-    let tvars_reloff = data_reloff + data_relocs.len() as u64 * 8;
+    let init_reloff = data_reloff + data_relocs.len() as u64 * 8;
+    let tvars_reloff = init_reloff + init_relocs.len() as u64 * 8;
     let tdata_reloff = tvars_reloff + tvars_relocs.len() as u64 * 8;
     let cu_reloff = tdata_reloff + tdata_relocs.len() as u64 * 8;
     let symoff = align_up(cu_reloff + cu_relocs.len() as u64 * 8, 8);
@@ -709,7 +714,11 @@ pub(super) fn compile_macho_staticlib_inner(
         push_section(&mut hdr, "__gcc_except_tab", "__TEXT", lsda_vm, lsda.len() as u64, lsda_file_off as u32, 2, 0);
     }
     if has_data {
-        push_section_rel(&mut hdr, "__data", "__DATA", data_vm, data_buf.len() as u64, data_file_off as u32, 4, rel_off_if(&data_relocs, data_reloff), data_relocs.len() as u32, 0);
+        push_section_rel(&mut hdr, "__data", "__DATA", data_vm, data_len, data_file_off as u32, 4, rel_off_if(&data_relocs, data_reloff), data_relocs.len() as u32, 0);
+    }
+    if m.init_array.is_some() {
+        let (vm, len, file) = (data_vm + data_len, data_buf.len() as u64 - data_len, data_file_off + data_len);
+        push_section_rel(&mut hdr, "__mod_init_func", "__DATA", vm, len, file as u32, 3, rel_off_if(&init_relocs, init_reloff), init_relocs.len() as u32, S_MOD_INIT_FUNC_POINTERS);
     }
     if has_tvars {
         push_section_rel(&mut hdr, "__thread_vars", "__DATA", tvars_vm, tvars_size, tvars_file_off as u32, 4, rel_off_if(&tvars_relocs, tvars_reloff), tvars_relocs.len() as u32, 0x13);
@@ -732,7 +741,7 @@ pub(super) fn compile_macho_staticlib_inner(
         (text_file_off, code_buf.as_slice()),
         (ro_file_off, if has_ro { m.rodata.as_slice() } else { &[] }),
         (lsda_file_off, if has_lsda { lsda.as_slice() } else { &[] }),
-        (data_file_off, if has_data { data_buf.as_slice() } else { &[] }),
+        (data_file_off, data_buf.as_slice()),
         (tvars_file_off, if has_tvars { tvars_buf.as_slice() } else { &[] }),
         (tdata_file_off, if has_tdata { tdata_buf.as_slice() } else { &[] }),
         (cu_file_off, if has_cu { cu_buf.as_slice() } else { &[] }),
@@ -746,6 +755,7 @@ pub(super) fn compile_macho_staticlib_inner(
     for (base, rels) in [
         (text_reloff, &text_relocs),
         (data_reloff, &data_relocs),
+        (init_reloff, &init_relocs),
         (tvars_reloff, &tvars_relocs),
         (tdata_reloff, &tdata_relocs),
         (cu_reloff, &cu_relocs),

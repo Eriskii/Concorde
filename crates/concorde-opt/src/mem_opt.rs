@@ -51,6 +51,10 @@ impl MemImportIds {
 /// and `memset`/`bzero` (`<= 256 B` zero / `<= 128 B` general) calls directly into inline SSA NEON / scalar memory ops,
 /// eliminating `libsystem_platform` (`_platform_memmove` / `_platform_memset`) call overhead and caller-saved spills!
 pub fn lower_mem_intrinsics(f: &mut SsaFn, ids: MemImportIds, opt_mode: u8) -> bool {
+    crate::check::pass(f, "mem_opt.lower_intrinsics", |f| lower_mem_intrinsics_pass(f, ids, opt_mode))
+}
+
+fn lower_mem_intrinsics_pass(f: &mut SsaFn, ids: MemImportIds, opt_mode: u8) -> bool {
     if ids.is_empty() || opt_mode < 2 {
         return false;
     }
@@ -684,6 +688,10 @@ pub fn run(f: &mut SsaFn) -> bool {
 /// rewriting and Phase 2 scalarization so temporary `56B`/`64B` stack bounces like `middle::Arena::alloc`
 /// collapse straight from `src -> dst` BEFORE scalarization can shred them into scalar spills!).
 pub(crate) fn elide_copies(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "mem_opt.elide_copies", |f| elide_copies_pass(f, attrs))
+}
+
+fn elide_copies_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     if f.blocks.is_empty() || f.inst_count() > MAX_MEM_OPT_INSTS {
         return false;
     }
@@ -703,6 +711,10 @@ pub(crate) fn elide_copies(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
 /// and DSE on `f`, using whole-program [`FnAttrs`] so `READ_ONLY`/`NO_MEM` direct calls never kill dominating loads
 /// or block DSE / copy-elision.
 pub fn run_with_attrs(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "mem_opt", |f| run_with_attrs_pass(f, attrs))
+}
+
+fn run_with_attrs_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     if f.blocks.is_empty() || f.inst_count() > MAX_MEM_OPT_INSTS {
         return false;
     }
@@ -731,6 +743,10 @@ pub fn run_with_attrs(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
 ///   on `S`, zero CFG overlap between accesses to `S` and any other non-`Ret` use of `sret_v`, and zero post-copy
 ///   writes to `S` (including captured-pointer writes if `S` escaped) on any normal path from the copy to `Ret`.
 pub(crate) fn elide_sret_return_copy(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "mem_opt.sret_copy", |f| elide_sret_return_copy_pass(f, attrs))
+}
+
+fn elide_sret_return_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     if !f.has_sret || f.slots.is_empty() || f.blocks.is_empty() {
         return false;
     }
@@ -1384,6 +1400,10 @@ fn block_reaches(f: &SsaFn, start: BlockId, target: BlockId) -> bool {
 /// Forward `MemCpy` / `SlotCopy` copy-elision (including per-subrange elision inside shared `lift.rs` frame slots
 /// AND unwind-only `lpad` drop-glue argument rewriting so `!Copy` arena bounces like `896B` `TypeckResults` elide cleanly!):
 fn elide_forward_copies(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "mem_opt.forward_copies", |f| elide_forward_copies_pass(f, attrs))
+}
+
+fn elide_forward_copies_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     if f.slots.is_empty() {
         return false;
     }
@@ -2461,6 +2481,10 @@ fn elide_forward_copies(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
 /// (`MemCpy`/`SlotCopy` reading `[r_lo, r_hi)` from `s`, e.g. `Steal::new(mir)` / `Option::Some(Big)` / `Result::Ok(Big)`),
 /// eliminating the intermediate `288 B` stack bounce on `alloc_steal_mir`!
 fn split_header_and_bulk_copy(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "mem_opt.split_copy", |f| split_header_and_bulk_copy_pass(f, attrs))
+}
+
+fn split_header_and_bulk_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     if f.slots.is_empty() {
         return false;
     }
@@ -3049,6 +3073,10 @@ fn split_header_and_bulk_copy(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool 
 /// while sinking `MemCpy(&s, src, N)` into `slow_bb` before `grow()` (100% sound even under arbitrary raw-pointer
 /// aliasing and unwind drop-glue!).
 fn sink_hot_copy_to_cold_branch(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "mem_opt.sink_copy", |f| sink_hot_copy_to_cold_branch_pass(f, attrs))
+}
+
+fn sink_hot_copy_to_cold_branch_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     let mut any = false;
     for _ in 0..4 {
         if !sink_hot_copy_to_cold_branch_once(f, attrs) {
@@ -5221,6 +5249,10 @@ pub(crate) fn is_loc_uncaptured(f: &SsaFn, loc: MemLoc, slot_min_cap: &[u32]) ->
 }
 
 fn forward_and_rle(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "mem_opt.forward", |f| forward_and_rle_pass(f, attrs))
+}
+
+fn forward_and_rle_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     let has_load = f.blocks.iter().any(|b| {
         b.insts.iter().any(|i| {
             matches!(
@@ -7190,6 +7222,10 @@ fn elim_dead_unescaped_slots(f: &mut SsaFn) -> bool {
 
 /// Backward intra-block DSE + whole-function & cross-block dead non-escaped slot store elimination.
 fn dead_store_elim(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "mem_opt.dse", |f| dead_store_elim_pass(f, attrs))
+}
+
+fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     let mut changed = false;
 
     // 1. Whole-function dead non-escaped stack slot elimination.
@@ -9048,7 +9084,7 @@ mod tests {
             f.blocks[b_lp.index()].term = Terminator::Trap;
 
             run_with_attrs(&mut f, None);
-            f.verify().expect("valid SSA");
+            f.verify_step().expect("valid SSA");
             // On unwind to `b_lp`, `drop`'s arg MUST be either `one` (pre-call value!) or a live `SlotLoad`, NEVER `zero`!
             let drop_arg = f.blocks[b_lp.index()]
                 .insts
@@ -10102,7 +10138,7 @@ mod tests {
         f2.blocks[bt.index()].term = Terminator::Unreachable;
 
         run_with_attrs(&mut f2, Some(&attrs));
-        f2.verify().expect("valid SSA");
+        f2.verify_step().expect("valid SSA");
         assert!(
             f2.blocks[bt.index()].insts.iter().any(|i| matches!(*i, Inst::Load { dst, .. } if dst == ld)),
             "post-call Store(p, 42) MUST NOT forward into shared non-returning trap block reachable via lpad!"

@@ -38,6 +38,7 @@ impl<T> DisjointMut<T> {
 }
 
 pub mod attrs;
+pub mod check;
 pub mod emit_a64;
 pub mod gvn;
 pub mod inline;
@@ -53,6 +54,7 @@ pub mod regalloc;
 pub mod sccp;
 pub mod sched_a64;
 pub mod sroa;
+mod verify;
 pub mod x64;
 
 pub use ir::{Block, BlockId, DomTree, Inst, Phi, SlotId, SsaFn, StackSlot, Terminator, Ty, Val};
@@ -229,6 +231,7 @@ where
     pool.for_each_claimed(n_funcs, 8, |fid| {
         if let Some(mut f) = lift::lift_fn_from_view(&lift_view, fid as u32) {
             lifted_cnt.fetch_add(1, Ordering::Relaxed);
+            check::made(&f, "lift");
             // `mem2reg` first promotes pointer temp slots so `sroa` sees direct `StackAddr -> Load/Store` SSA chains;
             // up to 2 `(sroa -> mem2reg)` rounds peel nested Rust borrows (`Iter<'_, T>`, `Wrapper(&mut T)`).
             if !bisect.skip_mem2reg {
@@ -581,6 +584,7 @@ where
 
     // Stage 3.5: Optional post-mid-end hook (Wave 65 SOTA superoptimizer directly on native `SsaFn`s).
     post_mid_hook(&mut fns, &cfg);
+    check::finish();
 
     // Stage 4: BOLT-style hot/cold `__TEXT.__text` function layout order.
     if cfg.hot_cold_layout && !bisect.skip_layout {

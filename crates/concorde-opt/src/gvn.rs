@@ -477,14 +477,18 @@ fn thread_const_phi_jumps_pass(f: &mut SsaFn) -> bool {
     // Track outside uses of values defined in each block:
     // - `0`: never used outside `def_blk[v]`
     // - `t + 1`: ONLY used as an incoming `(BlockId(def_blk[v]), v)` Phi arg in block `t`
-    // - `u32::MAX`: used in an inst/term outside `def_blk[v]` or in multiple/non-direct Phi edges
+    // - `u32::MAX`: used in an inst/term outside `def_blk[v]` or in multiple/non-direct Phi edges, also in a Phi of
+    //   `def_blk[v]` itself when another block brings `v` back (a loop)
     let mut use_outside = vec![0u32; nv];
     for (bi, b) in f.blocks.iter().enumerate() {
         let bu = bi as u32;
         for phi in &b.phis {
             for &(p, v) in &phi.args {
                 let db = def_blk[v.index()];
-                if db != u32::MAX && db != bu {
+                if db == bu && p.0 != bu {
+                    // Around a loop, from the end of `p` into the next round of the block that defines `v`.
+                    use_outside[v.index()] = u32::MAX;
+                } else if db != u32::MAX && db != bu {
                     let cur = use_outside[v.index()];
                     if p.0 == db && (cur == 0 || cur == bu + 1) {
                         use_outside[v.index()] = bu + 1;
@@ -11745,5 +11749,60 @@ mod tests {
             f_neg.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
             "x <=u len must NOT eliminate (x + 1) >u len trap!"
         );
+    }
+
+    /// `n = 3; while n != 0 { .. }`, where the jump into the loop could go straight to the body. Not if a phi of the
+    /// header reads what the header itself defines (its own result, or another phi) when the body jumps back: the first
+    /// round would not have it. A value the body defines is fine.
+    #[test]
+    fn a_loop_entry_goes_past_the_header_only_if_the_next_round_needs_nothing_of_it() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Next {
+            OwnResult,
+            OtherPhi,
+            BodyValue,
+        }
+        for next in [Next::OwnResult, Next::OtherPhi, Next::BodyValue] {
+            let mut f = SsaFn::new(0, "count_down".into());
+            let [entry, header, body, exit] = std::array::from_fn(|_| f.new_block());
+            let p = f.new_val(Ty::Ptr);
+            let [three, n, less, loaded, other, r] = std::array::from_fn(|_| f.new_val(Ty::I64));
+            f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+            f.blocks[entry.index()].insts = vec![
+                Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: three, ty: Ty::I64, val: 3 },
+            ];
+            f.blocks[entry.index()].term = Terminator::Jump(header);
+            let back = if next == Next::OwnResult { less } else { loaded };
+            let h = &mut f.blocks[header.index()];
+            h.phis = vec![Phi { dst: n, ty: Ty::I64, args: vec![(entry, three), (body, back)] }];
+            match next {
+                Next::OwnResult => {
+                    h.insts = vec![Inst::IntBinImm { dst: less, ty: Ty::I64, op: IntBinOp::Sub, lhs: n, imm: 1 }];
+                }
+                Next::OtherPhi => {
+                    h.phis.push(Phi { dst: other, ty: Ty::I64, args: vec![(entry, three), (body, n)] });
+                }
+                Next::BodyValue => {}
+            }
+            h.term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Ne,
+                lhs: n,
+                imm: 0,
+                then_bb: body,
+                else_bb: exit,
+            };
+            f.blocks[body.index()].insts = vec![Inst::Load { dst: loaded, ty: Ty::I64, ptr: p, off: 0 }];
+            f.blocks[body.index()].term = Terminator::Jump(header);
+            f.blocks[exit.index()].insts = vec![Inst::Const { dst: r, ty: Ty::I64, val: 7 }];
+            f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+            f.verify().unwrap_or_else(|e| panic!("{next:?} before: {e}"));
+            let threaded = thread_const_phi_jumps(&mut f);
+            f.verify().unwrap_or_else(|e| panic!("{next:?} after: {e}"));
+            assert_eq!(threaded, next == Next::BodyValue, "{next:?}");
+            let to = if threaded { body } else { header };
+            assert_eq!(f.blocks[entry.index()].term, Terminator::Jump(to), "{next:?}");
+        }
     }
 }

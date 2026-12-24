@@ -39,6 +39,10 @@ impl<T> DisjointMut<T> {
 
 pub mod attrs;
 pub mod dump;
+#[cfg(test)]
+mod interp;
+pub mod loops;
+pub mod scev;
 pub mod emit_a64;
 pub mod gvn;
 pub mod inline;

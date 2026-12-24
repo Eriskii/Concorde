@@ -1894,6 +1894,30 @@ mod tests {
     use super::*;
     use crate::ir::Phi;
 
+    /// A hundred phis with one way in, one behind the other, last first: what a loop leaves that was unrolled a hundred
+    /// times and hands a value through.
+    #[test]
+    fn a_long_chain_of_replaced_values() {
+        let mut f = SsaFn::new(0, "chain".into());
+        let blocks: Vec<BlockId> = (0..=101).map(|_| f.new_block()).collect();
+        let vals: Vec<Val> = (0..=101).map(|_| f.new_val(Ty::I64)).collect();
+        let reg = crate::ir::AbiReg::Gpr(0);
+        f.blocks[0].insts.push(Inst::Param { dst: vals[0], ty: Ty::I64, reg });
+        for i in 1..=101 {
+            let args = vec![(blocks[i - 1], vals[i - 1])];
+            f.blocks[i].phis.push(Phi { dst: vals[i], ty: Ty::I64, args });
+            f.blocks[i - 1].term = Terminator::Jump(blocks[i]);
+        }
+        f.blocks[101].term = Terminator::Ret(vec![(reg, Ty::I64, vals[101])]);
+        let mut repl: Vec<Val> = (0..=101).map(|i: u32| Val(i.saturating_sub(1))).collect();
+        let mut g = f.clone();
+        assert!(apply_val_replacements(&mut g, &mut repl));
+        assert!(matches!(&g.blocks[101].term, Terminator::Ret(r) if r[0].2 == vals[0]));
+        run(&mut f);
+        assert_eq!(f.verify(), Ok(()));
+        assert!(matches!(&f.blocks[0].term, Terminator::Ret(r) if r[0].2 == vals[0]));
+    }
+
     #[test]
     fn sccp_folds_constant_branch_and_merges_cfg() {
         let mut f = SsaFn::new(0, "const_br".into());

@@ -125,6 +125,7 @@ impl Fx<'_, '_, '_> {
 
         let ret_dst = self.take_call_ret_dst(ret);
         let edition = self.cx.edition_of(owner);
+        let scope_depth = self.scopes.len();
         self.run_inlined_body(
             snap, depth, clo_def, tb,
             Some(CloEnv { info: cl, env_ptr, offs }), body_node, None, edition, ret, ret_dst, Block(0),
@@ -133,6 +134,7 @@ impl Fx<'_, '_, '_> {
                     fx.bind_param(pat, pl, pt)?;
                 }
                 let (v, _) = fx.expr_dest(body_node, ret_dst)?;
+                let v = fx.out_of_drops(v, ret, ret_dst, scope_depth, marks.0)?;
                 fx.flush_temps(marks.0)?;
                 fx.pop_scope()?;
                 Ok(v)

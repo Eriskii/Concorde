@@ -1484,16 +1484,75 @@ fn unwrap_bitcast_to_ty(mut v: Val, want_ty: Ty, val_ty: &[Ty], defs: &[DefInfo]
 }
 
 struct BlockNonZero {
+    /// Non-zero wherever they are defined.
     global: Vec<bool>,
-    per_block: Vec<Vec<u32>>,
+    /// The others: where a value was proven non-zero, which holds in all blocks below that one in the dominator tree.
+    /// `last[v]` is the value's latest entry in `places`, and each entry names the one before it.
+    last: Vec<u32>,
+    places: Vec<NonZeroPlace>,
+    /// The numbers of a block and of those below it in the dominator tree, from..to. (Empty if it is never reached.)
+    below: Vec<(u32, u32)>,
+}
+
+struct NonZeroPlace {
+    block: u32,
+    /// Proven by the edge into the block, not by an instruction of it.
+    at_entry: bool,
+    before: u32,
 }
 
 impl BlockNonZero {
+    fn new(global: Vec<bool>, blocks: usize, dom: &DomTree) -> Self {
+        let mut size = vec![1u32; blocks];
+        let above = |b: &BlockId| (*b != BlockId::ENTRY).then(|| dom.idom[b.index()]).filter(|&d| d != u32::MAX);
+        for b in dom.rpo.iter().rev() {
+            if let Some(d) = above(b) {
+                size[d as usize] += size[b.index()];
+            }
+        }
+        let mut below = vec![(u32::MAX, 0); blocks];
+        let mut next = vec![0u32; blocks];
+        for b in &dom.rpo {
+            let from = above(b).map_or(0, |d| next[d as usize]);
+            if let Some(d) = above(b) {
+                next[d as usize] += size[b.index()];
+            }
+            next[b.index()] = from + 1;
+            below[b.index()] = (from, from + size[b.index()]);
+        }
+        BlockNonZero { last: vec![u32::MAX; global.len()], global, places: Vec::new(), below }
+    }
+
+    fn places(&self, v: Val) -> impl Iterator<Item = &NonZeroPlace> {
+        let first = self.last.get(v.index()).and_then(|&k| self.places.get(k as usize));
+        std::iter::successors(first, |p| self.places.get(p.before as usize))
+    }
+
+    #[inline]
+    fn covers(&self, above: u32, b: usize) -> bool {
+        let ((from, to), at) = (self.below[above as usize], self.below[b].0);
+        from <= at && at < to
+    }
+
+    /// Whether `v` is non-zero at the entry of the block.
     #[inline]
     fn contains(&self, bi: usize, v: Val) -> bool {
-        let vi = v.index();
-        (vi < self.global.len() && self.global[vi])
-            || self.per_block.get(bi).is_some_and(|s| s.contains(&v.0))
+        self.global.get(v.index()) == Some(&true)
+            || self.places(v).any(|p| (p.at_entry || p.block as usize != bi) && self.covers(p.block, bi))
+    }
+
+    /// Whether `v` is non-zero after what is known of the block so far.
+    #[inline]
+    fn known(&self, bi: usize, v: Val) -> bool {
+        self.global[v.index()] || self.places(v).any(|p| self.covers(p.block, bi))
+    }
+
+    fn prove(&mut self, bi: usize, at_entry: bool, v: Val) {
+        if !self.known(bi, v) {
+            let k = self.places.len() as u32;
+            self.places.push(NonZeroPlace { block: bi as u32, at_entry, before: self.last[v.index()] });
+            self.last[v.index()] = k;
+        }
     }
 }
 
@@ -1571,11 +1630,10 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
     for v in f.nonnull.iter() {
         marked[v.index()] = true;
     }
-    let mut nz_in: Vec<Vec<u32>> = vec![Vec::new(); nb];
+    let mut nz = BlockNonZero::new(marked.clone(), nb, dom);
     if dom.rpo.is_empty() {
-        return BlockNonZero { global: marked, per_block: nz_in };
+        return nz;
     }
-    let mut nz_out: Vec<Vec<u32>> = vec![Vec::new(); nb];
     let mut is_ptr_step_of: Vec<Option<Val>> = vec![None; nv];
     // Maps a `Ty::Ptr` (or `Bitcast(I64 <-> Ptr)` / `Copy` of one) back to its underlying `Ty::Ptr` origin `Val`.
     let mut ptr_origin: Vec<Option<Val>> = (0..nv)
@@ -1630,9 +1688,8 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
     }
 
     // Whether `v` is non-zero whenever the edge `pr -> b` is taken.
-    let edge_nonzero = |global: &[bool], nz_out: &[Vec<u32>], pr: BlockId, v: Val, b: BlockId| {
-        global[v.index()]
-            || nz_out[pr.index()].contains(&v.0)
+    let edge_nonzero = |nz: &BlockNonZero, pr: BlockId, v: Val, b: BlockId| {
+        nz.known(pr.index(), v)
             || matches!(
                 f.blocks[pr.index()].term,
                 Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb }
@@ -1642,22 +1699,16 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
             )
     };
     // Phis whose value from a back edge turned out not to be proven.
-    let mut refused: Vec<Val> = Vec::new();
+    let mut refused = vec![false; nv];
     let mut round = 0;
     loop {
-        let mut global = marked.clone();
-        nz_out.iter_mut().for_each(Vec::clear);
+        nz.global.copy_from_slice(&marked);
+        nz.last.fill(u32::MAX);
+        nz.places.clear();
         let mut pending: Vec<(BlockId, usize)> = Vec::new();
         let mut visited = vec![false; nb];
         for &b in &dom.rpo {
             let bi = b.index();
-            let mut cur = if bi != BlockId::ENTRY.index() {
-                let idom = dom.idom[bi];
-                if idom != u32::MAX { nz_out[idom as usize].clone() } else { Vec::new() }
-            } else {
-                Vec::new()
-            };
-
             // Single-predecessor branch edge facts (`!= 0`, `>u 0`, `>=u 1`, `>s 0`, `<s 0`, `BrIf`).
             if preds[bi].len() == 1 {
                 let p = preds[bi][0];
@@ -1666,16 +1717,12 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
                         if f.val_ty(lhs).bytes() == ty.bytes()
                             && branch_proves_nonzero(ty, op, imm, then_bb, else_bb, b) =>
                     {
-                        if !global[lhs.index()] {
-                            push_uniq_u32(&mut cur, lhs.0);
-                        }
+                        nz.prove(bi, true, lhs);
                     }
                     Terminator::BrIf { cond, then_bb, else_bb }
                         if then_bb != else_bb && then_bb == b && f.val_ty(cond) == Ty::I8 =>
                     {
-                        if !global[cond.index()] {
-                            push_uniq_u32(&mut cur, cond.0);
-                        }
+                        nz.prove(bi, true, cond);
                     }
                     _ => {}
                 }
@@ -1685,7 +1732,7 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
             // all proven non-zero along their edges `pr -> b`. What a back edge brings is not known yet: it is taken for
             // non-zero, and looked at when all blocks are done.
             for (k, phi) in f.blocks[bi].phis.iter().enumerate() {
-                if !as_ptr[phi.dst.index()] || phi.ty.bytes() != 8 || phi.args.is_empty() || refused.contains(&phi.dst) {
+                if !as_ptr[phi.dst.index()] || phi.ty.bytes() != 8 || phi.args.is_empty() || refused[phi.dst.index()] {
                     continue;
                 }
                 let (mut saw_outside, mut all_ok, mut open) = (false, true, false);
@@ -1698,59 +1745,55 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
                         continue;
                     }
                     saw_outside = true;
-                    if !(cur.contains(&v.0) || visited[pr.index()] && edge_nonzero(&global, &nz_out, pr, v, b)) {
+                    if !(visited[pr.index()] && edge_nonzero(&nz, pr, v, b) || nz.known(bi, v)) {
                         all_ok = false;
                         break;
                     }
                 }
                 if saw_outside && all_ok {
                     // A proven non-zero SSA Phi is globally non-zero at all dominated uses!
-                    global[phi.dst.index()] = true;
+                    nz.global[phi.dst.index()] = true;
                     if open {
                         pending.push((b, k));
                     }
                 }
             }
 
-            nz_in[bi].clone_from(&cur);
-
             for inst in &f.blocks[bi].insts {
                 match *inst {
                     Inst::GlobalAddr { kind: GlobalKind::ExtDataGot(_), .. } => {}
                     Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
-                        global[dst.index()] = true;
+                        nz.global[dst.index()] = true;
                     }
                     Inst::Const { dst, ty, val } if (val & ty.mask_u64()) != 0 => {
-                        global[dst.index()] = true;
+                        nz.global[dst.index()] = true;
                     }
                     Inst::IntBinImm { dst, ty, op: IntBinOp::Or, imm, .. } if (imm & ty.mask_u64()) != 0 => {
-                        global[dst.index()] = true;
+                        nz.global[dst.index()] = true;
                     }
                     Inst::IntBin { dst, op: IntBinOp::Or, lhs, rhs, .. } => {
-                        if global[lhs.index()] || global[rhs.index()] {
-                            global[dst.index()] = true;
-                        } else if cur.contains(&lhs.0) || cur.contains(&rhs.0) {
-                            push_uniq_u32(&mut cur, dst.0);
+                        if nz.global[lhs.index()] || nz.global[rhs.index()] {
+                            nz.global[dst.index()] = true;
+                        } else if nz.known(bi, lhs) || nz.known(bi, rhs) {
+                            nz.prove(bi, false, dst);
                         }
                     }
                     Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. } => {
-                        if global[dst.index()] && f.val_ty(dst).bytes() == f.val_ty(src).bytes() {
+                        if nz.global[dst.index()] && f.val_ty(dst).bytes() == f.val_ty(src).bytes() {
                             // (One of `f.nonnull`: an argument of an inlined call.)
-                            push_uniq_u32(&mut cur, src.0);
-                            push_uniq_u32(&mut cur, root[src.index()].0);
-                        } else if global[src.index()] {
-                            global[dst.index()] = true;
-                        } else if cur.contains(&src.0) {
-                            push_uniq_u32(&mut cur, dst.0);
+                            nz.prove(bi, false, src);
+                            nz.prove(bi, false, root[src.index()]);
+                        } else if nz.global[src.index()] {
+                            nz.global[dst.index()] = true;
+                        } else if nz.known(bi, src) {
+                            nz.prove(bi, false, dst);
                         }
                     }
                     Inst::Select { dst, tval, fval, .. } => {
-                        let t_g = global[tval.index()];
-                        let f_g = global[fval.index()];
-                        if t_g && f_g {
-                            global[dst.index()] = true;
-                        } else if (t_g || cur.contains(&tval.0)) && (f_g || cur.contains(&fval.0)) {
-                            push_uniq_u32(&mut cur, dst.0);
+                        if nz.global[tval.index()] && nz.global[fval.index()] {
+                            nz.global[dst.index()] = true;
+                        } else if nz.known(bi, tval) && nz.known(bi, fval) {
+                            nz.prove(bi, false, dst);
                         }
                     }
                     Inst::Load { ptr, off, .. }
@@ -1759,41 +1802,32 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
                     | Inst::VecStore { ptr, off, .. }
                         if (0..4096).contains(&off) =>
                     {
-                        if !global[ptr.index()] {
-                            push_uniq_u32(&mut cur, ptr.0);
-                        }
+                        nz.prove(bi, false, ptr);
                     }
                     Inst::MemCpy { dst, src, len } if len > 0 => {
-                        if !global[dst.index()] {
-                            push_uniq_u32(&mut cur, dst.0);
-                        }
-                        if !global[src.index()] {
-                            push_uniq_u32(&mut cur, src.0);
-                        }
+                        nz.prove(bi, false, dst);
+                        nz.prove(bi, false, src);
                     }
                     Inst::AtomicLoad { ptr, .. }
                     | Inst::AtomicStore { ptr, .. }
                     | Inst::AtomicRmw { ptr, .. }
                     | Inst::AtomicCas { ptr, .. } => {
-                        if !global[ptr.index()] {
-                            push_uniq_u32(&mut cur, ptr.0);
-                        }
+                        nz.prove(bi, false, ptr);
                     }
                     ref i => {
                         if let Some((dst, _)) = i.address_step()
                             && let Some(base) = is_ptr_step_of[dst.index()]
                         {
-                            if global[base.index()] {
-                                global[dst.index()] = true;
-                            } else if cur.contains(&base.0) {
-                                push_uniq_u32(&mut cur, dst.0);
+                            if nz.global[base.index()] {
+                                nz.global[dst.index()] = true;
+                            } else if nz.known(bi, base) {
+                                nz.prove(bi, false, dst);
                             }
                         }
                     }
                 }
             }
 
-            nz_out[bi] = cur;
             visited[bi] = true;
         }
 
@@ -1805,18 +1839,18 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
             let ok = phi.args.iter().all(|&(pr, v)| {
                 root[v.index()] == phi.dst
                     || is_ptr_step_of[v.index()].is_some_and(|p| root[p.index()] == phi.dst)
-                    || edge_nonzero(&global, &nz_out, pr, v, b)
+                    || edge_nonzero(&nz, pr, v, b)
             });
             (!ok).then_some(phi.dst)
         };
         let failed: Vec<Val> = pending.iter().filter_map(failed).collect();
         if failed.is_empty() {
-            return BlockNonZero { global, per_block: nz_in };
+            return nz;
         }
         if round < 4 {
-            refused.extend(failed);
+            failed.iter().for_each(|v| refused[v.index()] = true);
         } else {
-            refused.extend(pending.iter().map(|&(b, k)| f.blocks[b.index()].phis[k].dst));
+            pending.iter().for_each(|&(b, k)| refused[f.blocks[b.index()].phis[k].dst.index()] = true);
         }
     }
 }

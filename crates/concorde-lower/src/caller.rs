@@ -9,7 +9,7 @@
 use crate::R;
 use crate::cx::Cx;
 use crate::fx::Fx;
-use concorde_check::ast::NONE;
+use concorde_check::ast::{NONE, k};
 use concorde_codegen::ir::{ModuleBuf, RelocTarget, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_layout::data::FieldsShape;
@@ -194,8 +194,16 @@ impl Fx<'_, '_, '_> {
     /// deferred cold blocks (e.g. `panic_block` inside an inlined callee) retain the exact callee location after
     /// `self.tb` is restored to the outer caller.
     pub fn current_site_byte(&self) -> u32 {
-        let n = self.site;
+        let mut n = self.site;
         let body = &self.tb.body;
+        // An expression in parentheses starts at the outermost one.
+        while (n as usize) < body.len() {
+            let p = body.parent[n as usize];
+            if p == NONE || self.nk(p) != k::E_PAREN {
+                break;
+            }
+            n = p;
+        }
         if let Some(t) = self.site_tok {
             self.cx.site_byte(t)
         } else if n != NONE && (n as usize) < body.len() {

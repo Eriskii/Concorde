@@ -84,6 +84,8 @@ struct Flight {
     label: &'static str,
     /// True for background keep-awake lease command buffers (`Awake`), which yield immediately to real work.
     is_awake: bool,
+    /// A batch of `CommandBatch::commit_notify` (`take_turn`).
+    is_queued: bool,
     committed: u64,
     /// Set when it happens (0 until then): Metal scheduled it, the observer saw its start event, it completed.
     scheduled: AtomicU64,
@@ -135,10 +137,16 @@ impl Flight {
 #[derive(Default)]
 struct Registry {
     live: Vec<Arc<Flight>>,
+    /// Command buffers in flight or about to be: batches of `commit_notify`, and all others but keep-awake leases.
+    queued: usize,
+    others: usize,
+    /// Commits of others that wait for the batches of `commit_notify` to end.
+    waiting: usize,
     recent: VecDeque<Arc<Flight>>,
 }
 
-static FLIGHTS: Mutex<Registry> = Mutex::new(Registry { live: Vec::new(), recent: VecDeque::new() });
+static FLIGHTS: Mutex<Registry> =
+    Mutex::new(Registry { live: Vec::new(), queued: 0, others: 0, waiting: 0, recent: VecDeque::new() });
 /// Signaled whenever a command buffer completes (`retire`) while threads are blocked in `wait_for_room`.
 static RETIRED: Condvar = Condvar::new();
 static WAITERS: AtomicUsize = AtomicUsize::new(0);
@@ -171,6 +179,33 @@ fn wait_for_room() {
     }
     WAITERS.fetch_sub(1, Release);
 }
+
+/// Waits until a command buffer of its kind may be in flight, and counts it from then until `retire`. The batches of
+/// `commit_notify` (a long search that keeps the GPU busy) and everything else the process commits take turns: they are
+/// never in flight together, whatever contexts and threads they come from. So a stage that needs the GPU waits for
+/// `MAX_IN_FLIGHT` bounded batches at most (it goes before the next one), and a search never adds to the work a stage has
+/// there. Keep-awake leases take no turn: one thread that ends within microseconds of any other commit.
+fn take_turn(queued: bool) {
+    let mut r = lock(&FLIGHTS);
+    let blocked = |r: &Registry| if queued { r.others > 0 || r.waiting > 0 } else { r.queued > 0 };
+    if blocked(&r) {
+        WAITERS.fetch_add(1, Release);
+        r.waiting += !queued as usize;
+        while blocked(&r) {
+            let _watch = crate::guard::WaitWatch::start(r.live.first().map_or(0, |f| f.id));
+            r = RETIRED.wait(r).unwrap_or_else(|e| e.into_inner());
+        }
+        r.waiting -= !queued as usize;
+        WAITERS.fetch_sub(1, Release);
+    }
+    *(if queued { &mut r.queued } else { &mut r.others }) += 1;
+}
+
+/// The end of a turn, under the lock; the caller wakes those who wait for theirs.
+fn end_turn(r: &mut Registry, queued: bool) {
+    *(if queued { &mut r.queued } else { &mut r.others }) -= 1;
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn live_is_empty() -> bool {
@@ -181,7 +216,7 @@ pub(crate) fn live_is_empty() -> bool {
 /// releasing it; returns `None` immediately (without blocking on `flock`) otherwise.
 pub(crate) fn register_awake(cmd: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<u64> {
     let commit = crate::guard::try_begin_awake_commit()?;
-    Some(register_with_guard(cmd, Vec::new(), "awake lease", None, true, commit))
+    Some(register_with_guard(cmd, Vec::new(), "awake lease", None, Kind::Awake, commit))
 }
 
 /// Registers `cmd` (about to be committed): its scheduled and completed handlers fill in its record. Returns its id
@@ -195,8 +230,25 @@ pub(crate) fn register(
 ) -> u64 {
     wait_for_room();
     let commit = crate::guard::begin_commit();
-    let is_awake = label == "awake lease";
-    register_with_guard(cmd, kernels, label, start, is_awake, commit)
+    let kind = if label == "awake lease" { Kind::Awake } else { Kind::Other };
+    register_with_guard(cmd, kernels, label, start, kind, commit)
+}
+
+/// `register` for a batch of `commit_notify`.
+pub(crate) fn register_queued(
+    cmd: &ProtocolObject<dyn MTLCommandBuffer>,
+    kernels: Vec<usize>,
+    start: Option<&StartMark>,
+) -> u64 {
+    wait_for_room();
+    register_with_guard(cmd, kernels, "", start, Kind::Queued, crate::guard::begin_commit())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Awake,
+    Queued,
+    Other,
 }
 
 fn register_with_guard(
@@ -204,9 +256,13 @@ fn register_with_guard(
     kernels: Vec<usize>,
     label: &'static str,
     start: Option<&StartMark>,
-    is_awake: bool,
+    kind: Kind,
     _commit: crate::guard::CommitGuard,
 ) -> u64 {
+    let is_awake = kind == Kind::Awake;
+    if !is_awake {
+        take_turn(kind == Kind::Queued);
+    }
     if !is_awake && REAL_FLIGHTS.fetch_add(1, AcqRel) == 0 {
         crate::awake::pause_for_real_work();
     }
@@ -218,6 +274,7 @@ fn register_with_guard(
         kernels,
         label,
         is_awake,
+        is_queued: kind == Kind::Queued,
         committed: trace::uptime_ns(),
         scheduled: AtomicU64::new(0),
         seen_running: AtomicU64::new(0),
@@ -275,6 +332,9 @@ pub(crate) fn retire(id: u64) {
         let f = r.live.remove(i);
         if !f.is_awake && REAL_FLIGHTS.fetch_sub(1, AcqRel) == 1 {
             resume_awake = true;
+        }
+        if !f.is_awake {
+            end_turn(&mut r, f.is_queued);
         }
         if r.recent.len() == RECENT {
             r.recent.pop_front();
@@ -423,6 +483,85 @@ mod tests {
         for p in pending {
             p.wait().unwrap();
         }
+    }
+
+    /// `take_turn` without a GPU: threads of both kinds take thousands of turns, never both at once; a commit of other
+    /// work goes before the next batch of a search that always has one ready.
+    #[test]
+    fn searches_and_other_work_take_turns() {
+        let end = |queued| {
+            end_turn(&mut lock(&FLIGHTS), queued);
+            if WAITERS.load(Acquire) != 0 {
+                RETIRED.notify_all();
+            }
+        };
+        let in_flight = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let batches = AtomicU64::new(0);
+        let turn = |queued: bool| {
+            take_turn(queued);
+            let (mine, theirs) = (&in_flight[queued as usize], &in_flight[!queued as usize]);
+            mine.fetch_add(1, AcqRel);
+            std::hint::spin_loop();
+            assert_eq!(theirs.load(Acquire), 0, "both kinds in flight");
+            mine.fetch_sub(1, AcqRel);
+            end(queued);
+        };
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(Acquire) {
+                        turn(true);
+                        batches.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+            let others: Vec<_> = (0..3).map(|_| s.spawn(|| (0..5000).for_each(|_| turn(false)))).collect();
+            let ended = others.into_iter().map(|t| t.join()).collect::<Vec<_>>();
+            done.store(true, Release);
+            assert!(ended.iter().all(|e| e.is_ok()));
+        });
+        assert!(batches.load(Relaxed) > 0);
+        let r = lock(&FLIGHTS);
+        assert_eq!((r.queued, r.others, r.waiting), (0, 0, 0));
+    }
+
+    /// A batch of `commit_notify` from one context waits for a command buffer of another, and the other way around.
+    #[test]
+    fn a_search_batch_waits_for_other_contexts() {
+        let (a, mut b) = (MetalContext::empty().unwrap(), MetalContext::empty().unwrap());
+        ops::register(&mut b).unwrap();
+        let buf = b.alloc_buffer::<u32>(1024).unwrap();
+        for queued_first in [false, true] {
+            // `hold` is in flight until the gate opens.
+            let gate = Gate(a.device().newSharedEvent().unwrap());
+            let hold = a.queue().commandBuffer().unwrap();
+            hold.encodeWaitForEvent_value(ProtocolObject::from_ref(&*gate.0), 1);
+            let id = if queued_first {
+                register_queued(&hold, Vec::new(), None)
+            } else {
+                register(&hold, Vec::new(), "test gate", None)
+            };
+            hold.commit();
+            let opened = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let gate = gate;
+                    std::thread::sleep(Duration::from_millis(30));
+                    opened.store(true, Release);
+                    drop(gate);
+                });
+                let batch = b.begin_batch().unwrap();
+                ops::encode_fill_u32(&b, &batch, &buf, 1024, 7).unwrap();
+                let p = if queued_first { batch.commit() } else { batch.commit_notify(|| {}).unwrap() };
+                assert!(opened.load(Acquire), "committed beside the other kind (queued first: {queued_first})");
+                p.wait().unwrap();
+            });
+            hold.waitUntilCompleted();
+            retire(id);
+        }
+        let r = lock(&FLIGHTS);
+        assert_eq!((r.queued, r.others, r.waiting), (0, 0, 0));
     }
 
     /// A command buffer queued behind one that waits for the CPU (an event wait, no kernel) is reported as queued, not

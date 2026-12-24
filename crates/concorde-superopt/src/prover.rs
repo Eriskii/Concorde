@@ -17,6 +17,41 @@ use crate::slice::{Inst, MAX_INPUTS, Program, Width, eval_program, op};
 /// Default CDCL conflict budget per equivalence query.
 pub const DEFAULT_CONFLICT_BUDGET: u32 = 50_000;
 
+thread_local!(static PROOFS_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+
+/// Proofs on this thread give up (`Unknown`) once it is `t`, as long as this value lives: one hard proof must not hold
+/// up everything that waits for this thread. (20,000 conflicts over a 64-bit product take seconds.)
+#[must_use]
+pub struct Until {
+    before: Option<std::time::Instant>,
+}
+
+impl Until {
+    pub fn new(t: std::time::Instant) -> Self {
+        let before = PROOFS_UNTIL.get();
+        PROOFS_UNTIL.set(Some(before.map_or(t, |b| b.min(t))));
+        Until { before }
+    }
+}
+
+/// This thread waited `d` for something that is no work of its own: its proofs may take until that much later.
+pub fn later(d: std::time::Duration) {
+    PROOFS_UNTIL.set(PROOFS_UNTIL.get().map(|t| t + d));
+}
+
+/// How many proofs were given up because it was too late.
+pub fn given_up() -> u64 {
+    GIVEN_UP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static GIVEN_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Drop for Until {
+    fn drop(&mut self) {
+        PROOFS_UNTIL.set(self.before);
+    }
+}
+
 /// Result of a formal equivalence check between `orig` and `cand`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProveResult {
@@ -1080,8 +1115,15 @@ impl CdclSolver {
         let mut restart_conflicts = 0u32;
         let mut restart_idx = 1u32;
         let mut restart_lim = luby(restart_idx) * 100;
+        let until = PROOFS_UNTIL.get();
+        let mut steps = 0u32;
 
         loop {
+            steps += 1;
+            if steps % 256 == 0 && until.is_some_and(|t| std::time::Instant::now() >= t) {
+                GIVEN_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return SatResult::Unknown;
+            }
             if let Some(confl) = self.propagate() {
                 total_conflicts += 1;
                 restart_conflicts += 1;

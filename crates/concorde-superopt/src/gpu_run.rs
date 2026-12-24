@@ -1,0 +1,578 @@
+//! Runs the kernels of `shaders/superopt_eval.metal` for [`crate::gpu_eval::Evaluator`].
+//!
+//! A batch gets a [`Slot`] of buffers and a place in the queue. At most `MAX_IN_FLIGHT` command buffers are on the GPU,
+//! and two only if the work of both fits the bound of one ([`Beside`]); the others wait here, filled, and go out whenever
+//! anyone looks at the queue ([`Session::pump`]). Every command buffer holds one dispatch and is refused unless its worst
+//! case is under the target (`bound::check`).
+//!
+//! A batch whose threads ran out of fuel is an error, except for the mutations: their steps are not known beforehand, so
+//! such a batch is done again in parts that cannot run out, with the same result.
+//!
+//! The same queue can run the CPU versions of the kernels instead ([`Session::twin`]): on every program the search meets,
+//! what the threads take is measured without a GPU (`CONCORDE_SUPEROPT_TWIN=1`).
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
+use std::time::{Duration, Instant};
+
+use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, Place};
+
+use crate::bound;
+use crate::gpu_eval::{self, GpuStokeParams};
+
+const SOURCES: &[(&str, &str)] = &[
+    ("prelude", "#include <metal_stdlib>\nusing namespace metal;\n"),
+    ("fuel.metal", concorde_gpu::safety::FUEL_MSL),
+    ("superopt_eval.metal", include_str!("../shaders/superopt_eval.metal")),
+];
+
+pub const SPEC: LibrarySpec<'static> = LibrarySpec {
+    label: "concorde-superopt/eval",
+    sources: SOURCES,
+    kernels: &[
+        "superopt_eval_batch",
+        "superopt_eval_super",
+        "superopt_fingerprint_super",
+        "superopt_score_super_batch",
+        "superopt_stoke_mutate_score",
+    ],
+};
+
+/// Whether the bounds of these kernels have been reviewed since their last change. A change to a kernel sets this to
+/// `false`: then they run only for whoever asks for them with `CONCORDE_SUPEROPT_GPU=1` (their own tests and
+/// measurements), and -O4 and a plain `cargo test` use the CPU.
+const REVIEWED: bool = true;
+
+/// Another process had the GPU until it was too late for the batch.
+pub const OUT_OF_TIME: &str = "no time left to wait for the GPU";
+
+/// Batches prepared or running at once.
+const SLOTS: usize = 8;
+/// How long a batch that is wanted now waits for a place on the GPU while other sessions of the process have all of them.
+const PATIENCE: Duration = Duration::from_millis(100);
+
+/// How long the process keeps other processes from the GPU without a break, and the break it makes then.
+const STRETCH: Duration = Duration::from_millis(400);
+const BREAK: Duration = Duration::from_millis(2);
+
+/// From this much work on (ms) a measured command buffer may take half of it only.
+pub const LARGE: f64 = 4.9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kernel {
+    Batch,
+    Super,
+    Print,
+    Score,
+    Mutate,
+}
+
+pub const KERNELS: [Kernel; 5] = [Kernel::Batch, Kernel::Super, Kernel::Print, Kernel::Score, Kernel::Mutate];
+
+impl Kernel {
+    pub fn name(self) -> &'static str {
+        SPEC.kernels[self as usize]
+    }
+
+    fn group(self) -> usize {
+        // (The mutations keep their programs in threadgroup memory, 128 of them.)
+        if self == Kernel::Mutate { 128 } else { 256 }
+    }
+}
+
+/// `SoRun` of the shader.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Run {
+    pub n: u32,
+    pub max_matches: u32,
+    pub cap: u32,
+    pub pad: u32,
+}
+
+/// A batch: what the kernel reads, as bytes, and what it may take.
+pub struct Job<'a> {
+    pub kernel: Kernel,
+    pub input: &'a [u8],
+    pub vecs: &'a [u8],
+    pub params: &'a [u8],
+    /// Bytes the kernel writes.
+    pub out: usize,
+    pub threads: usize,
+    pub cap: u32,
+    pub pool: u32,
+}
+
+/// The bytes of plain values without padding.
+pub fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+    // SAFETY: only called with the shader's structs, integers with no padding between them.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) }
+}
+
+/// The start of `b` as `n` values.
+pub fn view<T: Copy>(b: &GpuBuffer<u64>, n: usize) -> &[T] {
+    assert!(align_of::<T>() <= 8 && n * size_of::<T>() <= b.byte_len());
+    // SAFETY: in bounds and aligned; `T` is one of the shader's structs of integers, valid for any bits.
+    unsafe { std::slice::from_raw_parts(b.as_ptr().cast(), n) }
+}
+
+pub fn view_mut<T: Copy>(b: &mut GpuBuffer<u64>, n: usize) -> &mut [T] {
+    assert!(align_of::<T>() <= 8 && n * size_of::<T>() <= b.byte_len());
+    // SAFETY: as in `view`; the borrow is exclusive.
+    unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(), n) }
+}
+
+/// The buffers of one batch.
+pub struct Slot {
+    pub input: GpuBuffer<u64>,
+    pub vecs: GpuBuffer<u64>,
+    pub params: GpuBuffer<u64>,
+    pub out: GpuBuffer<u64>,
+    /// Matches or hits counted.
+    pub counts: GpuBuffer<u32>,
+    /// The pool, and the threads that ran out.
+    pub fuel: GpuBuffer<u32>,
+    id: u64,
+    kernel: Kernel,
+    pub threads: usize,
+    pub cap: u32,
+    pool: u32,
+    /// Its time on the GPU.
+    pub ms: f64,
+    state: State,
+}
+
+enum State {
+    Free,
+    Queued,
+    Running(PendingBatch, Beside),
+    Done(Result<(), String>),
+}
+
+/// The calculated work (ns) of the process's batches that are on the GPU.
+static ON_GPU: AtomicU64 = AtomicU64::new(0);
+
+/// The work of a batch on the GPU, taken from what may be there at once. Command buffers that run side by side share the
+/// machine, and each one's time can hold the work of the others: so all of them together, and the delay any can meet,
+/// have the bound of one (`bound::MS`). It is given back when the batch was waited for; the one exception is that of
+/// `Place`: a batch dropped while its thread panics is not waited for, and its work is given back all the same.
+struct Beside(u64);
+
+impl Beside {
+    /// `None` if a batch of `work` ms has to wait for those that are running.
+    fn take(work: f64) -> Option<Self> {
+        let ns = (work * 1e6).ceil() as u64;
+        ON_GPU.try_update(AcqRel, Acquire, |on| beside(on, ns)).ok().map(|_| Beside(ns))
+    }
+}
+
+/// The work on the GPU with another `ns` beside the `on` that is there, if that fits (a batch by itself always does).
+fn beside(on: u64, ns: u64) -> Option<u64> {
+    let most = ((bound::MS - bound::DELAY_MS) * 1e6) as u64;
+    (on == 0 || on + ns <= most).then_some(on + ns)
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        ON_GPU.fetch_sub(self.0, AcqRel);
+    }
+}
+
+/// A batch handed in: its slot, and its number (a slot is used again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    id: u64,
+    slot: usize,
+    /// Programs the batch evaluates.
+    pub n_cands: usize,
+}
+
+/// What a kernel's batches took so far.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Use {
+    pub buffers: u64,
+    pub threads: u64,
+    pub steps: u64,
+    /// The largest worst case of a command buffer; all their own time on the GPU, and the longest one's (ms).
+    pub worst: f64,
+    pub ms: f64,
+    pub longest: f64,
+    /// The largest part of its worst case a command buffer took, of those whose work may take [`LARGE`] or more.
+    pub part: f64,
+    /// Batches done again because their pool was empty.
+    pub again: u64,
+    /// Batches the CPU did because there was no place on the GPU.
+    pub cpu: u64,
+}
+
+pub struct Session {
+    ctx: MetalContext,
+    twin: bool,
+    slots: Vec<Slot>,
+    next: u64,
+    pub used: [Use; 5],
+    /// The most steps one thread took, by kernel (only the CPU versions count them).
+    pub most: [u32; 5],
+    /// While the kernels are measured (`CONCORDE_SUPEROPT_USE`), the first command buffer that takes too long ends the
+    /// session: nothing more goes to the GPU.
+    strict: bool,
+    stop: Option<String>,
+    /// Until then the GPU is for other processes.
+    pause: Option<Instant>,
+    /// Whether batches wait only because another process has the GPU.
+    kept_out: bool,
+    /// When the whole search ends: no batch waits longer for the GPU.
+    pub until: Option<Instant>,
+}
+
+/// Whether a command buffer whose work may take `work` ms took longer than a measured one may: the delay any command
+/// buffer can meet (`bound::DELAY_MS`), and half of its work, or all of it if that is little.
+pub fn too_long(ms: f64, work: f64) -> bool {
+    ms > bound::DELAY_MS + if work < LARGE { work } else { work / 2.0 }
+}
+
+// SAFETY: the context, the buffers and the batches in flight stay inside the session, which one thread at a time uses
+// (the evaluator's mutex); Metal's own objects may move between threads.
+unsafe impl Send for Session {}
+
+impl Session {
+    /// On the GPU. Returns when the process has the GPU lock and the kernels are loaded, which can take long on a busy
+    /// machine: a budget starts after it.
+    pub fn new() -> Result<Self, String> {
+        if gpu_eval::gpu_disabled_by_env() {
+            return Err("CONCORDE_UNITS=no-gpu".to_string());
+        }
+        if !REVIEWED && std::env::var_os("CONCORDE_SUPEROPT_GPU").is_none_or(|v| v != "1") {
+            return Err("the bounds of the search's kernels wait for a review (CONCORDE_SUPEROPT_GPU=1)".to_string());
+        }
+        let mut ctx = MetalContext::empty()?;
+        if !ctx.has_device() {
+            return Err("no Metal GPU device".to_string());
+        }
+        ctx.add_libraries(&[SPEC])?;
+        concorde_gpu::take_lock();
+        concorde_gpu::release_lock_when_idle();
+        Ok(Self::with(ctx, false))
+    }
+
+    /// The CPU versions of the kernels behind the same queue.
+    pub fn twin() -> Self {
+        Self::with(MetalContext::host_only(), true)
+    }
+
+    fn with(ctx: MetalContext, twin: bool) -> Self {
+        let strict = !twin && std::env::var_os("CONCORDE_SUPEROPT_USE").is_some();
+        Session { ctx, twin, slots: vec![], next: 1, used: Default::default(), most: [0; 5], strict, stop: None, pause: None, kept_out: false, until: None }
+    }
+
+    /// Puts a batch into the queue; `None` when all slots are taken.
+    pub fn submit(&mut self, job: &Job, n_cands: usize) -> Result<Option<Ticket>, String> {
+        bound::check(job.kernel, job.cap, job.pool)?;
+        self.pump();
+        if let Some(why) = &self.stop {
+            return Err(why.clone());
+        }
+        let slot = match self.slots.iter().position(|s| matches!(s.state, State::Free)) {
+            Some(i) => i,
+            None if self.slots.len() < SLOTS => {
+                let words = |n: usize| self.ctx.alloc_buffer::<u64>(n);
+                self.slots.push(Slot {
+                    input: words(1 << 12)?,
+                    vecs: words(1 << 11)?,
+                    params: words(64)?,
+                    out: words(1 << 12)?,
+                    counts: self.ctx.alloc_zeroed(16)?,
+                    fuel: self.ctx.alloc_zeroed(2)?,
+                    id: 0,
+                    kernel: job.kernel,
+                    threads: 0,
+                    cap: 0,
+                    pool: 0,
+                    ms: 0.0,
+                    state: State::Free,
+                });
+                self.slots.len() - 1
+            }
+            None => return Ok(None),
+        };
+        let s = &mut self.slots[slot];
+        for (buf, bytes) in [(&mut s.input, job.input.len()), (&mut s.out, job.out)] {
+            if buf.byte_len() < bytes {
+                *buf = self.ctx.alloc_buffer(bytes.div_ceil(8).next_power_of_two())?;
+            }
+        }
+        for (buf, bytes) in [(&mut s.input, job.input), (&mut s.vecs, job.vecs), (&mut s.params, job.params)] {
+            view_mut::<u8>(buf, bytes.len()).copy_from_slice(bytes);
+        }
+        s.counts.as_mut_slice().fill(0);
+        if job.kernel == Kernel::Mutate {
+            // (A thread writes only what it finds.)
+            view_mut::<u8>(&mut s.out, job.out).fill(0);
+        }
+        (s.kernel, s.threads, s.cap, s.pool) = (job.kernel, job.threads, job.cap, job.pool);
+        (s.id, s.state) = (self.next, State::Queued);
+        self.next += 1;
+        let ticket = Ticket { id: s.id, slot, n_cands };
+        self.pump();
+        Ok(Some(ticket))
+    }
+
+    /// Takes finished batches off the GPU and sends the oldest waiting ones.
+    pub fn pump(&mut self) {
+        for i in 0..self.slots.len() {
+            if matches!(&self.slots[i].state, State::Running(p, _) if p.is_complete()) {
+                self.finish(i);
+            }
+        }
+        // (The places on the GPU are the process's: another session may have them. The oldest goes first, also when a
+        // later one would fit beside what is running.)
+        while let Some(i) = self.oldest(|s| matches!(s, State::Queued)) {
+            let s = &self.slots[i];
+            let work = bound::work_ms(s.kernel, s.cap, s.pool);
+            let place = if self.twin { None } else { self.place(work) };
+            if place.is_none() && !self.twin {
+                break;
+            }
+            self.slots[i].state = self.start(i, place);
+            if !self.twin {
+                // The lock goes back when the last batch that is on the GPU ends, whatever this process does then.
+                concorde_gpu::release_lock_when_idle();
+            }
+        }
+    }
+
+    /// A place on the GPU for `work` ms, if there is one now: beside the process's other batches, and between those of
+    /// other processes. Batch after batch would keep these away for good: so after a [`STRETCH`] there is a [`BREAK`].
+    fn place(&mut self, work: f64) -> Option<(Place, Beside)> {
+        self.kept_out = false;
+        if concorde_gpu::lock_held().now > STRETCH {
+            self.pause = Some(Instant::now() + BREAK);
+        }
+        if self.pause.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        let place = (Place::take()?, Beside::take(work)?);
+        self.kept_out = !concorde_gpu::try_lock();
+        (!self.kept_out).then_some(place)
+    }
+
+    /// Whether nothing moves until this process gets the GPU lock (`concorde_gpu::wait_for_lock`).
+    pub fn kept_out(&self) -> bool {
+        self.kept_out && self.oldest(|s| matches!(s, State::Running(..))).is_none()
+    }
+
+    /// Takes a batch that nobody waits for any more out of the queue, if it is still there.
+    pub fn forget(&mut self, t: Ticket) -> bool {
+        let slot = self.slots.get_mut(t.slot).filter(|s| s.id == t.id && matches!(s.state, State::Queued));
+        slot.map(|s| s.state = State::Free).is_some()
+    }
+
+    fn oldest(&self, which: impl Fn(&State) -> bool) -> Option<usize> {
+        (0..self.slots.len()).filter(|&i| which(&self.slots[i].state)).min_by_key(|&i| self.slots[i].id)
+    }
+
+    /// Commits slot `i`'s dispatch, or runs the CPU version if it has no place on the GPU.
+    fn start(&mut self, i: usize, place: Option<(Place, Beside)>) -> State {
+        let s = &mut self.slots[i];
+        s.fuel.as_mut_slice().copy_from_slice(&[s.pool, 0]);
+        let Some((place, beside)) = place else {
+            let most = &mut self.most[s.kernel as usize];
+            *most = gpu_eval::twin(s.kernel, s).max(*most);
+            return State::Done(self.account(i, 0.0));
+        };
+        if let Some(why) = &self.stop {
+            return State::Done(Err(why.clone()));
+        }
+        let commit = || {
+            bound::check(s.kernel, s.cap, s.pool)?;
+            let batch = self.ctx.begin_batch()?;
+            batch.bind_pipeline(self.ctx.pipeline(s.kernel.name()));
+            for (at, buf) in [&s.input, &s.vecs, &s.out].into_iter().enumerate() {
+                batch.set_buffer(at, buf);
+            }
+            batch.set_buffer(3, &s.counts);
+            batch.set_buffer(4, &s.params);
+            batch.set_buffer(5, &s.fuel);
+            batch.dispatch_threads(s.threads, s.kernel.group());
+            Ok(batch.commit_queued(place, || {}))
+        };
+        match commit() {
+            Ok(p) => State::Running(p, beside),
+            Err(e) => State::Done(Err(e)),
+        }
+    }
+
+    /// Waits for the batch in slot `i` if it is on the GPU.
+    fn finish(&mut self, i: usize) {
+        let state = std::mem::replace(&mut self.slots[i].state, State::Free);
+        self.slots[i].state = match state {
+            State::Running(p, beside) => {
+                let end = p.wait();
+                drop(beside);
+                State::Done(end.and_then(|ms| self.account(i, ms)))
+            }
+            other => other,
+        };
+    }
+
+    /// Notes what the command buffer took; an error if threads ran out of fuel.
+    fn account(&mut self, i: usize, ms: f64) -> Result<(), String> {
+        let s = &mut self.slots[i];
+        s.ms = ms;
+        let [pool, dry] = [s.fuel.as_slice()[0], s.fuel.as_slice()[1]];
+        let (worst, work) = (bound::ms(s.kernel, s.cap, s.pool), bound::work_ms(s.kernel, s.cap, s.pool));
+        let u = &mut self.used[s.kernel as usize];
+        u.buffers += 1;
+        u.threads += s.threads as u64;
+        u.steps += (s.pool - pool.min(s.pool)) as u64;
+        u.ms += ms;
+        u.longest = u.longest.max(ms);
+        u.worst = u.worst.max(worst);
+        if work >= LARGE {
+            u.part = u.part.max(ms / worst);
+        }
+        if self.strict && self.stop.is_none() && too_long(ms, work) {
+            let why = format!(
+                "TOO LONG: {}, {} threads of at most {} steps: {ms:.2} ms, worst case {worst:.2}",
+                s.kernel.name(),
+                s.threads,
+                s.cap
+            );
+            eprintln!("{why}");
+            self.stop = Some(why);
+        }
+        if let Some(why) = &self.stop {
+            return Err(why.clone());
+        }
+        if dry > 0 { Err(format!("{}: {dry} threads out of fuel", s.kernel.name())) } else { Ok(()) }
+    }
+
+    /// Whether the batch is done.
+    pub fn ready(&mut self, t: Ticket) -> bool {
+        self.pump();
+        self.slots.get(t.slot).is_none_or(|s| s.id != t.id || matches!(s.state, State::Done(_) | State::Free))
+    }
+
+    /// Waits for the batch, gives `read` its buffers, and frees the slot.
+    pub fn collect<R>(&mut self, t: Ticket, read: impl FnOnce(&Slot) -> R) -> Result<R, String> {
+        if self.slots.get(t.slot).is_none_or(|s| s.id != t.id || matches!(s.state, State::Free)) {
+            return Err("no such batch".to_string());
+        }
+        let mut end = self.wait(t.slot);
+        let s = &self.slots[t.slot];
+        if end.is_err() && self.stop.is_none() && s.kernel == Kernel::Mutate && s.fuel.as_slice()[1] > 0 {
+            end = self.again(t.slot);
+        }
+        let r = end.map(|()| read(&self.slots[t.slot]));
+        self.pump();
+        r
+    }
+
+    /// Waits until slot `i` is done and frees it (its buffers stay as they are until the next `submit`): the batches on
+    /// the GPU end one by one and make room for it. If other sessions keep the places for long, the CPU does it.
+    fn wait(&mut self, i: usize) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            match std::mem::replace(&mut self.slots[i].state, State::Free) {
+                State::Done(end) => return end,
+                State::Free => return Err("no such batch".to_string()),
+                other => self.slots[i].state = other,
+            }
+            if let Some(oldest) = self.oldest(|s| matches!(s, State::Running(..))) {
+                self.finish(oldest);
+            } else if self.kept_out {
+                if !concorde_gpu::wait_for_lock(self.until) {
+                    self.slots[i].state = State::Free;
+                    return Err(OUT_OF_TIME.to_string());
+                }
+                self.pump();
+                concorde_gpu::release_lock_when_idle();
+                continue;
+            } else if start.elapsed() > PATIENCE {
+                self.used[self.slots[i].kernel as usize].cpu += 1;
+                self.slots[i].state = self.start(i, None);
+                continue;
+            } else {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            self.pump();
+        }
+    }
+
+    /// The mutations of slot `i` once more, in parts whose threads all have their most steps in the pool.
+    fn again(&mut self, i: usize) -> Result<(), String> {
+        self.used[Kernel::Mutate as usize].again += 1;
+        let (threads, cap) = (self.slots[i].threads, self.slots[i].cap);
+        let part = (bound::room(Kernel::Mutate, cap) / cap as u64).max(1) as usize;
+        let first = view::<GpuStokeParams>(&self.slots[i].params, 1)[0].base;
+        let mut at = 0;
+        while at < threads {
+            let n = part.min(threads - at);
+            let s = &mut self.slots[i];
+            let p = &mut view_mut::<GpuStokeParams>(&mut s.params, 1)[0];
+            (p.base, p.n_cands) = (first + at as u32, n as u32);
+            (s.threads, s.pool) = (n, n as u32 * cap);
+            (s.id, s.state) = (self.next, State::Queued);
+            self.next += 1;
+            self.wait(i)?;
+            at += n;
+        }
+        Ok(())
+    }
+
+    /// How many of the session's batches are on the GPU.
+    pub fn on_gpu(&self) -> usize {
+        self.slots.iter().filter(|s| matches!(s.state, State::Running(..))).count()
+    }
+
+    /// A line per kernel that ran.
+    pub fn report(&self) -> String {
+        let mut out = String::new();
+        for k in KERNELS {
+            let (u, most) = (self.used[k as usize], self.most[k as usize]);
+            if u.buffers > 0 {
+                out += &format!(
+                    "{}{}: {} buffers, {} threads, {:.1} steps a thread (most {most}), {:.1}M a buffer, worst case {:.1} \
+                     ms, {:.2} ms a buffer (longest {:.2}, large ones at most {:.0} % of the worst case), {} done again, {} by \
+                     the CPU\n",
+                    k.name(),
+                    if self.twin { " (CPU)" } else { "" },
+                    u.buffers,
+                    u.threads,
+                    u.steps as f64 / u.threads.max(1) as f64,
+                    u.steps as f64 / u.buffers as f64 / 1e6,
+                    u.worst,
+                    u.ms / u.buffers as f64,
+                    u.longest,
+                    u.part * 100.0,
+                    u.again,
+                    u.cpu,
+                );
+            }
+        }
+        out
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Nothing stays on the GPU when nobody waits for it any more.
+        (0..self.slots.len()).for_each(|i| self.finish(i));
+        if std::env::var_os("CONCORDE_SUPEROPT_USE").is_some() {
+            eprint!("{}", self.report());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_batches_have_the_bound_of_one() {
+        let ns = |ms: f64| (ms * 1e6) as u64;
+        assert_eq!(beside(0, ns(37.0)), Some(ns(37.0)));
+        assert_eq!(beside(ns(10.0), ns(27.0)), Some(ns(37.0)));
+        assert_eq!(beside(ns(10.0), ns(27.1)), None);
+        assert_eq!(beside(ns(37.0), 1), None);
+    }
+}

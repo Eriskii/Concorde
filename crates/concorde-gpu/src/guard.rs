@@ -24,7 +24,7 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static LOCK_FILE: OnceLock<Option<File>> = OnceLock::new();
@@ -36,9 +36,20 @@ struct LockState {
     held: bool,
     release_pending: bool,
     committing: usize,
+    /// When this process got the lock it holds, and the longest and the whole time it held it before.
+    since: Option<Instant>,
+    longest: Duration,
+    all: Duration,
 }
 
-static LOCK_STATE: Mutex<LockState> = Mutex::new(LockState { held: false, release_pending: false, committing: 0 });
+static LOCK_STATE: Mutex<LockState> = Mutex::new(LockState {
+    held: false,
+    release_pending: false,
+    committing: 0,
+    since: None,
+    longest: Duration::ZERO,
+    all: Duration::ZERO,
+});
 
 fn lock_path() -> std::path::PathBuf {
     std::env::temp_dir().join("concorde-gpu.lock")
@@ -82,6 +93,7 @@ fn ensure_flock(st: &mut LockState) {
         }
     }
     st.held = true;
+    st.since = Some(Instant::now());
     LOCK_AVAILABLE.store(true, Ordering::SeqCst);
 }
 
@@ -93,6 +105,9 @@ fn unlock_held(st: &mut LockState) {
             unsafe { libc::flock(fd, libc::LOCK_UN) };
         }
         st.held = false;
+        let time = st.since.take().map_or(Duration::ZERO, |t| t.elapsed());
+        st.longest = st.longest.max(time);
+        st.all += time;
     }
     st.release_pending = false;
     RELEASE_PENDING.store(false, Ordering::Release);
@@ -138,6 +153,90 @@ pub(crate) fn acquire_process_lock() {
     start_watchdog();
     let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     ensure_flock(&mut st);
+}
+
+/// Waits until this process has the GPU lock: to be called before a clock starts that is to count work on the GPU and not
+/// the wait for it. (Every context and every commit takes the lock too.)
+pub fn take_lock() {
+    acquire_process_lock();
+}
+
+/// Takes the GPU lock if no other process has it, without waiting. A command buffer committed after it waits for nobody.
+pub fn try_lock() -> bool {
+    start_watchdog();
+    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.held {
+        refuse_if_tripped();
+        // SAFETY: as in `ensure_flock`, which finds the lock taken by this process and does not wait.
+        if lock_fd().is_some_and(|fd| unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0) {
+            return false;
+        }
+    }
+    ensure_flock(&mut st);
+    true
+}
+
+/// Who waits for the lock in [`wait_for_lock`], and whether a thread stands in the queue for them.
+struct Queue {
+    waiting: usize,
+    queued: bool,
+    /// The lock is there for those who wait.
+    got: bool,
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { waiting: 0, queued: false, got: false });
+static GOT: Condvar = Condvar::new();
+
+/// Waits until this process has the GPU lock, or it is `until` (`false`). It waits in one queue with the processes that
+/// wait in [`take_lock`]: who only asks again and again ([`try_lock`]) never gets the lock while many others want it.
+/// Other threads can use everything here meanwhile. Follow it with [`release_lock_when_idle`], also if nothing was
+/// committed.
+pub fn wait_for_lock(until: Option<Instant>) -> bool {
+    if try_lock() {
+        return true;
+    }
+    let start = Instant::now();
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if q.waiting == 0 {
+        q.got = false;
+    }
+    q.waiting += 1;
+    if !q.queued {
+        q.queued = true;
+        std::thread::spawn(queue);
+    }
+    while !q.got {
+        let left = until.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
+        if left.is_zero() {
+            break;
+        }
+        q = GOT.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    q.waiting -= 1;
+    LOCK_WAIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    q.got
+}
+
+/// Stands in the queue for the lock, and gives it back if nobody waits for it any more.
+fn queue() {
+    if let Some(fd) = lock_fd() {
+        while !try_lock() {
+            // SAFETY: as in `ensure_flock`. The lock belongs to the open file, not to the thread: another thread may take it
+            // and give it back between this call and `try_lock`, which therefore asks for it again and is the only one
+            // that says it is held.
+            while unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+        }
+    }
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    (q.queued, q.got) = (false, true);
+    if q.waiting == 0 {
+        release_lock_when_idle();
+    }
+    GOT.notify_all();
 }
 
 /// Holds the GPU lock across `flight::register` until the command buffer is recorded in `FLIGHTS.live`.
@@ -231,6 +330,21 @@ pub(crate) fn lock_wait_ns() -> u64 {
 /// Milliseconds this process waited for another process's GPU lock (0 if it did not), for timings.
 pub fn lock_wait_ms() -> f64 {
     lock_wait_ns() as f64 / 1e6
+}
+
+/// How long this process kept others from the GPU: without a break until now (zero if it does not hold the lock), the
+/// longest time without a break, and in all.
+#[derive(Clone, Copy, Debug)]
+pub struct LockHeld {
+    pub now: Duration,
+    pub longest: Duration,
+    pub all: Duration,
+}
+
+pub fn lock_held() -> LockHeld {
+    let st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = st.since.map_or(Duration::ZERO, |t| t.elapsed());
+    LockHeld { now, longest: st.longest.max(now), all: st.all + now }
 }
 
 fn env_ms(name: &str, default: u64) -> u64 {
@@ -360,7 +474,27 @@ mod tests {
         if lock_fd().is_some() {
             let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             assert_eq!(rc, 0, "expected flock to be released immediately after release_lock_when_idle");
+            // `wait_for_lock` waits for it, and keeps nobody from asking how things are meanwhile. (Another process of the
+            // machine may get the lock in between.)
+            std::thread::scope(|s| {
+                assert!(!wait_for_lock(Some(Instant::now() + Duration::from_millis(5))));
+                let waiter = s.spawn(|| assert!(wait_for_lock(None)));
+                std::thread::sleep(Duration::from_millis(30));
+                assert!(!waiter.is_finished() && !lock_is_held() && !try_lock());
+                assert_eq!(lock_held().now, Duration::ZERO);
+                unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+            });
+            assert!(LOCK_STATE.lock().unwrap().held);
+            release_lock_when_idle();
+            assert!(!LOCK_STATE.lock().unwrap().held);
+            // Who has stopped waiting when the lock comes does not keep it.
+            assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX) }, 0);
+            assert!(!wait_for_lock(Some(Instant::now() + Duration::from_millis(5))));
             unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+            while QUEUE.lock().unwrap().queued {
+                std::thread::yield_now();
+            }
+            assert!(!LOCK_STATE.lock().unwrap().held);
         }
     }
 

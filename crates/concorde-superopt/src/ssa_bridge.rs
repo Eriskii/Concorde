@@ -31,7 +31,7 @@ use concorde_cpu::{FxMap, FxSet};
 
 use crate::bench_oracle::{BenchOracle, OracleConfig, is_hardware_oracle_supported};
 use crate::egraph::{self, LearnedLemma, SaturationCfg};
-use crate::gpu_eval::{Evaluator, SharedEvaluator, gpu_disabled_by_env};
+use crate::gpu_eval::{Evaluator, SharedEvaluator, gpu_disabled_by_env, twin_by_env};
 use crate::isa::{
     AppleCost, AppleCostModel, MAX_SUPER_INPUTS, MAX_SUPER_OPS, SuperInst, SuperOp, SuperProg,
     SuperType, Val128, VecBank, eval_prog_cpu, matches_bank,
@@ -39,6 +39,7 @@ use crate::isa::{
 use crate::lemma_db::{CheckpointManager, LemmaDb, LemmaEntry, LemmaSource};
 use crate::mcts::{MctsCfg, search_mcts_with_gpu};
 use crate::obs_equiv::{ObsEquivCfg, search_obs_equiv_with_gpu};
+use crate::prover::Until;
 use crate::stoke_pt::{StokePtCfg, search_stoke_pt_with_gpu};
 use crate::synth::{SuperProveResult, prove_super_equiv_tiered, synthesize_algebraic};
 
@@ -1245,17 +1246,9 @@ pub fn lower_prog_to_ssa_nodes(
                 emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Ror, a(), (inst.imm as u32 & prog.ty.shift_mask()) as u64)
             }
 
-            // ---- Shifted-Reg ALU (`isel.rs` fuses `PtrIdx` into `ldr/str [base, idx, lsl #s]` / `add base, idx, lsl #s`!) ----
-            SuperOp::AddLsl => {
-                let amt = (inst.imm as u32) & prog.ty.shift_mask();
-                if prog.ty == SuperType::I64 && (1..=4).contains(&amt) {
-                    let d = alloc(next_val);
-                    out.push(SsaNode::PtrIdx { dst: d, base: a(), idx: b(), scale: amt as u8 });
-                    d
-                } else {
-                    emit_shifted(&mut out, next_val, ty, SsaBinOp::Add, SsaBinOp::Shl, a(), b(), inst.imm, prog.ty)
-                }
-            }
+            // ---- Shifted-Reg ALU (`isel.rs` fuses the two into `ldr/str [base, idx, lsl #s]` / `add base, idx, lsl #s`!) ----
+            // (Never a `PtrIdx`, which says that the result is a place inside of an object: the proof is about the number.)
+            SuperOp::AddLsl => emit_shifted(&mut out, next_val, ty, SsaBinOp::Add, SsaBinOp::Shl, a(), b(), inst.imm, prog.ty),
             SuperOp::AddLsr => emit_shifted(&mut out, next_val, ty, SsaBinOp::Add, SsaBinOp::LShr, a(), b(), inst.imm, prog.ty),
             SuperOp::AddAsr => emit_shifted(&mut out, next_val, ty, SsaBinOp::Add, SsaBinOp::AShr, a(), b(), inst.imm, prog.ty),
             SuperOp::SubLsl => emit_shifted(&mut out, next_val, ty, SsaBinOp::Sub, SsaBinOp::Shl, a(), b(), inst.imm, prog.ty),
@@ -1843,6 +1836,9 @@ pub fn parse_budget_spec(s: &str) -> Result<BudgetSpec, String> {
     Ok(BudgetSpec::Duration(Duration::from_millis(parse_u64(&raw)?)))
 }
 
+/// In place of a time limit where only the number of cycles ends the search.
+const NO_LIMIT: Duration = Duration::from_secs(24 * 3600);
+
 /// Adaptive window-widening schedule for hours-long runs (`4 -> 8 -> 12 -> 16 -> 24` ops).
 pub const DEFAULT_WINDOW_TIERS: &[usize] = &[4, 8, 12, 16, 24];
 
@@ -1850,6 +1846,9 @@ pub const DEFAULT_WINDOW_TIERS: &[usize] = &[4, 8, 12, 16, 24];
 #[derive(Clone, Debug)]
 pub struct PortfolioCfg {
     pub budget: BudgetSpec,
+    /// Ends the search after this many cycles. With an infinite budget the lookup of known rewrites and the e-graphs then
+    /// have no time limit either, so what they find does not depend on how busy the machine is.
+    pub cycles: Option<usize>,
     /// Optional persistent Lemma DB file (`~/.cache/concorde/superopt_lemmas.db` or `--superopt-cache`).
     pub cache_path: Option<PathBuf>,
     /// Enable live Apple Silicon `MAP_JIT` cycle-counter hardware oracle (`--superopt-oracle`).
@@ -1874,6 +1873,7 @@ impl Default for PortfolioCfg {
     fn default() -> Self {
         Self {
             budget: BudgetSpec::from_ms(500),
+            cycles: None,
             cache_path: None,
             enable_oracle: false,
             progress: false,
@@ -2191,7 +2191,7 @@ impl ConcretePortfolioEngines {
         } else {
             None
         };
-        let gpu = if cfg.use_gpu && !gpu_disabled_by_env() {
+        let gpu = if twin_by_env() || cfg.use_gpu && !gpu_disabled_by_env() {
             let mut ev = Evaluator::new(true);
             if ev.has_gpu() {
                 Some(Arc::new(Mutex::new(ev)))
@@ -2364,7 +2364,7 @@ pub fn run_portfolio_live_with_engines(
     cfg: PortfolioCfg,
     engines: &mut ConcretePortfolioEngines,
 ) -> (Vec<SsaConePatch>, PortfolioStats) {
-    let long_run = matches!(cfg.budget, BudgetSpec::Infinite)
+    let long_run = (cfg.budget == BudgetSpec::Infinite && cfg.cycles.is_none())
         || matches!(cfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(5));
     let stop_flag = AtomicBool::new(false);
     if long_run {
@@ -2450,7 +2450,7 @@ impl PortfolioRunner {
         let mut stage1_spent = Duration::ZERO;
         let mut last_s1_lemmas = 0usize;
 
-        while !stopped(stop_flag, self.cfg.budget, start, &mut stats) {
+        while self.cfg.cycles.is_none_or(|n| cycle < n) && !stopped(stop_flag, self.cfg.budget, start, &mut stats) {
             let tier_ops = tiers[tier_idx.min(tiers.len() - 1)];
             let need_extract = tier_idx == 0 || (tier_idx < tiers.len() && tier_ops > stats.max_window_reached);
             if need_extract {
@@ -2814,6 +2814,17 @@ impl PortfolioRunner {
         stop_flag: Option<&AtomicBool>,
     ) -> (Vec<SsaConePatch>, PortfolioStats) {
         let start = Instant::now();
+        // (Proofs on this thread. Those of the workers get a limit where they begin.)
+        let _until = match self.cfg.budget {
+            BudgetSpec::Duration(d) => Some(Until::new(start + d)),
+            BudgetSpec::Infinite => None,
+        };
+        if let Some(mut gpu) = engines.gpu.as_ref().and_then(|gpu| gpu.lock().ok()) {
+            gpu.wait_until(match self.cfg.budget {
+                BudgetSpec::Duration(d) => Some(start + d),
+                BudgetSpec::Infinite => None,
+            });
+        }
         let mut stats = PortfolioStats::default();
         if self.cfg.budget.is_zero() || fns.is_empty() {
             return (Vec::new(), stats);
@@ -2836,7 +2847,7 @@ impl PortfolioRunner {
                 st.stopped_by_sigint = true;
                 return true;
             }
-            self.cfg.budget.is_expired(start)
+            self.cfg.cycles.is_some_and(|n| st.cycles_completed >= n) || self.cfg.budget.is_expired(start)
         };
 
         let pool = concorde_cpu::shared_pool();
@@ -2937,6 +2948,7 @@ impl PortfolioRunner {
                         if is_stopped() || Instant::now() >= s0_deadline {
                             return;
                         }
+                        let _until = Until::new(s0_deadline);
                         let (ci, ref cand, cand_cost) = lemma_cands[li];
                         let cone = &active_cones[ci];
                         let outcome = match prove_super_equiv_tiered(&cone.orig, cand, sat_budget) {
@@ -3020,6 +3032,7 @@ impl PortfolioRunner {
                         if s1_rem.is_zero() {
                             return;
                         }
+                        let _until = Until::new(s1_deadline);
                         let eg_budget = self.slice_budget(start, s1_rem.min(Duration::from_millis(12)));
                         let ms = (eg_budget.as_millis() as u64).max(1);
                         let eg_cfg = if ms <= 6 { SaturationCfg::fast() } else { SaturationCfg::deep(ms) };
@@ -3200,6 +3213,7 @@ impl PortfolioRunner {
                         if rem.is_zero() {
                             return;
                         }
+                        let _until = Until::new(compound_deadline);
                         let ms = (rem.min(Duration::from_millis(10)).as_millis() as u64).max(1);
                         let eg_cfg = if ms <= 6 { SaturationCfg::fast() } else { SaturationCfg::deep(ms) };
                         let (cand, _st) =
@@ -3405,10 +3419,13 @@ impl PortfolioRunner {
                 let sat_budget = self.cfg.sat_conflict_budget;
                 let run_obs_this_cycle = cycle == tier_idx || cycle % 3 == 0;
 
+                // (A wave ends when its last worker does: no proof may outlast it by much.)
+                let wave_end = Instant::now() + self.slice_budget(start, Duration::from_millis(400));
                 pool.for_each_claimed(snapshots.len(), 2, |wi| {
                     if is_stopped() {
                         return;
                     }
+                    let _until = Until::new(wave_end);
                     let snap = &snapshots[wi];
                     let cone = &active_cones[snap.cone_idx];
                     let mut local_bank = snap.bank.clone();
@@ -3872,6 +3889,7 @@ impl PortfolioRunner {
     fn stage0_deadline(&self, start: Instant) -> Instant {
         let now = Instant::now();
         match self.cfg.budget.remaining(start) {
+            None if self.cfg.cycles.is_some() => now + NO_LIMIT,
             None => now + Duration::from_secs(2),
             Some(rem) => now + (rem / 10).max(Duration::from_millis(5)).min(rem),
         }
@@ -3884,6 +3902,7 @@ impl PortfolioRunner {
     fn stage1_deadline(&self, start: Instant, stage1_spent: Duration, remaining_tiers: usize) -> Option<Instant> {
         let now = Instant::now();
         match self.cfg.budget {
+            BudgetSpec::Infinite if self.cfg.cycles.is_some() => Some(now + NO_LIMIT),
             BudgetSpec::Infinite => Some(now + Duration::from_secs(3)),
             BudgetSpec::Duration(total) => {
                 let rem = total.saturating_sub(start.elapsed());
@@ -4347,7 +4366,9 @@ mod tests {
 
         let f = make_sample_fn();
         let cfg = PortfolioCfg {
-            budget: BudgetSpec::from_ms(120),
+            // (Two cycles, one for each size of window, however long they take.)
+            budget: BudgetSpec::Infinite,
+            cycles: Some(2),
             cache_path: Some(db_path.clone()),
             enable_oracle: true,
             progress: false,
@@ -4361,7 +4382,7 @@ mod tests {
         assert!(db_path.is_file(), "persistent LemmaDb must be flushed atomically to disk");
 
         // Second run on the same hot cones must get instant Lemma DB hit(s)!
-        let (patches2, stats2) = run_portfolio_live(&[f], PortfolioCfg { budget: BudgetSpec::from_ms(60), ..cfg });
+        let (patches2, stats2) = run_portfolio_live(&[f], cfg);
         assert!(!patches2.is_empty());
         assert!(stats2.lemma_hits >= 1, "expected persistent LemmaDb hit on second run: {stats2:?}");
         // Verify GPU telemetry formatting is present in `format_summary()`.

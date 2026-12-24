@@ -21,6 +21,13 @@ fn batches_in_flight_still_trip_the_soft_limit() {
         let tx = tx.clone();
         pending.push(batch.commit_notify(move || tx.send(k).unwrap()).unwrap());
     }
+    // The count is the process's: a batch of another context is one too many as well.
+    let mut other = MetalContext::empty().unwrap();
+    ops::register(&mut other).unwrap();
+    let theirs = other.alloc_buffer::<u32>(16).unwrap();
+    let extra = other.begin_batch().unwrap();
+    ops::encode_fill_u32(&other, &extra, &theirs, 16, 9).unwrap();
+    assert!(extra.commit_notify(|| {}).is_err());
     let extra = ctx.begin_batch().unwrap();
     ops::encode_fill_u32(&ctx, &extra, &buf, 1usize << 20, 9).unwrap();
     let err = extra.commit_notify(|| {}).err().expect("a batch beyond MAX_IN_FLIGHT must be refused");

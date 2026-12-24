@@ -96,9 +96,11 @@ resolution's CPU version (`cpu::resolve_cpu`) is a measurement tool, not a twin 
   `$TMPDIR/concorde-gpu.tripped` and aborts the process; while the tripwire exists every new context refuses to start.
   Only the lead deletes it.
 - **In flight:** a batch committed with `commit_notify` (a completion callback instead of a blocking wait) is watched
-  from its commit, still counts against `CONCORDE_GPU_MAX_MS` alone, and at most `MAX_IN_FLIGHT` (2) are pending per
-  context. Every command buffer of the process counts against `flight::MAX_LIVE` (16): a commit beyond waits (watched)
-  for the oldest to complete, whatever committed it.
+  from its commit, still counts against `CONCORDE_GPU_MAX_MS` alone, and at most `MAX_IN_FLIGHT` (2) are pending in the
+  process, over all its contexts. They take turns with everything else the process commits (`flight::take_turn`): a
+  search on one thread and a stage of the compiler on another never have command buffers in flight together, and the
+  stage goes before the next batch. Every command buffer of the process counts against `flight::MAX_LIVE` (16): a commit
+  beyond waits (watched) for the oldest to complete, whatever committed it.
 
 ### Queued or running (`crates/concorde-gpu/src/flight.rs`)
 
@@ -111,6 +113,10 @@ command buffer is recorded from its commit until it completes:
 - on completion `GPUStartTime` / `GPUEndTime`;
 - the kernels encoded in it (the pipelines bound, named when they are created);
 - separately, how long the process waited for the cross-process lock.
+
+`CONCORDE_UNITS=no-gpu` keeps the compiler off the GPU, but not the tests of `concorde-gpu` itself: they open it with
+`MetalContext::empty`, which does not look at the variable. So `cargo test -p concorde-gpu` (also `--workspace`) always
+runs on the GPU.
 
 On an abort the tripwire note and stderr carry a headline (`#12 queued (syn_parse x60, ...)` or `#12 running`) and every
 command buffer in flight with its status, how long it has been queued or running and its kernels, plus the last eight
@@ -317,6 +323,142 @@ On the 6,000-term chain the tight run runs out in classify; the wide run takes 3
 the header pass and the body passes go to the twin where they run out, and the tables equal the tight run's on inputs
 both finish (`concorde-front/tests/chain.rs`, `body_twin.rs`, `head_pass.rs`).
 
+### concorde-superopt (the search of `-O4`)
+
+Reached only by `-O4`. A change to a kernel sets `REVIEWED` in `src/gpu_run.rs` to `false` until its bounds have been
+reviewed again: then the kernels run only with `CONCORDE_SUPEROPT_GPU=1` (the crate's own tests and measurements), and
+their CPU versions in `gpu_eval.rs` do the work, with the same results.
+Every command buffer holds one dispatch.
+
+| kernel | loops, all charged before they turn | most steps of a thread | threads |
+| --- | --- | --- | --- |
+| `superopt_eval_batch` | 8 instructions read, 64 vectors x (4 inputs + 8 instructions + 1) | 841 | at most 262,144 |
+| `superopt_eval_super`, `superopt_fingerprint_super`, `superopt_score_super_batch` | 24 instructions read, 64 vectors x (8 inputs + 24 instructions + 1) | 2,137 | at most 262,144 |
+| the same on 128-bit vectors | an instruction with a loop over lanes counts its turns: 16 (bytes) or 8 (halves, the byte sum) | 25,177 | at most 262,144 |
+| `superopt_stoke_mutate_score` | 2 trials x (the seed copied, 3 mutations that move every instruction, 64 vectors x (inputs + instructions + 1), the comparison with the seed) | 2,858 | at most 98,304 |
+
+A batch of mutations asks for up to 4 trials of each program number. A thread does at most `bound::SHARE` (2) of them and
+the thread next to it the others, because the longest thread bounds the command buffer. Every trial has random numbers of
+its own (from its number `4 id + trial`), so what is found does not depend on how the trials are divided.
+
+- **Fuel.** No free steps (`fuel_begin_chunk(pool, cap, 0, ..)`), so the pool bounds all threads together. A thread of an
+  evaluating kernel knows its steps when it has read its program: it prepays all of them with one atomic (two for
+  vectors), and the host's pool is the exact sum of what the threads need (`bound::super_steps`, the same formula), so a
+  drained pool there is a bug. A thread that finds the pool empty leaves before its first loop. The mutations pay as
+  they go, in runs of 64 to 512.
+- **Status word.** `fuel[1]` counts the threads that ran out. An evaluating batch is then an error, the session ends and
+  the CPU version does the work. A batch of mutations is done again in parts whose threads all have their most steps in
+  the pool; a trial's number decides its mutations, so the parts find what the whole would have. A thread writes one
+  word for each of its trials at its own place and nothing else, so what is kept does not depend on the order in which
+  threads run; the host makes the programs of the hits it keeps again from their numbers.
+- **Time.** `bound::ms` = 12 ms for the delay any command buffer can meet (`bound::DELAY_MS`, measured below) + the
+  longest thread + all steps at the branchy class's throughput; `bound::split` cuts a batch into command buffers under
+  49 ms, and `gpu_run.rs` checks each again before its commit. The longest thread is charged more than the branchy
+  class's 500 ns a step: 32 threads run in step, and when each has another instruction the `switch` takes their cases one
+  after the other. Charged are 2.5 us a step in `superopt_eval_batch`, 8.5 us in the others and 0.2 us for a turn over
+  lanes; a measurement with different programs of the slowest instructions side by side has to stay below two thirds of
+  that (below).
+- **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify` in the process, and none beside the
+  front end's or code generation's (the guard's turns); other batches wait on the host, at most 8 a session. Two that run
+  side by side share the machine, and each one's time can hold the other's work, so a second one goes out only if the
+  calculated work of both and one delay stay under 49 ms (`gpu_run::Beside`, counted for the whole process): small
+  batches overlap, large ones take turns. The session waits for its buffers before it goes away.
+- **The GPU lock.** The process has it only while a batch of its own is on the GPU: it gives it back with the last one that
+  ends (`release_lock_when_idle` after every commit), so the CPU parts of the search keep nobody waiting. When its batches
+  follow each other without a gap it makes a break of 2 ms after 400 ms (`gpu_run::STRETCH`). While
+  another process has the GPU, one thread of this one stands in the queue for it (`wait_for_lock`), and the batches wait:
+  they are not done on the CPU instead. A batch that is still waiting when the whole search is over is dropped, and
+  what comes back late is used all the same.
+  `--superopt-stats` prints how long the process held the lock, in all and at a time.
+- **While measuring** (`CONCORDE_SUPEROPT_USE=1`, which also prints what each kernel took) every command buffer is compared
+  with its own calculated work: the first one that takes longer than the delay + all of its work, or + half of it from 5
+  ms of work on (`gpu_run::too_long`), ends the session. Nothing more goes to the GPU, and the CPU versions do the rest.
+
+Each kernel alone on the GPU, one command buffer at a time (`tests/kernels.rs`, `alone`; M5 Pro, median of 5, the longest
+in brackets; measured when a command buffer held up to 49 ms of calculated work, 37 today, and a thread did all 4 trials):
+
+| kernel | programs | threads | steps | measured | calculated work |
+| --- | --- | --- | --- | --- | --- |
+| `superopt_eval_batch` | 8 instructions, all kinds | 59,446 | 46.2M | 3.22 ms (3.35) | 49.0 ms |
+| `superopt_eval_super` | 24 scalar instructions, the slowest kinds (division, high products, bit counts, fields) | 17,641 | 37.7M | 12.85 ms (13.35) | 49.0 ms |
+| `superopt_fingerprint_super` | the same | 17,641 | 37.7M | 12.91 ms (13.22) | 49.0 ms |
+| `superopt_score_super_batch` | the same | 17,641 | 37.7M | 12.84 ms (13.62) | 49.0 ms |
+| these three | 24 vector instructions that loop over bytes | 1,381 | 33.4M | 2.3-2.4 ms (2.83) | 49.0 ms |
+| `superopt_stoke_mutate_score` | 64 seeds of 16 of the slowest instructions, every vector looked at; in parts | at most 3,726 | 19.2M | 13.93 ms (13.95) | 46.6 ms |
+| `superopt_stoke_mutate_score` | seeds and limits as the search has them (it hands in 49,152 at most) | 65,536 | 17.2M | 6.17 ms (6.33) | 44.4 ms |
+
+The longest thread alone (1,024 threads of the slowest programs, so that the throughput does not count): 0.48 ms of 1.0
+in `superopt_eval_batch`, 4.8 ms of 9.8 in the three others, 11.95 ms of 26.6 in the mutations.
+
+(These were measured when a step was charged 1.3 and 4.6 us; the command buffers are smaller since.)
+
+**The delay.** Now and then a command buffer takes several ms longer, whatever is in it. Measured on an M5 Pro while other
+programs ran (load 11 to 21): buffers with 1.9, 5 and 10 ms of calculated work, each 20 times after a pause (0.2 s, four
+of them 1 s) and 20 times right behind another one, in turn with chains of plain fills (`ops_fill_u32` over 4 MB) of about
+the same length (`tests/kernels.rs`, `clock_same`; the mutations all start from one program). Median / slowest in ms:
+
+| command buffer | after a pause of 0.2 s | after 1 s | right behind another | over 1 ms later than the median |
+| --- | --- | --- | --- | --- |
+| mutations, work at most 1.91 ms, longest thread 320 steps | 0.69 / 2.07 | 0.61 / 1.40 | 0.66 / 2.05 | 2 of 40 |
+| 37 fills | 0.86 / 9.99 | 0.93 / 2.23 | 0.79 / 3.60 | 5 of 40 |
+| mutations, 5.00 ms, 866 steps | 1.24 / 3.06 | 1.39 / 3.95 | 1.23 / 4.59 | 4 of 40 |
+| 54 fills | 1.24 / 4.82 | 1.22 / 4.14 | 1.15 / 2.56 | 6 of 40 |
+| mutations, 10.00 ms, 1,732 steps | 2.51 / 5.78 | 2.68 / 3.00 | 2.57 / 5.75 | 8 of 40 |
+| 92 fills | 2.21 / 11.17 | 2.12 / 9.56 | 1.96 / 4.54 | 7 of 40 |
+| `superopt_eval_batch`, 2.00 ms, 0.95M steps together | 0.71 / 1.54 | 0.68 / 0.77 | 0.69 / 1.56 | 0 of 40 |
+| 30 fills | 0.73 / 3.16 | 0.76 / 1.10 | 0.64 / 4.31 | 4 of 40 |
+| `superopt_eval_batch`, 5.00 ms, 3.8M steps | 1.17 / 5.55 | 1.10 / 1.14 | 1.58 / 5.06 | 7 of 40 |
+| 32 fills | 0.85 / 11.68 | 0.77 / 0.78 | 0.69 / 1.65 | 3 of 40 |
+| `superopt_eval_batch`, 10.00 ms, 8.7M steps | 2.46 / 7.33 | 2.24 / 8.07 | 3.45 / 7.96 | 9 of 40 |
+| 60 fills | 1.57 / 9.09 | 1.34 / 1.60 | 1.28 / 2.63 | 7 of 40 |
+
+Every command buffer of a kernel in this table was one of two handed in together: "after a pause" the first, "right
+behind another" the second. Two that share nothing they write to may run at the same time, so these times can hold the
+work of both, and a cost per step taken from them is not that of one command buffer. (The fills all write the same
+buffer and take turns.)
+
+The fills meet it as often as the kernels, up to 10.8 ms over their median, so it is a fixed part and no cost of a step.
+The medians lie on lines: 0.15 to 0.19 ms + 1.32 to 1.37 us a step of the longest thread for the mutations, 0.29 to 0.43
+ms + 0.21 to 0.36 ns a step of all threads for `superopt_eval_batch` (charged 1.04 ns). A pause before the
+command buffer changes a median by at most 12 %. Longer command buffers met the delay more often, so a full one may meet
+it more than once: of the full ones measured above, none took over 13.95 ms.
+
+**What a step costs.** The same with 64 different programs of the slowest instructions, so that threads side by side differ
+as much as they can (`clock_differ`; every row a process of its own; load 30 to 48): 20 times one command buffer alone after
+a pause of 0.1 s, then 20 times two at once, of which the longer one counts. "Charged" is the calculated work of the steps
+really taken (for two at once: the longest thread and the steps of both).
+
+| command buffer | threads x longest | alone: median / slowest (ms) | of what is charged | two at once | of what is charged |
+| --- | --- | --- | --- | --- | --- |
+| `superopt_eval_batch` | 1,024 x 201 | 0.33 / 0.72 | 46 % of 0.72 | 0.32 / 1.00 | 34 % of 0.93 |
+| `superopt_eval_batch` | 1,024 x 777 | 1.06 / 2.82 | 38 % of 2.77 | 1.06 / 3.06 | 29 % of 3.60 |
+| `superopt_stoke_mutate_score` | 1,024 x 320 | 1.51 / 4.90 | 49 % of 3.07 | 1.57 / 4.71 | 46 % of 3.42 |
+| `superopt_eval_batch` | 2,744 x 777 | 0.67 / 2.09 | 19 % of 3.50 | 1.04 / 2.23 | 21 % of 5.06 |
+| `superopt_score_super_batch` | 2,280 x 322 | 1.43 / 3.52 | 41 % of 3.50 | 1.41 / 3.70 | 33 % of 4.26 |
+| `superopt_stoke_mutate_score` | 1,024 x 866 | 3.58 / 8.78 | 44 % of 8.23 | 3.70 / 8.96 | 41 % of 9.11 |
+| `superopt_eval_batch` | 11,481 x 777 | 1.23 / 2.83 | 14 % of 8.50 | 2.13 / 5.11 | 14 % of 15.06 |
+| `superopt_score_super_batch` | 1,084 x 883 | 4.20 / 9.34 | 49 % of 8.50 | 3.93 / 11.84 | 41 % of 9.49 |
+| `superopt_stoke_mutate_score` | 1,024 x 1,732 | 7.06 / 12.30 | 43 % of 16.52 | 8.11 / 13.09 | 44 % of 18.31 |
+| `superopt_eval_batch` | 26,371 x 777 | 2.08 / 5.34 | 12 % of 17.00 | 3.96 / 7.01 | 12 % of 32.06 |
+| `superopt_score_super_batch` | 1,217 x 1,741 | 7.60 / 12.94 | 45 % of 17.00 | 7.53 / 16.11 | 39 % of 19.20 |
+| `superopt_eval_batch` | 45,711 x 777 | 3.06 / 7.24 | 11 % of 28.00 | - | - |
+| `superopt_score_super_batch` | 4,429 x 2,137 | 9.33 / 20.54 | 33 % of 28.00 | - | - |
+| `superopt_stoke_mutate_score` | 1,248 x 2,824 | 11.82 / 15.51 | 43 % of 27.45 | - | - |
+| `superopt_eval_batch` | 61,500 x 777 | 3.86 / 9.29 | 10 % of 37.00 | - | - |
+| `superopt_score_super_batch` | 8,483 x 2,137 | 12.01 / 23.56 | 32 % of 37.00 | - | - |
+| `superopt_stoke_mutate_score` | 4,279 x 2,824 | 12.85 / 16.70 | 36 % of 35.77 | - | - |
+
+The largest part of a charge that was used is 49 %. Two at once take hardly longer than one while the threads are few: the
+longest thread decides, not the number of steps. In the kernels with the large `switch` it takes 4.1 to 4.8 us a step after
+a pause (at least 1,024 threads, up to 3.3M steps together); 4.6 us were too little to charge. In some sizes the
+first run, right behind other work and not after a pause, was much shorter (2.19 ms for a median of 4.20, 3.70 for 7.60,
+5.89 for 11.82), so part of the cost may be a lower clock of the GPU after a pause; that was not measured.
+
+Real programs (`-O4` with a budget of 30 s on the benchmark files `heap.rs` and `numeric.rs`, the CPU versions counting
+in place of the kernels, `CONCORDE_SUPEROPT_TWIN=1 CONCORDE_SUPEROPT_USE=1`): at most 357 steps a thread for
+fingerprints and 721 for scores of 2,137 (no pool ran dry), at most 3,422 of 5,784 for the mutations with 4 trials a
+thread, 285 to 336 on average; 1 to 5 in 100 of their batches needed more than their pool and were done again in parts.
+
 ## Status: every default-path command buffer
 
 > **Known gap (2026-12-24, being fixed).** The 500 ns per step of the branchy class is too low when 32 threads side by
@@ -350,7 +492,8 @@ Worst case by construction in the conservative class, and what the std graph mea
 largest: the type stage's first buffer 49.5 ms, the parser's units pass 49.1 ms, the resolver's body paths 48.0 ms), on
 any input: a larger or denser input gets more command buffers, the CPU twin, or (beyond the wide caps, or a type-stage
 group of more than about 7x the std graph's share) the fuel error, never a longer buffer. Off the default path: the
-parser's `run_pass` (test harnesses, 200+ ms), codegen (load class only), and the gated expander.
+parser's `run_pass` (test harnesses, 200+ ms), codegen (load class only), the search of `-O4` (within 50 ms), and the
+gated expander.
 
 ## Tests
 
@@ -373,5 +516,8 @@ parser's `run_pass` (test harnesses, 200+ ms), codegen (load class only), and th
 - `crates/concorde-resolve/tests/fuel_bound.rs`: pools of one step fail the header resolution (both runs), and with the
   redo on the body resolver and the header pass give the twin's records (equal to the kernels'); parent loops fail fast
   in both runs. `tests/heads.rs` (tiny, first run at `CONCORDE_GPU_MAX_MS=100`).
+- `crates/concorde-superopt/tests/kernels.rs` (`--test-threads=1`): the five kernels equal their CPU versions word for word and charge the same steps, on every operation and type; pools that run dry fail the
+  evaluating kernels and leave the mutations' result as it is; six threads hand in more batches than there are slots.
+  `tiny` runs first after a change, `alone` (`--ignored`) measures. `src/bound.rs`: every worst case fits.
 - `crates/concorde-front/tests/deep_nesting.rs`: the 6,000-term chain resolves and collects (the wide runs, the CPU twin
   of the parser), and `Deep` resolves.

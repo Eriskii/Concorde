@@ -559,7 +559,12 @@ pub(crate) fn codegen(
     let (rejected, t_imports, runs, used_gpu, ssa_opt_note, ssa_superopt_note, superopt_note, rodata_note) = cg?;
     let ssa_opt_ms = ssa_opt_note.as_ref().map(|&(_, _, opt_ms)| opt_ms);
     if let Some((pst, so_ms)) = ssa_superopt_note {
-        let msg = format!("superopt-ssa ({so_ms:.1} ms): {}", pst.format_summary());
+        let held = concorde_gpu::lock_held();
+        let (all, longest) = (held.all.as_millis(), held.longest.as_millis());
+        let lock = format!("GPU lock held {all} ms, {longest} at a time");
+        let late = concorde_superopt::prover::given_up();
+        let msg =
+            format!("superopt-ssa ({so_ms:.1} ms; {lock}; {late} proofs out of time): {}", pst.format_summary());
         if cfg.superopt_stats {
             eprintln!("[superopt] {msg}");
         }

@@ -1,35 +1,29 @@
-//! Metal GPU parallel candidate evaluator & 128-bit Observational-Equivalence semantic fingerprinter:
-//! - Legacy 8-op scalar path (`superopt_eval_batch`, up to 65,536 cands/dispatch)
-//! - Wave 65 SOTA 128-op ARM64 + 128-bit NEON SIMD path (`superopt_eval_super` & `superopt_fingerprint_super`,
-//!   up to `262,144` candidates/dispatch with Rule-0 `< 50 ms` automatic chunking and 100% bit-exact CPU fallback).
+//! Batches of small programs evaluated on test vectors, on the GPU (`shaders/superopt_eval.metal`) or by the CPU version
+//! of the same kernels: which programs are right (`superopt_eval_batch`, `superopt_eval_super`), a fingerprint of their
+//! values (`superopt_fingerprint_super`), how far they are from right (`superopt_score_super_batch`), and mutations of
+//! seed programs scored where they are made (`superopt_stoke_mutate_score`).
+//!
+//! What a thread may take and how many fit in a command buffer: [`crate::bound`]. The queue: [`crate::gpu_run`].
 
 use std::sync::{Arc, Mutex};
 
-use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch};
-
+use crate::bound::{self, Fuel, Part};
+use crate::gpu_run::{Job, Kernel, OUT_OF_TIME, Run, Session, Slot, Ticket, bytes, view, view_mut};
 use crate::slice::{Inst, MAX_CAND_INSTS, MAX_INPUTS, Program, Width, eval_inst, op};
 
 /// Thread-safe handle to a single shared Metal GPU [`Evaluator`] fed concurrently by CPU workers.
 pub type SharedEvaluator = Arc<Mutex<Evaluator>>;
 
-/// Maximum legacy candidates evaluated in a single Metal compute dispatch.
+/// Programs of up to 8 instructions the search collects before it has them evaluated.
 pub const MAX_GPU_BATCH: usize = 65_536;
-/// Maximum Wave 65 `GpuSuperCand`s evaluated in a single Metal compute dispatch (`262,144`).
-pub const MAX_SUPER_GPU_BATCH: usize = 262_144;
-/// Rule-0 safe chunk cap for dense (non-early-exit) GPU semantic fingerprinting when `n_vecs > 32`.
-const MAX_SUPER_FP_DENSE_BATCH: usize = 65_536;
-/// Rule-0 safe chunk cap for dense GPU Hamming/arithmetic scoring (`n_vecs <= 32`, `~4-12 ms << 40 ms`).
-pub const MAX_SUPER_SCORE_BATCH: usize = 131_072;
-/// Rule-0 safe chunk cap for dense GPU Hamming/arithmetic scoring when `n_vecs > 32` (`~4-15 ms << 40 ms`).
-const MAX_SUPER_SCORE_DENSE_BATCH: usize = 65_536;
+/// The most threads of a command buffer that evaluates programs (fewer when they are long: `bound::split`).
+const MAX_THREADS: usize = 262_144;
 /// Number of adversarial test vectors packed into `GpuVecs` / `GpuSuperVecs`.
 pub const N_FAST_VECS: usize = 64;
 /// Minimum batch size where Metal dispatch beats CPU evaluation overhead.
 pub const GPU_MIN_BATCH: usize = 1024;
 /// Maximum passing candidate indices recorded per dispatch.
 const MAX_MATCHES: usize = 8192;
-const TG_SIZE: usize = 256;
-const STOKE_TG_SIZE: usize = 128;
 
 /// Maximum ops inside `GpuSuperCand` (matches `isa::MAX_SUPER_OPS`).
 pub const MAX_SUPER_GPU_OPS: usize = 24;
@@ -41,26 +35,6 @@ pub const MAX_SUPER_GPU_CONSTS: usize = 8;
 pub const SUPER_OP_CONST_POOL: u8 = 128;
 /// GPU pool opcode for 128-bit `ConstVec` (`vecs.consts[imm & 7]`).
 pub const SUPER_OP_CONST_VEC_POOL: u8 = 129;
-
-const KERNEL_NAME: &str = "superopt_eval_batch";
-const SUPER_EVAL_KERNEL: &str = "superopt_eval_super";
-const SUPER_FP_KERNEL: &str = "superopt_fingerprint_super";
-const SUPER_SCORE_KERNEL: &str = "superopt_score_super_batch";
-const SUPER_STOKE_MUT_KERNEL: &str = "superopt_stoke_mutate_score";
-const SHADER_SOURCES: &[(&str, &str)] =
-    &[("superopt_eval.metal", include_str!("../shaders/superopt_eval.metal"))];
-
-pub const SPEC: LibrarySpec<'static> = LibrarySpec {
-    label: "concorde-superopt/eval",
-    sources: SHADER_SOURCES,
-    kernels: &[
-        KERNEL_NAME,
-        SUPER_EVAL_KERNEL,
-        SUPER_FP_KERNEL,
-        SUPER_SCORE_KERNEL,
-        SUPER_STOKE_MUT_KERNEL,
-    ],
-};
 
 /// Maximum seed programs uploaded per on-GPU STOKE mutation dispatch (`64 * 200 B = 12.8 KB`).
 pub const MAX_GPU_STOKE_SEEDS: usize = 64;
@@ -75,18 +49,12 @@ pub const GPU_STOKE_NEAR_BINS: usize = 8;
 pub const GPU_STOKE_NEAR_PER_BIN: usize = 24;
 pub const MAX_GPU_STOKE_NEAR_HITS: usize = GPU_STOKE_NEAR_BINS * GPU_STOKE_NEAR_PER_BIN;
 pub const MAX_GPU_STOKE_HITS: usize = MAX_GPU_STOKE_ZERO_HITS + MAX_GPU_STOKE_NEAR_HITS;
-const GPU_STOKE_COUNT_WORDS: usize = 2 + GPU_STOKE_NEAR_BINS;
-/// On-GPU STOKE mutation dispatch size (`262,144` threads × `4` trials = `1,048,576` cands/dispatch at `<= 12` ops,
-/// `~5-6 ms << 30 ms` with zero-register-bloat 2-stage filter!).
-pub const MAX_GPU_STOKE_CANDS: usize = 262_144;
-/// Wide (`13..=16` ops) on-GPU STOKE mutation dispatch size (`196,608` threads × `3` trials = `589,824` cands/dispatch, `~6-10 ms << 30 ms`!).
-pub const MAX_GPU_STOKE_WIDE_CANDS: usize = 196_608;
-/// Dense (`n_vecs > 32`) on-GPU STOKE mutation dispatch size (`98,304` threads × `2` trials = `196,608` cands/dispatch, `~5-8 ms << 30 ms`!).
-pub const MAX_GPU_STOKE_DENSE_CANDS: usize = 98_304;
+/// Threads of a mutation dispatch.
+pub const MAX_GPU_STOKE_CANDS: usize = 49_152;
+/// Threads of one for programs of more than 12 instructions.
+pub const MAX_GPU_STOKE_WIDE_CANDS: usize = 32_768;
 /// Multi-trial per-thread iterations for fast (`<= 12` ops) on-GPU STOKE dispatches (`1,048,576` cands/dispatch).
 pub const GPU_STOKE_TRIALS_FAST: u32 = 4;
-/// Multi-trial per-thread iterations for dense (`n_vecs > 32`) on-GPU STOKE dispatches (`196,608` cands/dispatch).
-pub const GPU_STOKE_TRIALS_DENSE: u32 = 2;
 
 // ============================================================================
 // Legacy POD Structs (`superopt_eval_batch`)
@@ -224,7 +192,7 @@ pub struct GpuScore {
     pub vec_mismatches: u32,
 }
 
-/// Parameters for `superopt_stoke_mutate_score` (`432` bytes, exact Metal ABI match).
+/// Parameters for `superopt_stoke_mutate_score` (448 bytes, as in the shader).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuStokeParams {
@@ -242,6 +210,29 @@ pub struct GpuStokeParams {
     pub shifts: [u32; 16],
     pub n_trials: u32,
     pub target_max_words: u32,
+    /// The first thread's number (a batch done again in parts), and the most steps a thread may take (`bound`).
+    pub base: u32,
+    pub cap: u32,
+    /// Words the kernel may write: 4 for each program number.
+    pub room: u32,
+    /// Trials of a thread ([`GpuStokeParams::divide`]).
+    pub share: u32,
+}
+
+impl GpuStokeParams {
+    /// The threads that do one program number's trials.
+    pub fn shares(&self) -> u32 {
+        self.n_trials.clamp(1, bound::TRIALS).div_ceil(self.share.clamp(1, bound::SHARE))
+    }
+
+    /// From `n_cands` program numbers of `n_trials` trials each to threads that do `share` of them.
+    pub fn divide(mut self, share: u32, vecs: &GpuSuperVecs) -> Self {
+        (self.n_trials, self.share) = (self.n_trials.clamp(1, bound::TRIALS), share);
+        self.room = self.n_cands * 4;
+        self.n_cands *= self.shares();
+        self.cap = bound::mutate_cap(&self, vecs);
+        self
+    }
 }
 
 impl Default for GpuStokeParams {
@@ -261,11 +252,15 @@ impl Default for GpuStokeParams {
             shifts: [1; 16],
             n_trials: 1,
             target_max_words: 0,
+            base: 0,
+            cap: 0,
+            room: 0,
+            share: bound::SHARE,
         }
     }
 }
 
-/// Compact hit record emitted atomically by `superopt_stoke_mutate_score` (`216` bytes, exact Metal ABI match).
+/// A program the mutations found, with its scores. (The kernel writes a word for it: see [`found_word`].)
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct GpuStokeHit {
@@ -341,8 +336,8 @@ fn unpack_inst(gi: GpuInst, vecs: &GpuVecs) -> Inst {
     Inst { op: opc, a, b, c, imm }
 }
 
-/// 100% bit-exact CPU reference implementation of `superopt_eval_batch`.
-pub fn eval_batch_cpu(cands: &[GpuCand], vecs: &GpuVecs) -> Vec<u32> {
+/// One thread of `superopt_eval_batch`: whether the program is right on every vector, or `None` without fuel.
+fn batch_thread(cand: &GpuCand, vecs: &GpuVecs, fuel: &mut Fuel) -> Option<bool> {
     let w = match vecs.width {
         8 => Width::W8,
         16 => Width::W16,
@@ -352,38 +347,51 @@ pub fn eval_batch_cpu(cands: &[GpuCand], vecs: &GpuVecs) -> Vec<u32> {
     let n_in = (vecs.n_inputs as usize).min(MAX_INPUTS);
     let n_vecs = (vecs.n_vecs as usize).min(N_FAST_VECS);
     let mask = vecs.mask;
-    let mut matches = Vec::new();
+    let n_insts = ((cand.header & 0xFF) as usize).min(MAX_CAND_INSTS);
+    let out_reg = ((cand.header >> 8) & 0xFF) as usize;
+    let per_vec = bound::batch_steps(cand, vecs).0;
+    if !fuel.pay(1 + n_insts as u32) {
+        return None;
+    }
+    let mut unpacked = [Inst::default(); MAX_CAND_INSTS];
+    for (k, slot) in unpacked.iter_mut().enumerate().take(n_insts) {
+        *slot = unpack_inst(cand.insts[k], vecs);
+    }
     let mut regs = [0u64; MAX_INPUTS + MAX_CAND_INSTS];
-
-    for (tid, cand) in cands.iter().enumerate() {
-        let n_insts = ((cand.header & 0xFF) as usize).min(MAX_CAND_INSTS);
-        let out_reg = ((cand.header >> 8) & 0xFF) as usize;
-        let mut unpacked = [Inst::default(); MAX_CAND_INSTS];
-        for (k, slot) in unpacked.iter_mut().enumerate().take(n_insts) {
-            *slot = unpack_inst(cand.insts[k], vecs);
+    for v in 0..n_vecs {
+        if !fuel.pay(per_vec) {
+            return None;
         }
-        let mut ok = true;
-        for v in 0..n_vecs {
-            for i in 0..n_in {
-                regs[i] = vecs.inputs[v][i] & mask;
-            }
-            for (k, inst) in unpacked.iter().enumerate().take(n_insts) {
-                regs[n_in + k] = eval_inst(inst, &regs[..n_in + k], w);
-            }
-            let got = regs.get(out_reg).copied().unwrap_or(0) & mask;
-            if got != (vecs.expected[v] & mask) {
-                ok = false;
-                break;
-            }
+        for i in 0..n_in {
+            regs[i] = vecs.inputs[v][i] & mask;
         }
-        if ok {
-            matches.push(tid as u32);
-            if matches.len() >= MAX_MATCHES {
-                break;
-            }
+        for (k, inst) in unpacked.iter().enumerate().take(n_insts) {
+            regs[n_in + k] = eval_inst(inst, &regs[..n_in + k], w);
+        }
+        let got = regs.get(out_reg).copied().unwrap_or(0) & mask;
+        if got != (vecs.expected[v] & mask) {
+            return Some(false);
         }
     }
-    matches
+    Some(true)
+}
+
+/// `thread` on every candidate with all the fuel it wants.
+fn on_cpu<C, R>(cands: &[C], mut thread: impl FnMut(&C, &mut Fuel) -> Option<R>) -> impl Iterator<Item = R> {
+    cands.iter().map(move |c| {
+        let mut pool = u32::MAX;
+        thread(c, &mut Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX)).expect("fuel without end")
+    })
+}
+
+/// The first `MAX_MATCHES` places of `true`.
+fn places(right: impl Iterator<Item = bool>) -> Vec<u32> {
+    right.enumerate().filter(|&(_, r)| r).map(|(i, _)| i as u32).take(MAX_MATCHES).collect()
+}
+
+/// CPU version of `superopt_eval_batch`.
+pub fn eval_batch_cpu(cands: &[GpuCand], vecs: &GpuVecs) -> Vec<u32> {
+    places(on_cpu(cands, |c, f| batch_thread(c, vecs, f)))
 }
 
 // ============================================================================
@@ -561,6 +569,9 @@ fn eval_super_one_cpu(inst: GpuSuperInst, regs: &[GpuVal128; 32], vecs: &GpuSupe
         };
     }
 
+    if op == 2 {
+        return va;
+    }
     let bits = vecs.bits.clamp(8, 64);
     let sm = bits - 1;
     let ra = va.lo & mask;
@@ -734,122 +745,179 @@ fn eval_super_one_cpu(inst: GpuSuperInst, regs: &[GpuVal128; 32], vecs: &GpuSupe
     GpuVal128 { lo: res & mask, hi: 0 }
 }
 
-/// 100% bit-exact CPU reference implementation of `superopt_eval_super`.
+/// One thread of the kernels over `GpuSuperCand`: the program's value on each vector goes to `each`, which says whether
+/// to go on. Whether it always did, or `None` without fuel.
+fn super_thread(
+    cand: &GpuSuperCand,
+    vecs: &GpuSuperVecs,
+    fuel: &mut Fuel,
+    mut each: impl FnMut(usize, GpuVal128) -> bool,
+) -> Option<bool> {
+    let n_in = (vecs.n_inputs as usize).min(MAX_SUPER_GPU_INPUTS);
+    let n_vecs = (vecs.n_vecs as usize).min(N_FAST_VECS);
+    let is_vec = vecs.ty == 4;
+    let mask = vecs.mask;
+    let n_insts = ((cand.header & 0xFF) as usize).min(MAX_SUPER_GPU_OPS);
+    let out_reg = (((cand.header >> 8) & 0xFF) as usize).min(31);
+    let per_vec = bound::super_steps(cand, vecs).0;
+    if !fuel.pay(1 + n_insts as u32) {
+        return None;
+    }
+    let mut regs = [GpuVal128::default(); 32];
+    for v in 0..n_vecs {
+        if !fuel.pay(per_vec) {
+            return None;
+        }
+        for i in 0..n_in {
+            regs[i] = mask_gpu_val(vecs.inputs[v][i], is_vec, mask);
+        }
+        for k in 0..n_insts {
+            regs[n_in + k] = eval_super_one_cpu(cand.insts[k], &regs, vecs);
+        }
+        if !each(v, mask_gpu_val(regs[out_reg], is_vec, mask)) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// One thread of `superopt_eval_super`.
+fn match_thread(cand: &GpuSuperCand, vecs: &GpuSuperVecs, fuel: &mut Fuel) -> Option<bool> {
+    super_thread(cand, vecs, fuel, |v, got| got == mask_gpu_val(vecs.expected[v], vecs.ty == 4, vecs.mask))
+}
+
+/// One thread of `superopt_fingerprint_super`.
+fn print_thread(cand: &GpuSuperCand, vecs: &GpuSuperVecs, fuel: &mut Fuel) -> Option<GpuFingerprint> {
+    let n_vecs = (vecs.n_vecs as u64).min(N_FAST_VECS as u64);
+    let mut h0 = 0x9E37_79B9_7F4A_7C15u64 ^ n_vecs;
+    let mut h1 = 0xC2B2_AE3D_27D4_EB4Fu64 ^ n_vecs.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    super_thread(cand, vecs, fuel, |v, got| {
+        let step = ((v as u64) + 1).wrapping_mul(0x517C_C1B7_2722_0A95);
+        h0 = mix64_fp(h0 ^ got.lo.wrapping_add(step));
+        h1 = mix64_fp(h1 ^ got.hi.wrapping_add(got.lo.rotate_left(17)) ^ step.rotate_left(31));
+        h0 = h0.wrapping_add(h1);
+        h1 = h1.rotate_left(23) ^ h0;
+        true
+    })?;
+    Some(GpuFingerprint { h0, h1 })
+}
+
+/// One thread of `superopt_score_super_batch`.
+fn score_thread(cand: &GpuSuperCand, vecs: &GpuSuperVecs, fuel: &mut Fuel) -> Option<GpuScore> {
+    let is_vec = vecs.ty == 4;
+    let mut s = GpuScore::default();
+    super_thread(cand, vecs, fuel, |v, got| {
+        let exp = mask_gpu_val(vecs.expected[v], is_vec, vecs.mask);
+        let xor_lo = got.lo ^ exp.lo;
+        let xor_hi = if is_vec { got.hi ^ exp.hi } else { 0 };
+        if xor_lo != 0 || xor_hi != 0 {
+            s.vec_mismatches += 1;
+            let ham = xor_lo.count_ones() + xor_hi.count_ones();
+            let arith = if !is_vec {
+                let diff = got.lo.wrapping_sub(exp.lo).min(exp.lo.wrapping_sub(got.lo));
+                if diff == 0 { 0 } else { 64 - diff.leading_zeros() }
+            } else {
+                0
+            };
+            s.bit_err = s.bit_err.wrapping_add(ham * 4 + arith);
+        }
+        true
+    })?;
+    Some(s)
+}
+
+/// CPU version of `superopt_eval_super`.
 pub fn eval_super_batch_cpu(cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> Vec<u32> {
-    let n_in = (vecs.n_inputs as usize).min(MAX_SUPER_GPU_INPUTS);
-    let n_vecs = (vecs.n_vecs as usize).min(N_FAST_VECS);
-    let is_vec = vecs.ty == 4;
-    let mask = vecs.mask;
-    let mut matches = Vec::new();
-    let mut regs = [GpuVal128::default(); 32];
-
-    for (tid, cand) in cands.iter().enumerate() {
-        let n_insts = ((cand.header & 0xFF) as usize).min(MAX_SUPER_GPU_OPS);
-        let out_reg = (((cand.header >> 8) & 0xFF) as usize).min(31);
-        let mut ok = true;
-        for v in 0..n_vecs {
-            for i in 0..n_in {
-                regs[i] = mask_gpu_val(vecs.inputs[v][i], is_vec, mask);
-            }
-            for k in 0..n_insts {
-                regs[n_in + k] = eval_super_one_cpu(cand.insts[k], &regs, vecs);
-            }
-            let got = mask_gpu_val(regs[out_reg], is_vec, mask);
-            let exp = mask_gpu_val(vecs.expected[v], is_vec, mask);
-            if got != exp {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            matches.push(tid as u32);
-            if matches.len() >= MAX_MATCHES {
-                break;
-            }
-        }
-    }
-    matches
+    places(on_cpu(cands, |c, f| match_thread(c, vecs, f)))
 }
 
-/// 100% bit-exact CPU reference implementation of `superopt_fingerprint_super`.
+/// CPU version of `superopt_fingerprint_super`.
 pub fn fingerprint_super_batch_cpu(cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> Vec<u128> {
-    let n_in = (vecs.n_inputs as usize).min(MAX_SUPER_GPU_INPUTS);
-    let n_vecs = (vecs.n_vecs as usize).min(N_FAST_VECS);
-    let is_vec = vecs.ty == 4;
-    let mask = vecs.mask;
-    let mut out = Vec::with_capacity(cands.len());
-    let mut regs = [GpuVal128::default(); 32];
-
-    for cand in cands {
-        let n_insts = ((cand.header & 0xFF) as usize).min(MAX_SUPER_GPU_OPS);
-        let out_reg = (((cand.header >> 8) & 0xFF) as usize).min(31);
-        let mut h0 = 0x9E37_79B9_7F4A_7C15u64 ^ (n_vecs as u64);
-        let mut h1 = 0xC2B2_AE3D_27D4_EB4Fu64 ^ ((n_vecs as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        for v in 0..n_vecs {
-            for i in 0..n_in {
-                regs[i] = mask_gpu_val(vecs.inputs[v][i], is_vec, mask);
-            }
-            for k in 0..n_insts {
-                regs[n_in + k] = eval_super_one_cpu(cand.insts[k], &regs, vecs);
-            }
-            let got = mask_gpu_val(regs[out_reg], is_vec, mask);
-            let step = ((v as u64) + 1).wrapping_mul(0x517C_C1B7_2722_0A95);
-            h0 = mix64_fp(h0 ^ got.lo.wrapping_add(step));
-            h1 = mix64_fp(h1 ^ got.hi.wrapping_add(got.lo.rotate_left(17)) ^ step.rotate_left(31));
-            h0 = h0.wrapping_add(h1);
-            h1 = h1.rotate_left(23) ^ h0;
-        }
-        out.push((h0 as u128) | ((h1 as u128) << 64));
-    }
-    out
+    on_cpu(cands, |c, f| print_thread(c, vecs, f)).map(GpuFingerprint::to_u128).collect()
 }
 
-/// 100% bit-exact CPU reference implementation of `superopt_score_super_batch`.
-/// Computes exact combined Hamming + scalar log-arithmetic distance (`bit_err`, matching
-/// `isa::hamming_arith_distance`) and mismatch count (`vec_mismatches`, `0` iff exact match).
+/// CPU version of `superopt_score_super_batch`: the combined Hamming and scalar log-arithmetic distance (`bit_err`, as
+/// `isa::hamming_arith_distance`) and the vectors that differ (`vec_mismatches`, 0 iff the program is right on all).
 pub fn score_super_batch_cpu(cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> Vec<GpuScore> {
-    let n_in = (vecs.n_inputs as usize).min(MAX_SUPER_GPU_INPUTS);
-    let n_vecs = (vecs.n_vecs as usize).min(N_FAST_VECS);
-    let is_vec = vecs.ty == 4;
-    let mask = vecs.mask;
-    let mut out = Vec::with_capacity(cands.len());
-    let mut regs = [GpuVal128::default(); 32];
+    on_cpu(cands, |c, f| score_thread(c, vecs, f)).collect()
+}
 
-    for cand in cands {
-        let n_insts = ((cand.header & 0xFF) as usize).min(MAX_SUPER_GPU_OPS);
-        let out_reg = (((cand.header >> 8) & 0xFF) as usize).min(31);
-        let mut bit_err = 0u32;
-        let mut vec_mismatches = 0u32;
-        for v in 0..n_vecs {
-            for i in 0..n_in {
-                regs[i] = mask_gpu_val(vecs.inputs[v][i], is_vec, mask);
+/// Runs the CPU version of a slot's dispatch, thread after thread, on the slot's buffers and with its fuel. Returns the
+/// most steps one thread took.
+pub(crate) fn twin(kernel: Kernel, s: &mut Slot) -> u32 {
+    let (n, cap) = (s.threads, s.cap);
+    let mut pool = s.fuel.as_slice()[0];
+    let (mut dry, mut most) = (0, 0);
+    let vecs = view::<GpuSuperVecs>(&s.vecs, if kernel == Kernel::Batch { 0 } else { 1 });
+    let found = |right: Option<bool>, i: usize, counts: &mut [u32], out: &mut [u32]| {
+        if right == Some(true) {
+            if let Some(o) = out.get_mut(counts[0] as usize) {
+                *o = i as u32;
             }
-            for k in 0..n_insts {
-                regs[n_in + k] = eval_super_one_cpu(cand.insts[k], &regs, vecs);
-            }
-            let got = mask_gpu_val(regs[out_reg], is_vec, mask);
-            let exp = mask_gpu_val(vecs.expected[v], is_vec, mask);
-            let xor_lo = got.lo ^ exp.lo;
-            let xor_hi = if is_vec { got.hi ^ exp.hi } else { 0 };
-            if xor_lo != 0 || xor_hi != 0 {
-                vec_mismatches += 1;
-                let ham = xor_lo.count_ones() + xor_hi.count_ones();
-                let arith = if !is_vec {
-                    let diff = got.lo.wrapping_sub(exp.lo).min(exp.lo.wrapping_sub(got.lo));
-                    if diff == 0 { 0 } else { 64 - diff.leading_zeros() }
-                } else {
-                    0
-                };
-                bit_err = bit_err.wrapping_add(ham * 4 + arith);
-            }
+            counts[0] += 1;
         }
-        out.push(GpuScore { bit_err, vec_mismatches });
+    };
+    for i in 0..n {
+        let need = match kernel {
+            Kernel::Batch => bound::batch_steps(&view(&s.input, n)[i], &view(&s.vecs, 1)[0]).1,
+            Kernel::Mutate => 64,
+            _ => bound::super_steps(&view(&s.input, n)[i], &vecs[0]).1,
+        };
+        let longest = if kernel == Kernel::Mutate { 512 } else { need };
+        let mut fuel = Fuel::new(&mut pool, cap, need, longest);
+        let ok = match kernel {
+            Kernel::Batch => {
+                let r = batch_thread(&view(&s.input, n)[i], &view(&s.vecs, 1)[0], &mut fuel);
+                found(r, i, s.counts.as_mut_slice(), view_mut(&mut s.out, MAX_MATCHES));
+                r.is_some()
+            }
+            Kernel::Super => {
+                let r = match_thread(&view(&s.input, n)[i], &vecs[0], &mut fuel);
+                found(r, i, s.counts.as_mut_slice(), view_mut(&mut s.out, MAX_MATCHES));
+                r.is_some()
+            }
+            Kernel::Print => {
+                let r = print_thread(&view(&s.input, n)[i], &vecs[0], &mut fuel);
+                view_mut(&mut s.out, n)[i] = r.unwrap_or_default();
+                r.is_some()
+            }
+            Kernel::Score => {
+                let r = score_thread(&view(&s.input, n)[i], &vecs[0], &mut fuel);
+                view_mut(&mut s.out, n)[i] = r.unwrap_or_default();
+                r.is_some()
+            }
+            Kernel::Mutate => {
+                let p = &view::<GpuStokeParams>(&s.params, 1)[0];
+                let seeds = view::<GpuSuperCand>(&s.input, p.n_seeds as usize);
+                let out = view_mut::<u32>(&mut s.out, p.room as usize);
+                mutate_thread(seeds, &vecs[0], p, i as u32, &mut fuel, &mut |tier, hit| {
+                    if let Some(o) = out.get_mut((hit.cand.pad / 8 * 4 + hit.cand.pad % 8) as usize) {
+                        *o = found_word(tier, &hit);
+                    }
+                })
+            }
+        };
+        most = most.max(fuel.taken);
+        dry += !ok as u32;
     }
-    out
+    s.fuel.as_mut_slice().copy_from_slice(&[pool, dry]);
+    most
+}
+
+/// The hits kept of each kind: programs shorter than the target, as long, and near misses by island.
+fn tier_room(tier: usize) -> usize {
+    [MAX_GPU_STOKE_SHORT_HITS, MAX_GPU_STOKE_EQ_HITS, GPU_STOKE_NEAR_PER_BIN][tier.min(2)]
+}
+
+/// What the kernel writes for a hit: its kind, words, wrong vectors and distance. (Those two count over the first 16
+/// vectors: at most 16, and 16 times 320.)
+fn found_word(tier: usize, h: &GpuStokeHit) -> u32 {
+    let scores = h.approx_words << 21 | h.vec_mismatches << 16 | h.bit_err.min(0xffff);
+    1 << 31 | (tier.min(2) as u32) << 26 | scores
 }
 
 // ============================================================================
-// Metal GPU Session & Unified `Evaluator`
+// `Evaluator`: the kernels, or their CPU versions
 // ============================================================================
 
 /// True if `CONCORDE_UNITS` explicitly disables GPU execution (`no-gpu`).
@@ -857,532 +925,22 @@ pub fn gpu_disabled_by_env() -> bool {
     std::env::var("CONCORDE_UNITS").is_ok_and(|v| v.split(',').any(|p| p.trim() == "no-gpu"))
 }
 
-/// Number of concurrent double/ring-buffered Metal GPU score slots (enables intra-worker CPU/GPU overlap AND
-/// multi-worker queue saturation with zero idle bubbles while keeping every dispatch strictly `< 40 ms` Rule-0 safe!).
-const SCORE_RING_SLOTS: usize = 6;
-/// Number of concurrent Metal GPU fingerprint slots for unlocked Obs-Equiv overlap across CPU workers.
-const FP_RING_SLOTS: usize = 4;
-/// Number of concurrent Metal GPU on-device STOKE mutation slots (each holds only ~13 KB seeds + ~110 KB hits!).
-/// Optimal 6-slot Metal command ring for on-GPU STOKE (`6 × ~4-5ms = ~24-30ms` max queue depth):
-/// eliminates slot contention across 8 concurrent GPU workers while keeping `<= 25ms` drain tail!
-const STOKE_MUT_RING_SLOTS: usize = 6;
-
-/// Opaque, `Copy + Send + Sync` handle for an in-flight Metal GPU `superopt_score_super_batch` dispatch.
-/// The underlying `PendingBatch` stays exclusively inside `GpuSession` under the `Mutex<Evaluator>`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScoreTicket {
-    ticket_id: u64,
-    slot: usize,
-    n: usize,
+/// Whether the kernels' CPU versions stand in for the GPU (`gpu_run::Session::twin`), to measure what threads take.
+pub fn twin_by_env() -> bool {
+    std::env::var_os("CONCORDE_SUPEROPT_TWIN").is_some_and(|v| v == "1")
 }
 
-/// Opaque, `Copy + Send + Sync` handle for an in-flight Metal GPU `superopt_fingerprint_super` dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FpTicket {
-    ticket_id: u64,
-    slot: usize,
-    n: usize,
-}
+/// Handles of batches handed in (`Evaluator::try_submit_*`).
+pub type ScoreTicket = Ticket;
+pub type FpTicket = Ticket;
+pub type StokeMutTicket = Ticket;
 
-/// Opaque, `Copy + Send + Sync` handle for an in-flight Metal GPU `superopt_stoke_mutate_score` dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StokeMutTicket {
-    ticket_id: u64,
-    slot: usize,
-    pub n_cands: usize,
-}
-
-struct ScoreSlot {
-    cands_buf: GpuBuffer<GpuSuperCand>,
-    vecs_buf: GpuBuffer<GpuSuperVecs>,
-    scores_buf: GpuBuffer<GpuScore>,
-    cap: usize,
-    pending: Option<(u64, usize, PendingBatch)>,
-}
-
-struct FpSlot {
-    cands_buf: GpuBuffer<GpuSuperCand>,
-    vecs_buf: GpuBuffer<GpuSuperVecs>,
-    fps_buf: GpuBuffer<GpuFingerprint>,
-    cap: usize,
-    pending: Option<(u64, usize, PendingBatch)>,
-}
-
-struct StokeMutSlot {
-    seeds_buf: GpuBuffer<GpuSuperCand>,
-    vecs_buf: GpuBuffer<GpuSuperVecs>,
-    params_buf: GpuBuffer<GpuStokeParams>,
-    counts_buf: GpuBuffer<u32>,
-    hits_buf: GpuBuffer<GpuStokeHit>,
-    pending: Option<(u64, PendingBatch)>,
-}
-
-struct GpuSession {
-    ctx: MetalContext,
-    cands_buf: GpuBuffer<GpuCand>,
-    vecs_buf: GpuBuffer<GpuVecs>,
-    count_buf: GpuBuffer<u32>,
-    indices_buf: GpuBuffer<u32>,
-    cap: usize,
-    // Lazy Wave 65 buffers (allocated on first `eval_super` / `fingerprint_super` / `score_super` call).
-    super_cands_buf: Option<GpuBuffer<GpuSuperCand>>,
-    super_vecs_buf: Option<GpuBuffer<GpuSuperVecs>>,
-    super_fps_buf: Option<GpuBuffer<GpuFingerprint>>,
-    super_scores_buf: Option<GpuBuffer<GpuScore>>,
-    super_cap: usize,
-    super_fp_cap: usize,
-    super_score_cap: usize,
-    // Wave 81/84 double/ring-buffered in-flight slots for overlapped CPU + Metal GPU execution!
-    score_slots: Vec<ScoreSlot>,
-    fp_slots: Vec<FpSlot>,
-    stoke_slots: Vec<StokeMutSlot>,
-    next_ticket_id: u64,
-}
-
-// SAFETY: `GpuSession` owns its `MetalContext`, all `GpuBuffer`s, AND every in-flight `PendingBatch` exclusively
-// inside the single `Mutex<Evaluator>`. No `CommandBatch`, `PendingBatch`, or internal `Rc` ever escapes `&mut self`
-// (callers only receive plain integer `ScoreTicket`/`FpTicket` handles), and Apple Metal's `MTLDevice` /
-// `MTLCommandQueue` / `MTLBuffer` / `MTLCommandBuffer` objects are thread-safe under exclusive (`Mutex`) access.
-unsafe impl Send for GpuSession {}
-
-impl GpuSession {
-    fn try_new() -> Result<Self, String> {
-        let mut ctx = MetalContext::empty()?;
-        if !ctx.has_device() {
-            return Err("no Metal GPU device".to_string());
-        }
-        ctx.add_libraries(&[SPEC])?;
-        let init_cap = 4096;
-        let cands_buf = ctx.alloc_buffer::<GpuCand>(init_cap)?;
-        let vecs_buf = ctx.alloc_buffer::<GpuVecs>(1)?;
-        let count_buf = ctx.alloc_zeroed::<u32>(1)?;
-        let indices_buf = ctx.alloc_buffer::<u32>(MAX_MATCHES)?;
-        Ok(Self {
-            ctx,
-            cands_buf,
-            vecs_buf,
-            count_buf,
-            indices_buf,
-            cap: init_cap,
-            super_cands_buf: None,
-            super_vecs_buf: None,
-            super_fps_buf: None,
-            super_scores_buf: None,
-            super_cap: 0,
-            super_fp_cap: 0,
-            super_score_cap: 0,
-            score_slots: Vec::with_capacity(SCORE_RING_SLOTS),
-            fp_slots: Vec::with_capacity(FP_RING_SLOTS),
-            stoke_slots: Vec::with_capacity(STOKE_MUT_RING_SLOTS),
-            next_ticket_id: 1,
-        })
-    }
-
-    fn eval_chunk(&mut self, cands: &[GpuCand], vecs: &GpuVecs) -> Result<Vec<u32>, String> {
-        let n = cands.len();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        if n > self.cap {
-            let new_cap = n.next_power_of_two().min(MAX_GPU_BATCH).max(n);
-            self.cands_buf = self.ctx.alloc_buffer::<GpuCand>(new_cap)?;
-            self.cap = new_cap;
-        }
-        self.cands_buf.as_mut_slice()[..n].copy_from_slice(cands);
-        self.vecs_buf.as_mut_slice()[0] = *vecs;
-        self.count_buf.as_mut_slice()[0] = 0;
-
-        let n_u32 = n as u32;
-        let max_m = MAX_MATCHES as u32;
-        let batch = self.ctx.begin_batch()?;
-        batch.bind_pipeline(self.ctx.pipeline(KERNEL_NAME));
-        batch.set_buffer(0, &self.cands_buf);
-        batch.set_buffer(1, &self.vecs_buf);
-        batch.set_buffer(2, &self.count_buf);
-        batch.set_buffer(3, &self.indices_buf);
-        batch.set_bytes(4, &n_u32);
-        batch.set_bytes(5, &max_m);
-        batch.dispatch_threads(n, TG_SIZE);
-        batch.commit_and_wait()?;
-
-        let count = (self.count_buf.as_slice()[0] as usize).min(MAX_MATCHES);
-        let mut out = self.indices_buf.as_slice()[..count].to_vec();
-        out.sort_unstable();
-        Ok(out)
-    }
-
-    fn ensure_super_buffers(&mut self, n: usize, need_fps: bool, need_scores: bool) -> Result<(), String> {
-        if self.super_vecs_buf.is_none() {
-            self.super_vecs_buf = Some(self.ctx.alloc_buffer::<GpuSuperVecs>(1)?);
-        }
-        if n > self.super_cap {
-            let new_cap = n.max(32_768).next_power_of_two().min(MAX_SUPER_GPU_BATCH).max(n);
-            self.super_cands_buf = Some(self.ctx.alloc_buffer::<GpuSuperCand>(new_cap)?);
-            self.super_cap = new_cap;
-        }
-        if need_fps && n > self.super_fp_cap {
-            let new_cap = n.max(32_768).next_power_of_two().min(MAX_SUPER_GPU_BATCH).max(n);
-            self.super_fps_buf = Some(self.ctx.alloc_buffer::<GpuFingerprint>(new_cap)?);
-            self.super_fp_cap = new_cap;
-        }
-        if need_scores && n > self.super_score_cap {
-            let new_cap = n.max(32_768).next_power_of_two().min(MAX_SUPER_SCORE_BATCH).max(n);
-            self.super_scores_buf = Some(self.ctx.alloc_buffer::<GpuScore>(new_cap)?);
-            self.super_score_cap = new_cap;
-        }
-        Ok(())
-    }
-
-    fn eval_super_chunk(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> Result<Vec<u32>, String> {
-        let n = cands.len();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        self.ensure_super_buffers(n, false, false)?;
-        let cbuf = self.super_cands_buf.as_mut().unwrap();
-        let vbuf = self.super_vecs_buf.as_mut().unwrap();
-        cbuf.as_mut_slice()[..n].copy_from_slice(cands);
-        vbuf.as_mut_slice()[0] = *vecs;
-        self.count_buf.as_mut_slice()[0] = 0;
-
-        let n_u32 = n as u32;
-        let max_m = MAX_MATCHES as u32;
-        let batch = self.ctx.begin_batch()?;
-        batch.bind_pipeline(self.ctx.pipeline(SUPER_EVAL_KERNEL));
-        batch.set_buffer(0, cbuf);
-        batch.set_buffer(1, vbuf);
-        batch.set_buffer(2, &self.count_buf);
-        batch.set_buffer(3, &self.indices_buf);
-        batch.set_bytes(4, &n_u32);
-        batch.set_bytes(5, &max_m);
-        batch.dispatch_threads(n, TG_SIZE);
-        batch.commit_and_wait()?;
-
-        let count = (self.count_buf.as_slice()[0] as usize).min(MAX_MATCHES);
-        let mut out = self.indices_buf.as_slice()[..count].to_vec();
-        out.sort_unstable();
-        Ok(out)
-    }
-
-    fn fingerprint_super_chunk_into(
-        &mut self,
-        cands: &[GpuSuperCand],
-        vecs: &GpuSuperVecs,
-        out: &mut Vec<u128>,
-    ) -> Result<(), String> {
-        let n = cands.len();
-        if n == 0 {
-            return Ok(());
-        }
-        self.ensure_super_buffers(n, true, false)?;
-        let cbuf = self.super_cands_buf.as_mut().unwrap();
-        let vbuf = self.super_vecs_buf.as_mut().unwrap();
-        let fbuf = self.super_fps_buf.as_mut().unwrap();
-        cbuf.as_mut_slice()[..n].copy_from_slice(cands);
-        vbuf.as_mut_slice()[0] = *vecs;
-
-        let n_u32 = n as u32;
-        let batch = self.ctx.begin_batch()?;
-        batch.bind_pipeline(self.ctx.pipeline(SUPER_FP_KERNEL));
-        batch.set_buffer(0, cbuf);
-        batch.set_buffer(1, vbuf);
-        batch.set_buffer(2, fbuf);
-        batch.set_bytes(3, &n_u32);
-        batch.dispatch_threads(n, TG_SIZE);
-        batch.commit_and_wait()?;
-
-        out.extend(fbuf.as_slice()[..n].iter().map(|fp| fp.to_u128()));
-        Ok(())
-    }
-
-    fn score_super_chunk_into(
-        &mut self,
-        cands: &[GpuSuperCand],
-        vecs: &GpuSuperVecs,
-        out: &mut Vec<GpuScore>,
-    ) -> Result<(), String> {
-        let n = cands.len();
-        if n == 0 {
-            return Ok(());
-        }
-        self.ensure_super_buffers(n, false, true)?;
-        let cbuf = self.super_cands_buf.as_mut().unwrap();
-        let vbuf = self.super_vecs_buf.as_mut().unwrap();
-        let sbuf = self.super_scores_buf.as_mut().unwrap();
-        cbuf.as_mut_slice()[..n].copy_from_slice(cands);
-        vbuf.as_mut_slice()[0] = *vecs;
-
-        let n_u32 = n as u32;
-        let batch = self.ctx.begin_batch()?;
-        batch.bind_pipeline(self.ctx.pipeline(SUPER_SCORE_KERNEL));
-        batch.set_buffer(0, cbuf);
-        batch.set_buffer(1, vbuf);
-        batch.set_buffer(2, sbuf);
-        batch.set_bytes(3, &n_u32);
-        batch.dispatch_threads(n, TG_SIZE);
-        batch.commit_and_wait()?;
-
-        out.extend_from_slice(&sbuf.as_slice()[..n]);
-        Ok(())
-    }
-
-    fn try_submit_score_chunk(
-        &mut self,
-        cands: &[GpuSuperCand],
-        vecs: &GpuSuperVecs,
-    ) -> Result<Option<ScoreTicket>, String> {
-        let n = cands.len();
-        if n == 0 {
-            return Ok(None);
-        }
-        let slot_idx = if let Some(idx) = self.score_slots.iter().position(|s| s.pending.is_none()) {
-            idx
-        } else if self.score_slots.len() < SCORE_RING_SLOTS {
-            let cap = n.max(32_768).next_power_of_two().min(MAX_SUPER_SCORE_BATCH).max(n);
-            let slot = ScoreSlot {
-                cands_buf: self.ctx.alloc_buffer::<GpuSuperCand>(cap)?,
-                vecs_buf: self.ctx.alloc_buffer::<GpuSuperVecs>(1)?,
-                scores_buf: self.ctx.alloc_buffer::<GpuScore>(cap)?,
-                cap,
-                pending: None,
-            };
-            self.score_slots.push(slot);
-            self.score_slots.len() - 1
-        } else {
-            return Ok(None);
-        };
-
-        if n > self.score_slots[slot_idx].cap {
-            let new_cap = n.max(32_768).next_power_of_two().min(MAX_SUPER_SCORE_BATCH).max(n);
-            self.score_slots[slot_idx].cands_buf = self.ctx.alloc_buffer::<GpuSuperCand>(new_cap)?;
-            self.score_slots[slot_idx].scores_buf = self.ctx.alloc_buffer::<GpuScore>(new_cap)?;
-            self.score_slots[slot_idx].cap = new_cap;
-        }
-        let slot = &mut self.score_slots[slot_idx];
-        slot.cands_buf.as_mut_slice()[..n].copy_from_slice(cands);
-        slot.vecs_buf.as_mut_slice()[0] = *vecs;
-
-        let n_u32 = n as u32;
-        let batch = self.ctx.begin_batch()?;
-        batch.bind_pipeline(self.ctx.pipeline(SUPER_SCORE_KERNEL));
-        batch.set_buffer(0, &slot.cands_buf);
-        batch.set_buffer(1, &slot.vecs_buf);
-        batch.set_buffer(2, &slot.scores_buf);
-        batch.set_bytes(3, &n_u32);
-        batch.dispatch_threads(n, TG_SIZE);
-        let pending = batch.commit();
-
-        let ticket_id = self.next_ticket_id;
-        self.next_ticket_id = self.next_ticket_id.wrapping_add(1).max(1);
-        slot.pending = Some((ticket_id, n, pending));
-        Ok(Some(ScoreTicket { ticket_id, slot: slot_idx, n }))
-    }
-
-    fn is_score_ready(&self, ticket: ScoreTicket) -> bool {
-        self.score_slots
-            .get(ticket.slot)
-            .and_then(|s| s.pending.as_ref())
-            .is_none_or(|(tid, _, p)| *tid != ticket.ticket_id || p.is_complete())
-    }
-
-    fn collect_score_into(&mut self, ticket: ScoreTicket, out: &mut Vec<GpuScore>) -> Result<(), String> {
-        let Some(slot) = self.score_slots.get_mut(ticket.slot) else {
-            return Err("invalid GPU score slot".to_string());
-        };
-        let Some((tid, n, pending)) = slot.pending.take() else {
-            return Err("GPU score slot already collected".to_string());
-        };
-        if tid != ticket.ticket_id {
-            slot.pending = Some((tid, n, pending));
-            return Err("stale GPU score ticket".to_string());
-        }
-        pending.wait()?;
-        out.clear();
-        out.extend_from_slice(&slot.scores_buf.as_slice()[..n]);
-        Ok(())
-    }
-
-    fn try_submit_fp_chunk(
-        &mut self,
-        cands: &[GpuSuperCand],
-        vecs: &GpuSuperVecs,
-    ) -> Result<Option<FpTicket>, String> {
-        let n = cands.len();
-        if n == 0 {
-            return Ok(None);
-        }
-        let slot_idx = if let Some(idx) = self.fp_slots.iter().position(|s| s.pending.is_none()) {
-            idx
-        } else if self.fp_slots.len() < FP_RING_SLOTS {
-            let cap = n.max(32_768).next_power_of_two().min(MAX_SUPER_GPU_BATCH).max(n);
-            let slot = FpSlot {
-                cands_buf: self.ctx.alloc_buffer::<GpuSuperCand>(cap)?,
-                vecs_buf: self.ctx.alloc_buffer::<GpuSuperVecs>(1)?,
-                fps_buf: self.ctx.alloc_buffer::<GpuFingerprint>(cap)?,
-                cap,
-                pending: None,
-            };
-            self.fp_slots.push(slot);
-            self.fp_slots.len() - 1
-        } else {
-            return Ok(None);
-        };
-
-        if n > self.fp_slots[slot_idx].cap {
-            let new_cap = n.max(32_768).next_power_of_two().min(MAX_SUPER_GPU_BATCH).max(n);
-            self.fp_slots[slot_idx].cands_buf = self.ctx.alloc_buffer::<GpuSuperCand>(new_cap)?;
-            self.fp_slots[slot_idx].fps_buf = self.ctx.alloc_buffer::<GpuFingerprint>(new_cap)?;
-            self.fp_slots[slot_idx].cap = new_cap;
-        }
-        let slot = &mut self.fp_slots[slot_idx];
-        slot.cands_buf.as_mut_slice()[..n].copy_from_slice(cands);
-        slot.vecs_buf.as_mut_slice()[0] = *vecs;
-
-        let n_u32 = n as u32;
-        let batch = self.ctx.begin_batch()?;
-        batch.bind_pipeline(self.ctx.pipeline(SUPER_FP_KERNEL));
-        batch.set_buffer(0, &slot.cands_buf);
-        batch.set_buffer(1, &slot.vecs_buf);
-        batch.set_buffer(2, &slot.fps_buf);
-        batch.set_bytes(3, &n_u32);
-        batch.dispatch_threads(n, TG_SIZE);
-        let pending = batch.commit();
-
-        let ticket_id = self.next_ticket_id;
-        self.next_ticket_id = self.next_ticket_id.wrapping_add(1).max(1);
-        slot.pending = Some((ticket_id, n, pending));
-        Ok(Some(FpTicket { ticket_id, slot: slot_idx, n }))
-    }
-
-    fn is_fp_ready(&self, ticket: FpTicket) -> bool {
-        self.fp_slots
-            .get(ticket.slot)
-            .and_then(|s| s.pending.as_ref())
-            .is_none_or(|(tid, _, p)| *tid != ticket.ticket_id || p.is_complete())
-    }
-
-    fn collect_fp_into(&mut self, ticket: FpTicket, out: &mut Vec<u128>) -> Result<(), String> {
-        let Some(slot) = self.fp_slots.get_mut(ticket.slot) else {
-            return Err("invalid GPU fp slot".to_string());
-        };
-        let Some((tid, n, pending)) = slot.pending.take() else {
-            return Err("GPU fp slot already collected".to_string());
-        };
-        if tid != ticket.ticket_id {
-            slot.pending = Some((tid, n, pending));
-            return Err("stale GPU fp ticket".to_string());
-        }
-        pending.wait()?;
-        out.clear();
-        out.reserve(n);
-        out.extend(slot.fps_buf.as_slice()[..n].iter().map(|fp| fp.to_u128()));
-        Ok(())
-    }
-
-    fn try_submit_stoke_mutate(
-        &mut self,
-        seeds: &[GpuSuperCand],
-        vecs: &GpuSuperVecs,
-        params: &GpuStokeParams,
-    ) -> Result<Option<StokeMutTicket>, String> {
-        let n_seeds = seeds.len().min(MAX_GPU_STOKE_SEEDS);
-        let n_cands = params.n_cands as usize;
-        if n_seeds == 0 || n_cands == 0 {
-            return Ok(None);
-        }
-        let slot_idx = if let Some(idx) = self.stoke_slots.iter().position(|s| s.pending.is_none()) {
-            idx
-        } else if self.stoke_slots.len() < STOKE_MUT_RING_SLOTS {
-            let slot = StokeMutSlot {
-                seeds_buf: self.ctx.alloc_buffer::<GpuSuperCand>(MAX_GPU_STOKE_SEEDS)?,
-                vecs_buf: self.ctx.alloc_buffer::<GpuSuperVecs>(1)?,
-                params_buf: self.ctx.alloc_buffer::<GpuStokeParams>(1)?,
-                counts_buf: self.ctx.alloc_zeroed::<u32>(GPU_STOKE_COUNT_WORDS)?,
-                hits_buf: self.ctx.alloc_buffer::<GpuStokeHit>(MAX_GPU_STOKE_HITS)?,
-                pending: None,
-            };
-            self.stoke_slots.push(slot);
-            self.stoke_slots.len() - 1
-        } else {
-            return Ok(None);
-        };
-
-        let slot = &mut self.stoke_slots[slot_idx];
-        slot.seeds_buf.as_mut_slice()[..n_seeds].copy_from_slice(&seeds[..n_seeds]);
-        slot.vecs_buf.as_mut_slice()[0] = *vecs;
-        let mut p = *params;
-        p.n_seeds = n_seeds as u32;
-        p.n_trials = p.n_trials.clamp(1, 8);
-        slot.params_buf.as_mut_slice()[0] = p;
-        slot.counts_buf.as_mut_slice()[..GPU_STOKE_COUNT_WORDS].fill(0);
-
-        let batch = self.ctx.begin_batch()?;
-        batch.bind_pipeline(self.ctx.pipeline(SUPER_STOKE_MUT_KERNEL));
-        batch.set_buffer(0, &slot.seeds_buf);
-        batch.set_buffer(1, &slot.vecs_buf);
-        batch.set_buffer(2, &slot.params_buf);
-        batch.set_buffer(3, &slot.counts_buf);
-        batch.set_buffer(4, &slot.hits_buf);
-        batch.dispatch_threads(n_cands, STOKE_TG_SIZE);
-        let pending = batch.commit();
-
-        let ticket_id = self.next_ticket_id;
-        self.next_ticket_id = self.next_ticket_id.wrapping_add(1).max(1);
-        slot.pending = Some((ticket_id, pending));
-        let total_cands = n_cands.saturating_mul(p.n_trials as usize);
-        Ok(Some(StokeMutTicket { ticket_id, slot: slot_idx, n_cands: total_cands }))
-    }
-
-    fn is_stoke_mutate_ready(&self, ticket: StokeMutTicket) -> bool {
-        self.stoke_slots
-            .get(ticket.slot)
-            .and_then(|s| s.pending.as_ref())
-            .is_none_or(|(tid, p)| *tid != ticket.ticket_id || p.is_complete())
-    }
-
-    fn collect_stoke_mutate_into(
-        &mut self,
-        ticket: StokeMutTicket,
-        out_hits: &mut Vec<GpuStokeHit>,
-    ) -> Result<(), String> {
-        let Some(slot) = self.stoke_slots.get_mut(ticket.slot) else {
-            return Err("invalid GPU stoke slot".to_string());
-        };
-        let Some((tid, pending)) = slot.pending.take() else {
-            return Err("GPU stoke slot already collected".to_string());
-        };
-        if tid != ticket.ticket_id {
-            slot.pending = Some((tid, pending));
-            return Err("stale GPU stoke ticket".to_string());
-        }
-        pending.wait()?;
-        let counts = slot.counts_buf.as_slice();
-        let n_short = (counts[0] as usize).min(MAX_GPU_STOKE_SHORT_HITS);
-        let n_eq = (counts[1] as usize).min(MAX_GPU_STOKE_EQ_HITS);
-        let hits = slot.hits_buf.as_slice();
-        out_hits.clear();
-        out_hits.reserve(n_short + n_eq + MAX_GPU_STOKE_NEAR_HITS);
-        // Tier 0 strictly-shorter zero-error wins FIRST, then Tier 1 equal-length zero-error variants,
-        // then Tier 2 per-island stratified near-misses!
-        out_hits.extend_from_slice(&hits[..n_short]);
-        out_hits.extend_from_slice(&hits[MAX_GPU_STOKE_SHORT_HITS..MAX_GPU_STOKE_SHORT_HITS + n_eq]);
-        for bin in 0..GPU_STOKE_NEAR_BINS {
-            let n_bin = (counts[2 + bin] as usize).min(GPU_STOKE_NEAR_PER_BIN);
-            if n_bin > 0 {
-                let base = MAX_GPU_STOKE_ZERO_HITS + bin * GPU_STOKE_NEAR_PER_BIN;
-                out_hits.extend_from_slice(&hits[base..base + n_bin]);
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Candidate batch evaluator with lazy Metal GPU initialization and automatic bit-exact CPU fallback.
+/// Evaluates batches of programs on the GPU, or on the CPU with the same results.
 pub struct Evaluator {
     use_gpu: bool,
     gpu_init_tried: bool,
     gpu_init_err: Option<String>,
-    gpu: Option<GpuSession>,
+    gpu: Option<Session>,
     gpu_dispatches: u64,
     gpu_cands_eval: u64,
 }
@@ -1390,7 +948,7 @@ pub struct Evaluator {
 impl Evaluator {
     pub fn new(use_gpu: bool) -> Self {
         Self {
-            use_gpu: use_gpu && !gpu_disabled_by_env(),
+            use_gpu: use_gpu && (!gpu_disabled_by_env() || twin_by_env()),
             gpu_init_tried: false,
             gpu_init_err: None,
             gpu: None,
@@ -1399,31 +957,41 @@ impl Evaluator {
         }
     }
 
-    /// Total Metal GPU compute dispatches completed by this evaluator.
+    /// The CPU versions of the kernels behind the GPU's queue.
+    pub fn twin() -> Self {
+        Self { use_gpu: true, gpu_init_tried: true, gpu: Some(Session::twin()), ..Self::new(false) }
+    }
+
+    /// Command buffers handed in so far.
     #[inline]
     pub const fn gpu_dispatches(&self) -> u64 {
         self.gpu_dispatches
     }
 
-    /// Total candidates evaluated on Metal GPU by this evaluator.
+    /// Programs evaluated in them.
     #[inline]
     pub const fn gpu_cands_eval(&self) -> u64 {
         self.gpu_cands_eval
     }
 
-    /// Returns `(gpu_dispatches, gpu_cands_eval)` live GPU telemetry.
+    /// `(gpu_dispatches, gpu_cands_eval)`.
     #[inline]
     pub const fn telemetry(&self) -> (u64, u64) {
         (self.gpu_dispatches, self.gpu_cands_eval)
     }
 
-    /// Returns whether a Metal GPU session is active (initializes lazily if requested).
+    /// What the command buffers took, by kernel.
+    pub fn session(&self) -> Option<&Session> {
+        self.gpu.as_ref()
+    }
+
+    /// Whether batches go to the GPU (starts it if they may).
     pub fn has_gpu(&mut self) -> bool {
         self.ensure_gpu();
         self.gpu.is_some()
     }
 
-    /// Returns the Metal initialization error if GPU setup failed and fell back to CPU.
+    /// Why they do not.
     pub fn gpu_init_error(&mut self) -> Option<&str> {
         self.ensure_gpu();
         self.gpu_init_err.as_deref()
@@ -1434,469 +1002,457 @@ impl Evaluator {
             return;
         }
         self.gpu_init_tried = true;
-        match GpuSession::try_new() {
+        match if twin_by_env() { Ok(Session::twin()) } else { Session::new() } {
             Ok(sess) => self.gpu = Some(sess),
             Err(e) => self.gpu_init_err = Some(e),
         }
     }
 
-    /// Evaluates legacy `cands` against `vecs`, automatically dispatching to Metal GPU when `cands.len() >= GPU_MIN_BATCH`.
-    pub fn eval_batch(&mut self, cands: &[GpuCand], vecs: &GpuVecs) -> (Vec<u32>, bool) {
-        if cands.is_empty() {
-            return (Vec::new(), false);
+    /// No batch waits longer than this for a GPU that another process has.
+    pub fn wait_until(&mut self, until: Option<std::time::Instant>) {
+        self.ensure_gpu();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.until = until;
         }
-        if self.use_gpu && cands.len() >= GPU_MIN_BATCH {
-            self.ensure_gpu();
-            if let Some(sess) = self.gpu.as_mut() {
-                let mut all = Vec::new();
-                let mut ok = true;
-                let mut dispatches = 0u64;
-                let mut evaluated = 0u64;
-                for (chunk_idx, chunk) in cands.chunks(MAX_GPU_BATCH).enumerate() {
-                    let base = (chunk_idx * MAX_GPU_BATCH) as u32;
-                    match sess.eval_chunk(chunk, vecs) {
-                        Ok(mut hits) => {
-                            dispatches += 1;
-                            evaluated += chunk.len() as u64;
-                            for h in &mut hits {
-                                *h += base;
-                            }
-                            all.extend(hits);
-                        }
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                self.gpu_dispatches += dispatches;
-                self.gpu_cands_eval += evaluated;
-                if ok {
-                    return (all, true);
-                }
+    }
+
+    /// A batch that failed is a bug or a GPU in trouble: the rest runs on the CPU.
+    fn failed<T>(&mut self, r: Result<T, String>) -> Result<T, String> {
+        if let Err(e) = &r
+            && e != OUT_OF_TIME
+        {
+            self.gpu = None;
+            self.gpu_init_err = Some(e.clone());
+        }
+        r
+    }
+
+    /// Hands `part` of the programs, all of `cands`, to `kernel`; `None` when the queue is full or there is no GPU.
+    fn submit<C: Copy, V: Copy>(&mut self, kernel: Kernel, cands: &[C], vecs: &V, part: Part) -> Option<Ticket> {
+        let n = cands.len();
+        let run = Run { n: n as u32, max_matches: MAX_MATCHES as u32, cap: part.cap, pad: 0 };
+        let job = Job {
+            kernel,
+            input: bytes(cands),
+            vecs: bytes(std::slice::from_ref(vecs)),
+            params: bytes(std::slice::from_ref(&run)),
+            out: match kernel {
+                Kernel::Batch | Kernel::Super => MAX_MATCHES * 4,
+                Kernel::Print => n * size_of::<GpuFingerprint>(),
+                _ => n * size_of::<GpuScore>(),
+            },
+            threads: n,
+            cap: part.cap,
+            pool: part.pool,
+        };
+        self.hand_in(&job, n)
+    }
+
+    fn hand_in(&mut self, job: &Job, n_cands: usize) -> Option<Ticket> {
+        let r = self.gpu.as_mut()?.submit(job, n_cands);
+        let t = self.failed(r).ok()??;
+        self.gpu_dispatches += 1;
+        self.gpu_cands_eval += n_cands as u64;
+        Some(t)
+    }
+
+    /// `cands` through `kernel`, in as many command buffers as they need, `read` in their order. `false` (and nothing to
+    /// be used of what was read) if there is no GPU or it failed.
+    fn run<C: Copy, V: Copy>(
+        &mut self,
+        kernel: Kernel,
+        cands: &[C],
+        vecs: &V,
+        need: impl Fn(&C) -> u32,
+        mut read: impl FnMut(usize, usize, &Slot) -> bool,
+    ) -> bool {
+        self.ensure_gpu();
+        let mut parts = bound::split(kernel, cands.iter().map(need), MAX_THREADS).into_iter().peekable();
+        let mut waiting = std::collections::VecDeque::new();
+        let mut at = 0;
+        loop {
+            if let Some(&p) = parts.peek()
+                && let Some(t) = self.submit(kernel, &cands[at..at + p.threads], vecs, p)
+            {
+                waiting.push_back((at, t));
+                at += p.threads;
+                parts.next();
+                continue;
             }
+            let Some((first, t)) = waiting.pop_front() else {
+                return parts.peek().is_none();
+            };
+            let Some(sess) = self.gpu.as_mut() else {
+                return false;
+            };
+            let r = sess.collect(t, |s| read(first, t.n_cands, s));
+            if self.failed(r) != Ok(true) {
+                // (What is still queued is freed too.)
+                while let (Some((_, t)), Some(sess)) = (waiting.pop_front(), self.gpu.as_mut()) {
+                    let _ = sess.collect(t, |_| ());
+                }
+                return false;
+            }
+        }
+    }
+
+    /// The matches of `superopt_eval_batch` or `superopt_eval_super`.
+    fn matches<C: Copy, V: Copy>(
+        &mut self,
+        kernel: Kernel,
+        cands: &[C],
+        vecs: &V,
+        need: impl Fn(&C) -> u32,
+    ) -> Option<Vec<u32>> {
+        let mut all = vec![];
+        let ok = self.run(kernel, cands, vecs, need, |first, _, s| {
+            // (More than fit: which ones are there depends on the threads' order.)
+            let n = s.counts.as_slice()[0] as usize;
+            let mut some = view::<u32>(&s.out, n.min(MAX_MATCHES)).to_vec();
+            some.sort_unstable();
+            all.extend(some.iter().map(|&m| m + first as u32));
+            n <= MAX_MATCHES
+        });
+        ok.then_some(all)
+    }
+
+    /// The programs of `cands` that are right on every vector, and whether the GPU said so.
+    pub fn eval_batch(&mut self, cands: &[GpuCand], vecs: &GpuVecs) -> (Vec<u32>, bool) {
+        if self.use_gpu
+            && cands.len() >= GPU_MIN_BATCH
+            && let Some(m) = self.matches(Kernel::Batch, cands, vecs, |c| bound::batch_steps(c, vecs).1)
+        {
+            return (m, true);
         }
         (eval_batch_cpu(cands, vecs), false)
     }
 
-    /// Forces legacy Metal GPU evaluation even on small batches (for GPU == CPU parity tests).
+    /// The same on the GPU, however few they are (tests).
     pub fn eval_batch_force_gpu(&mut self, cands: &[GpuCand], vecs: &GpuVecs) -> Result<Vec<u32>, String> {
-        self.ensure_gpu();
-        let sess = self.gpu.as_mut().ok_or_else(|| "Metal GPU unavailable or disabled".to_string())?;
-        let mut all = Vec::new();
-        let mut dispatches = 0u64;
-        let mut evaluated = 0u64;
-        for (chunk_idx, chunk) in cands.chunks(MAX_GPU_BATCH).enumerate() {
-            let base = (chunk_idx * MAX_GPU_BATCH) as u32;
-            let mut hits = sess.eval_chunk(chunk, vecs)?;
-            dispatches += 1;
-            evaluated += chunk.len() as u64;
-            for h in &mut hits {
-                *h += base;
-            }
-            all.extend(hits);
-        }
-        self.gpu_dispatches += dispatches;
-        self.gpu_cands_eval += evaluated;
-        Ok(all)
+        let r = self.matches(Kernel::Batch, cands, vecs, |c| bound::batch_steps(c, vecs).1);
+        r.ok_or_else(|| self.why_not())
     }
 
-    /// Evaluates up to `262,144` Wave 65 `GpuSuperCand`s per Metal dispatch against `vecs` with automatic
-    /// Rule-0 `< 50 ms` chunking and bit-exact CPU fallback. Returns `(matching_indices, used_gpu)`.
+    /// The programs of `cands` that are right on every vector, and whether the GPU said so.
     pub fn eval_super_batch(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> (Vec<u32>, bool) {
-        if cands.is_empty() {
-            return (Vec::new(), false);
-        }
-        if self.use_gpu && cands.len() >= GPU_MIN_BATCH {
-            self.ensure_gpu();
-            if let Some(sess) = self.gpu.as_mut() {
-                let mut all = Vec::new();
-                let mut ok = true;
-                let mut dispatches = 0u64;
-                let mut evaluated = 0u64;
-                for (chunk_idx, chunk) in cands.chunks(MAX_SUPER_GPU_BATCH).enumerate() {
-                    let base = (chunk_idx * MAX_SUPER_GPU_BATCH) as u32;
-                    match sess.eval_super_chunk(chunk, vecs) {
-                        Ok(mut hits) => {
-                            dispatches += 1;
-                            evaluated += chunk.len() as u64;
-                            for h in &mut hits {
-                                *h += base;
-                            }
-                            all.extend(hits);
-                        }
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                self.gpu_dispatches += dispatches;
-                self.gpu_cands_eval += evaluated;
-                if ok {
-                    return (all, true);
-                }
-            }
+        if self.use_gpu
+            && cands.len() >= GPU_MIN_BATCH
+            && let Some(m) = self.matches(Kernel::Super, cands, vecs, |c| bound::super_steps(c, vecs).1)
+        {
+            return (m, true);
         }
         (eval_super_batch_cpu(cands, vecs), false)
     }
 
-    /// Forces Wave 65 `superopt_eval_super` Metal GPU execution (for bit-exact GPU == CPU verification).
+    /// The same on the GPU, however few they are (tests).
     pub fn eval_super_batch_force_gpu(
         &mut self,
         cands: &[GpuSuperCand],
         vecs: &GpuSuperVecs,
     ) -> Result<Vec<u32>, String> {
-        self.ensure_gpu();
-        let sess = self.gpu.as_mut().ok_or_else(|| "Metal GPU unavailable or disabled".to_string())?;
-        let mut all = Vec::new();
-        let mut dispatches = 0u64;
-        let mut evaluated = 0u64;
-        for (chunk_idx, chunk) in cands.chunks(MAX_SUPER_GPU_BATCH).enumerate() {
-            let base = (chunk_idx * MAX_SUPER_GPU_BATCH) as u32;
-            let mut hits = sess.eval_super_chunk(chunk, vecs)?;
-            dispatches += 1;
-            evaluated += chunk.len() as u64;
-            for h in &mut hits {
-                *h += base;
-            }
-            all.extend(hits);
-        }
-        self.gpu_dispatches += dispatches;
-        self.gpu_cands_eval += evaluated;
-        Ok(all)
+        let r = self.matches(Kernel::Super, cands, vecs, |c| bound::super_steps(c, vecs).1);
+        r.ok_or_else(|| self.why_not())
     }
 
-    /// Zero-allocation variant of [`Self::fingerprint_super_batch`] that writes directly into a caller-reused
-    /// `out` buffer (eliminating per-batch `Vec<u128>` heap churn in Obs-Equiv hot loops). Returns `used_gpu`.
+    fn why_not(&self) -> String {
+        self.gpu_init_err.clone().unwrap_or_else(|| "no GPU, or more matches than fit".to_string())
+    }
+
+    /// The fingerprint of every program's values into `out`; whether the GPU computed them.
     pub fn fingerprint_super_batch_into(
         &mut self,
         cands: &[GpuSuperCand],
         vecs: &GpuSuperVecs,
         out: &mut Vec<u128>,
     ) -> bool {
-        out.clear();
-        if cands.is_empty() {
-            return false;
+        let gpu = self.use_gpu && cands.len() >= GPU_MIN_BATCH && self.prints(cands, vecs, out);
+        if !gpu {
+            out.clear();
+            out.extend(fingerprint_super_batch_cpu(cands, vecs));
         }
-        out.reserve(cands.len());
-        if self.use_gpu && cands.len() >= GPU_MIN_BATCH {
-            self.ensure_gpu();
-            if let Some(sess) = self.gpu.as_mut() {
-                let chunk_sz = if vecs.n_vecs > 32 { MAX_SUPER_FP_DENSE_BATCH } else { MAX_SUPER_GPU_BATCH };
-                let mut ok = true;
-                let mut dispatches = 0u64;
-                let mut evaluated = 0u64;
-                for chunk in cands.chunks(chunk_sz) {
-                    match sess.fingerprint_super_chunk_into(chunk, vecs, out) {
-                        Ok(()) => {
-                            dispatches += 1;
-                            evaluated += chunk.len() as u64;
-                        }
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                self.gpu_dispatches += dispatches;
-                self.gpu_cands_eval += evaluated;
-                if ok {
-                    return true;
-                }
-                out.clear();
-            }
-        }
-        out.extend(fingerprint_super_batch_cpu(cands, vecs));
-        false
+        gpu
     }
 
-    /// Computes exact 128-bit Observational-Equivalence semantic fingerprints for `cands` in parallel on Metal GPU
-    /// (up to `262,144` cands/dispatch when `n_vecs <= 32`, `65,536`/dispatch when `n_vecs > 32` to stay strictly
-    /// `< 50 ms` Rule-0 safe) with 100% bit-exact CPU fallback. Returns `(fingerprints, used_gpu)`.
+    fn prints(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs, out: &mut Vec<u128>) -> bool {
+        out.clear();
+        self.run(Kernel::Print, cands, vecs, |c| bound::super_steps(c, vecs).1, |_, n, s| {
+            read_prints(s, n, out);
+            true
+        })
+    }
+
+    /// The fingerprints, and whether the GPU computed them.
     pub fn fingerprint_super_batch(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> (Vec<u128>, bool) {
         let mut out = Vec::with_capacity(cands.len());
         let used_gpu = self.fingerprint_super_batch_into(cands, vecs, &mut out);
         (out, used_gpu)
     }
 
-    /// Forces Wave 65 `superopt_fingerprint_super` Metal GPU execution (for bit-exact GPU == CPU verification).
+    /// The same on the GPU, however few they are (tests).
     pub fn fingerprint_super_batch_force_gpu(
         &mut self,
         cands: &[GpuSuperCand],
         vecs: &GpuSuperVecs,
     ) -> Result<Vec<u128>, String> {
-        self.ensure_gpu();
-        let sess = self.gpu.as_mut().ok_or_else(|| "Metal GPU unavailable or disabled".to_string())?;
-        let chunk_sz = if vecs.n_vecs > 32 { MAX_SUPER_FP_DENSE_BATCH } else { MAX_SUPER_GPU_BATCH };
-        let mut all = Vec::with_capacity(cands.len());
-        let mut dispatches = 0u64;
-        let mut evaluated = 0u64;
-        for chunk in cands.chunks(chunk_sz) {
-            sess.fingerprint_super_chunk_into(chunk, vecs, &mut all)?;
-            dispatches += 1;
-            evaluated += chunk.len() as u64;
-        }
-        self.gpu_dispatches += dispatches;
-        self.gpu_cands_eval += evaluated;
-        Ok(all)
+        let mut out = vec![];
+        if self.prints(cands, vecs, &mut out) { Ok(out) } else { Err(self.why_not()) }
     }
 
-    /// Zero-allocation variant of [`Self::score_super_batch`] writing directly into a caller-reused `out` buffer
-    /// (eliminating per-generation `Vec<GpuScore>` heap churn in STOKE-PT hot loops). Returns `used_gpu`.
+    /// How far every program's values are from the wanted ones into `out`; whether the GPU computed it.
     pub fn score_super_batch_into(
         &mut self,
         cands: &[GpuSuperCand],
         vecs: &GpuSuperVecs,
         out: &mut Vec<GpuScore>,
     ) -> bool {
-        out.clear();
-        if cands.is_empty() {
-            return false;
+        let gpu = self.use_gpu && cands.len() >= GPU_MIN_BATCH && self.scores(cands, vecs, out);
+        if !gpu {
+            out.clear();
+            out.extend(score_super_batch_cpu(cands, vecs));
         }
-        out.reserve(cands.len());
-        if self.use_gpu && cands.len() >= GPU_MIN_BATCH {
-            self.ensure_gpu();
-            if let Some(sess) = self.gpu.as_mut() {
-                let chunk_sz = if vecs.n_vecs > 32 {
-                    MAX_SUPER_SCORE_DENSE_BATCH
-                } else {
-                    MAX_SUPER_SCORE_BATCH
-                };
-                let mut ok = true;
-                let mut dispatches = 0u64;
-                let mut evaluated = 0u64;
-                for chunk in cands.chunks(chunk_sz) {
-                    match sess.score_super_chunk_into(chunk, vecs, out) {
-                        Ok(()) => {
-                            dispatches += 1;
-                            evaluated += chunk.len() as u64;
-                        }
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                self.gpu_dispatches += dispatches;
-                self.gpu_cands_eval += evaluated;
-                if ok {
-                    return true;
-                }
-                out.clear();
-            }
-        }
-        out.extend(score_super_batch_cpu(cands, vecs));
-        false
+        gpu
     }
 
-    /// Scores `cands` against `vecs` using `superopt_score_super_batch` (Hamming + scalar log-arith distance +
-    /// mismatch count) on Metal GPU, chunked at `65,536` (`n_vecs <= 32`) or `32,768` (`n_vecs > 32`) to stay
-    /// `~2-15 ms << 100 ms` Rule-0 safe, with 100% bit-exact CPU fallback. Returns `(scores, used_gpu)`.
+    fn scores(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs, out: &mut Vec<GpuScore>) -> bool {
+        out.clear();
+        self.run(Kernel::Score, cands, vecs, |c| bound::super_steps(c, vecs).1, |_, n, s| {
+            out.extend_from_slice(view(&s.out, n));
+            true
+        })
+    }
+
+    /// The scores, and whether the GPU computed them.
     pub fn score_super_batch(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> (Vec<GpuScore>, bool) {
         let mut out = Vec::with_capacity(cands.len());
         let used_gpu = self.score_super_batch_into(cands, vecs, &mut out);
         (out, used_gpu)
     }
 
-    /// Forces `superopt_score_super_batch` Metal GPU execution (for bit-exact GPU == CPU parity verification).
+    /// The same on the GPU, however few they are (tests).
     pub fn score_super_batch_force_gpu(
         &mut self,
         cands: &[GpuSuperCand],
         vecs: &GpuSuperVecs,
     ) -> Result<Vec<GpuScore>, String> {
-        self.ensure_gpu();
-        let sess = self.gpu.as_mut().ok_or_else(|| "Metal GPU unavailable or disabled".to_string())?;
-        let chunk_sz = if vecs.n_vecs > 32 {
-            MAX_SUPER_SCORE_DENSE_BATCH
-        } else {
-            MAX_SUPER_SCORE_BATCH
-        };
-        let mut all = Vec::with_capacity(cands.len());
-        let mut dispatches = 0u64;
-        let mut evaluated = 0u64;
-        for chunk in cands.chunks(chunk_sz) {
-            sess.score_super_chunk_into(chunk, vecs, &mut all)?;
-            dispatches += 1;
-            evaluated += chunk.len() as u64;
-        }
-        self.gpu_dispatches += dispatches;
-        self.gpu_cands_eval += evaluated;
-        Ok(all)
+        let mut out = vec![];
+        if self.scores(cands, vecs, &mut out) { Ok(out) } else { Err(self.why_not()) }
     }
 
-    /// Submits a single Rule-0-safe (`<= 32k`/`65k`) `superopt_score_super_batch` dispatch to an available
-    /// ring-buffered Metal slot and returns immediately WITHOUT waiting on the GPU, allowing CPU proposal
-    /// generation to overlap 100% with Metal GPU execution! Returns `None` if GPU is disabled, batch is outside
-    /// single-dispatch bounds, or all `SCORE_RING_SLOTS` are currently in flight.
-    pub fn try_submit_score_super(
-        &mut self,
-        cands: &[GpuSuperCand],
-        vecs: &GpuSuperVecs,
-    ) -> Option<ScoreTicket> {
-        let max_chunk = if vecs.n_vecs > 32 {
-            MAX_SUPER_SCORE_DENSE_BATCH
-        } else {
-            MAX_SUPER_SCORE_BATCH
-        };
-        if !self.use_gpu || cands.len() < GPU_MIN_BATCH || cands.len() > max_chunk {
+    /// Hands in a batch without waiting for it, if it fits one command buffer and the queue has room.
+    fn try_submit(&mut self, kernel: Kernel, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> Option<Ticket> {
+        if !self.use_gpu || cands.len() < GPU_MIN_BATCH {
             return None;
         }
         self.ensure_gpu();
-        let sess = self.gpu.as_mut()?;
-        match sess.try_submit_score_chunk(cands, vecs) {
-            Ok(Some(ticket)) => {
-                self.gpu_dispatches += 1;
-                self.gpu_cands_eval += ticket.n as u64;
-                Some(ticket)
-            }
+        self.gpu.as_ref()?;
+        match bound::split(kernel, cands.iter().map(|c| bound::super_steps(c, vecs).1), MAX_THREADS)[..] {
+            [part] => self.submit(kernel, cands, vecs, part),
             _ => None,
         }
     }
 
-    /// Non-blocking completion check for an in-flight [`ScoreTicket`].
-    #[inline]
-    pub fn is_score_super_ready(&self, ticket: ScoreTicket) -> bool {
-        self.gpu.as_ref().is_none_or(|s| s.is_score_ready(ticket))
+    pub fn try_submit_score_super(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> Option<ScoreTicket> {
+        self.try_submit(Kernel::Score, cands, vecs)
     }
 
-    /// Waits (if not already finished) and copies results for `ticket` into `out`, freeing the GPU ring slot.
-    pub fn collect_score_super_into(
-        &mut self,
-        ticket: ScoreTicket,
-        out: &mut Vec<GpuScore>,
-    ) -> Result<(), String> {
-        let sess = self.gpu.as_mut().ok_or_else(|| "Metal GPU unavailable".to_string())?;
-        sess.collect_score_into(ticket, out)
+    pub fn try_submit_fingerprint_super(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> Option<FpTicket> {
+        self.try_submit(Kernel::Print, cands, vecs)
     }
 
-    /// Non-blocking submission of a single Rule-0-safe `superopt_fingerprint_super` dispatch into an `FpSlot`.
-    pub fn try_submit_fingerprint_super(
-        &mut self,
-        cands: &[GpuSuperCand],
-        vecs: &GpuSuperVecs,
-    ) -> Option<FpTicket> {
-        let max_chunk = if vecs.n_vecs > 32 {
-            MAX_SUPER_FP_DENSE_BATCH
-        } else {
-            MAX_SUPER_GPU_BATCH
-        };
-        if !self.use_gpu || cands.len() < GPU_MIN_BATCH || cands.len() > max_chunk {
-            return None;
-        }
-        self.ensure_gpu();
-        let sess = self.gpu.as_mut()?;
-        match sess.try_submit_fp_chunk(cands, vecs) {
-            Ok(Some(ticket)) => {
-                self.gpu_dispatches += 1;
-                self.gpu_cands_eval += ticket.n as u64;
-                Some(ticket)
-            }
-            _ => None,
-        }
+    /// Whether a batch is done (or its GPU gone).
+    pub fn is_ready(&mut self, ticket: Ticket) -> bool {
+        self.gpu.as_mut().is_none_or(|s| s.ready(ticket))
     }
 
-    /// Non-blocking completion check for an in-flight [`FpTicket`].
-    #[inline]
-    pub fn is_fingerprint_super_ready(&self, ticket: FpTicket) -> bool {
-        self.gpu.as_ref().is_none_or(|s| s.is_fp_ready(ticket))
+    /// Waits for a batch and takes what `read` makes of its buffers.
+    fn collect<R>(&mut self, ticket: Ticket, read: impl FnOnce(&Slot) -> R) -> Result<R, String> {
+        let sess = self.gpu.as_mut().ok_or_else(|| "no GPU".to_string())?;
+        let r = sess.collect(ticket, read);
+        self.failed(r)
     }
 
-    /// Waits (if not already finished) and copies 128-bit fingerprints for `ticket` into `out`, freeing the slot.
-    pub fn collect_fingerprint_super_into(
-        &mut self,
-        ticket: FpTicket,
-        out: &mut Vec<u128>,
-    ) -> Result<(), String> {
-        let sess = self.gpu.as_mut().ok_or_else(|| "Metal GPU unavailable".to_string())?;
-        sess.collect_fp_into(ticket, out)
+    pub fn collect_score_super_into(&mut self, ticket: ScoreTicket, out: &mut Vec<GpuScore>) -> Result<(), String> {
+        out.clear();
+        self.collect(ticket, |s| out.extend_from_slice(view(&s.out, ticket.n_cands)))
     }
 
-    /// Non-blocking submission of a Wave 84 on-GPU STOKE mutation + early-exit scoring dispatch
-    /// (`<= 262,144` threads for `n_vecs <= 32`, `<= 131,072` for `n_vecs > 32`, Rule-0 safe `< 30 ms`!).
-    /// Uploads ONLY `seeds` (`<= 12.8 KB`) and returns immediately so CPU overlaps SAT/PT with Metal GPU!
+    pub fn collect_fingerprint_super_into(&mut self, ticket: FpTicket, out: &mut Vec<u128>) -> Result<(), String> {
+        out.clear();
+        self.collect(ticket, |s| read_prints(s, ticket.n_cands, out))
+    }
+
+    /// Mutates a seed `params.n_trials` times for each of up to `params.n_cands` numbers and scores what comes out;
+    /// `n_cands` of the ticket says how many programs that is. The pool is all a command buffer may take: threads mostly
+    /// stop at the first vectors, and a batch that needs more is done again in parts (`Session::again`).
     pub fn try_submit_stoke_mutate_score(
         &mut self,
         seeds: &[GpuSuperCand],
         vecs: &GpuSuperVecs,
         params: &GpuStokeParams,
     ) -> Option<StokeMutTicket> {
-        // Wave 90 2-stage in-kernel register filter always evaluates `<= 16` vectors in Stage 1 and only
-        // confirms `16..n_vecs` (up to 64) for zero-error Tier-0/1 hits, keeping full `MAX_GPU_STOKE_CANDS`
-        // (`786,432` cands/dispatch) at `~4-6 ms << 30 ms` for all `vecs.n_vecs <= N_FAST_VECS`!
-        let max_cands = MAX_GPU_STOKE_CANDS;
-        let n_cands = params.n_cands as usize;
-        if !self.use_gpu
-            || vecs.ty == 4
-            || vecs.n_inputs == 0
-            || seeds.is_empty()
-            || n_cands == 0
-            || n_cands > max_cands
-        {
+        let numbers = (params.n_cands as usize).min(MAX_GPU_STOKE_CANDS);
+        if !self.use_gpu || vecs.ty == 4 || vecs.n_inputs == 0 || seeds.is_empty() || numbers == 0 {
             return None;
         }
         self.ensure_gpu();
-        let sess = self.gpu.as_mut()?;
-        match sess.try_submit_stoke_mutate(seeds, vecs, params) {
-            Ok(Some(ticket)) => {
-                self.gpu_dispatches += 1;
-                self.gpu_cands_eval += ticket.n_cands as u64;
-                Some(ticket)
-            }
-            _ => None,
-        }
+        let seeds = &seeds[..seeds.len().min(MAX_GPU_STOKE_SEEDS)];
+        let p = GpuStokeParams { n_seeds: seeds.len() as u32, n_cands: numbers as u32, base: 0, ..*params };
+        let p = p.divide(bound::SHARE, vecs);
+        let (threads, cap) = (p.n_cands as usize, p.cap);
+        let job = Job {
+            kernel: Kernel::Mutate,
+            input: bytes(seeds),
+            vecs: bytes(std::slice::from_ref(vecs)),
+            params: bytes(std::slice::from_ref(&p)),
+            out: p.room as usize * 4,
+            threads,
+            cap,
+            pool: bound::room(Kernel::Mutate, cap).min(threads as u64 * cap as u64) as u32,
+        };
+        self.hand_in(&job, numbers * p.n_trials as usize)
     }
 
-    /// Non-blocking completion check for an in-flight [`StokeMutTicket`].
-    #[inline]
-    pub fn is_stoke_mutate_ready(&self, ticket: StokeMutTicket) -> bool {
-        self.gpu.as_ref().is_none_or(|s| s.is_stoke_mutate_ready(ticket))
-    }
-
-    /// Waits (if not already finished) and copies compact `GpuStokeHit`s into `out_hits`, freeing the slot.
+    /// Waits for the mutations and gives their hits: right and shorter, right and as long, near misses by island. The
+    /// kernel says which thread and trial found what; the programs of the first ones of each kind, as many as fit, are
+    /// made again here.
     pub fn collect_stoke_mutate_into(
         &mut self,
         ticket: StokeMutTicket,
         out_hits: &mut Vec<GpuStokeHit>,
     ) -> Result<(), String> {
-        let sess = self.gpu.as_mut().ok_or_else(|| "Metal GPU unavailable".to_string())?;
-        sess.collect_stoke_mutate_into(ticket, out_hits)
+        out_hits.clear();
+        self.collect(ticket, |s| {
+            let p = &view::<GpuStokeParams>(&s.params, 1)[0];
+            let seeds = view::<GpuSuperCand>(&s.input, p.n_seeds as usize);
+            let vecs = &view::<GpuSuperVecs>(&s.vecs, 1)[0];
+            *out_hits = found_hits(view(&s.out, p.room as usize), seeds, vecs, p);
+        })
     }
 }
 
-/// Waits for `ticket` WITHOUT holding `gpu_ref`'s mutex across Metal GPU execution, then reads back ONLY
-/// the compact zero-error & near-miss `GpuStokeHit`s (`<= 512`) and frees the `StokeMutSlot`.
-pub fn collect_stoke_mutate_unlocked(
-    gpu_ref: &SharedEvaluator,
-    ticket: StokeMutTicket,
-    out_hits: &mut Vec<GpuStokeHit>,
-) -> Result<(), String> {
-    for poll in 0..1024u32 {
-        let ready = match gpu_ref.lock() {
-            Ok(ev) => ev.is_stoke_mutate_ready(ticket),
-            Err(_) => return Err("GPU evaluator mutex poisoned".to_string()),
-        };
-        if ready {
+fn read_prints(s: &Slot, n: usize, out: &mut Vec<u128>) {
+    out.extend(view::<GpuFingerprint>(&s.out, n).iter().map(|fp| fp.to_u128()));
+}
+
+/// Waits for a batch without keeping the others from the evaluator.
+fn wait_unlocked(gpu_ref: &SharedEvaluator, ticket: Ticket) -> Result<(), String> {
+    for poll in 0..4096u32 {
+        let mut ev = gpu_ref.lock().map_err(|_| "GPU evaluator mutex poisoned".to_string())?;
+        if ev.is_ready(ticket) {
             break;
         }
-        if poll < 8 {
+        let kept_out = ev.gpu.as_ref().filter(|gpu| gpu.kept_out()).map(|gpu| gpu.until);
+        drop(ev);
+        if let Some(until) = kept_out {
+            // Another process has the GPU. This one queues up for it, and the next look here sends what waits. (Also if
+            // it takes longer than this part of the search should: a part whose batch comes back late uses it still.)
+            let start = std::time::Instant::now();
+            let got = concorde_gpu::wait_for_lock(until);
+            crate::prover::later(start.elapsed());
+            if let Ok(mut ev) = gpu_ref.lock() {
+                ev.is_ready(ticket);
+                if !got && ev.gpu.as_mut().is_some_and(|gpu| gpu.forget(ticket)) {
+                    return Err(OUT_OF_TIME.to_string());
+                }
+            }
+            concorde_gpu::release_lock_when_idle();
+        } else if poll < 8 {
             std::thread::yield_now();
         } else {
             std::thread::sleep(std::time::Duration::from_micros(30));
         }
     }
+    Ok(())
+}
+
+/// Waits for `ticket` without holding the evaluator meanwhile, then copies the hits.
+pub fn collect_stoke_mutate_unlocked(
+    gpu_ref: &SharedEvaluator,
+    ticket: StokeMutTicket,
+    out_hits: &mut Vec<GpuStokeHit>,
+) -> Result<(), String> {
+    wait_unlocked(gpu_ref, ticket)?;
     match gpu_ref.lock() {
         Ok(mut ev) => ev.collect_stoke_mutate_into(ticket, out_hits),
         Err(_) => Err("GPU evaluator mutex poisoned".to_string()),
     }
 }
 
-/// Bit-exact CPU twin of `superopt_stoke_mutate_score` (for `no-gpu` testing & GPU == CPU verification).
+/// The hits kept of all the kernel found.
+pub fn found_hits(
+    words: &[u32],
+    seeds: &[GpuSuperCand],
+    vecs: &GpuSuperVecs,
+    p: &GpuStokeParams,
+) -> Vec<GpuStokeHit> {
+    let mut tiers: [Vec<GpuStokeHit>; 2 + GPU_STOKE_NEAR_BINS] = Default::default();
+    for (at, &w) in words.iter().enumerate().filter(|w| *w.1 != 0) {
+        let (id, trial) = (at as u32 / 4, at as u32 % 4);
+        let near = (id as usize % p.n_seeds.max(1) as usize) & 7;
+        let tier = [0, 1, 2 + near][(w >> 26 & 3).min(2) as usize];
+        if tiers[tier].len() == tier_room(tier) {
+            continue;
+        }
+        let mut pool = u32::MAX;
+        let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
+        mutate(seeds, vecs, p, id, trial, false, &mut fuel, &mut |_, hit| {
+            let (bit_err, vec_mismatches, approx_words) = (w & 0xffff, w >> 16 & 31, w >> 21 & 31);
+            tiers[tier].push(GpuStokeHit { bit_err, vec_mismatches, approx_words, ..hit });
+        });
+    }
+    tiers.concat()
+}
+
+/// CPU version of `superopt_stoke_mutate_score`: the same hits in the same order as `collect_stoke_mutate_into` gives.
 pub fn stoke_mutate_score_cpu(
     seeds: &[GpuSuperCand],
     vecs: &GpuSuperVecs,
     params: &GpuStokeParams,
 ) -> Vec<GpuStokeHit> {
+    let mut tiers: [Vec<GpuStokeHit>; 2 + GPU_STOKE_NEAR_BINS] = Default::default();
+    for id in 0..params.n_cands {
+        for trial in 0..params.n_trials.clamp(1, bound::TRIALS) {
+            let mut pool = u32::MAX;
+            let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
+            mutate(seeds, vecs, params, id, trial, true, &mut fuel, &mut |tier, hit| {
+                if tiers[tier].len() < tier_room(tier) {
+                    tiers[tier].push(hit);
+                }
+            });
+        }
+    }
+    tiers.concat()
+}
+
+/// One thread of `superopt_stoke_mutate_score`, its share of a program number's trials: `hit` gets each program found and
+/// its tier. `false` without fuel.
+fn mutate_thread(
+    seeds: &[GpuSuperCand],
+    vecs: &GpuSuperVecs,
+    params: &GpuStokeParams,
+    thread: u32,
+    fuel: &mut Fuel,
+    hit: &mut dyn FnMut(usize, GpuStokeHit),
+) -> bool {
+    let (number, shares, share) = (params.base + thread, params.shares(), params.share.clamp(1, bound::SHARE));
+    let first = number % shares * share;
+    let last = (first + share).min(params.n_trials.clamp(1, bound::TRIALS));
+    (first..last).all(|trial| mutate(seeds, vecs, params, number / shares, trial, true, fuel, hit))
+}
+
+/// Trial `trial` of program number `id`: `hit` gets the program and its tier if it is worth it, and without `score` the
+/// program in any case. `false` without fuel.
+#[allow(clippy::too_many_arguments)]
+fn mutate(
+    seeds: &[GpuSuperCand],
+    vecs: &GpuSuperVecs,
+    params: &GpuStokeParams,
+    id: u32,
+    trial: u32,
+    score: bool,
+    fuel: &mut Fuel,
+    hit: &mut dyn FnMut(usize, GpuStokeHit),
+) -> bool {
     #[inline]
     fn rng_next(state: &mut u64) -> u64 {
         *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -2007,416 +1563,406 @@ pub fn stoke_mutate_score_cpu(
     let n_seeds = seeds.len().min(params.n_seeds as usize).min(MAX_GPU_STOKE_SEEDS);
     let n_in = (vecs.n_inputs as usize).min(MAX_SUPER_GPU_INPUTS) as u32;
     if n_seeds == 0 || n_in == 0 || vecs.ty == 4 {
-        return Vec::new();
+        return true;
     }
     let eff_max_ops = params.max_ops.min(16).min(20 - n_in);
     if eff_max_ops == 0 {
-        return Vec::new();
+        return true;
     }
     let bits = vecs.bits.min(64);
     let sm = bits - 1;
     let mask = vecs.mask;
     let n_vecs = (vecs.n_vecs as usize).min(N_FAST_VECS);
 
-    let n_trials = params.n_trials.clamp(1, 8);
-    let mut short_hits = Vec::new();
-    let mut eq_hits = Vec::new();
-    let mut near_bins: [Vec<GpuStokeHit>; GPU_STOKE_NEAR_BINS] = std::array::from_fn(|_| Vec::new());
     let mut regs = [GpuVal128::default(); 32];
 
-    for tid in 0..params.n_cands {
-        let seed_idx = (tid as usize) % n_seeds;
-        let island_bin = seed_idx & 7;
-        let seed = &seeds[seed_idx];
-        let orig_n_insts = (seed.header & 0xFF).min(eff_max_ops);
-        let mut orig_out_reg = ((seed.header >> 8) & 0xFF).min(n_in + orig_n_insts);
-        if orig_n_insts > 0 && orig_out_reg >= n_in + orig_n_insts {
-            orig_out_reg = n_in + orig_n_insts - 1;
-        } else if orig_n_insts == 0 && orig_out_reg >= n_in {
-            orig_out_reg = 0;
+    let seed_idx = (id as usize) % n_seeds;
+    let island_bin = seed_idx & 7;
+    let seed = &seeds[seed_idx];
+    let orig_n_insts = (seed.header & 0xFF).min(eff_max_ops);
+    let mut orig_out_reg = ((seed.header >> 8) & 0xFF).min(n_in + orig_n_insts);
+    if orig_n_insts > 0 && orig_out_reg >= n_in + orig_n_insts {
+        orig_out_reg = n_in + orig_n_insts - 1;
+    } else if orig_n_insts == 0 && orig_out_reg >= n_in {
+        orig_out_reg = 0;
+    }
+    let target_words = if params.target_max_words > 0 {
+        params.target_max_words.min(eff_max_ops)
+    } else {
+        orig_n_insts
+    };
+    let number = (id * 4 + trial) as u64;
+    let mut rng = params.rng_seed ^ number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+    rng = rng_next(&mut rng);
+
+    let mut n_insts = orig_n_insts;
+    let mut out_reg = orig_out_reg;
+    if !fuel.pay(1 + n_insts) {
+        return false;
+    }
+    let mut linsts = [GpuSuperInst::default(); 16];
+    for k in 0..(n_insts as usize) {
+        linsts[k] = seed.insts[k];
+    }
+    let r_steps = rng_next(&mut rng);
+    let n_steps = if (r_steps & 3) < 2 { 1 } else if (r_steps & 3) == 2 { 2 } else { 3 };
+    let mut changed = false;
+
+    for _ in 0..n_steps {
+        if !fuel.pay(1 + n_insts) {
+            return false;
         }
-        let target_words = if params.target_max_words > 0 {
-            params.target_max_words.min(eff_max_ops)
-        } else {
-            orig_n_insts
-        };
-        let mut rng = params.rng_seed ^ (tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
-
-        for trial in 0..n_trials {
-            let mut n_insts = orig_n_insts;
-            let mut out_reg = orig_out_reg;
-            let mut linsts = [GpuSuperInst::default(); 16];
-            for k in 0..(n_insts as usize) {
-                linsts[k] = seed.insts[k];
+        let r_mv = rng_next(&mut rng);
+        let mut mv = (r_mv % 7) as u32;
+        if n_insts == 0 {
+            mv = 4;
+        } else if mv == 4 && n_insts >= target_words && trial != 0 {
+            mv = if (r_mv & 8) == 0 { 6 } else if (r_mv & 16) == 0 { 3 } else { 0 };
+        }
+        if mv == 0 && n_insts > 0 {
+            let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
+            let plen = params.palette_len.clamp(1, 64) as u64;
+            let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
+            let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
+            let w0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
+            if w0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
+                changed = true;
             }
-            let r_steps = rng_next(&mut rng);
-            let n_steps = if (r_steps & 3) < 2 { 1 } else if (r_steps & 3) == 2 { 2 } else { 3 };
-            let mut changed = false;
-
-            for _ in 0..n_steps {
-                let r_mv = rng_next(&mut rng);
-                let mut mv = (r_mv % 7) as u32;
-                if n_insts == 0 {
-                    mv = 4;
-                } else if mv == 4 && n_insts >= target_words && trial != 0 {
-                    mv = if (r_mv & 8) == 0 { 6 } else if (r_mv & 16) == 0 { 3 } else { 0 };
+            linsts[pos] = GpuSuperInst { word0: w0, imm: new_imm };
+        } else if mv == 1 && n_insts > 0 {
+            let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
+            let ar = op_arity(linsts[pos].word0 & 0xFF);
+            if ar > 0 {
+                let avail = (n_in + pos as u32).max(1) as u64;
+                let r = rng_next(&mut rng);
+                let which = (r % (ar as u64)) as u32;
+                let reg = ((r >> 8) % avail) as u32;
+                let old_w0 = linsts[pos].word0;
+                let mut w0 = old_w0;
+                if which == 0 { w0 = (w0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8); }
+                else if which == 1 { w0 = (w0 & 0xFF00_FFFF) | ((reg & 0xFF) << 16); }
+                else { w0 = (w0 & 0x00FF_FFFF) | ((reg & 0xFF) << 24); }
+                if w0 != old_w0 {
+                    changed = true;
                 }
-                if mv == 0 && n_insts > 0 {
-                    let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                    let plen = params.palette_len.clamp(1, 64) as u64;
-                    let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
-                    let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
-                    let w0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
-                    if w0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
-                        changed = true;
-                    }
-                    linsts[pos] = GpuSuperInst { word0: w0, imm: new_imm };
-                } else if mv == 1 && n_insts > 0 {
-                    let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                    let ar = op_arity(linsts[pos].word0 & 0xFF);
-                    if ar > 0 {
-                        let avail = (n_in + pos as u32).max(1) as u64;
-                        let r = rng_next(&mut rng);
-                        let which = (r % (ar as u64)) as u32;
-                        let reg = ((r >> 8) % avail) as u32;
-                        let old_w0 = linsts[pos].word0;
-                        let mut w0 = old_w0;
-                        if which == 0 { w0 = (w0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8); }
-                        else if which == 1 { w0 = (w0 & 0xFF00_FFFF) | ((reg & 0xFF) << 16); }
-                        else { w0 = (w0 & 0x00FF_FFFF) | ((reg & 0xFF) << 24); }
-                        if w0 != old_w0 {
-                            changed = true;
-                        }
-                        linsts[pos].word0 = w0;
-                    }
-                } else if mv == 2 && n_insts > 0 {
-                    let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                    let op = linsts[pos].word0 & 0xFF;
-                    if op == 1 || op == 128 || (28..=52).contains(&op) || (61..=63).contains(&op) || (84..=86).contains(&op) {
-                        let (out_op, new_imm) = pick_imm(op, params, bits, sm, &mut rng);
-                        let nw0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
-                        if nw0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
-                            changed = true;
-                        }
-                        linsts[pos].word0 = nw0;
-                        linsts[pos].imm = new_imm;
-                    } else {
-                        let avail = (n_in + pos as u32).max(1) as u64;
-                        let reg = (rng_next(&mut rng) % avail) as u32;
-                        let nw0 = (linsts[pos].word0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8);
-                        if nw0 != linsts[pos].word0 {
-                            changed = true;
-                        }
-                        linsts[pos].word0 = nw0;
-                    }
-                } else if mv == 3 && n_insts > 1 {
-                    let r_del = rng_next(&mut rng);
-                    let pos = (r_del % (n_insts as u64)) as usize;
-                    let dead = n_in + pos as u32;
-                    let ra = (linsts[pos].word0 >> 8) & 0xFF;
-                    let rb = (linsts[pos].word0 >> 16) & 0xFF;
-                    let cand_repl = if ((r_del >> 32) & 1) == 0 { ra } else { rb };
-                    let repl = if cand_repl < dead { cand_repl } else if ra < dead { ra } else { 0 };
-                    for k in pos..(n_insts as usize - 1) {
-                        let ni = linsts[k + 1];
-                        let op_k = ni.word0 & 0xFF;
-                        let ak = remap_del((ni.word0 >> 8) & 0xFF, dead, repl);
-                        let bk = remap_del((ni.word0 >> 16) & 0xFF, dead, repl);
-                        let ck = remap_del((ni.word0 >> 24) & 0xFF, dead, repl);
-                        linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: ni.imm };
-                    }
-                    out_reg = remap_del(out_reg, dead, repl);
-                    n_insts -= 1;
+                linsts[pos].word0 = w0;
+            }
+        } else if mv == 2 && n_insts > 0 {
+            let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
+            let op = linsts[pos].word0 & 0xFF;
+            if op == 1 || op == 128 || (28..=52).contains(&op) || (61..=63).contains(&op) || (84..=86).contains(&op) {
+                let (out_op, new_imm) = pick_imm(op, params, bits, sm, &mut rng);
+                let nw0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
+                if nw0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
                     changed = true;
-                } else if mv == 6 && n_insts >= 2 {
-                    let r_f = rng_next(&mut rng);
-                    let pos = (r_f % ((n_insts - 1) as u64)) as usize;
-                    let r_p = n_in + pos as u32;
-                    let r_p1 = r_p + 1;
-                    let w0 = linsts[pos].word0;
-                    let w1 = linsts[pos + 1].word0;
-                    let mut a0 = (w0 >> 8) & 0xFF;
-                    let mut b0 = (w0 >> 16) & 0xFF;
-                    let a1 = (w1 >> 8) & 0xFF;
-                    let b1 = (w1 >> 16) & 0xFF;
-                    if a0 >= r_p { a0 = 0; }
-                    if b0 >= r_p { b0 = a0; }
-                    let u1 = if a1 < r_p { a1 } else { a0 };
-                    let u2 = if b1 < r_p { b1 } else { b0 };
-                    let na = if ((r_f >> 16) & 1) == 0 { if a1 == r_p { a0 } else { u1 } } else { a0 };
-                    let nb = if ((r_f >> 17) & 1) == 0 { if b1 == r_p { a0 } else { u2 } } else { b0 };
-                    let nc = if ((r_f >> 18) & 1) == 0 { u1 } else { u2 };
-                    let plen = params.palette_len.clamp(1, 64) as u64;
-                    let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
-                    let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
-                    linsts[pos] = GpuSuperInst {
-                        word0: (out_op & 0xFF) | ((na & 0xFF) << 8) | ((nb & 0xFF) << 16) | ((nc & 0xFF) << 24),
-                        imm: new_imm,
-                    };
-                    for k in (pos + 1)..(n_insts as usize - 1) {
-                        let ni = linsts[k + 1];
-                        let op_k = ni.word0 & 0xFF;
-                        let ak = remap_del((ni.word0 >> 8) & 0xFF, r_p1, r_p);
-                        let bk = remap_del((ni.word0 >> 16) & 0xFF, r_p1, r_p);
-                        let ck = remap_del((ni.word0 >> 24) & 0xFF, r_p1, r_p);
-                        linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: ni.imm };
-                    }
-                    out_reg = remap_del(out_reg, r_p1, r_p);
-                    n_insts -= 1;
-                    changed = true;
-                } else if mv == 4 && n_insts < eff_max_ops {
-                    let pos = (rng_next(&mut rng) % ((n_insts + 1) as u64)) as usize;
-                    let ins = n_in + pos as u32;
-                    for k in ((pos + 1)..=(n_insts as usize)).rev() {
-                        let pi = linsts[k - 1];
-                        let op_k = pi.word0 & 0xFF;
-                        let mut ak = (pi.word0 >> 8) & 0xFF;
-                        let mut bk = (pi.word0 >> 16) & 0xFF;
-                        let mut ck = (pi.word0 >> 24) & 0xFF;
-                        if ak >= ins { ak += 1; }
-                        if bk >= ins { bk += 1; }
-                        if ck >= ins { ck += 1; }
-                        linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: pi.imm };
-                    }
-                    linsts[pos] = make_rand(ins, params, bits, sm, &mut rng);
-                    if out_reg >= ins { out_reg += 1; }
-                    n_insts += 1;
-                    changed = true;
-                } else if n_insts > 0 {
-                    let sub = (rng_next(&mut rng) & 3) as u32;
-                    if sub < 2 {
-                        let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                        let nr = make_rand(n_in + pos as u32, params, bits, sm, &mut rng);
-                        if nr.word0 != linsts[pos].word0 || nr.imm != linsts[pos].imm {
-                            changed = true;
-                        }
-                        linsts[pos] = nr;
-                    } else if sub == 2 && n_insts >= 2 {
-                        let pos = (rng_next(&mut rng) % ((n_insts - 1) as u64)) as usize;
-                        let r0 = n_in + pos as u32;
-                        let r1 = r0 + 1;
-                        let w1 = linsts[pos + 1].word0;
-                        let a1 = (w1 >> 8) & 0xFF;
-                        let b1 = (w1 >> 16) & 0xFF;
-                        let c1 = (w1 >> 24) & 0xFF;
-                        if a1 != r0 && b1 != r0 && c1 != r0 {
-                            linsts.swap(pos, pos + 1);
-                            for k in (pos + 2)..(n_insts as usize) {
-                                let wk = linsts[k].word0;
-                                let op_k = wk & 0xFF;
-                                let ak = remap_swap((wk >> 8) & 0xFF, r0, r1);
-                                let bk = remap_swap((wk >> 16) & 0xFF, r0, r1);
-                                let ck = remap_swap((wk >> 24) & 0xFF, r0, r1);
-                                linsts[k].word0 = op_k | (ak << 8) | (bk << 16) | (ck << 24);
-                            }
-                            out_reg = remap_swap(out_reg, r0, r1);
-                            changed = true;
-                        }
-                    } else {
-                        let total_r = n_in + n_insts;
-                        let r = rng_next(&mut rng);
-                        let new_out = if (r & 3) < 2 { total_r - 1 } else { ((r >> 8) % (total_r as u64)) as u32 };
-                        if new_out != out_reg {
-                            changed = true;
-                        }
-                        out_reg = new_out;
-                    }
                 }
+                linsts[pos].word0 = nw0;
+                linsts[pos].imm = new_imm;
+            } else {
+                let avail = (n_in + pos as u32).max(1) as u64;
+                let reg = (rng_next(&mut rng) % avail) as u32;
+                let nw0 = (linsts[pos].word0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8);
+                if nw0 != linsts[pos].word0 {
+                    changed = true;
+                }
+                linsts[pos].word0 = nw0;
             }
-            if !changed {
-                continue;
+        } else if mv == 3 && n_insts > 1 {
+            let r_del = rng_next(&mut rng);
+            let pos = (r_del % (n_insts as u64)) as usize;
+            let dead = n_in + pos as u32;
+            let ra = (linsts[pos].word0 >> 8) & 0xFF;
+            let rb = (linsts[pos].word0 >> 16) & 0xFF;
+            let cand_repl = if ((r_del >> 32) & 1) == 0 { ra } else { rb };
+            let repl = if cand_repl < dead { cand_repl } else if ra < dead { ra } else { 0 };
+            for k in pos..(n_insts as usize - 1) {
+                let ni = linsts[k + 1];
+                let op_k = ni.word0 & 0xFF;
+                let ak = remap_del((ni.word0 >> 8) & 0xFF, dead, repl);
+                let bk = remap_del((ni.word0 >> 16) & 0xFF, dead, repl);
+                let ck = remap_del((ni.word0 >> 24) & 0xFF, dead, repl);
+                linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: ni.imm };
             }
+            out_reg = remap_del(out_reg, dead, repl);
+            n_insts -= 1;
+            changed = true;
+        } else if mv == 6 && n_insts >= 2 {
+            let r_f = rng_next(&mut rng);
+            let pos = (r_f % ((n_insts - 1) as u64)) as usize;
+            let r_p = n_in + pos as u32;
+            let r_p1 = r_p + 1;
+            let w0 = linsts[pos].word0;
+            let w1 = linsts[pos + 1].word0;
+            let mut a0 = (w0 >> 8) & 0xFF;
+            let mut b0 = (w0 >> 16) & 0xFF;
+            let a1 = (w1 >> 8) & 0xFF;
+            let b1 = (w1 >> 16) & 0xFF;
+            if a0 >= r_p { a0 = 0; }
+            if b0 >= r_p { b0 = a0; }
+            let u1 = if a1 < r_p { a1 } else { a0 };
+            let u2 = if b1 < r_p { b1 } else { b0 };
+            let na = if ((r_f >> 16) & 1) == 0 { if a1 == r_p { a0 } else { u1 } } else { a0 };
+            let nb = if ((r_f >> 17) & 1) == 0 { if b1 == r_p { a0 } else { u2 } } else { b0 };
+            let nc = if ((r_f >> 18) & 1) == 0 { u1 } else { u2 };
+            let plen = params.palette_len.clamp(1, 64) as u64;
+            let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
+            let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
+            linsts[pos] = GpuSuperInst {
+                word0: (out_op & 0xFF) | ((na & 0xFF) << 8) | ((nb & 0xFF) << 16) | ((nc & 0xFF) << 24),
+                imm: new_imm,
+            };
+            for k in (pos + 1)..(n_insts as usize - 1) {
+                let ni = linsts[k + 1];
+                let op_k = ni.word0 & 0xFF;
+                let ak = remap_del((ni.word0 >> 8) & 0xFF, r_p1, r_p);
+                let bk = remap_del((ni.word0 >> 16) & 0xFF, r_p1, r_p);
+                let ck = remap_del((ni.word0 >> 24) & 0xFF, r_p1, r_p);
+                linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: ni.imm };
+            }
+            out_reg = remap_del(out_reg, r_p1, r_p);
+            n_insts -= 1;
+            changed = true;
+        } else if mv == 4 && n_insts < eff_max_ops {
+            let pos = (rng_next(&mut rng) % ((n_insts + 1) as u64)) as usize;
+            let ins = n_in + pos as u32;
+            for k in ((pos + 1)..=(n_insts as usize)).rev() {
+                let pi = linsts[k - 1];
+                let op_k = pi.word0 & 0xFF;
+                let mut ak = (pi.word0 >> 8) & 0xFF;
+                let mut bk = (pi.word0 >> 16) & 0xFF;
+                let mut ck = (pi.word0 >> 24) & 0xFF;
+                if ak >= ins { ak += 1; }
+                if bk >= ins { bk += 1; }
+                if ck >= ins { ck += 1; }
+                linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: pi.imm };
+            }
+            linsts[pos] = make_rand(ins, params, bits, sm, &mut rng);
+            if out_reg >= ins { out_reg += 1; }
+            n_insts += 1;
+            changed = true;
+        } else if n_insts > 0 {
+            let sub = (rng_next(&mut rng) & 3) as u32;
+            if sub < 2 {
+                let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
+                let nr = make_rand(n_in + pos as u32, params, bits, sm, &mut rng);
+                if nr.word0 != linsts[pos].word0 || nr.imm != linsts[pos].imm {
+                    changed = true;
+                }
+                linsts[pos] = nr;
+            } else if sub == 2 && n_insts >= 2 {
+                let pos = (rng_next(&mut rng) % ((n_insts - 1) as u64)) as usize;
+                let r0 = n_in + pos as u32;
+                let r1 = r0 + 1;
+                let w1 = linsts[pos + 1].word0;
+                let a1 = (w1 >> 8) & 0xFF;
+                let b1 = (w1 >> 16) & 0xFF;
+                let c1 = (w1 >> 24) & 0xFF;
+                if a1 != r0 && b1 != r0 && c1 != r0 {
+                    linsts.swap(pos, pos + 1);
+                    for k in (pos + 2)..(n_insts as usize) {
+                        let wk = linsts[k].word0;
+                        let op_k = wk & 0xFF;
+                        let ak = remap_swap((wk >> 8) & 0xFF, r0, r1);
+                        let bk = remap_swap((wk >> 16) & 0xFF, r0, r1);
+                        let ck = remap_swap((wk >> 24) & 0xFF, r0, r1);
+                        linsts[k].word0 = op_k | (ak << 8) | (bk << 16) | (ck << 24);
+                    }
+                    out_reg = remap_swap(out_reg, r0, r1);
+                    changed = true;
+                }
+            } else {
+                let total_r = n_in + n_insts;
+                let r = rng_next(&mut rng);
+                let new_out = if (r & 3) < 2 { total_r - 1 } else { ((r >> 8) % (total_r as u64)) as u32 };
+                if new_out != out_reg {
+                    changed = true;
+                }
+                out_reg = new_out;
+            }
+        }
+    }
+    if !changed {
+        return true;
+    }
+    let mut cand = GpuSuperCand {
+        header: (n_insts & 0xFF) | ((out_reg & 0xFF) << 8),
+        pad: id * 8 + trial,
+        insts: [GpuSuperInst::default(); MAX_SUPER_GPU_OPS],
+    };
+    cand.insts[..(n_insts as usize)].copy_from_slice(&linsts[..(n_insts as usize)]);
+    let mut found = GpuStokeHit { seed_idx: seed_idx as u32, cand, ..Default::default() };
+    if !score {
+        hit(0, found);
+        return true;
+    }
 
-            let fast_vecs = n_vecs.min(16);
-            let mut bit_err = 0u32;
-            let mut vec_mismatches = 0u32;
-            let mut pruned = false;
-            for v in 0..fast_vecs {
+    let fast_vecs = n_vecs.min(16);
+    let mut bit_err = 0u32;
+    let mut vec_mismatches = 0u32;
+    let mut pruned = false;
+    for v in 0..fast_vecs {
+        if !fuel.pay(n_in + n_insts + 1) {
+            return false;
+        }
+        for i in 0..(n_in as usize) {
+            regs[i] = GpuVal128 { lo: vecs.inputs[v][i].lo & mask, hi: 0 };
+        }
+        for k in 0..(n_insts as usize) {
+            regs[n_in as usize + k] = eval_super_one_cpu(linsts[k], &regs, vecs);
+        }
+        let got_lo = regs[out_reg as usize].lo & mask;
+        let exp_lo = vecs.expected[v].lo & mask;
+        let xor_lo = got_lo ^ exp_lo;
+        if xor_lo != 0 {
+            vec_mismatches += 1;
+            let ham = xor_lo.count_ones();
+            let d1 = got_lo.wrapping_sub(exp_lo);
+            let d2 = exp_lo.wrapping_sub(got_lo);
+            let diff = d1.min(d2);
+            let arith = 64 - diff.leading_zeros();
+            bit_err = bit_err.wrapping_add(ham * 4 + arith);
+            if bit_err > params.max_keep_dist {
+                pruned = true;
+                break;
+            }
+        }
+    }
+    if pruned {
+        return true;
+    }
+    let eff_words = if out_reg < n_in { 0 } else { n_insts };
+    if vec_mismatches == 0 {
+        if n_insts > target_words {
+            return true;
+        }
+        if n_vecs > fast_vecs {
+            for v in fast_vecs..n_vecs {
+                if !fuel.pay(n_in + n_insts + 1) {
+                    return false;
+                }
                 for i in 0..(n_in as usize) {
                     regs[i] = GpuVal128 { lo: vecs.inputs[v][i].lo & mask, hi: 0 };
                 }
                 for k in 0..(n_insts as usize) {
                     regs[n_in as usize + k] = eval_super_one_cpu(linsts[k], &regs, vecs);
                 }
-                let got_lo = regs[out_reg as usize].lo & mask;
-                let exp_lo = vecs.expected[v].lo & mask;
-                let xor_lo = got_lo ^ exp_lo;
-                if xor_lo != 0 {
-                    vec_mismatches += 1;
-                    let ham = xor_lo.count_ones();
-                    let d1 = got_lo.wrapping_sub(exp_lo);
-                    let d2 = exp_lo.wrapping_sub(got_lo);
-                    let diff = d1.min(d2);
-                    let arith = 64 - diff.leading_zeros();
-                    bit_err = bit_err.wrapping_add(ham * 4 + arith);
-                    if bit_err > params.max_keep_dist {
-                        pruned = true;
-                        break;
-                    }
+                if (regs[out_reg as usize].lo & mask) != (vecs.expected[v].lo & mask) {
+                    pruned = true;
+                    break;
                 }
             }
             if pruned {
-                continue;
-            }
-            let eff_words = if out_reg < n_in { 0 } else { n_insts };
-            if vec_mismatches == 0 {
-                if n_insts > target_words {
-                    continue;
-                }
-                if n_vecs > fast_vecs {
-                    for v in fast_vecs..n_vecs {
-                        for i in 0..(n_in as usize) {
-                            regs[i] = GpuVal128 { lo: vecs.inputs[v][i].lo & mask, hi: 0 };
-                        }
-                        for k in 0..(n_insts as usize) {
-                            regs[n_in as usize + k] = eval_super_one_cpu(linsts[k], &regs, vecs);
-                        }
-                        if (regs[out_reg as usize].lo & mask) != (vecs.expected[v].lo & mask) {
-                            pruned = true;
-                            break;
-                        }
-                    }
-                    if pruned {
-                        continue;
-                    }
-                }
-            }
-            let mut cand = GpuSuperCand {
-                header: (n_insts & 0xFF) | ((out_reg & 0xFF) << 8),
-                pad: 0,
-                insts: [GpuSuperInst::default(); MAX_SUPER_GPU_OPS],
-            };
-            cand.insts[..(n_insts as usize)].copy_from_slice(&linsts[..(n_insts as usize)]);
-            let hit = GpuStokeHit {
-                seed_idx: seed_idx as u32,
-                bit_err,
-                vec_mismatches,
-                approx_words: eff_words,
-                cand,
-            };
-            if vec_mismatches == 0 {
-                if eff_words < target_words {
-                    if short_hits.len() < MAX_GPU_STOKE_SHORT_HITS {
-                        short_hits.push(hit);
-                    }
-                } else if eff_words == target_words && eq_hits.len() < MAX_GPU_STOKE_EQ_HITS {
-                    if n_insts == orig_n_insts
-                        && out_reg == orig_out_reg
-                        && linsts[..n_insts as usize] == seed.insts[..n_insts as usize]
-                    {
-                        continue;
-                    }
-                    eq_hits.push(hit);
-                }
-            } else if (n_insts <= target_words || (trial == 0 && (tid & 3) == 0))
-                && near_bins[island_bin].len() < GPU_STOKE_NEAR_PER_BIN
-            {
-                near_bins[island_bin].push(hit);
+                return true;
             }
         }
     }
-    short_hits.extend(eq_hits);
-    for bin in near_bins {
-        short_hits.extend(bin);
+    let near = n_insts <= target_words || (trial == 0 && (id & 3) == 0);
+    let tier = if vec_mismatches != 0 {
+        near.then_some(2 + island_bin)
+    } else if eff_words < target_words {
+        Some(0)
+    } else if eff_words == target_words {
+        if !fuel.pay(1 + n_insts) {
+            return false;
+        }
+        let n = n_insts as usize;
+        if n_insts == orig_n_insts && out_reg == orig_out_reg && linsts[..n] == seed.insts[..n] {
+            return true;
+        }
+        Some(1)
+    } else {
+        None
+    };
+    if let Some(tier) = tier {
+        (found.bit_err, found.vec_mismatches, found.approx_words) = (bit_err, vec_mismatches, eff_words);
+        hit(tier, found);
     }
-    short_hits
+    true
 }
 
-/// Waits for `ticket` WITHOUT holding `gpu_ref`'s mutex across Metal GPU execution (so other CPU workers can
-/// simultaneously enqueue/collect their own ring slots!), then copies scores into `out` and frees the slot.
+/// Waits for `ticket` without holding the evaluator meanwhile, then copies the scores into `out`.
 pub fn collect_score_super_unlocked(
     gpu_ref: &SharedEvaluator,
     ticket: ScoreTicket,
     out: &mut Vec<GpuScore>,
 ) -> Result<(), String> {
-    for poll in 0..256u32 {
-        let ready = match gpu_ref.lock() {
-            Ok(ev) => ev.is_score_super_ready(ticket),
-            Err(_) => return Err("GPU evaluator mutex poisoned".to_string()),
-        };
-        if ready {
-            break;
-        }
-        if poll < 6 {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_micros(30));
-        }
-    }
+    wait_unlocked(gpu_ref, ticket)?;
     match gpu_ref.lock() {
         Ok(mut ev) => ev.collect_score_super_into(ticket, out),
         Err(_) => Err("GPU evaluator mutex poisoned".to_string()),
     }
 }
 
-/// Submits `cands` for Hamming+arith Metal GPU scoring via `ScoreSlot` without holding `gpu_ref`'s mutex
-/// while the GPU executes, falling back seamlessly to `score_super_batch_into` when slots are full or GPU is off.
+/// `cands` in parts that fit a command buffer each, handed in and collected without holding the evaluator meanwhile.
+/// `false` if there is no GPU for them, or no room in its queue for a while.
+fn run_unlocked(
+    gpu_ref: &SharedEvaluator,
+    kernel: Kernel,
+    cands: &[GpuSuperCand],
+    vecs: &GpuSuperVecs,
+    mut read: impl FnMut(&mut Evaluator, Ticket) -> bool,
+) -> bool {
+    if cands.len() < GPU_MIN_BATCH {
+        return false;
+    }
+    let mut at = 0;
+    for part in bound::split(kernel, cands.iter().map(|c| bound::super_steps(c, vecs).1), MAX_THREADS) {
+        let mut ticket = None;
+        for _ in 0..512 {
+            let Ok(mut ev) = gpu_ref.lock() else { return false };
+            if !ev.has_gpu() {
+                return false;
+            }
+            ticket = ev.submit(kernel, &cands[at..at + part.threads], vecs, part);
+            drop(ev);
+            if ticket.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        let Some(t) = ticket else { return false };
+        if wait_unlocked(gpu_ref, t).is_err() || !gpu_ref.lock().is_ok_and(|mut ev| read(&mut ev, t)) {
+            return false;
+        }
+        at += part.threads;
+    }
+    true
+}
+
+/// The scores of `cands` into `out`, from the GPU (`true`) or the CPU.
 pub fn score_super_batch_unlocked(
     gpu_ref: &SharedEvaluator,
     cands: &[GpuSuperCand],
     vecs: &GpuSuperVecs,
     out: &mut Vec<GpuScore>,
 ) -> bool {
-    let ticket = match gpu_ref.lock() {
-        Ok(mut ev) => ev.try_submit_score_super(cands, vecs),
-        Err(_) => None,
-    };
-    if let Some(t) = ticket
-        && collect_score_super_unlocked(gpu_ref, t, out).is_ok()
-    {
-        return true;
+    out.clear();
+    let gpu = run_unlocked(gpu_ref, Kernel::Score, cands, vecs, |ev, t| {
+        ev.collect(t, |s| out.extend_from_slice(view(&s.out, t.n_cands))).is_ok()
+    });
+    if !gpu {
+        out.clear();
+        out.extend(score_super_batch_cpu(cands, vecs));
     }
-    match gpu_ref.lock() {
-        Ok(mut ev) => ev.score_super_batch_into(cands, vecs, out),
-        Err(_) => {
-            out.clear();
-            out.extend(score_super_batch_cpu(cands, vecs));
-            false
-        }
-    }
+    gpu
 }
 
-/// Submits `cands` for 128-bit Metal GPU fingerprinting via `FpSlot` without holding `gpu_ref`'s mutex while
-/// the GPU executes, falling back seamlessly to `fingerprint_super_batch_into` when slots are full or GPU is off.
+/// The fingerprints of `cands` into `out`, from the GPU (`true`) or the CPU.
 pub fn fingerprint_super_batch_unlocked(
     gpu_ref: &SharedEvaluator,
     cands: &[GpuSuperCand],
     vecs: &GpuSuperVecs,
     out: &mut Vec<u128>,
 ) -> bool {
-    let ticket = match gpu_ref.lock() {
-        Ok(mut ev) => ev.try_submit_fingerprint_super(cands, vecs),
-        Err(_) => None,
-    };
-    if let Some(t) = ticket {
-        for poll in 0..256u32 {
-            let ready = match gpu_ref.lock() {
-                Ok(ev) => ev.is_fingerprint_super_ready(t),
-                Err(_) => break,
-            };
-            if ready {
-                break;
-            }
-            if poll < 6 {
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(std::time::Duration::from_micros(30));
-            }
-        }
-        if let Ok(mut ev) = gpu_ref.lock()
-            && ev.collect_fingerprint_super_into(t, out).is_ok()
-        {
-            return true;
-        }
+    out.clear();
+    let gpu = run_unlocked(gpu_ref, Kernel::Print, cands, vecs, |ev, t| {
+        ev.collect(t, |s| read_prints(s, t.n_cands, out)).is_ok()
+    });
+    if !gpu {
+        out.clear();
+        out.extend(fingerprint_super_batch_cpu(cands, vecs));
     }
-    match gpu_ref.lock() {
-        Ok(mut ev) => ev.fingerprint_super_batch_into(cands, vecs, out),
-        Err(_) => {
-            out.clear();
-            out.extend(fingerprint_super_batch_cpu(cands, vecs));
-            false
-        }
-    }
+    gpu
 }
 
 #[cfg(test)]
@@ -2749,7 +2295,7 @@ mod tests {
 
     #[test]
     fn wave84_on_gpu_stoke_mutate_score_abi_and_live_gpu_zero_hit_discovery() {
-        assert_eq!(std::mem::size_of::<GpuStokeParams>(), 432);
+        assert_eq!(std::mem::size_of::<GpuStokeParams>(), 448);
         assert_eq!(std::mem::size_of::<GpuStokeHit>(), 216);
 
         // Spec: `x & !y` (`Bic(x, y)`), seeded with 2-op `[Not(y), And(x, 2)]` — on-GPU STOKE must discover 1-op `Bic(0, 1)`!

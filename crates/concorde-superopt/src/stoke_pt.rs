@@ -1063,6 +1063,9 @@ impl ParallelTemperingStoke {
             if let Some(prev_ticket) = in_flight.take() {
                 let prev_n = prev_ticket.n_cands as u64;
                 let ok = collect_stoke_mutate_unlocked(gpu_ref, prev_ticket, &mut hits).is_ok();
+                if !ok && Instant::now() < deadline && gpu_ref.lock().is_ok_and(|mut ev| ev.has_gpu()) {
+                    break; // the whole search is over
+                }
                 if ok {
                     self.stats.proposals += prev_n;
                     evolve_islands_fast(self, &hits);
@@ -1101,7 +1104,8 @@ impl ParallelTemperingStoke {
                 }
 
                 if ok {
-                    let sat_dl = deadline.min(Instant::now() + Duration::from_millis(16));
+                    // (Also if the batch came back late: what it found is not thrown away.)
+                    let sat_dl = Instant::now() + Duration::from_millis(16);
                     let ce_grew = harvest_and_verify_zero_hits(
                         self,
                         &hits,

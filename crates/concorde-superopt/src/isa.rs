@@ -1176,6 +1176,9 @@ pub fn eval_super_inst(inst: &SuperInst, regs: &[Val128], ty: SuperType) -> Val1
     if inst.op.is_vec() {
         return eval_neon_inst(inst, ra_v, rb_v, rc_v);
     }
+    if inst.op == SuperOp::Copy {
+        return ra_v;
+    }
 
     let bits = ty.bits().min(64);
     let mask = ty.scalar_mask();
@@ -2184,7 +2187,8 @@ pub fn pack_super_insts(
     out_reg: u8,
     consts: &[Val128; MAX_CONST_POOL],
 ) -> Option<GpuSuperCand> {
-    if insts.len() > MAX_SUPER_GPU_OPS {
+    // (The kernels know no vector operations in programs of a scalar type.)
+    if insts.len() > MAX_SUPER_GPU_OPS || (!ty.is_vec() && insts.iter().any(|i| i.op.is_vec())) {
         return None;
     }
     let mut cand = GpuSuperCand {

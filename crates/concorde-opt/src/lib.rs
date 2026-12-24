@@ -94,7 +94,7 @@ pub struct OptConfig {
     pub opt_mode: u8,
     /// Native backend target (all targets share Stages 1–4 Fat-LTO SSA + Wave 65 Stage 3.5 `SsaFn` superopt).
     pub target: OptTarget,
-    /// Enable aggressive `-O3`/`-O4` loop unrolling and 128-bit SIMD auto-vectorization.
+    /// Enable 128-bit SIMD vectorization, and from `-O3` on loop unrolling.
     pub vectorize: bool,
     /// Enable whole-program Fat-LTO cross-crate SSA inlining.
     pub fat_lto_inline: bool,
@@ -114,7 +114,7 @@ impl OptConfig {
         OptConfig {
             opt_mode,
             target,
-            vectorize: matches!(opt_mode, 3 | 4),
+            vectorize: matches!(opt_mode, 2 | 3 | 4),
             fat_lto_inline: opt_mode >= 1,
             hot_cold_layout: opt_mode >= 1,
             stats,
@@ -555,7 +555,7 @@ where
             };
             // When `mem_opt` forwards `sret_copy`/`field_once_written`/`RLE` loads in `r == 0`, fold & CSE them via
             // `sccp + gvn` BEFORE `loop_opt` runs `ranges -> vectorize -> unroll -> loop_rotation` so `ranges` and
-            // `try_vectorize_loop` see 100% clean SSA bounds before loop shapes are rotated or unrolled!
+            // `vectorize` see 100% clean SSA bounds before loop shapes are rotated or unrolled!
             let mut post_mem_ch = false;
             if r == 0 && mem_ch && cfg.opt_mode >= 2 {
                 if !bisect.skip_sccp {

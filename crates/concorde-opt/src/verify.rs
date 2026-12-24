@@ -445,6 +445,24 @@ fn types(f: &SsaFn, inst: &Inst) -> Result<(), String> {
             is(dst, dst_ty)?;
             is(vec, Ty::V128)
         }
+        Inst::VecConst { dst, .. } => is(dst, Ty::V128),
+        Inst::VecReduce { dst, elem, vec, .. } => {
+            is(dst, elem.scalar_ty())?;
+            is(vec, Ty::V128)
+        }
+        Inst::VecAnyTrue { dst, vec } => {
+            is(dst, Ty::I64)?;
+            is(vec, Ty::V128)
+        }
+        Inst::VecFirstTrue { dst, mask, .. } => {
+            is(dst, Ty::I64)?;
+            is(mask, Ty::V128)
+        }
+        Inst::VecExt { dst, lo, hi, amt } => {
+            need(amt < 16, "no such byte")?;
+            all(&[dst, lo, hi], Ty::V128)
+        }
+        Inst::VecTbl { dst, table, idx } => all(&[dst, table, idx], Ty::V128),
     }
 }
 

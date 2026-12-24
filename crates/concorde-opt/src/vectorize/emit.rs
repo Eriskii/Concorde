@@ -177,7 +177,7 @@ fn generate(
         _ => g.int_imm(IntBinOp::And, n, !(vf as u64 - 1)),
     };
     let left_at = g.f.blocks[second.index()].insts.len() - 1;
-    let after2 = g.vloop(vf, second, left, &merged);
+    let after2 = g.vloop(vf, second, left, &merged, true);
     if g.bad {
         return Err("an operation the target does not have");
     }
@@ -194,7 +194,7 @@ fn generate(
         let main = new_block(g.f);
         g.cur = main;
         let whole = g.int_imm(IntBinOp::And, n, !(vl as u64 - 1));
-        let (st, last) = g.vloop(vl, main, whole, &start);
+        let (st, last) = g.vloop(vl, main, whole, &start, false);
         g.add_state_args(second, last, &st);
         g.f.blocks[last.index()].term = Terminator::Jump(second);
         g.f.blocks[first.index()].term = br_imm(ICmpOp::ULt, n, vl as u64, second, main);
@@ -702,7 +702,7 @@ impl Gen<'_> {
 
     /// A loop of `lanes` lanes per round for `n` iterations (a multiple of `lanes`, not 0), entered from the end of
     /// `from`. Returns the state after it and the block it leaves to.
-    fn vloop(&mut self, lanes: u32, from: BlockId, n: Val, s: &State) -> (State, BlockId) {
+    fn vloop(&mut self, lanes: u32, from: BlockId, n: Val, s: &State, second: bool) -> (State, BlockId) {
         self.lanes = lanes;
         self.memo.clear();
         self.raw.clear();
@@ -735,7 +735,8 @@ impl Gen<'_> {
                 RedKind::Int(op) => op,
                 _ => VecBinOp::Or,
             };
-            let wanted = if lanes == 128 / 8 || vals.len() < 2 { 1 } else { vals.len().min(8) };
+            // The second loop runs a few rounds at most.
+            let wanted = if second { 1 } else { vals.len().clamp(1, 8) };
             for _ in 1..wanted {
                 let init = match red.kind {
                     RedKind::Int(op) => self.early(|g| g.splat_const(red.elem, identity(red.elem, op))),

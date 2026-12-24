@@ -3529,7 +3529,14 @@ fn hdr_insts_escape(f: &SsaFn, hdr: BlockId) -> bool {
 /// bottom-tested loops (`pre_guard -> body -> ... -> latch(branch -> body / exit)`), cutting loop
 /// branches in half across `rustc-main` and scalar kernels like `fxhash_mix`.
 fn run_loop_rotation(f: &mut SsaFn) -> bool {
-    crate::check::pass(f, "loop_opt.rotate", run_loop_rotation_pass)
+    crate::check::pass(f, "loop_opt.rotate", |f| {
+        let rotated = run_loop_rotation_pass(f);
+        if rotated {
+            // (The exit check was copied behind the last call of the latch.)
+            f.cut_after_unwinding_calls();
+        }
+        rotated
+    })
 }
 
 fn run_loop_rotation_pass(f: &mut SsaFn) -> bool {

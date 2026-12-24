@@ -1742,26 +1742,8 @@ fn merge_single_pred_blocks(f: &mut SsaFn) -> bool {
         if preds[bi].len() != 1 || preds[bi][0].index() != ai {
             continue;
         }
-        // Only merge if `B`'s successors don't have Phis that reference `B` AND already reference `A` (would create
-        // duplicate predecessor keys in a Phi if `A` also directly jumped to that successor — impossible since `A`
-        // ends in `Jump(B)` unless `A` has a `Call` lpad to the same block!).
-        let mut lpad_conflict = false;
-        let mut a_lpads: Vec<BlockId> = Vec::new();
-        for inst in &f.blocks[ai].insts {
-            if let Inst::Call(ci) = inst
-                && let Some(lp) = ci.lpad
-            {
-                a_lpads.push(lp);
-            }
-        }
-        if !a_lpads.is_empty() {
-            f.blocks[bi].for_each_succ(|s| {
-                if a_lpads.contains(&s) && !f.blocks[s.index()].phis.is_empty() {
-                    lpad_conflict = true;
-                }
-            });
-        }
-        if lpad_conflict {
+        // A call that can unwind stays the last instruction of its block (`SsaFn::cut_after_unwinding_calls`).
+        if matches!(f.blocks[ai].insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some()) {
             continue;
         }
 

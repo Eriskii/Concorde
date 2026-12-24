@@ -23,6 +23,7 @@ mod round;
 pub(crate) mod scope;
 mod snapshot;
 mod stage;
+mod unknown;
 
 use crate::arena::{Arena, NONE, k};
 use crate::cfg::CfgSet;
@@ -255,6 +256,8 @@ pub struct Expander {
     /// so subsequent `expand_in_bodies` calls skip redundant scans in O(1).
     pub(crate) item_epoch: u64,
     pub(crate) quiescent_epoch: u64,
+    /// The attributes that are not built in (`unknown.rs`).
+    pub(crate) odd_attrs: unknown::OddAttrs,
 }
 
 /// Joinable background helper threads (memory drops, prefaults); joined automatically when dropped so no detached
@@ -380,6 +383,7 @@ impl Expander {
             bg_drops: BgDrops::default(),
             item_epoch: 1,
             quiescent_epoch: 0,
+            odd_attrs: Default::default(),
         }
     }
 
@@ -497,6 +501,7 @@ impl Expander {
             bg_drops: BgDrops::default(),
             item_epoch: 1,
             quiescent_epoch: 0,
+            odd_attrs: Default::default(),
         }
     }
 

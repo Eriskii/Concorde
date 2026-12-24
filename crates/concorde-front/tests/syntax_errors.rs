@@ -90,3 +90,116 @@ fn big_statement_macro_outputs_parse() {
     );
     front("big_stmts", &src, 2021).expect("the front");
 }
+
+/// A macro, an attribute or a derive that is not there is an error with its place, wherever it stands (rustc 1.99 names
+/// the same ones, but for `later!`, which it wants defined above its use), and so is a call that no rule fits.
+#[test]
+fn unknown_names_fail_the_front() {
+    let src = r##"#[derive(Default)] enum E { #[default] A, B }
+#[derive(Clone)] enum F { #[default] A, B }
+#[clippy::foo] fn a() {}
+#[clip::foo] fn b() {}
+#[diagnostic::nope] fn c() {}
+#[std::prelude::v1::test] fn d() {}
+#[::core::prelude::v1::nope] fn e() {}
+fn m1() { later!(); #[nope1] let x = 1; #[nope2] println!(); match 1 { #[nope4] _ => {} } }
+struct G<#[nope5] T> { #[nope6] t: T }
+fn p(#[nope7] x: u32) {}
+#[cfg(any())] #[nope8] fn z() {}
+#[cfg_attr(all(), nope9)] fn z2() {}
+#[cfg_attr(any(), nope10)] fn z3() {}
+macro_rules! later { () => {} }
+macro_rules! k { ($(#[$m:meta])* fn $i:ident() {}) => { $(#[$m])* fn $i() {} } }
+k!(#[nope11] fn z4() {});
+k!(#[inline] fn z5() {});
+#[unsafe(nope12)] fn z6() {}
+#[derive(std::clone::Clone, Nope13)] struct H;
+mod mm { nope14::x!(); type T = nope15!(); std::thread::nope16!(1); }
+k!(two words);
+#[cfg(any())] nope17!();
+mod off { #![cfg(any())] nope18!(); #[nope19] fn f() {} }
+fn main() { let _ = nope20!(1, 2); }
+"##;
+    let e = front("unknown", src, 2024).expect_err("unknown names must fail the front");
+    let lines: Vec<&str> = e.lines().collect();
+    let got: Vec<String> = lines
+        .chunks(2)
+        .map(|c| {
+            let what = c[0].trim_start_matches("error: ").trim_start_matches("cannot find ");
+            let what = what.trim_end_matches(" in this scope");
+            format!("{} {}", c[1].rsplit("main.rs:").next().unwrap(), what.replace('`', ""))
+        })
+        .collect();
+    let want = [
+        "2:29 attribute default",
+        "4:3 attribute clip::foo",
+        "7:3 attribute ::core::prelude::v1::nope",
+        "8:23 attribute nope1",
+        "8:43 attribute nope2",
+        "8:74 attribute nope4",
+        "9:12 attribute nope5",
+        "9:26 attribute nope6",
+        "10:8 attribute nope7",
+        "12:19 attribute nope9",
+        "16:6 attribute nope11",
+        "18:10 attribute nope12",
+        "19:29 derive macro Nope13",
+        "20:10 macro nope14::x",
+        "20:33 macro nope15",
+        "20:44 macro std::thread::nope16",
+        "21:1 no rules expected this token in macro call",
+        "24:21 macro nope20",
+    ];
+    assert_eq!(got, want, "{e}");
+}
+
+/// What `unknown_names_fail_the_front` must not touch: attributes of rustc, of tools, of derives and of `cfg_attr`s.
+#[test]
+fn known_names_pass_the_front() {
+    let src = r##"#![feature(register_tool, rustc_attrs, extern_item_impls)]
+#![register_tool(my_tool, other_tool)]
+#![allow(dead_code, unused)]
+#![doc = "text"]
+#![cfg_attr(any(), nope)]
+#![recursion_limit = "256"]
+//! Text.
+#[my_tool::anything(goes, here)] fn a() {}
+#[other_tool::anything] fn b() {}
+#[rustfmt::skip] #[clippy::all] #[miri::x] #[rust_analyzer::y]
+#[diagnostic::on_unimplemented(message = "m")] trait T1 {}
+#[rustc_dummy(any thing)] #[must_use] #[inline(always)] #[track_caller] #[cold] fn c() -> u8 { 1 }
+#[unsafe(no_mangle)] #[unsafe(link_section = "__TEXT,__x")] pub extern "C" fn d() {}
+#[cfg_attr(all(), inline, cfg_attr(all(), must_use))] #[cfg_attr(any(), nope)] fn e() -> u8 { 2 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)] #[non_exhaustive] #[repr(u8)]
+enum E { #[default] #[doc = "x"] A = 1, #[doc(hidden)] B }
+#[std::prelude::v1::derive(Clone)] #[deprecated(since = "1", note = "n")] struct S { #[allow(unused)] x: u8 }
+#[test] fn t() {}
+#[core::prelude::v1::test] fn t2() {}
+#[test] #[ignore] #[should_panic(expected = "x")] fn t3() {}
+macro_rules! with {
+    ($(#[$m:meta])* $v:vis fn $i:ident() { $(#[$n:meta] $e:expr;)* }) => { $(#[$m])* $v fn $i() { $(#[$n] $e;)* } }
+}
+with!(#[inline] #[doc = "y"] /** z */ pub fn f() { #[allow(unused)] 1 + 1; #[cfg(any())] 2; });
+#[macro_use] mod below {
+    #[macro_export] macro_rules! found { () => { 7 } }
+    #[allow(unused)] macro_rules! here { ($t:ty) => { $t } }
+}
+#[cfg(any())] #[nope] fn off() { nope!() }
+fn g(#[cfg(any())] #[nope] x: u8, #[allow(unused)] y: here!(u8)) -> u8 {
+    #[allow(unused_mut)] let mut z = found!();
+    match y { #[cfg(all())] 1 => {} #[cold] _ => {} }
+    z
+}
+#[global_allocator] static A: std::alloc::System = std::alloc::System;
+#[eii] fn greet(x: u64);
+#[greet] fn greet_here(_x: u64) {}
+mod eiis {
+    #[core::prelude::v1::eii(hook)] pub fn hooked() -> u32;
+    #[eii(count)] static COUNT: u32;
+    #[count] static C: u32 = 7;
+}
+#[eiis::hook] fn hook_here() -> u32 { 1 }
+fn main() { f(); g(1); #[expect(unused_variables)] let q = 1; }
+"##;
+    front("known", src, 2024).expect("the front");
+}

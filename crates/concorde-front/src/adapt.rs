@@ -45,6 +45,13 @@ impl CrateMap {
         let c = *self.to_ex.get(concorde_load::graph::STD_GRAPH.len() + i)?;
         (c != NONE).then_some(c as u16)
     }
+
+    /// The expander id of the first crate after std's and the first `libs` libraries (the number of crates, if there is
+    /// none).
+    pub fn first_after(&self, libs: usize) -> u16 {
+        let at = (concorde_load::graph::STD_GRAPH.len() + libs) as u32;
+        self.to_load.iter().position(|&c| c >= at).unwrap_or(self.to_load.len()) as u16
+    }
 }
 
 /// The expander for everything `ld` loaded, with its `mod name;` resolver installed (not started).

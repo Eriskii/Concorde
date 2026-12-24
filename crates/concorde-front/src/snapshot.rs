@@ -6,7 +6,7 @@
 //! [`run_from_snapshot`] / [`run_from_snapshot_with`].
 
 use crate::adapt::{self, CrateMap};
-use crate::errors::{load_syntax_errors, missing_modules, syntax_errors};
+use crate::errors::{load_syntax_errors, missing_modules, syntax_errors, unknown_names};
 use crate::inc_diff::content_hash;
 use crate::run::{
     Front, FrontMetalCaps, Growth, Options, Recycling, Timings, configure, finish_tail, front_metal_bytes,
@@ -195,6 +195,7 @@ impl FrontSnapshot {
             syntax_errors(&ex)?;
         }
         missing_modules(&ld, &ex, None)?;
+        unknown_names(&ex, opts.bodies, None)?;
         drop(recycling);
         ex.join_bg_drops();
         if concorde_cpu::boot_done() {
@@ -534,6 +535,7 @@ impl FrontSnapshot {
             syntax_errors(&ex)?;
         }
         missing_modules(&ld, &ex, None)?;
+        unknown_names(&ex, user_opts.bodies, None)?;
         if let Some(krate) = harness_crate {
             ex.clean_entry_points(krate);
         }
@@ -762,6 +764,7 @@ pub fn run_from_snapshot_with<R: Send>(
         syntax_errors(&ex)?;
     }
     missing_modules(&ld, &ex, None)?;
+    unknown_names(&ex, user_opts.bodies, None)?;
     if let Some(krate) = harness_crate {
         ex.clean_entry_points(krate);
     }
@@ -1165,6 +1168,7 @@ fn configure_extended(
         let crates = pm.crates.iter().filter_map(|(i, d)| Some((map.lib(*i)?, d.clone()))).collect();
         ex.pm_setup(pm.host.clone(), crates);
     }
+    ex.check_names_from(map.first_after(p));
 }
 
 // ── Crate fingerprinting ─────────────────────────────────────────────────────────────────────────────────

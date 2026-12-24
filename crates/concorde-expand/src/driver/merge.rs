@@ -17,8 +17,8 @@ const CHUNK: usize = 8192;
 const PAR_CHUNKS: usize = 4;
 
 /// Subtrees stripped by `#[cfg]` (node ranges), diagnostics, classified events, `EXTERN_CRATE`/`USE_TREE`
-/// candidates, and attribute-macro `k::ATTR` candidates for one chunk.
-type ScanResult = (Vec<(u32, u32)>, Vec<Diag>, Vec<(u32, Ev)>, Vec<u32>, Vec<u32>);
+/// candidates, attribute-macro `k::ATTR` candidates, and the attributes set aside (`unknown.rs`) for one chunk.
+type ScanResult = (Vec<(u32, u32)>, Vec<Diag>, Vec<(u32, Ev)>, Vec<u32>, Vec<u32>, Vec<u32>);
 
 #[derive(Clone, Copy)]
 enum Ev {
@@ -169,7 +169,7 @@ impl Expander {
             };
             let mut any_kills = false;
             let (mut n_evs, mut n_uses, mut n_ac) = (0usize, 0usize, 0usize);
-            for (_, _, es, us, ac) in &results {
+            for (_, _, es, us, ac, _) in &results {
                 n_evs += es.len();
                 if collect_uses {
                     n_uses += us.len();
@@ -183,7 +183,7 @@ impl Expander {
             if check_attrs && n_ac > 0 {
                 attr_cands.reserve(n_ac);
             }
-            for (ks, ds, es, us, ac) in results {
+            for (ks, ds, es, us, ac, odd) in results {
                 if !ks.is_empty() {
                     any_kills = true;
                     // Clamped: after a parse error (which the front stops at once the round ends) a size may be off,
@@ -195,6 +195,7 @@ impl Expander {
                     }
                 }
                 self.diags.extend(ds);
+                self.odd_attrs.found.extend(odd);
                 evs.extend(es);
                 if collect_uses {
                     uses.extend(us);
@@ -310,6 +311,7 @@ impl Expander {
     /// attribute-macro candidate collection over `lo..hi`, in node order.
     fn scan_chunk(&self, lo: usize, hi: usize, collect_uses: bool, check_attrs: bool) -> ScanResult {
         let (mut kills, mut diags, mut evs, mut uses, mut attr_cands) = (vec![], vec![], vec![], vec![], vec![]);
+        let mut odd = vec![];
         let a = &self.arena;
         // Consecutive `#[cfg]` attributes in an 8K-node chunk usually share an enclosing `FILE` or `MOD`; cache its
         // crate id to avoid walking to the crate root + hashing `root_crate` on every `#[cfg]`.
@@ -357,6 +359,9 @@ impl Expander {
                     // made no node, so it is dropped again (an item of 150 such attributes ran the resolver's attribute
                     // scan out of fuel, and the front redid its resolution).
                     let p = a.payload[i];
+                    if self.odd_attrs.odd(p) && self.odd_attrs.checks(crate_of_cached(i)) {
+                        odd.push(i as u32);
+                    }
                     if p == self.names.doc && self.is_desugared_doc(self.attr_content(i).0) {
                         kills.push((i as u32, (i + a.size[i] as usize) as u32));
                     } else if a.flags(i) & 1 == 0
@@ -452,7 +457,7 @@ impl Expander {
                 _ => {}
             }
         }
-        (kills, diags, evs, uses, attr_cands)
+        (kills, diags, evs, uses, attr_cands, odd)
     }
 
     /// Whether token `t` is the `doc` of a doc comment written as an attribute (`desugar_docs`: its span is the

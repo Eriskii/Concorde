@@ -37,6 +37,27 @@ pub(crate) fn missing_modules(ld: &Loaded, ex: &Expander, limit: Option<u16>) ->
     }
 }
 
+/// The macros, attributes and derives that nothing was found for, and the expansions that failed, in the crates that
+/// are not std's: each on a line of its own, with its place. `limit` as in `missing_modules`.
+pub(crate) fn unknown_names(ex: &Expander, bodies: bool, limit: Option<u16>) -> Result<(), String> {
+    /// (So many attributes of a macro whose crate is missing would hide the message that says so.)
+    const MOST: usize = 50;
+    let all = ex.unknown_names(bodies, limit).into_iter();
+    let mut all: Vec<_> = all.map(|(t, m)| (ex.locate(t as usize), m)).collect();
+    all.sort();
+    all.dedup();
+    let n = all.len();
+    let lines = all.into_iter().take(MOST).map(|(at, msg)| match at {
+        Some((path, line, col)) => format!("{msg}\n --> {}:{line}:{col}", path.display()),
+        None => msg,
+    });
+    let mut text = lines.collect::<Vec<_>>().join("\nerror: ");
+    if n > MOST {
+        text += &format!("\n(and {} more)", n - MOST);
+    }
+    if n == 0 { Ok(()) } else { Err(text) }
+}
+
 /// A parse error in a loaded file (`Loaded::diags`, none on the std graph) fails the build, as rustc's does: the file's
 /// arena would be spliced without what the error cut off.
 pub(crate) fn load_syntax_errors(ld: &Loaded) -> Result<(), String> {

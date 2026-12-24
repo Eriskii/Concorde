@@ -424,7 +424,7 @@ impl Expander {
     }
 
     /// Token `i` as written (`$crate` as such).
-    fn tok_text(&self, i: usize) -> String {
+    pub(super) fn tok_text(&self, i: usize) -> String {
         if self.toks.kind[i] == kind::IDENT && self.toks.aux[i] == DOLLAR_CRATE {
             return "$crate".into();
         }

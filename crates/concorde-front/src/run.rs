@@ -2,7 +2,7 @@
 
 use crate::adapt::{self, CrateMap};
 use crate::cfgattr::CfgAttrStats;
-use crate::errors::{load_syntax_errors, missing_modules, syntax_errors};
+use crate::errors::{load_syntax_errors, missing_modules, syntax_errors, unknown_names};
 use crate::inputs::Staged;
 use crate::splice::{self, Merged};
 use crate::upload;
@@ -278,6 +278,7 @@ pub(crate) fn configure(opts: &Options, map: &CrateMap, ex: &mut Expander, besid
         let crates = pm.crates.iter().filter_map(|(i, d)| Some((map.lib(*i)?, d.clone()))).collect();
         ex.pm_setup(pm.host.clone(), crates);
     }
+    ex.check_names_from(map.first_after(0));
 }
 
 /// The macro lists of the proc-macro crates of a host build (`Options::pm_host_crates`).
@@ -690,6 +691,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             drop(span);
             syntax_errors(&ex)?;
             missing_modules(&ld, &ex, Some(lo))?;
+            unknown_names(&ex, false, Some(lo))?;
             tm.expand = ms(t) - tm.bodies;
             // The parser's dropped buffers are not kept past the host's world.
             drop(recycling.take());
@@ -789,6 +791,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         syntax_errors(&ex)?;
     }
     missing_modules(&ld, &ex, None)?;
+    unknown_names(&ex, opts.bodies, None)?;
     if let Some(krate) = harness_crate {
         ex.clean_entry_points(krate);
     }

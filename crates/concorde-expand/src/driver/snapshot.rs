@@ -182,6 +182,7 @@ impl Expander {
             bg_drops: BgDrops::default(),
             item_epoch: p.item_epoch,
             quiescent_epoch: p.quiescent_epoch,
+            odd_attrs: Default::default(),
         };
         ex.restore_uses(p.uses);
         ex

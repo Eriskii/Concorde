@@ -302,7 +302,7 @@ pub fn item_info(ex: &Expander, item: usize) -> ItemInfo {
 }
 
 /// The derive names of `#[derive(..)]` / `#[derive_const(..)]` among the effective attributes: `(name, const)`.
-fn derive_list(ex: &Expander, item: usize) -> Vec<(String, bool)> {
+pub(crate) fn derive_list(ex: &Expander, item: usize) -> Vec<(String, bool)> {
     let mut out = vec![];
     for (lo, hi) in ex.effective_attrs(item) {
         let t = &ex.toks;

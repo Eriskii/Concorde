@@ -76,7 +76,7 @@ fn step(i: &Inst, sum: Val) -> Option<Step> {
 
 /// Whether `phi` is a sum that its loop only adds to, at `op`'s price once per iteration however many are put into one.
 pub fn is_sum(f: &SsaFn, uses: &Uses, phi: &Phi) -> bool {
-    chain(f, uses, phi).is_some()
+    chain(f, uses, &[], phi).is_some()
 }
 
 /// Rewrites the sums of `f` that get several things in one iteration. Returns how many.
@@ -91,8 +91,8 @@ pub fn run(f: &mut SsaFn) -> usize {
             if !phi.ty.is_scalar_gpr() || phi.args.len() < 2 {
                 continue;
             }
-            let Some(steps) = chain(f, uses.get_or_insert_with(|| Uses::new(f)), phi) else { continue };
-            if steps.len() < 2 || steps.iter().any(|s| taken.contains(&s.0)) || !pays(f, &steps) {
+            let Some(steps) = chain(f, uses.get_or_insert_with(|| Uses::new(f)), &taken, phi) else { continue };
+            if steps.len() < 2 || !pays(f, &steps) {
                 continue;
             }
             taken.extend(steps.iter().map(|s| s.0));
@@ -109,12 +109,12 @@ pub fn run(f: &mut SsaFn) -> usize {
 }
 
 /// The steps from `phi` to its next value, each with its place, if they are all of one kind and nobody else looks at what
-/// is between them.
-fn chain(f: &SsaFn, uses: &Uses, phi: &Phi) -> Option<Vec<((usize, usize), Step)>> {
+/// is between them. It never gets to a place in `taken`: `uses` does not know what stands there now.
+fn chain(f: &SsaFn, uses: &Uses, taken: &[(usize, usize)], phi: &Phi) -> Option<Vec<((usize, usize), Step)>> {
     let mut steps: Vec<((usize, usize), Step)> = Vec::new();
     let mut at = phi.dst;
     while steps.len() < 64 {
-        let (b, i) = uses.by(at)?;
+        let (b, i) = uses.by(at).filter(|place| !taken.contains(place))?;
         let inst = &f.blocks[b].insts[i];
         let s = step(inst, at)?;
         if steps.first().is_some_and(|x| (x.1.op, x.1.ty) != (s.op, s.ty)) {
@@ -262,6 +262,30 @@ mod tests {
         assert_eq!(case([Add, Add], false, true), 0);
         assert_eq!(case([Add, Xor], false, false), 0);
         assert_eq!(case([Sub, Add], true, false), 0);
+    }
+
+    /// `s = s + a; s = s + (t + 5)`, with another phi `t` whose way through `t + 5` leads into the sum.
+    #[test]
+    fn one_sum_is_added_to_another() {
+        let (mut b, p) = Build::new(3, 3);
+        b.jump(1);
+        b.to(1);
+        let (s, t) = (b.phi(&[(0, p[1])]), b.phi(&[(0, p[0])]));
+        let s1 = b.bin(IntBinOp::Add, s, p[2]);
+        let t1 = b.imm(IntBinOp::Add, t, 5);
+        let s2 = b.bin(IntBinOp::Add, s1, t1);
+        let t2 = b.imm(IntBinOp::Mul, s2, 7);
+        b.arg(s, 1, s2);
+        b.arg(t, 1, t2);
+        b.br_imm(ICmpOp::ULt, t2, 1 << 63, 1, 2);
+        b.to(2);
+        b.ret(&[s2]);
+        let mut g = b.f.clone();
+        assert_eq!(run(&mut g), 1);
+        g.verify().unwrap();
+        for seed in 0..50 {
+            testgen::same(&b.f, &g, seed).unwrap_or_else(|e| panic!("{seed}: {e}\n{}", crate::dump::text(&g)));
+        }
     }
 
     #[test]

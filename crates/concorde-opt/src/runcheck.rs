@@ -187,6 +187,10 @@ enum Given {
 /// What memory was touched per object: from, to.
 type Touched = FxMap<u64, (u64, u64)>;
 
+/// A search may read whole vectors around an object, up to the next multiple of this (`vectorize/emit/search.rs`): such
+/// a block lies in one page with a byte of the object, so the read cannot fail.
+const BLOCK: u64 = 128;
+
 struct Machine<'w> {
     world: &'w World,
     seed: u64,
@@ -196,6 +200,8 @@ struct Machine<'w> {
     /// Other contents of memory with the same arguments.
     other: u64,
     touched: Touched,
+    /// The same for vectors read from multiples of 16 (see [`BLOCK`]).
+    vectors: Touched,
     /// The blocks of the function under test that ran.
     reached: Vec<bool>,
     fuel: u64,
@@ -278,6 +284,7 @@ impl<'w> Machine<'w> {
             fill: None,
             other: 0,
             touched: Touched::default(),
+            vectors: Touched::default(),
             reached: vec![],
             fuel,
             mem: FxMap::default(),
@@ -324,6 +331,35 @@ impl<'w> Machine<'w> {
             _ if h % 16 == 9 && before >> 40 == WILD >> 40 => before + ((h >> 8) % 68) * STEPS[(h >> 20) as usize % 6],
             _ => wild(h),
         }
+    }
+
+    /// The 16 bytes at `addr`.
+    fn read_vec(&mut self, addr: u64) -> Res<V> {
+        if !addr.is_multiple_of(16) {
+            return self.read(addr, 16);
+        }
+        // (A multiple of 16 lies in one object, and so does the vector.)
+        let before = self.touched.get(&(addr >> 20)).copied();
+        let v = self.read(addr, 16)?;
+        if addr >> 40 == WILD >> 40 {
+            match before {
+                Some(t) => self.touched.insert(addr >> 20, t),
+                None => self.touched.remove(&(addr >> 20)),
+            };
+            let t = self.vectors.entry(addr >> 20).or_insert((addr, addr + 16));
+            *t = (t.0.min(addr), t.1.max(addr + 16));
+        }
+        Ok(v)
+    }
+
+    /// All memory that was touched.
+    fn everything(&mut self) -> Touched {
+        let mut all = std::mem::take(&mut self.touched);
+        for (o, (lo, hi)) in std::mem::take(&mut self.vectors) {
+            let t = all.entry(o).or_insert((lo, hi));
+            *t = (t.0.min(lo), t.1.max(hi));
+        }
+        all
     }
 
     fn touch(&mut self, addr: u64, len: u32) {
@@ -1107,7 +1143,7 @@ impl Run<'_, '_> {
             }
             Inst::VecLoad { dst, ptr, off } => {
                 let a = self.addr(get(ptr), off as i64)?;
-                (dst, self.m.read(a, 16)?)
+                (dst, self.m.read_vec(a)?)
             }
             Inst::VecStore { ptr, off, val } => {
                 let a = self.addr(get(ptr), off as i64)?;
@@ -1626,7 +1662,8 @@ fn pointers(world: &World, f: &SsaFn) -> u32 {
         if guess & !found != 0 {
             let mut m = Machine::new(world, 0, Given::Probe(guess | found), 1000);
             let _ = m.run(f, None);
-            let used = |r: &u64| m.touched.contains_key(&(object(PARAMS + r) >> 20));
+            let all = m.everything();
+            let used = |r: &u64| all.contains_key(&(object(PARAMS + r) >> 20));
             found |= (0..9).filter(used).fold(0, |a, r| a | 1 << r);
         }
     }
@@ -1665,17 +1702,19 @@ pub fn differs(world: &World, before: &SsaFn, after: &SsaFn, mut inputs: Range<u
 /// Whether `b` touched memory outside the objects.
 fn strays(before: &SsaFn, a: &mut Machine, b: &Machine) -> Option<String> {
     let outside = |objects: &Touched| {
-        let mut all: Vec<_> = b.touched.iter().filter(|t| *t.0 != RESULT >> 20).collect();
+        let strict = b.touched.iter().map(|t| (t, 1));
+        let mut all: Vec<_> = strict.chain(b.vectors.iter().map(|t| (t, BLOCK))).collect();
+        all.retain(|t| *t.0.0 != RESULT >> 20);
         all.sort_unstable();
-        all.into_iter().find_map(|(k, &(lo, hi))| match objects.get(k) {
-            Some(&(from, to)) if from <= lo && hi <= to => None,
+        all.into_iter().find_map(|((k, &(lo, hi)), block)| match objects.get(k) {
+            Some(&(from, to)) if from / block * block <= lo && hi <= to.next_multiple_of(block) => None,
             Some(&(from, to)) => Some(format!("it touches {lo:#x}..{hi:#x} of the object {from:#x}..{to:#x}")),
             None => Some(format!("it touches {lo:#x}..{hi:#x}, an object it did not touch before")),
         })
     };
-    outside(&a.touched)?;
+    let mut objects = a.everything();
+    outside(&objects)?;
     // The same arguments, other contents: a search that ends elsewhere, a branch that goes the other way.
-    let mut objects = std::mem::take(&mut a.touched);
     for (&(_, r), known) in a.world.known.iter().filter(|k| k.0.0 == before.func_id && k.1.own && k.1.deref > 0) {
         let at = object(PARAMS + r as u64);
         let t = objects.entry(at >> 20).or_insert((at, at));
@@ -1686,7 +1725,7 @@ fn strays(before: &SsaFn, a: &mut Machine, b: &Machine) -> Option<String> {
         let mut m = Machine::new(a.world, a.seed, a.given, FUEL);
         (m.fill, m.other) = (fill, k as u64 + 1);
         let _ = m.run(before, None);
-        for (o, (lo, hi)) in m.touched {
+        for (o, (lo, hi)) in m.everything() {
             let t = objects.entry(o).or_insert((lo, hi));
             *t = (t.0.min(lo), t.1.max(hi));
         }
@@ -1785,6 +1824,47 @@ mod tests {
         assert!(same(&mul, &shl) && !same(&mul, &shr));
         let (div, sar) = (unary(Ty::I8, IntBinOp::SDiv, 2), unary(Ty::I8, IntBinOp::AShr, 1));
         assert!(!same(&div, &sar), "-1 / 2 is 0, -1 >> 1 is -1");
+    }
+
+    /// `f(p)` returns the byte at `p`; before, it loads a `ty` from `p + far` unless `far` is negative.
+    fn reads(ty: Ty, far: i32) -> SsaFn {
+        let mut f = SsaFn::new(0, "f".into());
+        f.new_block();
+        let (p, x, y) = (f.new_val(Ty::Ptr), f.new_val(Ty::I8), f.new_val(ty));
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+        let load = |dst, ty, off| match ty {
+            Ty::V128 => Inst::VecLoad { dst, ptr: p, off },
+            _ => Inst::Load { dst, ty, ptr: p, off },
+        };
+        f.blocks[0].insts = vec![Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, load(x, Ty::I8, 0)];
+        if far >= 0 {
+            f.blocks[0].insts.push(load(y, ty, far));
+        }
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, x)]);
+        f
+    }
+
+    #[test]
+    fn only_aligned_vectors_may_reach_past_an_object() {
+        let w = World::default();
+        let one = reads(Ty::I8, -1);
+        let other = |f: &SsaFn| differs(&w, &one, f, 0..40, &mut Ran::default());
+        assert!(other(&one).is_none());
+        assert!(other(&reads(Ty::I64, 0)).is_some(), "8 bytes where one may be read");
+        assert!(other(&reads(Ty::V128, 128)).is_some(), "another block");
+        // Aligned for some inputs: those read on in the block. The others must not.
+        let near = other(&reads(Ty::V128, 0));
+        let aligned = |seed| {
+            let f = reads(Ty::V128, 0);
+            let mut m = Machine::new(&w, seed, Given::Seed(pointers(&w, &f)), FUEL);
+            m.run(&f, None).is_ok() && !m.vectors.is_empty()
+        };
+        assert!((0..40).any(aligned) && !(0..40).all(aligned), "both kinds of input");
+        assert!(near.is_some(), "an unaligned vector reaches out");
+        for seed in (0..40).filter(|&s| aligned(s)) {
+            let f = reads(Ty::V128, 0);
+            assert!(differs(&w, &one, &f, seed..seed + 1, &mut Ran::default()).is_none(), "input {seed}");
+        }
     }
 
     #[test]

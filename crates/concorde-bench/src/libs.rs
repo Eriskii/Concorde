@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::{HOST, Target, no_gpu_for_superopt, root, run, tail};
+use crate::{HOST, Target, no_gpu_for_superopt, root, run, run_for, tail};
+
+/// How long one build may take, waiting for the GPU included, and one program.
+const BUILD_TIME: Duration = Duration::from_secs(300);
+const RUN_TIME: Duration = Duration::from_secs(60);
 
 fn ok((rc, out, err): (i32, String, String)) -> Result<String, String> {
     if rc == 0 { Ok(out) } else { Err(format!("exit {rc}: {}", tail(&format!("{out}{err}"), 10))) }
@@ -89,7 +93,7 @@ pub fn check(t: &Target, mode: &str, concorde: &str, dir: &Path, path: &str) -> 
     let output = |t: &Target, exe: &Path, lib: &Path, load: bool| {
         let lib = lib.display().to_string();
         let args: &[&str] = if load { &[&lib] } else { &[] };
-        let go = || run(&mut t.command(exe, dir, args, &[], Duration::from_secs(60)));
+        let go = || run_for(&mut t.command(exe, dir, args, &[], RUN_TIME), RUN_TIME + Duration::from_secs(20));
         let mut r = go();
         // (A signal, or ssh dying, at launch: a thread injector on this Mac does that now and then.)
         for _ in 0..3 {
@@ -128,7 +132,7 @@ pub fn check(t: &Target, mode: &str, concorde: &str, dir: &Path, path: &str) -> 
             let (lib, exe) = (dir.join(format!("{who}-{kind}.lib.a")), dir.join(format!("{who}-{kind}")));
             let mut c = compiler(who, t);
             c.args(["--crate-type", ty, "-o"]).arg(&lib).arg(&library);
-            let made = ok(run(&mut c)).map_err(|e| format!("{who} {kind}: build: {e}"))?;
+            let made = ok(run_for(&mut c, BUILD_TIME)).map_err(|e| format!("{who} {kind}: build: {e}"))?;
             drop(made);
             program(t, &lib, load, &exe).map_err(|e| format!("{who} {kind}: link: {e}"))?;
             let (rc, out, err) = output(t, &exe, &lib, load);
@@ -149,7 +153,7 @@ pub fn check(t: &Target, mode: &str, concorde: &str, dir: &Path, path: &str) -> 
         ok(run(Command::new("ar").current_dir(&made).args([index, "libprogram_c.a", "program_c.o"])))?;
         let mut c = compiler(who, t);
         c.arg("-L").arg(format!("native={}", made.display())).arg("-o").arg(&exe).arg(tests.join("program.rs"));
-        ok(run(&mut c)).map_err(|e| format!("{who} program: build: {e}"))?;
+        ok(run_for(&mut c, BUILD_TIME)).map_err(|e| format!("{who} program: build: {e}"))?;
         outs.push(output(t, &exe, &exe, false));
     }
     compare("program", &outs)?;

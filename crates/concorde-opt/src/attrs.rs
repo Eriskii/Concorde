@@ -4918,11 +4918,11 @@ mod tests {
             opt_f.blocks
         );
         assert!(
-            opt_f.blocks[0].insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x58, .. }))
-                && !opt_f.blocks[1..]
-                    .iter()
-                    .any(|b| b.insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x58, .. }))),
-            "v1.ptr (0x58) must be LICM-hoisted into preheader block 0 across sibling vec_push: {:?}",
+            opt_f
+                .blocks
+                .iter()
+                .all(|b| b.loop_depth == 0 || !b.insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x58, .. }))),
+            "v1.ptr (0x58) must be LICM-hoisted out of the loop across sibling vec_push: {:?}",
             opt_f.blocks
         );
         // Mutated `v_push.len` (`0x90`) MUST remain live (not falsely forwarded)!

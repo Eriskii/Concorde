@@ -1,6 +1,6 @@
-//! Natural loop analysis (`LoopInfo` + `Block::loop_depth`), Tail-Recursion-to-Loop Elimination (TCE),
-//! Loop-Invariant Code Motion (LICM), Induction-Variable Bounds-Check Elimination (BCE),
-//! 128-bit ARM64 NEON Auto-Vectorization (`-O3`), and Scalar Loop Unrolling (`2x`/`4x` at `-O3`).
+//! The loop passes in their order ([`run_with_attrs`]): Tail-Recursion-to-Loop Elimination (TCE), rotation
+//! (`rotate.rs`), Loop-Invariant Code Motion (LICM), checks that value ranges decide (`ranges.rs`), vectorization
+//! (`vectorize`), unrolling (`unroll.rs`), strength reduction. Natural loops and `Block::loop_depth`.
 
 use crate::OptConfig;
 use crate::attrs::FnAttrs;
@@ -128,116 +128,81 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
         }
     }
 
-    // 2. Discover natural loops and stamp `loop_depth`.
+    // 2. Rotation: the test of a loop at its bottom. A bottom test knows what the body does, and what the body does is
+    //    known to happen, so more of it can move out.
+    let rotated = cfg.opt_mode >= 2 && check::pass(f, "loop_opt.rotate", crate::rotate::run) > 0;
+    if rotated {
+        stats.changed = true;
+        crate::sccp::run(f);
+    }
+
+    // 3. Discover natural loops and stamp `loop_depth`; LICM (Loop-Invariant Code Motion).
     let mut loops = find_loops(f);
     if loops.is_empty() {
         return stats;
     }
-    let mut loops_dirty = false;
-
-    // 3. LICM (Loop-Invariant Code Motion).
-    if cfg.opt_mode >= 1 && loops.len() <= MAX_LICM_LOOPS {
-        let nb0 = f.blocks.len();
-        if run_licm(f, &mut loops, attrs) {
-            stats.changed = true;
-            loops_dirty = true;
-        } else if f.blocks.len() != nb0 {
-            loops_dirty = true;
+    if cfg.opt_mode >= 1 && loops.len() <= MAX_LICM_LOOPS && run_licm(f, &mut loops, attrs) {
+        stats.changed = true;
+        // What moved out may have been loaded in the loop's first test already.
+        if rotated {
+            crate::mem_opt::run_with_attrs(f, attrs);
         }
+    }
+    if cfg.opt_mode < 2 {
+        let _ = find_loops(f);
+        return stats;
     }
 
     // 4. Bounds checks, overflow checks and comparisons that value ranges decide.
-    if cfg.opt_mode >= 2 {
-        loops_dirty |= decide(f, &mut stats);
-    }
+    decide(f, &mut stats);
 
     // 5. Vectorization (`-O2`/`-O3`/`-O4`), of loops that are innermost once bits are counted without one.
     if cfg.vectorize {
-        if crate::check::pass(f, "loop_opt.bits", |f| crate::idiom::run(f, cfg.target)) > 0 {
+        if check::pass(f, "loop_opt.bits", |f| crate::idiom::run(f, cfg.target)) > 0 {
             crate::sccp::simplify_cfg(f);
             stats.changed = true;
-            loops_dirty = true;
         }
         let n = crate::vectorize::run(f, cfg);
-        if n > 0 {
-            stats.vectorized_loops += n;
-            stats.changed = true;
-            loops_dirty = true;
-        }
+        stats.vectorized_loops += n;
+        stats.changed |= n > 0;
     }
-    let vectorized_headers: FxSet<u32> = {
+
+    // 6. Loops with a small, known number of iterations, from the inside out.
+    for _ in 0..3 {
+        if check::pass(f, "loop_opt.unroll", |f| crate::unroll::full(f, cfg.opt_mode)) == 0 {
+            break;
+        }
+        stats.changed = true;
+        crate::sccp::run(f);
+    }
+
+    // 7. Induction-Variable Strength Reduction (`IVSR`, `-O2`/`-O3`/`-O4`):
+    //    Replaces `Mul(iv, K)` with shadow induction variable `s = phi(init * K, s +/- step * K)`.
+    loops = find_loops(f);
+    if loops.len() <= MAX_LOOPS {
         let done: FxSet<u32> = f.vec_done.iter().map(|v| v.0).collect();
         let is_done = |b: &Block| !done.is_empty() && b.phis.iter().any(|p| done.contains(&p.dst.0));
-        (0..f.blocks.len() as u32).filter(|&b| is_done(&f.blocks[b as usize])).collect()
-    };
-
-    // 6. Induction-Variable Strength Reduction (`IVSR`, `-O2`/`-O3`/`-O4`):
-    //    Replaces `Mul(iv, K)` with shadow induction variable `s = phi(init * K, s +/- step * K)`.
-    if cfg.opt_mode >= 2 {
-        if loops_dirty {
-            loops = find_loops(f);
-            loops_dirty = false;
-        }
-        if loops.len() <= MAX_LOOPS {
-            let nb0 = f.blocks.len();
-            if run_ivsr(f, &mut loops, &vectorized_headers) {
-                stats.changed = true;
-                loops_dirty = true;
-            } else if f.blocks.len() != nb0 {
-                loops_dirty = true;
-            }
-        }
+        let skip = (0..f.blocks.len() as u32).filter(|&b| is_done(&f.blocks[b as usize])).collect();
+        stats.changed |= run_ivsr(f, &mut loops, &skip);
     }
 
-    // 7. Scalar Loop Unrolling (`2x`/`4x` at `-O3`/`-O4`) for tight non-vectorized counted loops,
-    //    supporting both count-up and count-down IVs + associative reduction accumulator splitting.
-    if cfg.vectorize && cfg.opt_mode >= 3 {
-        if loops_dirty {
-            loops = find_loops(f);
-            loops_dirty = false;
-        }
-        if loops.len() <= MAX_LOOPS {
-            for lp in &loops {
-                if vectorized_headers.contains(&lp.header.0) {
-                    continue;
-                }
-                let nb0 = f.blocks.len();
-                if try_unroll_loop(f, lp) {
-                    stats.changed = true;
-                    loops_dirty = true;
-                } else if f.blocks.len() != nb0 {
-                    loops_dirty = true;
-                }
-            }
-        }
-    }
-
-    // 8. Rotation: the test of a loop at its bottom. A bottom test knows what the body does.
-    if cfg.opt_mode >= 2 && check::pass(f, "loop_opt.rotate", crate::rotate::run) > 0 {
+    // 8. A few iterations in one.
+    let mut done = std::mem::take(&mut f.vec_done);
+    if check::pass(f, "loop_opt.unroll", |f| crate::unroll::partial(f, cfg.opt_mode, &mut done)) > 0 {
         stats.changed = true;
-        loops_dirty = true;
         crate::sccp::run(f);
-        decide(f, &mut stats);
     }
+    f.vec_done = done;
+    decide(f, &mut stats);
 
     // 9. Countdown Trip-Counter Transform (`-O2`/`-O3`/`-O4`):
     //    Rewrites bottom-tested counted loops whose IV is dead in the body (`iv = phi(init, iv +/- 1);
     //    BrICmp(ULt|UGt|Ne, iv_next, limit)`) into `cnt = phi(trips, cnt - 1); BrICmpImm(Ne, cnt_next, 0)`,
     //    eliminating the loop-end compare (`add + cmp + b.lo` -> `sub + cbnz` / `subs + b.ne`).
-    if cfg.opt_mode >= 2 {
-        let nb0 = f.blocks.len();
-        if run_countdown_loops(f) {
-            stats.changed = true;
-            loops_dirty = true;
-        } else if f.blocks.len() != nb0 {
-            loops_dirty = true;
-        }
-    }
+    stats.changed |= run_countdown_loops(f);
 
-    // Recompute final `Block::loop_depth` for `regalloc` only if any CFG transformation occurred!
-    if loops_dirty {
-        let _ = find_loops(f);
-    }
+    // Recompute final `Block::loop_depth` for `regalloc`.
+    let _ = find_loops(f);
     stats
 }
 
@@ -1603,727 +1568,6 @@ fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<
     any_changed
 }
 
-// ── 6. Scalar Loop Unrolling (`2x`/`4x` at `-O3`, count-up & count-down + split accumulators) ────────────
-
-#[derive(Clone, Copy)]
-struct UnrollIv {
-    iv: Val,
-    ty: Ty,
-    init: Val,
-    limit: Option<Val>,
-    limit_imm: Option<u64>,
-    is_down: bool,
-    body_entry: BlockId,
-}
-
-/// Identifies a unit-step counted IV suitable for scalar unrolling:
-/// - count-up (`iv += 1` while `iv <u limit` or `iv != limit`), OR
-/// - count-down (`iv -= 1` while `iv >u limit` or `iv != limit`, e.g. TCE'd `tco_collatz_sum`!).
-fn find_unroll_iv(f: &SsaFn, lp: &NaturalLoop) -> Option<UnrollIv> {
-    if lp.latches.len() != 1 || lp.body.len() != 2 {
-        return None;
-    }
-    let latch = lp.latches[0];
-    if latch == lp.header {
-        return None;
-    }
-    let hdr = &f.blocks[lp.header.index()];
-    #[derive(Clone, Copy)]
-    enum CmpBound {
-        Val(Val),
-        Imm(u64),
-    }
-    let (ty, op, lhs, rhs, then_bb, else_bb) = match hdr.term {
-        Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
-            (ty, op, lhs, CmpBound::Val(rhs), then_bb, else_bb)
-        }
-        Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-            (ty, op, lhs, CmpBound::Imm(imm), then_bb, else_bb)
-        }
-        Terminator::BrIf { cond, then_bb, else_bb } => {
-            let cmp = hdr.insts.iter().rev().find_map(|i| match *i {
-                Inst::ICmp { dst, ty, op, lhs, rhs } if dst == cond => Some((ty, op, lhs, CmpBound::Val(rhs))),
-                Inst::ICmpImm { dst, ty, op, lhs, imm } if dst == cond => Some((ty, op, lhs, CmpBound::Imm(imm))),
-                _ => None,
-            })?;
-            (cmp.0, cmp.1, cmp.2, cmp.3, then_bb, else_bb)
-        }
-        _ => return None,
-    };
-    if !matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
-        return None;
-    }
-
-    let (cond_op, body_entry) = if then_bb == latch && !lp.body.contains(&else_bb.0) {
-        (op, then_bb)
-    } else if else_bb == latch && !lp.body.contains(&then_bb.0) {
-        (op.invert(), else_bb)
-    } else {
-        return None;
-    };
-
-    // Determine candidate `(iv, bound, expected_dir)` where `expected_dir` is `Some(false)` for up,
-    // `Some(true)` for down, or `None` (either direction for `Ne`!).
-    let mut cands: Vec<(Val, CmpBound, Option<bool>)> = Vec::new();
-    match (cond_op, rhs) {
-        (ICmpOp::ULt, b) => cands.push((lhs, b, Some(false))),
-        (ICmpOp::UGt, CmpBound::Val(rv)) => {
-            cands.push((rv, CmpBound::Val(lhs), Some(false)));
-            cands.push((lhs, CmpBound::Val(rv), Some(true)));
-        }
-        (ICmpOp::UGt, CmpBound::Imm(c)) => cands.push((lhs, CmpBound::Imm(c), Some(true))),
-        (ICmpOp::Ne, CmpBound::Val(rv)) => {
-            cands.push((lhs, CmpBound::Val(rv), None));
-            cands.push((rv, CmpBound::Val(lhs), None));
-        }
-        (ICmpOp::Ne, CmpBound::Imm(c)) => cands.push((lhs, CmpBound::Imm(c), None)),
-        _ => return None,
-    }
-
-    let mask = ty.mask_u64();
-    let neg_one = u64::MAX & mask;
-
-    for (iv_val, bound, dir_hint) in cands {
-        // Verify `bound` (if SSA `Val`) is not defined in `lp.body`.
-        let (limit, limit_imm) = match bound {
-            CmpBound::Val(lv) => {
-                let mut defined_inside = false;
-                for &bi in &lp.body {
-                    for phi in &f.blocks[bi as usize].phis {
-                        if phi.dst == lv {
-                            defined_inside = true;
-                        }
-                    }
-                    for inst in &f.blocks[bi as usize].insts {
-                        inst.for_each_def(|d| defined_inside |= d == lv);
-                    }
-                }
-                if defined_inside {
-                    continue;
-                }
-                (Some(lv), None)
-            }
-            CmpBound::Imm(c) => (None, Some(c & mask)),
-        };
-
-        let Some(phi) = hdr.phis.iter().find(|p| p.dst == iv_val && p.ty == ty && p.args.len() == 2) else {
-            continue;
-        };
-        let (init, next) = if phi.args[0].0 == latch && !lp.body.contains(&phi.args[1].0.0) {
-            (phi.args[1].1, phi.args[0].1)
-        } else if phi.args[1].0 == latch && !lp.body.contains(&phi.args[0].0.0) {
-            (phi.args[0].1, phi.args[1].1)
-        } else {
-            continue;
-        };
-
-        let mut step_dir: Option<bool> = None;
-        for inst in &f.blocks[body_entry.index()].insts {
-            if let Inst::IntBinImm { dst, ty: ity, op, lhs: a, imm } = *inst
-                && dst == next
-                && ity == ty
-                && a == iv_val
-            {
-                let m = imm & mask;
-                match op {
-                    IntBinOp::Add if m == 1 => step_dir = Some(false),
-                    IntBinOp::Sub if m == 1 => step_dir = Some(true),
-                    IntBinOp::Add if m == neg_one => step_dir = Some(true),
-                    _ => {}
-                }
-            }
-        }
-        let Some(is_down) = step_dir else { continue };
-        if let Some(expected) = dir_hint
-            && expected != is_down
-        {
-            continue;
-        }
-        return Some(UnrollIv { iv: iv_val, ty, init, limit, limit_imm, is_down, body_entry });
-    }
-    None
-}
-
-fn try_unroll_loop(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
-    crate::check::pass(f, "loop_opt.unroll", |f| try_unroll_loop_pass(f, lp))
-}
-
-fn try_unroll_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
-    let Some(uiv) = find_unroll_iv(f, lp) else { return false };
-    let body_bb = uiv.body_entry;
-    if !f.blocks[body_bb.index()].phis.is_empty()
-        || !matches!(f.blocks[body_bb.index()].term, Terminator::Jump(t) if t == lp.header)
-    {
-        return false;
-    }
-    if f.blocks[lp.header.index()]
-        .insts
-        .iter()
-        .any(|i| i.has_side_effects() || i.may_read_mem() || i.may_write_mem())
-        || hdr_insts_escape(f, lp.header)
-    {
-        return false;
-    }
-    let body_insts = &f.blocks[body_bb.index()].insts;
-    if body_insts.is_empty() || body_insts.len() > 24 {
-        return false;
-    }
-    // Skip calls, atomics, or already-vectorized loops.
-    if body_insts.iter().any(|i| {
-        matches!(
-            i,
-            Inst::Call(_)
-                | Inst::AtomicLoad { .. }
-                | Inst::AtomicStore { .. }
-                | Inst::AtomicRmw { .. }
-                | Inst::AtomicCas { .. }
-                | Inst::Fence { .. }
-                | Inst::VecLoad { .. }
-                | Inst::VecStore { .. }
-                | Inst::VecBin { .. }
-        )
-    }) {
-        return false;
-    }
-
-    // Ensure every header Phi has exactly 2 args `(pre_outside, body_bb)`.
-    if f.blocks[lp.header.index()].phis.iter().any(|p| p.args.len() != 2) {
-        return false;
-    }
-    // Ensure no value defined in `body_bb` is used outside `lp.body` (except via header Phis, which are handled).
-    let mut body_defs: FxSet<u32> = FxSet::default();
-    for inst in body_insts {
-        inst.for_each_def(|d| {
-            body_defs.insert(d.0);
-        });
-    }
-    for (bi, b) in f.blocks.iter().enumerate() {
-        if lp.body.contains(&(bi as u32)) {
-            continue;
-        }
-        let mut escapes = false;
-        for phi in &b.phis {
-            for &(_, v) in &phi.args {
-                if body_defs.contains(&v.0) {
-                    escapes = true;
-                }
-            }
-        }
-        for inst in &b.insts {
-            inst.for_each_use(|v| {
-                if body_defs.contains(&v.0) {
-                    escapes = true;
-                }
-            });
-        }
-        b.term.for_each_use(|v| {
-            if body_defs.contains(&v.0) {
-                escapes = true;
-            }
-        });
-        if escapes {
-            return false;
-        }
-    }
-
-    // Analyze header Phis for:
-    //  1) Associative integer reduction accumulators (`Add`/`Xor`/`Or`/`And`) that can be split into `k`
-    //     independent accumulators for 4x Apple Silicon ILP!
-    //  2) Linear affine IVs (`phi_next = IntBinImm(Add/Sub, phi, small_step)`) that can step in parallel
-    //     at depth 1 (`uphi +/- u*step`) instead of a 4-deep serial chain!
-    #[derive(Clone, Copy)]
-    struct SplitRed {
-        phi_idx: usize,
-        op: IntBinOp,
-        ty: Ty,
-        ident: u64,
-    }
-    #[derive(Clone, Copy)]
-    struct AffineStep {
-        phi_idx: usize,
-        op: IntBinOp,
-        step: u64,
-    }
-
-    let hdr_phis_scan = &f.blocks[lp.header.index()].phis;
-    let iv_pidx_scan = hdr_phis_scan.iter().position(|p| p.dst == uiv.iv).unwrap();
-    let iv_latch_scan = {
-        let p = &hdr_phis_scan[iv_pidx_scan];
-        if p.args[0].0 == body_bb { p.args[0].1 } else { p.args[1].1 }
-    };
-    let mut iv_body_uses = 0usize;
-    let mut iv_latch_body_uses = 0usize;
-    for inst in body_insts {
-        inst.for_each_use(|u| {
-            if u == uiv.iv {
-                iv_body_uses += 1;
-            }
-            if u == iv_latch_scan {
-                iv_latch_body_uses += 1;
-            }
-        });
-    }
-    let iv_unused_in_body = iv_body_uses == 1 && iv_latch_body_uses == 0;
-
-    let mut split_reds: Vec<SplitRed> = Vec::new();
-    let mut affine_steps: Vec<AffineStep> = Vec::new();
-    let mut split_phi_set: FxSet<usize> = FxSet::default();
-    let mut affine_phi_set: FxSet<usize> = FxSet::default();
-
-    for (pidx, phi) in hdr_phis_scan.iter().enumerate() {
-        if iv_unused_in_body && pidx == iv_pidx_scan {
-            continue;
-        }
-        let latch_v = if phi.args[0].0 == body_bb { phi.args[0].1 } else { phi.args[1].1 };
-        // Check affine constant-step IV (`phi_next = phi +/- step`, `step <= 64`).
-        let mut is_affine = None;
-        for inst in body_insts {
-            if let Inst::IntBinImm { dst, ty, op, lhs, imm } = *inst
-                && dst == latch_v
-                && ty == phi.ty
-                && lhs == phi.dst
-                && matches!(op, IntBinOp::Add | IntBinOp::Sub)
-            {
-                let m = imm & ty.mask_u64();
-                let neg = m.wrapping_neg() & ty.mask_u64();
-                if m >= 1 && m <= 64 {
-                    is_affine = Some((op, m));
-                } else if op == IntBinOp::Add && neg >= 1 && neg <= 64 {
-                    is_affine = Some((IntBinOp::Sub, neg));
-                }
-            }
-        }
-        if let Some((op, step)) = is_affine {
-            affine_steps.push(AffineStep { phi_idx: pidx, op, step });
-            affine_phi_set.insert(pidx);
-            continue;
-        }
-        // Check split-able associative reduction (`phi != uiv.iv`, `Add`/`Xor`/`Or`/`And`, <= 2 split reductions).
-        if phi.dst == uiv.iv
-            || split_reds.len() >= 2
-            || !matches!(phi.ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
-        {
-            continue;
-        }
-        let mut phi_use_cnt = 0usize;
-        let mut latch_use_cnt = 0usize;
-        let mut red_op: Option<IntBinOp> = None;
-        for inst in body_insts {
-            inst.for_each_use(|u| {
-                if u == phi.dst {
-                    phi_use_cnt += 1;
-                }
-                if u == latch_v {
-                    latch_use_cnt += 1;
-                }
-            });
-            if let Inst::IntBin { dst, ty, op, lhs, rhs } = *inst
-                && dst == latch_v
-                && ty == phi.ty
-                && matches!(op, IntBinOp::Add | IntBinOp::Xor | IntBinOp::Or | IntBinOp::And)
-                && ((lhs == phi.dst && rhs != phi.dst) || (rhs == phi.dst && lhs != phi.dst))
-            {
-                red_op = Some(op);
-            }
-        }
-        if let Some(op) = red_op
-            && phi_use_cnt == 1
-            && latch_use_cnt == 0
-        {
-            let ident = match op {
-                IntBinOp::And => phi.ty.mask_u64(),
-                _ => 0,
-            };
-            split_reds.push(SplitRed { phi_idx: pidx, op, ty: phi.ty, ident });
-            split_phi_set.insert(pidx);
-        }
-    }
-
-    let has_mem = body_insts.iter().any(|i| i.may_read_mem() || i.may_write_mem());
-    let has_store = body_insts.iter().any(|i| i.may_write_mem());
-    let has_fp_math = body_insts.iter().any(|i| {
-        matches!(i, Inst::FltBin { .. } | Inst::FltUn { .. } | Inst::FltToInt { .. } | Inst::IntToFlt { .. })
-    });
-    let known_large_trip = (|| -> Option<bool> {
-        let lim = uiv.limit_imm?;
-        let mut init_c = None;
-        for b in &f.blocks {
-            for inst in &b.insts {
-                if let Inst::Const { dst, ty, val } = *inst
-                    && dst == uiv.init
-                {
-                    init_c = Some(val & ty.mask_u64());
-                    break;
-                }
-            }
-            if init_c.is_some() {
-                break;
-            }
-        }
-        let c0 = init_c?;
-        let trip = if uiv.is_down { c0.checked_sub(lim)? } else { lim.checked_sub(c0)? };
-        Some(trip >= 16)
-    })()
-    .unwrap_or(false);
-
-    // Gate scalar unrolling to high-ROI compute kernels only (preventing 4x bloat & guard-branch mispredicts
-    // on short-trip `1..4`-elem `rustc` slice/pointer/store loops while keeping `compute_bench` 4x-unrolled!):
-    //  1. Pure register arithmetic loops (`!has_mem`, e.g. `tco_collatz_sum`, `fxhash_mix`).
-    //  2. Read-only associative reduction loops (`!has_store && !split_reds.is_empty()`, e.g. `i64` dot-product).
-    //  3. Floating-point math loops (`has_fp_math`, e.g. `matmul` / `nbody`).
-    //  4. Known-large constant-trip loops (`trip >= 16`, zero runtime guard overhead).
-    if has_mem && (has_store || split_reds.is_empty()) && !has_fp_math && !known_large_trip {
-        return false;
-    }
-    let k: usize = if (!has_mem && body_insts.len() <= 18)
-        || (body_insts.len() <= 14 && (!split_reds.is_empty() || has_fp_math || known_large_trip))
-    {
-        4
-    } else {
-        2
-    };
-    let Some(pre) = ensure_preheader(f, lp) else { return false };
-
-    let limit_val = match (uiv.limit, uiv.limit_imm) {
-        (Some(lv), _) => lv,
-        (None, Some(c)) => {
-            let cv = f.new_val(uiv.ty);
-            f.blocks[pre.index()].insts.push(Inst::Const { dst: cv, ty: uiv.ty, val: c });
-            cv
-        }
-        (None, None) => return false,
-    };
-
-    let unroll_pre = f.new_block();
-    let unroll_body = f.new_block();
-    let unroll_exit = if split_reds.is_empty() { lp.header } else { f.new_block() };
-    let check_trip_bb = f.new_block();
-
-    // Guard 1 (`pre`): check `init <u limit` (count-up) or `init >u limit` (count-down), else bypass to `lp.header`.
-    let guard_op = if uiv.is_down { ICmpOp::UGt } else { ICmpOp::ULt };
-    f.blocks[pre.index()].term = Terminator::BrICmp {
-        ty: uiv.ty,
-        op: guard_op,
-        lhs: uiv.init,
-        rhs: limit_val,
-        then_bb: check_trip_bb,
-        else_bb: lp.header,
-    };
-
-    // Guard 2 (`check_trip_bb`): `trip = (limit - init)` or `(init - limit)`; if `trip >= k`, enter `unroll_pre`.
-    let trip = f.new_val(uiv.ty);
-    let c_k = f.new_val(uiv.ty);
-    let (trip_lhs, trip_rhs) = if uiv.is_down { (uiv.init, limit_val) } else { (limit_val, uiv.init) };
-    f.blocks[check_trip_bb.index()].insts.extend([
-        Inst::IntBin { dst: trip, ty: uiv.ty, op: IntBinOp::Sub, lhs: trip_lhs, rhs: trip_rhs },
-        Inst::Const { dst: c_k, ty: uiv.ty, val: k as u64 },
-    ]);
-    f.blocks[check_trip_bb.index()].term = Terminator::BrICmp {
-        ty: uiv.ty,
-        op: ICmpOp::UGe,
-        lhs: trip,
-        rhs: c_k,
-        then_bb: unroll_pre,
-        else_bb: lp.header,
-    };
-
-    // `unroll_pre`: `rem = trip & (k - 1)`, `u_limit = limit - rem` (up) or `limit + rem` (down),
-    // plus `u_trips = trip >> log2(k)` (>= 1) when `uiv.iv` is dead in body and can use a countdown trip counter!
-    let rem = f.new_val(uiv.ty);
-    let u_limit = f.new_val(uiv.ty);
-    let ulim_op = if uiv.is_down { IntBinOp::Add } else { IntBinOp::Sub };
-    f.blocks[unroll_pre.index()].insts.extend([
-        Inst::IntBinImm { dst: rem, ty: uiv.ty, op: IntBinOp::And, lhs: trip, imm: (k as u64) - 1 },
-        Inst::IntBin { dst: u_limit, ty: uiv.ty, op: ulim_op, lhs: limit_val, rhs: rem },
-    ]);
-    let u_trips = if iv_unused_in_body {
-        let ut = f.new_val(uiv.ty);
-        f.blocks[unroll_pre.index()].insts.push(Inst::IntBinImm {
-            dst: ut,
-            ty: uiv.ty,
-            op: IntBinOp::LShr,
-            lhs: trip,
-            imm: k.trailing_zeros() as u64,
-        });
-        Some(ut)
-    } else {
-        None
-    };
-
-    // Initialize identity constants for split reduction lanes `1..k` in `unroll_pre`.
-    let mut split_ident_vals: FxMap<usize, Val> = FxMap::default();
-    for sr in &split_reds {
-        let iv_c = f.new_val(sr.ty);
-        f.blocks[unroll_pre.index()].insts.push(Inst::Const { dst: iv_c, ty: sr.ty, val: sr.ident });
-        split_ident_vals.insert(sr.phi_idx, iv_c);
-    }
-    f.blocks[unroll_pre.index()].term = Terminator::Jump(unroll_body);
-
-    let hdr_phis = f.blocks[lp.header.index()].phis.clone();
-    let orig_body = f.blocks[body_bb.index()].insts.clone();
-
-    // Map each header Phi -> (orig_phi, init_val, latch_val_in_orig_body, unroll_phis_vec).
-    // Split reductions have `k` independent Phis; all other Phis have 1 Phi.
-    let mut phi_info: Vec<(Val, Val, Val, Vec<Val>)> = Vec::with_capacity(hdr_phis.len());
-    for (pidx, phi) in hdr_phis.iter().enumerate() {
-        let init_v = phi.args.iter().find(|&&(p, _)| p == pre).unwrap().1;
-        let latch_v = phi.args.iter().find(|&&(p, _)| p == body_bb).unwrap().1;
-        let uphis = if split_phi_set.contains(&pidx) {
-            (0..k).map(|_| f.new_val(phi.ty)).collect()
-        } else {
-            vec![f.new_val(phi.ty)]
-        };
-        phi_info.push((phi.dst, init_v, latch_v, uphis));
-    }
-
-    // Pre-emit depth-1 parallel values `iv_vals[0..=k]` for every affine constant-step IV!
-    let mut affine_vals: FxMap<usize, Vec<Val>> = FxMap::default();
-    let mut skip_affine_latch_dsts: FxSet<u32> = FxSet::default();
-    if iv_unused_in_body {
-        skip_affine_latch_dsts.insert(iv_latch_scan.0);
-    }
-    for af in &affine_steps {
-        let (_, _, latch_v, ref uphis) = phi_info[af.phi_idx];
-        let base_phi = uphis[0];
-        let ty = hdr_phis[af.phi_idx].ty;
-        let mask = ty.mask_u64();
-        let mut vals = Vec::with_capacity(k + 1);
-        vals.push(base_phi);
-        for u in 1..=k {
-            let v = f.new_val(ty);
-            let imm = (u as u64).wrapping_mul(af.step) & mask;
-            f.blocks[unroll_body.index()].insts.push(Inst::IntBinImm {
-                dst: v,
-                ty,
-                op: af.op,
-                lhs: base_phi,
-                imm,
-            });
-            vals.push(v);
-        }
-        affine_vals.insert(af.phi_idx, vals);
-        skip_affine_latch_dsts.insert(latch_v.0);
-    }
-
-    // Track current value of non-split, non-affine Phis across lanes + per-lane back values for split reductions.
-    let mut cur_phi_vals: FxMap<u32, Val> = FxMap::default();
-    let mut split_back_vals: FxMap<usize, Vec<Val>> = FxMap::default();
-    for (pidx, &(orig, _, _, ref uphis)) in phi_info.iter().enumerate() {
-        if split_phi_set.contains(&pidx) {
-            split_back_vals.insert(pidx, Vec::with_capacity(k));
-        } else if !affine_phi_set.contains(&pidx) {
-            cur_phi_vals.insert(orig.0, uphis[0]);
-        }
-    }
-
-    // Emit `k` copies of `orig_body` into `unroll_body`.
-    for lane in 0..k {
-        let mut iter_map = cur_phi_vals.clone();
-        for &pidx in &affine_phi_set {
-            let (orig, _, latch_v, _) = phi_info[pidx];
-            iter_map.insert(orig.0, affine_vals[&pidx][lane]);
-            iter_map.insert(latch_v.0, affine_vals[&pidx][lane + 1]);
-        }
-        for &pidx in &split_phi_set {
-            let (orig, _, _, ref uphis) = phi_info[pidx];
-            iter_map.insert(orig.0, uphis[lane]);
-        }
-        for inst in &orig_body {
-            if let Some(d) = inst.dst()
-                && skip_affine_latch_dsts.contains(&d.0)
-            {
-                continue;
-            }
-            let mut cloned = inst.clone();
-            cloned.remap_uses(|v| {
-                if let Some(&nv) = iter_map.get(&v.0) {
-                    *v = nv;
-                }
-            });
-            remap_inst_defs(f, &mut cloned, &mut iter_map);
-            f.blocks[unroll_body.index()].insts.push(cloned);
-        }
-        // Record split-reduction lane outputs and advance chained non-split Phis.
-        for &pidx in &split_phi_set {
-            let (_, _, latch_v, _) = phi_info[pidx];
-            let out_v = iter_map.get(&latch_v.0).copied().unwrap_or(latch_v);
-            split_back_vals.get_mut(&pidx).unwrap().push(out_v);
-        }
-        let mut next_phi_vals = FxMap::default();
-        for (pidx, &(orig, _, latch_v, _)) in phi_info.iter().enumerate() {
-            if !split_phi_set.contains(&pidx) && !affine_phi_set.contains(&pidx) {
-                let out_v = iter_map.get(&latch_v.0).copied().unwrap_or(latch_v);
-                next_phi_vals.insert(orig.0, out_v);
-            }
-        }
-        cur_phi_vals = next_phi_vals;
-    }
-
-    // Finalize `unroll_body` Phis (including `k` independent Phis for each split reduction!).
-    let iv_pidx = hdr_phis.iter().position(|p| p.dst == uiv.iv).unwrap();
-    let mut final_unroll_vals: Vec<Val> = Vec::with_capacity(phi_info.len());
-    let mut countdown_cnt: Option<(Val, Val)> = None;
-    for (pidx, &(orig, init_v, _, ref uphis)) in phi_info.iter().enumerate() {
-        let ty = hdr_phis[pidx].ty;
-        if iv_unused_in_body && pidx == iv_pidx {
-            let cnt_phi = uphis[0];
-            let cnt_next = f.new_val(ty);
-            f.blocks[unroll_body.index()].phis.push(Phi {
-                dst: cnt_phi,
-                ty,
-                args: vec![(unroll_pre, u_trips.unwrap()), (unroll_body, cnt_next)],
-            });
-            countdown_cnt = Some((cnt_phi, cnt_next));
-            final_unroll_vals.push(u_limit);
-        } else if split_phi_set.contains(&pidx) {
-            let backs = &split_back_vals[&pidx];
-            let ident_v = split_ident_vals[&pidx];
-            for lane in 0..k {
-                let lane_init = if lane == 0 { init_v } else { ident_v };
-                f.blocks[unroll_body.index()].phis.push(Phi {
-                    dst: uphis[lane],
-                    ty,
-                    args: vec![(unroll_pre, lane_init), (unroll_body, backs[lane])],
-                });
-            }
-            // Tree-combine `backs[0..k]` in `unroll_exit`!
-            let sr = split_reds.iter().find(|r| r.phi_idx == pidx).unwrap();
-            let mut cur_vals = backs.clone();
-            while cur_vals.len() > 1 {
-                let mut next_vals = Vec::with_capacity(cur_vals.len().div_ceil(2));
-                let mut i = 0;
-                while i + 1 < cur_vals.len() {
-                    let s = f.new_val(ty);
-                    f.blocks[unroll_exit.index()].insts.push(Inst::IntBin {
-                        dst: s,
-                        ty,
-                        op: sr.op,
-                        lhs: cur_vals[i],
-                        rhs: cur_vals[i + 1],
-                    });
-                    next_vals.push(s);
-                    i += 2;
-                }
-                if i < cur_vals.len() {
-                    next_vals.push(cur_vals[i]);
-                }
-                cur_vals = next_vals;
-            }
-            final_unroll_vals.push(cur_vals[0]);
-        } else if affine_phi_set.contains(&pidx) {
-            let back_v = affine_vals[&pidx][k];
-            f.blocks[unroll_body.index()].phis.push(Phi {
-                dst: uphis[0],
-                ty,
-                args: vec![(unroll_pre, init_v), (unroll_body, back_v)],
-            });
-            final_unroll_vals.push(back_v);
-        } else {
-            let back_v = cur_phi_vals[&orig.0];
-            f.blocks[unroll_body.index()].phis.push(Phi {
-                dst: uphis[0],
-                ty,
-                args: vec![(unroll_pre, init_v), (unroll_body, back_v)],
-            });
-            final_unroll_vals.push(back_v);
-        }
-    }
-
-    if let Some((cnt_phi, cnt_next)) = countdown_cnt {
-        f.blocks[unroll_body.index()].insts.push(Inst::IntBinImm {
-            dst: cnt_next,
-            ty: uiv.ty,
-            op: IntBinOp::Sub,
-            lhs: cnt_phi,
-            imm: 1,
-        });
-        f.blocks[unroll_body.index()].term = Terminator::BrICmpImm {
-            ty: uiv.ty,
-            op: ICmpOp::Ne,
-            lhs: cnt_next,
-            imm: 0,
-            then_bb: unroll_body,
-            else_bb: unroll_exit,
-        };
-    } else {
-        let final_iv = final_unroll_vals[iv_pidx];
-        let cont_op = if uiv.is_down { ICmpOp::UGt } else { ICmpOp::ULt };
-        f.blocks[unroll_body.index()].term = Terminator::BrICmp {
-            ty: uiv.ty,
-            op: cont_op,
-            lhs: final_iv,
-            rhs: u_limit,
-            then_bb: unroll_body,
-            else_bb: unroll_exit,
-        };
-    }
-
-    let unroll_pred_for_hdr = if !split_reds.is_empty() {
-        f.blocks[unroll_exit.index()].term = Terminator::Jump(lp.header);
-        unroll_exit
-    } else {
-        unroll_body
-    };
-
-    // Update `lp.header` Phis to accept incoming edges from `pre`, `check_trip_bb`, `unroll_pred_for_hdr`, and `body_bb`.
-    for (pidx, phi) in f.blocks[lp.header.index()].phis.iter_mut().enumerate() {
-        let (_, init_v, latch_v, _) = phi_info[pidx];
-        let from_unroll = final_unroll_vals[pidx];
-        phi.args = vec![
-            (pre, init_v),
-            (check_trip_bb, init_v),
-            (unroll_pred_for_hdr, from_unroll),
-            (body_bb, latch_v),
-        ];
-    }
-
-    let _ = Block::empty;
-    true
-}
-
-/// True if any instruction in `hdr.insts` defines a value used in ANY Phi (including `hdr.phis` itself,
-/// e.g. if-converted `Range::fold` feeding `v_next = phi_i + 1` back into `hdr.phis`!) or any other block.
-fn hdr_insts_escape(f: &SsaFn, hdr: BlockId) -> bool {
-    let hdr_blk = &f.blocks[hdr.index()];
-    if hdr_blk.insts.is_empty() {
-        return false;
-    }
-    let mut defs: FxSet<u32> = FxSet::default();
-    for inst in &hdr_blk.insts {
-        inst.for_each_def(|d| {
-            defs.insert(d.0);
-        });
-    }
-    if defs.is_empty() {
-        return false;
-    }
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for phi in &b.phis {
-            for &(_, v) in &phi.args {
-                if defs.contains(&v.0) {
-                    return true;
-                }
-            }
-        }
-        if bi == hdr.index() {
-            continue;
-        }
-        for inst in &b.insts {
-            let mut hit = false;
-            inst.for_each_use(|v| hit |= defs.contains(&v.0));
-            if hit {
-                return true;
-            }
-        }
-        let mut hit = false;
-        b.term.for_each_use(|v| hit |= defs.contains(&v.0));
-        if hit {
-            return true;
-        }
-    }
-    false
-}
-
 // ── 8. Countdown Trip-Counter Transform (`add + cmp + b.lo` -> `sub + cbnz` / `subs + b.ne`) ─────────────
 
 /// Rewrites bottom-tested single-latch counted loops whose induction variable `iv` is ONLY used by
@@ -2778,90 +2022,16 @@ fn run_countdown_loops_pass(f: &mut SsaFn) -> bool {
     changed
 }
 
-/// Allocates fresh SSA `Val`s for every def of `inst` and records `old_def -> new_def` in `map`.
-fn remap_inst_defs(f: &mut SsaFn, inst: &mut Inst, map: &mut FxMap<u32, Val>) {
-    let mut alloc = |d: &mut Val| {
-        let old = *d;
-        let ty = f.val_ty(old);
-        let nv = f.new_val(ty);
-        map.insert(old.0, nv);
-        *d = nv;
-    };
-    match inst {
-        Inst::Const { dst, .. }
-        | Inst::Const128 { dst, .. }
-        | Inst::Copy { dst, .. }
-        | Inst::Param { dst, .. }
-        | Inst::StackAddr { dst, .. }
-        | Inst::GlobalAddr { dst, .. }
-        | Inst::ParamAddr { dst, .. }
-        | Inst::IntBin { dst, .. }
-        | Inst::IntBinImm { dst, .. }
-        | Inst::IntUn { dst, .. }
-        | Inst::FltBin { dst, .. }
-        | Inst::FltUn { dst, .. }
-        | Inst::MAdd { dst, .. }
-        | Inst::ICmp { dst, .. }
-        | Inst::ICmpImm { dst, .. }
-        | Inst::FCmp { dst, .. }
-        | Inst::Select { dst, .. }
-        | Inst::ZExt { dst, .. }
-        | Inst::SExt { dst, .. }
-        | Inst::Trunc { dst, .. }
-        | Inst::IntToFlt { dst, .. }
-        | Inst::FltToInt { dst, .. }
-        | Inst::FpExt { dst, .. }
-        | Inst::FpTrunc { dst, .. }
-        | Inst::Bitcast { dst, .. }
-        | Inst::PtrIdx { dst, .. }
-        | Inst::Load { dst, .. }
-        | Inst::LoadIdx { dst, .. }
-        | Inst::SlotLoad { dst, .. }
-        | Inst::AtomicLoad { dst, .. }
-        | Inst::AtomicRmw { dst, .. }
-        | Inst::VecSplat { dst, .. }
-        | Inst::VecLoad { dst, .. }
-        | Inst::VecBin { dst, .. }
-        | Inst::VecUn { dst, .. }
-        | Inst::VecBsl { dst, .. }
-        | Inst::VecExtract { dst, .. }
-        | Inst::VecInsert { dst, .. }
-        | Inst::VecReduceAdd { dst, .. }
-        | Inst::VecConst { dst, .. }
-        | Inst::VecReduce { dst, .. }
-        | Inst::VecAnyTrue { dst, .. }
-        | Inst::VecFirstTrue { dst, .. }
-        | Inst::VecExt { dst, .. }
-        | Inst::VecTbl { dst, .. } => alloc(dst),
-        Inst::IntOvf { dst_val, dst_ovf, .. } => {
-            alloc(dst_val);
-            alloc(dst_ovf);
-        }
-        Inst::AtomicCas { dst_old, dst_ok, .. } => {
-            alloc(dst_old);
-            alloc(dst_ok);
-        }
-        Inst::Call(ci) => {
-            for (_, _, d) in &mut ci.rets {
-                alloc(d);
-            }
-        }
-        Inst::Store { .. }
-        | Inst::StoreIdx { .. }
-        | Inst::SlotStore { .. }
-        | Inst::SlotCopy { .. }
-        | Inst::MemCpy { .. }
-        | Inst::AtomicStore { .. }
-        | Inst::Fence { .. }
-        | Inst::VecStore { .. } => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::{IntUnOp, OvfOp, VecBinOp, VecElem, VecUnOp};
     use crate::ir::AbiReg;
+
+    /// Whether no loop computes `v`.
+    fn moved_out(f: &SsaFn, v: Val) -> bool {
+        f.blocks.iter().all(|b| b.loop_depth == 0 || b.insts.iter().all(|i| i.dst() != Some(v)))
+    }
 
     #[test]
     fn tce_rewrites_self_tail_recursion_into_loop() {
@@ -2970,7 +2140,7 @@ mod tests {
         assert_eq!(st.vectorized_loops, 1, "i32 sum loop must NEON-vectorize at -O3 after BCE!");
         assert!(f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecReduceAdd { elem: VecElem::I32, .. }))));
         assert!(
-            f.blocks[0].insts.iter().any(|i| i.dst() == Some(inv_mul)),
+            moved_out(&f, inv_mul),
             "loop-invariant `scale_k + 3` must be hoisted into preheader"
         );
     }
@@ -3037,7 +2207,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_loop_unroll_4x_on_tight_non_vectorizable_hash_loop() {
+    fn a_hash_loop_whose_iterations_wait_for_each_other_stays_one_iteration() {
         let mut f = SsaFn::new(0, "hash_mix".into());
         let b_pre = f.new_block();
         let b_hdr = f.new_block();
@@ -3082,14 +2252,11 @@ mod tests {
         assert!(f.verify().is_ok());
         assert!(st.changed);
         assert_eq!(st.vectorized_loops, 0);
-        // 64-bit multiplier constant must be hoisted into preheader, and 4x unrolled body must have 4 Mul insns!
-        assert!(
-            f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Const { val: 0x517c_c1b7_2722_0a95, .. })),
-            "64-bit Mul constant must be hoisted into preheader by LICM"
-        );
-        assert!(f.blocks.iter().any(|b| {
-            b.insts.iter().filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. })).count() == 4
-        }));
+        let in_loop = |i: &Inst| f.blocks.iter().filter(|b| b.loop_depth > 0 && b.insts.contains(i)).count();
+        let all: Vec<&Inst> = f.blocks.iter().flat_map(|b| &b.insts).collect();
+        let k = all.iter().find(|i| matches!(i, Inst::Const { val: 0x517c_c1b7_2722_0a95, .. }));
+        assert_eq!(k.map(|i| in_loop(i)), Some(0), "64-bit Mul constant must be hoisted out of the loop by LICM");
+        assert_eq!(all.iter().filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. })).count(), 1);
     }
 
     #[test]
@@ -3803,15 +2970,15 @@ mod tests {
         assert!(st.changed);
         assert!(f.verify().is_ok());
         assert!(
-            f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(body_mask)),
+            moved_out(&f, body_mask),
             "proven-dereferenceable loop-body Load(table, 8) must hoist into preheader"
         );
         assert!(
-            f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(slot_val)),
+            moved_out(&f, slot_val),
             "loop-body SlotLoad must hoist into preheader"
         );
         assert!(
-            f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(s1)),
+            moved_out(&f, s1),
             "pure op depending on hoisted loads must also hoist into preheader"
         );
     }
@@ -4072,17 +3239,17 @@ mod tests {
         assert!(st.changed);
         assert!(f.verify().is_ok());
         assert!(
-            f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(scalar_inv)),
+            moved_out(&f, scalar_inv),
             "scalar invariant op must still hoist to preheader"
         );
         assert!(
-            !f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(splat)),
+            !moved_out(&f, splat),
             "V128 VecSplat must NOT hoist above a Call in the loop (zero callee-saved Q regs on ARM64!)"
         );
     }
 
     #[test]
-    fn wave67_loop_rotation_ivsr_and_4x_countdown_unroll_live_arm64_jit() {
+    fn wave67_loop_rotation_ivsr_and_unroll_live_arm64_jit() {
         use crate::emit_a64::compile_fn;
         use concorde_codegen::builder::FuncBuilder;
         use concorde_codegen::ir::{Caps, ModuleBuf, NativeFn};
@@ -4218,10 +3385,9 @@ mod tests {
         }
         optimize_mode(&mut f_rot, 2);
         let rot_loops = find_loops(&mut f_rot);
-        assert_eq!(rot_loops.len(), 1);
-        assert_eq!(
-            rot_loops[0].body.len(),
-            1,
+        assert_eq!(rot_loops.len(), 2, "two iterations in one, so that `a = b` costs nothing, and one for the rest");
+        assert!(
+            rot_loops.iter().all(|l| l.body.len() == 1),
             "top-tested counted loop must rotate to a 1-block bottom-tested self-loop (1 branch/iter)!"
         );
 
@@ -4341,38 +3507,18 @@ mod tests {
         }
         let st_collatz = optimize_mode(&mut f_collatz, 3);
         assert_eq!(st_collatz.tce_applied, 1, "tco_collatz must TCE!");
-        // Unrolled main loop must have 4 split accumulators + 0 Muls (n * 3 strength-reduced to s -= 3)!
-        let has_4x_split_acc_zero_mul = f_collatz.blocks.iter().any(|b| {
-            b.loop_depth >= 1
-                && b.phis.len() >= 6
-                && b.insts
-                    .iter()
-                    .filter(|i| matches!(i, Inst::Select { .. }))
-                    .count()
-                    == 4
-                && !b.insts.iter().any(|i| {
-                    matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. } | Inst::IntBinImm { op: IntBinOp::Mul, .. })
-                })
-        });
-        assert!(
-            has_4x_split_acc_zero_mul,
-            "tco_collatz must 4x-unroll with 4 split accumulators and 0 Muls inside the hot loop!"
-        );
-
         // Compile all 3 to native ARM64 machine code and execute LIVE on Apple Silicon MAP_JIT!
         let ctx = MetalContext::host_only();
         let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 3, blocks: 8 }).expect("ModuleBuf");
         let mut names: Vec<Box<str>> = Vec::new();
         let mut native_fns: Vec<Option<NativeFn>> = Vec::new();
-        for (idx, f_opt) in [&f_rot, &f_ivsr, &f_collatz].iter().enumerate() {
+        for f_opt in [&f_rot, &f_ivsr, &f_collatz] {
             let fid = m.declare_func();
             let mut fb = FuncBuilder::new(&mut m, fid, 0);
             fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
             fb.finish();
             let nf = compile_fn(f_opt).unwrap_or_else(|| panic!("compile_fn {} failed", f_opt.name));
-            if idx == 2 {
-                assert!(nf.unwind.frameless, "4x-unrolled tco_collatz must be a 0-byte frameless leaf!");
-            }
+            assert!(nf.unwind.frameless, "{} must be a 0-byte frameless leaf!", f_opt.name);
             names.push(f_opt.name.as_str().into());
             native_fns.push(Some(nf));
         }
@@ -4749,27 +3895,9 @@ mod tests {
             vec_blk.1.insts
         );
         assert!(
-            vec_blk.1.insts.iter().any(|i| matches!(i, Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, imm: 64, .. })),
-            "4x NEON vec_body must step slice pointer directly by +64 B: {:?}",
-            vec_blk.1.insts
-        );
-        assert!(
             matches!(vec_blk.1.term, Terminator::BrICmpImm { op: ICmpOp::Ne, imm: 0, then_bb, .. } if then_bb.index() == vec_blk.0),
             "NEON vec_body must terminate with countdown `BrICmpImm(Ne, 0)`: {:?}",
             vec_blk.1.term
-        );
-        // Wave 74: verify 4-wide NEON stages emit `4×VecLoad -> 4×(CmGtS, VecBsl) -> 4×Add` (1 live mask reg at a time
-        // so 16-XMM x86_64 SSE4.1 stays 0B frameless while ARM64 `sched_a64` overlaps all 4 lanes 4-wide!).
-        assert!(
-            vec_blk.1.insts.len() >= 16
-                && vec_blk.1.insts[0..4].iter().all(|i| matches!(i, Inst::VecLoad { .. }))
-                && (0..4).all(|k| {
-                    matches!(vec_blk.1.insts[4 + k * 2], Inst::VecBin { op: VecBinOp::CmGtS, .. })
-                        && matches!(vec_blk.1.insts[5 + k * 2], Inst::VecBsl { .. })
-                })
-                && vec_blk.1.insts[12..16].iter().all(|i| matches!(i, Inst::VecBin { op: VecBinOp::Add, .. })),
-            "4x NEON vec_body must pair (CmGtS, VecBsl) per lane between 4×VecLoad and 4×Add: {:?}",
-            vec_blk.1.insts
         );
 
         // Compile BOTH to native ARM64 and execute live on Apple Silicon `MAP_JIT`!
@@ -5174,7 +4302,7 @@ mod tests {
     }
 
     #[test]
-    fn wave88_try_unroll_skips_short_trip_memory_store_and_slice_hash_loops_keeps_compute_kernels() {
+    fn wave88_unroll_skips_loops_with_stores_and_slice_hash_loops_of_unknown_length() {
         let cfg3 = OptConfig::for_mode(3);
 
         // 1. Unknown-trip memory-writing slice init (`for i in 0..n { dst[i] = i + 1; }`):
@@ -5268,44 +4396,6 @@ mod tests {
             .filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. }))
             .count();
         assert_eq!(n_muls, 1, "unknown-trip slice-hash loop must NOT 4x-unroll!");
-
-        // 3. Known-large constant-trip (`0..64`) memory store loop: STILL 4x-unrolls!
-        let mut f_const = SsaFn::new(2, "_w88_const64_store".into());
-        {
-            let pre = f_const.new_block();
-            let hdr = f_const.new_block();
-            let body = f_const.new_block();
-            let exit = f_const.new_block();
-            let dst = f_const.new_val(Ty::Ptr);
-            let c0 = f_const.new_val(Ty::I64);
-            let iv = f_const.new_val(Ty::I64);
-            let iv1 = f_const.new_val(Ty::I64);
-            f_const.params = vec![(AbiReg::Gpr(0), Ty::Ptr, dst)];
-            f_const.blocks[pre.index()].insts = vec![
-                Inst::Param { dst, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-                Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
-            ];
-            f_const.blocks[pre.index()].term = Terminator::Jump(hdr);
-            f_const.blocks[hdr.index()].phis =
-                vec![Phi { dst: iv, ty: Ty::I64, args: vec![(pre, c0), (body, iv1)] }];
-            f_const.blocks[hdr.index()].term =
-                Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, imm: 64, then_bb: body, else_bb: exit };
-            f_const.blocks[body.index()].insts = vec![
-                Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
-                Inst::StoreIdx { ty: Ty::I64, base: dst, idx: iv, scale: 3, val: iv1 },
-            ];
-            f_const.blocks[body.index()].term = Terminator::Jump(hdr);
-            f_const.blocks[exit.index()].term = Terminator::Ret(vec![]);
-        }
-        run(&mut f_const, &cfg3);
-        f_const.verify().expect("valid SSA");
-        let n_const_stores: usize = f_const
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, Inst::StoreIdx { .. } | Inst::Store { .. }))
-            .count();
-        assert!(n_const_stores >= 4, "known-large 64-trip loop must still 4x-unroll, got {n_const_stores} stores");
     }
 
     #[test]

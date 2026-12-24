@@ -70,6 +70,7 @@ pub mod sccp;
 pub mod sched_a64;
 pub mod sink;
 pub mod sroa;
+pub mod unroll;
 pub mod vectorize;
 mod verify;
 pub mod x64;

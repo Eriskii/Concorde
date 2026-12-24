@@ -10008,8 +10008,8 @@ mod tests {
                 blk.insts
             );
             assert!(
-                matches!(blk.term, Terminator::BrICmp { op: ICmpOp::Ne, .. }),
-                "rotated stride-40 loop latch MUST fold to direct `BrICmp(Ne, cur_next, end)`: {:?}",
+                matches!(blk.term, Terminator::BrICmp { op: ICmpOp::Ne, .. } | Terminator::BrICmpImm { op: ICmpOp::Ne, imm: 0, .. }),
+                "rotated stride-40 loop latch MUST fold to direct `BrICmp(Ne, cur_next, end)`, or count down: {:?}",
                 blk.term
             );
         }

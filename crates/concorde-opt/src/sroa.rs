@@ -280,14 +280,14 @@ fn rewrite_stack_addr_derefs(f: &mut SsaFn) -> (usize, Vec<Option<(SlotId, i64)>
                         .iter()
                         .filter_map(|(&(s, o), &orig)| {
                             (s == src_slot.0 && o >= slo && o.saturating_add(8) <= shi)
-                                .then_some((dst_off.saturating_add(o - slo), orig))
+                                .then(|| (dst_off.saturating_add(o - slo), orig))
                         })
                         .collect();
                     let snap_const: Vec<(u32, u64)> = slot_const
                         .iter()
                         .filter_map(|(&(s, o), &c)| {
                             (s == src_slot.0 && o >= slo && o.saturating_add(8) <= shi)
-                                .then_some((dst_off.saturating_add(o - slo), c))
+                                .then(|| (dst_off.saturating_add(o - slo), c))
                         })
                         .collect();
                     let lo = dst_off;
@@ -377,14 +377,14 @@ fn rewrite_stack_addr_derefs(f: &mut SsaFn) -> (usize, Vec<Option<(SlotId, i64)>
                             .iter()
                             .filter_map(|(&(s, o), &orig)| {
                                 (s == ss.0 && o >= srel && o.saturating_add(8) <= shi)
-                                    .then_some((drel.saturating_add(o - srel), orig))
+                                    .then(|| (drel.saturating_add(o - srel), orig))
                             })
                             .collect();
                         let snap_const: Vec<(u32, u64)> = slot_const
                             .iter()
                             .filter_map(|(&(s, o), &c)| {
                                 (s == ss.0 && o >= srel && o.saturating_add(8) <= shi)
-                                    .then_some((drel.saturating_add(o - srel), c))
+                                    .then(|| (drel.saturating_add(o - srel), c))
                             })
                             .collect();
                         let hi = drel.saturating_add(len);

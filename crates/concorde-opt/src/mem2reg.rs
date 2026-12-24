@@ -101,6 +101,10 @@ fn convert(
 
 /// Promotes all eligible scalar `StackSlot`s in `f` to pruned SSA form. Returns the number of promoted slots.
 pub fn run(f: &mut SsaFn) -> usize {
+    crate::check::pass(f, "mem2reg", run_pass)
+}
+
+fn run_pass(f: &mut SsaFn) -> usize {
     if f.slots.is_empty() || f.blocks.is_empty() {
         return 0;
     }

@@ -12,10 +12,12 @@ use crate::{OptConfig, OptTarget};
 
 /// Vectorizes the innermost loops where that pays. Returns how many.
 pub fn run(f: &mut SsaFn, cfg: &OptConfig) -> usize {
-    vectorize_loops(f, cfg.target, None, &mut |f, header, why| {
-        if why != Some("done before") && crate::dump::wanted().is_some_and(|w| f.name.contains(w)) {
-            eprintln!("vectorize {} bb{}: {}", f.name, header.0, why.unwrap_or("done"));
-        }
+    crate::check::pass(f, "loop_opt.vectorize", |f| {
+        vectorize_loops(f, cfg.target, None, &mut |f, header, why| {
+            if why != Some("done before") && crate::dump::wanted().is_some_and(|w| f.name.contains(w)) {
+                eprintln!("vectorize {} bb{}: {}", f.name, header.0, why.unwrap_or("done"));
+            }
+        })
     })
 }
 

@@ -446,6 +446,8 @@ pub fn run(f: &SsaFn, args: &[u128], mem: &mut Mem, max_steps: u64) -> Result<Ru
             let get = |v: Val| vals[v.index()].unwrap_or_else(|| panic!("v{} has no value in {i:?}", v.0));
             let addr = |b: Val, off: i64| (get(b) as u64).wrapping_add(off as u64);
             let (dst, v) = match *i {
+                // `f.params` has given it its value.
+                Inst::Param { .. } => continue,
                 Inst::Load { dst, ty, ptr, off } => (dst, mem.load(addr(ptr, off as i64), ty.bytes() as usize)?),
                 Inst::LoadIdx { dst, ty, base, idx, scale } => {
                     (dst, mem.load(addr(base, ((get(idx) as u64) << scale) as i64), ty.bytes() as usize)?)

@@ -100,6 +100,10 @@ pub fn run(f: &mut SsaFn, cfg: &OptConfig) -> LoopOptStats {
 /// Runs TCE, loop analysis, attr-aware LICM (`READ_ONLY`/`NO_MEM` calls do not block load hoisting), BCE,
 /// NEON auto-vectorization, and loop unrolling on `f`.
 pub fn run_with_attrs(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>) -> LoopOptStats {
+    crate::check::pass(f, "loop_opt", |f| run_with_attrs_pass(f, cfg, attrs))
+}
+
+fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>) -> LoopOptStats {
     let mut stats = LoopOptStats::default();
     if f.blocks.is_empty() || f.inst_count() > MAX_LOOP_OPT_INSTS {
         let _ = find_loops(f);
@@ -256,6 +260,10 @@ pub fn run_with_attrs(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>)
 /// - Every returned `(AbiReg, Ty, Val)` in `Ret` matches an identical `(AbiReg, Ty, Val)` in `ci.rets` (after
 ///   resolving trailing pure `Copy`s and `ret_bb` Phis); extra unused `ci.rets` values may be discarded safely.
 fn promote_tail_calls(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
+    crate::check::pass(f, "loop_opt.tail_calls", |f| promote_tail_calls_pass(f, attrs))
+}
+
+fn promote_tail_calls_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
     let nb = f.blocks.len();
     if nb == 0 {
         return 0;
@@ -438,6 +446,10 @@ fn promote_tail_calls(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
 // ── 1. Tail-Recursion-to-Loop Elimination (TCE) ──────────────────────────────────────────────────────────
 
 fn eliminate_tail_recursion(f: &mut SsaFn) -> usize {
+    crate::check::pass(f, "loop_opt.tail_recursion", eliminate_tail_recursion_pass)
+}
+
+fn eliminate_tail_recursion_pass(f: &mut SsaFn) -> usize {
     if f.blocks.is_empty() || !f.blocks[0].phis.is_empty() {
         return 0;
     }
@@ -693,6 +705,10 @@ fn is_licm_pure(inst: &Inst) -> bool {
 }
 
 fn run_licm(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "loop_opt.licm", |f| run_licm_pass(f, loops, attrs))
+}
+
+fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAttrs]>) -> bool {
     if loops.is_empty() {
         return false;
     }
@@ -1244,6 +1260,10 @@ enum InvFactor {
 /// Replaces `Mul(iv, K)` (and `Mul(iv_next, K)`) inside counted loops (`iv = phi(init, iv +/- step)`)
 /// with a shadow induction variable `s = phi(init * K, s +/- step * K)`, turning 3-cycle `mul` into 1-cycle `add`/`sub`.
 fn run_ivsr(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<u32>) -> bool {
+    crate::check::pass(f, "loop_opt.ivsr", |f| run_ivsr_pass(f, loops, skip_headers))
+}
+
+fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<u32>) -> bool {
     const MAX_SHADOW_IVS_PER_LOOP: usize = 4;
     let mut any_changed = false;
 
@@ -1721,6 +1741,10 @@ fn find_unroll_iv(f: &SsaFn, lp: &NaturalLoop) -> Option<UnrollIv> {
 }
 
 fn try_unroll_loop(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
+    crate::check::pass(f, "loop_opt.unroll", |f| try_unroll_loop_pass(f, lp))
+}
+
+fn try_unroll_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
     let Some(uiv) = find_unroll_iv(f, lp) else { return false };
     let body_bb = uiv.body_entry;
     if !f.blocks[body_bb.index()].phis.is_empty()
@@ -2302,6 +2326,10 @@ fn hdr_insts_escape(f: &SsaFn, hdr: BlockId) -> bool {
 /// bottom-tested loops (`pre_guard -> body -> ... -> latch(branch -> body / exit)`), cutting loop
 /// branches in half across `rustc-main` and scalar kernels like `fxhash_mix`.
 fn run_loop_rotation(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "loop_opt.rotate", run_loop_rotation_pass)
+}
+
+fn run_loop_rotation_pass(f: &mut SsaFn) -> bool {
     let mut rotated_any = false;
 
     for _iter in 0..MAX_LOOPS {
@@ -2591,6 +2619,10 @@ fn run_loop_rotation(f: &mut SsaFn) -> bool {
 /// `iv_next = iv +/- 1` and the latch exit test `BrICmp(ULt|UGt|Ne, iv_next, limit)` into a countdown
 /// trip counter `cnt = phi(pre: trips, latch: cnt - 1); BrICmpImm(Ne, cnt_next, 0)`.
 fn run_countdown_loops(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "loop_opt.countdown", run_countdown_loops_pass)
+}
+
+fn run_countdown_loops_pass(f: &mut SsaFn) -> bool {
     let (loops, dom, preds) = find_loops_with_dom_preds(f);
     if loops.is_empty() || loops.len() > MAX_LOOPS {
         return false;

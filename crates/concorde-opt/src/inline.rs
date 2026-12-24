@@ -1523,7 +1523,7 @@ fn run_with_budget(
                     scc_clones_ref.contains_key(&c)
                 }
             });
-            if !has_any_eligible_callee {
+            if !has_any_eligible_callee || !crate::check::allows(fid, "inline") {
                 return;
             }
             let mut inlined_here = 0usize;
@@ -2138,6 +2138,7 @@ fn run_with_budget(
 
             if inlined_here > 0 {
                 quick_copy_prop(caller);
+                crate::check::made(caller, "inline");
                 // True Bottom-Up CGSCC simplification (`-O3`/`-O4`): immediately simplify modified callees that have
                 // higher-level callers (`mem2reg -> lower_mem_intrinsics -> sroa -> mem2reg -> sccp -> gvn(1)`) BEFORE
                 // refreshing `CalleeSummary`, so collapsed atomics (`casab`), `Sharded`, `RawTable`, `DroplessArena`,
@@ -4075,7 +4076,8 @@ mod tests {
         let c20 = f1.new_val(Ty::I64);
         f1.params.push((AbiReg::Gpr(0), Ty::I64, p));
         f1.blocks[b_ent.index()].insts = vec![Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
-        f1.blocks[b_ent.index()].term = Terminator::BrIf { cond: p, then_bb: b_t, else_bb: b_f };
+        f1.blocks[b_ent.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: crate::ir::ICmpOp::Ne, lhs: p, imm: 0, then_bb: b_t, else_bb: b_f };
         f1.blocks[b_t.index()].insts = vec![Inst::Const { dst: c10, ty: Ty::I64, val: 10 }];
         f1.blocks[b_t.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c10)]);
         f1.blocks[b_f.index()].insts = vec![Inst::Const { dst: c20, ty: Ty::I64, val: 20 }];
@@ -4093,7 +4095,8 @@ mod tests {
         let phi_v = f0.new_val(Ty::I64);
         f0.params.push((AbiReg::Gpr(0), Ty::I64, p0));
         f0.blocks[c_ent.index()].insts = vec![Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
-        f0.blocks[c_ent.index()].term = Terminator::BrIf { cond: p0, then_bb: c_call, else_bb: c_alt };
+        f0.blocks[c_ent.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: crate::ir::ICmpOp::Ne, lhs: p0, imm: 0, then_bb: c_call, else_bb: c_alt };
         f0.blocks[c_call.index()].insts = vec![Inst::Call(Box::new(CallInfo {
             target: CallTarget::Direct(1),
             args: vec![(AbiReg::Gpr(0), Ty::I64, p0)],

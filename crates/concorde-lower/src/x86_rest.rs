@@ -1,10 +1,11 @@
 //! The operations of BMI, BMI2, SSE4.2's strings, AVX and AVX2 that `llvm.rs` and `llvm_x86.rs` do not have, in plain
 //! code for any processor: `bextr`, `bzhi`, `pdep`, `pext`, `pcmpestr*`, `pcmpistr*`, `vtest*`, `vpermilvar`, the dot
-//! product of 256 bits, and the gathers.
+//! product of 256 bits, and the gathers. And those of std's functions that are `asm!` there but need no instruction of
+//! their own: the streaming stores and loads, and the bit tests.
 
 use crate::R;
 use crate::expr::V;
-use crate::fx::{Fx, Pl};
+use crate::fx::{Base, Fx, Pl};
 use concorde_codegen::ir::Slot;
 use concorde_codegen::opcodes::*;
 
@@ -39,6 +40,81 @@ impl Fx<'_, '_, '_> {
             "llvm.x86.avx.dp.ps.256" => self.x86_dot(argn, ret),
             _ => Ok(None),
         }
+    }
+
+    /// The value of std's x86-64 function `def` if std writes it with `asm!` and plain code does the same (its parameters
+    /// are at `pls`, of the types `pts`): the streaming stores and loads, which are aligned stores and loads that leave
+    /// the cache alone, and `_bittest` and its like. (The expander drops the `asm!` itself.)
+    pub(crate) fn x86_asm_function(&mut self, def: u32, pls: &[Pl], pts: &[u32], ret: u32) -> R<Option<V>> {
+        if self.cx.target.arch != concorde_load::Arch::X86_64 {
+            return Ok(None);
+        }
+        let name = self.cx.name_str(def);
+        let [first, second @ ..] = pls else { return Ok(None) };
+        if !name.starts_with('_') || !self.cx.path_str(def).starts_with("core::core_arch::x86") {
+            return Ok(None);
+        }
+        if let Some(rest) = name.strip_prefix("_bittest") {
+            let (rest, ty, bits) = match rest.strip_suffix("64") {
+                Some(rest) => (rest, TY_I64, 64),
+                None => (rest, TY_I32, 32),
+            };
+            let change = match rest {
+                "" => None,
+                "andset" => Some(OP_OR),
+                "andreset" => Some(OP_AND),
+                "andcomplement" => Some(OP_XOR),
+                _ => return Ok(None),
+            };
+            let (p, at) = (self.ld(*first, TY_PTR), self.ld(second[0], ty));
+            return Ok(Some(self.x86_bit_test(change, ty, bits, p, at)));
+        }
+        let size = match name {
+            "_mm_stream_ss" => 4,
+            "_mm_stream_sd" => 8,
+            "_mm_stream_ps"
+            | "_mm_stream_pd"
+            | "_mm_stream_si128"
+            | "_mm_stream_si32"
+            | "_mm_stream_si64"
+            | "_mm256_stream_ps"
+            | "_mm256_stream_pd"
+            | "_mm256_stream_si256" => self.tl(pts[1])?.size,
+            "_mm_stream_load_si128" | "_mm256_stream_load_si256" => {
+                let p = self.ld(*first, TY_PTR);
+                let (out, rtl) = self.vec_out(ret)?;
+                self.copy(out, Pl { b: Base::Ptr(p), off: 0, meta: None }, rtl.size);
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            _ => return Ok(None),
+        };
+        let p = self.ld(*first, TY_PTR);
+        self.copy(Pl { b: Base::Ptr(p), off: 0, meta: None }, second[0], size);
+        Ok(Some(V::Zst))
+    }
+
+    /// `bt`, `bts`, `btr` and `btc` with memory: bit `at`, which has a sign, counted from the first bit of the number at
+    /// `p`; so it may be in one of the numbers before or after that. `change` is what happens to the bit.
+    fn x86_bit_test(&mut self, change: Option<u8>, ty: u8, bits: u64, p: Slot, at: Slot) -> V {
+        let bytes = self.konst(TY_I64, bits / 8);
+        let (low, by) = (self.konst(ty, bits - 1), self.konst(ty, u64::from(bits.trailing_zeros())));
+        let (one, all) = (self.konst(ty, 1), self.konst(ty, u64::MAX >> (64 - bits)));
+        let which = self.b.bin_new(OP_ASHR, ty, at, by);
+        let which = self.int_conv(which, ty, TY_I64, true);
+        let off = self.b.bin_new(OP_MUL, TY_I64, which, bytes);
+        let q = self.b.bin_new(OP_ADD, TY_I64, p, off);
+        let place = Pl { b: Base::Ptr(q), off: 0, meta: None };
+        let bit = self.b.bin_new(OP_AND, ty, at, low);
+        let old = self.ld(place, ty);
+        if let Some(op) = change {
+            let mask = self.b.bin_new(OP_SHL, ty, one, bit);
+            let mask = if op == OP_AND { self.b.bin_new(OP_XOR, ty, mask, all) } else { mask };
+            let new = self.b.bin_new(op, ty, old, mask);
+            self.st(place, ty, new);
+        }
+        let shifted = self.b.bin_new(OP_LSHR, ty, old, bit);
+        let r = self.b.bin_new(OP_AND, ty, shifted, one);
+        V::Sc(self.int_conv(r, ty, TY_I8, false), TY_I8)
     }
 
     /// `yes()` where `a op b` holds, else `no`.

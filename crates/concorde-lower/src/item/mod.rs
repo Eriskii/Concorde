@@ -452,6 +452,10 @@ impl Fx<'_, '_, '_> {
             fx.caller_loc = Some(p);
         }
         fx.begin_body();
+        if let Some(v) = fx.x86_asm_function(def, &pls, &pts, ret)? {
+            fx.emit_return(Some((v, ret)))?;
+            return fx.finish();
+        }
         let body = &tb.body;
         let params_node = body.first_of(0, k::PARAMS);
         let mut idx = 0;

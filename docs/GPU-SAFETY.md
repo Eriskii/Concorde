@@ -87,8 +87,10 @@ resolution's CPU version (`cpu::resolve_cpu`) is a measurement tool, not a twin 
 
 ## The guard (`concorde_gpu::guard`, always on)
 
-- **One GPU process at a time:** the first context takes an exclusive `flock` on a per-user lock file until exit;
-  others wait. `CONCORDE_GPU_LOCK=0` opts out (never set it).
+- **One GPU process at a time:** the first context takes an exclusive `flock` on a per-user lock file until exit, or until
+  `release_lock_when_idle` before a long part on the CPU (the optimizer); every command buffer takes it again if need be;
+  others wait. A build with `--units no-gpu` has it only for the names of the front end, which run on the GPU at any
+  setting. `CONCORDE_GPU_LOCK=0` opts out (never set it).
 - **Soft limit:** a command buffer over `CONCORDE_GPU_MAX_MS` (default 1000) of its own GPU time is an error.
 - **Hard deadline:** a wait longer than `CONCORDE_GPU_ABORT_MS` (default 60,000) writes the tripwire
   `$TMPDIR/concorde-gpu.tripped` and aborts the process; while the tripwire exists every new context refuses to start.

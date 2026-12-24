@@ -2,7 +2,8 @@
 //! Three guards, all on by default:
 //!
 //! - **One GPU process at a time.** The first context in a process takes an exclusive `flock` on a per-user lock
-//!   file and holds it until exit, so concurrent test runs and agents queue up instead of piling onto the GPU.
+//!   file and holds it until exit (or `release_lock_when_idle`; the next command buffer takes it again), so concurrent
+//!   test runs and agents queue up instead of piling onto the GPU.
 //!   `CONCORDE_GPU_LOCK=0` opts out (for the real compiler binary, later).
 //! - **Hard deadline.** Every wait on a command buffer is watched, and a batch committed with `commit_notify` is
 //!   watched from its commit on; if one is still waiting after `CONCORDE_GPU_ABORT_MS` (default 60000), the process
@@ -189,6 +190,12 @@ pub(crate) fn begin_commit() -> CommitGuard {
 /// Lock-free check: true iff this process currently owns the GPU lock and is not releasing it.
 pub(crate) fn lock_is_held() -> bool {
     LOCK_AVAILABLE.load(Ordering::SeqCst)
+}
+
+/// Whether the lock has not been given back yet, a release that waits for command buffers included.
+#[cfg(test)]
+pub(crate) fn holds_flock() -> bool {
+    LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner()).held
 }
 
 /// Non-blocking commit guard for keep-awake leases (`Awake`): succeeds only when this process already owns the GPU

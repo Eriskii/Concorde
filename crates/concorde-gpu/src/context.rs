@@ -410,7 +410,9 @@ impl MetalContext {
         startup: StartupReport,
     ) -> Self {
         boot::note_device_ready();
-        if !guard::defer_process_lock() {
+        // (With `--units no-gpu` most of a build uses the device for memory only. What has no CPU version, the front end's
+        // names, takes the lock with its first command buffer.)
+        if concorde_cpu::Capabilities::global().has_gpu() && !guard::defer_process_lock() {
             guard::acquire_process_lock();
         }
         Self {

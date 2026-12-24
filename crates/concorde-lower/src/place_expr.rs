@@ -198,11 +198,19 @@ impl Fx<'_, '_, '_> {
         if kind == VALUE {
             Ok(Some((field, pt)))
         } else if self.cx.is_unsized(pt) {
+            let from = self.b.m.n_ops;
             let (d, m) = self.load_fat(field);
+            if matches!(field.b, Base::Ptr(_)) {
+                self.note_ptr(from, d);
+            }
             Ok(Some((Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }, pt)))
         } else {
             let _ = field_ty;
+            let from = self.b.m.n_ops;
             let p = self.ld(field, TY_PTR);
+            if matches!(field.b, Base::Ptr(_)) {
+                self.note_ptr(from, p);
+            }
             Ok(Some((Pl::ptr(p), pt)))
         }
     }
@@ -343,6 +351,20 @@ impl Fx<'_, '_, '_> {
         })
     }
 
+    /// `base + idx * size` for any `idx`, wrapping around: `arith_offset`. The optimizer takes `OP_PTRIDX` for a step
+    /// inside of an object, which never ends at null, so this is plain arithmetic for it.
+    pub fn wrapping_ptr(&mut self, base: Slot, idx: Slot, size: u32) -> Slot {
+        if !self.nonnull {
+            return self.scaled_ptr(base, idx, size);
+        }
+        let d = self.tmp(TY_PTR);
+        let by = self.konst(TY_I64, size as u64);
+        let off = self.b.bin_new(OP_MUL, TY_I64, idx, by);
+        self.b.bin(OP_ADD, TY_I64, d, base, off);
+        d
+    }
+
+    /// The address of element `idx` behind `base`, which is in the same object as `base` or at its end.
     pub fn scaled_ptr(&mut self, base: Slot, idx: Slot, size: u32) -> Slot {
         let d = self.tmp(TY_PTR);
         if size.is_power_of_two() && size <= 16 {
@@ -350,7 +372,8 @@ impl Fx<'_, '_, '_> {
         } else {
             let sz = self.konst(TY_I64, size as u64);
             let off = self.b.bin_new(OP_MUL, TY_I64, idx, sz);
-            self.b.bin(OP_ADD, TY_I64, d, base, off);
+            let ty = self.step_ty();
+            self.b.bin(OP_ADD, ty, d, base, off);
         }
         d
     }

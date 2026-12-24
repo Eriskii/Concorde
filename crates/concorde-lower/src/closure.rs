@@ -342,14 +342,30 @@ impl Fx<'_, '_, '_> {
         }
         let real: Vec<u8> = ptys.iter().copied().filter(|&t| t != 0xFF).collect();
         let is_x86 = fx.cx.target.arch == concorde_load::Arch::X86_64;
+        let from = fx.b.m.n_ops;
         let slots = crate::abi::emit_params_for(&mut fx.b, is_x86, &real);
         let mut si = 0;
         if rabi == Abi::Ind {
+            fx.note_ptr(from, slots[si]);
             fx.sret = Some(slots[si]);
             si += 1;
         }
         let env_ptr = slots[si];
         si += 1;
+        if ctl.size > 0 {
+            fx.note_ptr(from, env_ptr);
+        }
+        if fx.nonnull {
+            let mut at = si;
+            for &t in &pts {
+                let tl = fx.tl(t)?;
+                let abi = Abi::of(&tl);
+                if abi != Abi::Zst {
+                    fx.note_param(from, slots[at], abi, &tl);
+                    at += 1;
+                }
+            }
+        }
         let mut offs = vec![];
         for i in 0..cl.caps.len() {
             offs.push(fx.field_off(&ctl, 0, i)?);

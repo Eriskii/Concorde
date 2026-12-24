@@ -263,7 +263,12 @@ impl Fx<'_, '_, '_> {
         let cnt = self.sc(v1, TY_I64)?;
         if matches!(name, "byte_add" | "byte_sub") {
             let d = self.tmp(TY_PTR);
-            self.b.bin(if name == "byte_add" { OP_ADD } else { OP_SUB }, TY_I64, d, p, cnt);
+            if name == "byte_add" {
+                let ty = self.step_ty();
+                self.b.bin(OP_ADD, ty, d, p, cnt);
+            } else {
+                self.b.bin(OP_SUB, TY_I64, d, p, cnt);
+            }
             return Ok(Some(V::Sc(d, TY_PTR)));
         }
         let elem_ty = match self.cx.pointee(t0) {
@@ -539,8 +544,8 @@ impl Fx<'_, '_, '_> {
         let zero = self.konst(TY_I64, 0);
         self.b.jmp_cmp(OP_JMP_EQ, TY_I64, add_len, zero, done);
         let ptr = self.ld(vp.at(base_off + offs.ptr_off), TY_PTR);
-        let dst = self.tmp(TY_PTR);
-        self.b.bin(OP_ADD, TY_I64, dst, ptr, len);
+        let (dst, ty) = (self.tmp(TY_PTR), self.step_ty());
+        self.b.bin(OP_ADD, ty, dst, ptr, len);
         let imp = self.import_c("memcpy");
         self.b.call_ext(imp, &[(TY_PTR, dst), (TY_PTR, src), (TY_I64, add_len)], None);
         let new_len = self.b.bin_new(OP_ADD, TY_I64, len, add_len);

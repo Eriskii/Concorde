@@ -47,7 +47,7 @@ Diagnostics (off by default):
 | `shards.rs`, `shards/`, `canon.rs`, `canon/`, `merge.rs`, `merge_data.rs`, `refs.rs` | lowering on many threads: claims, canonical forms, the merge of the shards' modules and data, the replay of what `main` reaches |
 | `prior.rs` | taking over a previous lowering of the same world (the macro host's) |
 | `cx.rs`, `inst.rs`, `ty.rs`, `adt.rs` | `Cx` (per-shard state: instance table, caches, data logs), instance keys and kinds, type queries, layouts and ADT data |
-| `fx.rs`, `place.rs`, `nodes.rs` | `Fx` (per-function state: frame, places, scopes, drop entries), objects and loads/stores, body node helpers |
+| `fx.rs`, `place.rs`, `nodes.rs`, `nonnull.rs` | `Fx` (per-function state: frame, places, scopes, drop entries), objects and loads/stores, body node helpers, words that are never 0 |
 | `expr*.rs`, `place_expr.rs`, `aggr.rs`, `stmt.rs`, `pat.rs`, `pat_bind.rs` | expressions, places, aggregates, statements, `match` and patterns |
 | `call.rs`, `caller.rs`, `cabi.rs`, `closure.rs`, `dynobj.rs` | calls and their ABI, `#[track_caller]` locations, C aggregates, closures and shims, vtables and upcasting |
 | `drop.rs`, `moves.rs`, `unwind.rs`, `panic.rs`, `async_drop.rs` | drop glue and drop flags, move paths, landing pads, check panics, async drop |
@@ -215,6 +215,12 @@ words (`item.rs`, `va_list_param`, the op `ParamAddr`). `va_arg` loads the value
   what is still out of reach through a scratch area (`allow_far`). Objects of 16 MiB or more go to a huge area
   (`Base::Huge`, `reserve_huge`) so frames may pass 4 GiB; frames of 16 KiB or more probe the stack as rustc's do.
   The entry wrapper gets the same retry.
+- **Never null** (`nonnull.rs`, only from `-O1` on): references, `Box`, `NonNull` and other words with a niche at 0 are
+  marked for the optimizer where they come in: parameters, results of calls, loads through a pointer. That is what
+  removes the test for `None` from the `next` of a slice iterator. No mark on a read of the frame's own slots, where
+  `undef` values are read, nor on one of a coroutine's state. Additions that stay inside of an object have type `TY_PTR`
+  (`Fx::step_ty`), `wrapping_add` has `TY_I64`: only the first never gets to null. `CONCORDE_OPT_NONNULL=trap` checks
+  every mark when the program runs, `=off` ignores them.
 
 ### Stack colouring
 

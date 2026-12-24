@@ -491,7 +491,7 @@ pub enum Inst {
     /// Overflow-checked arithmetic producing `(dst_val: ty, dst_ovf: I8)`.
     IntOvf { dst_val: Val, dst_ovf: Val, ty: Ty, op: OvfOp, lhs: Val, rhs: Val },
 
-    /// `dst = base + (idx << scale)` (`scale in 0..=4`).
+    /// `dst = base + (idx << scale)` (`scale in 0..=4`), inside of an object ([`Inst::address_step`]).
     PtrIdx { dst: Val, base: Val, idx: Val, scale: u8 },
     Load { dst: Val, ty: Ty, ptr: Val, off: i32 },
     LoadIdx { dst: Val, ty: Ty, base: Val, idx: Val, scale: u8 },
@@ -527,6 +527,22 @@ pub enum Inst {
 }
 
 impl Inst {
+    /// `(result, base)` of a step inside of the object that `base` points into, or to its end: Rust's `ptr::add`, a field,
+    /// an element. No object ends at address 0, so the result is not 0 if `base` is not (nor, if a pass has swapped the
+    /// operands of an `IntBin`, if the distance is not). This is the one rule for it, in `gvn` and in the interpreter:
+    /// `PtrIdx`, and additions of type `Ptr`. Arithmetic that may leave the object (`wrapping_add`, sums of addresses) has
+    /// type `I64`, and no pass may turn it into one of these.
+    #[inline]
+    pub fn address_step(&self) -> Option<(Val, Val)> {
+        match *self {
+            Inst::PtrIdx { dst, base, .. }
+            | Inst::IntBinImm { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs: base, .. }
+            | Inst::IntBin { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs: base, .. }
+            | Inst::MAdd { dst, ty: Ty::Ptr, acc: base, is_sub: false, .. } => Some((dst, base)),
+            _ => None,
+        }
+    }
+
     /// Primary single output value, if any (`None` for multi-output `IntOvf`/`AtomicCas`/`Call` and stores).
     #[inline]
     pub fn dst(&self) -> Option<Val> {
@@ -935,6 +951,45 @@ impl Terminator {
     }
 }
 
+/// A set of values, a bit for each.
+#[derive(Clone, Debug, Default)]
+pub struct ValSet(Vec<u64>);
+
+impl ValSet {
+    pub fn insert(&mut self, v: Val) {
+        let w = v.index() / 64;
+        if self.0.len() <= w {
+            self.0.resize(w + 1, 0);
+        }
+        self.0[w] |= 1 << (v.index() % 64);
+    }
+
+    pub fn remove(&mut self, v: Val) {
+        if let Some(w) = self.0.get_mut(v.index() / 64) {
+            *w &= !(1 << (v.index() % 64));
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, v: Val) -> bool {
+        self.0.get(v.index() / 64).is_some_and(|w| w >> (v.index() % 64) & 1 != 0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The values, in ascending order.
+    pub fn iter(&self) -> impl Iterator<Item = Val> + '_ {
+        let bits = |(i, &w): (usize, &u64)| (0..64).filter(move |b| w >> b & 1 != 0).map(move |b| Val(i as u32 * 64 + b));
+        self.0.iter().enumerate().filter(|w| *w.1 != 0).flat_map(bits)
+    }
+}
+
 /// Basic block in an [`SsaFn`].
 #[derive(Clone, Debug)]
 pub struct Block {
@@ -984,6 +1039,11 @@ pub struct SsaFn {
     /// True when this function uses a hidden caller-owned `sret` return buffer (`FN_HINT_SRET`, passed in
     /// `AbiReg::Gpr(0)` as `Ty::Ptr`), guaranteed disjoint from all other arguments, globals, and local stack slots.
     pub has_sret: bool,
+    /// Values that are not 0 because of their Rust type (`FLAG_NONNULL`): parameters, results of calls, loads. True
+    /// wherever the definition has run, not before: a pass that moves a load to where it might not have run removes it
+    /// from here (`forget_nonnull`), and one that makes a copy of it need not add the copy. A `Copy` in here says the same
+    /// about its source, from there on.
+    pub nonnull: ValSet,
 }
 
 impl SsaFn {
@@ -999,6 +1059,14 @@ impl SsaFn {
             is_cold: false,
             is_exported: false,
             has_sret: false,
+            nonnull: ValSet::default(),
+        }
+    }
+
+    /// The instructions `block.insts[from..]` run earlier than they did, or on more paths.
+    pub fn forget_nonnull(&mut self, block: BlockId, from: usize) {
+        for inst in &self.blocks[block.index()].insts[from..] {
+            inst.for_each_def(|v| self.nonnull.remove(v));
         }
     }
 

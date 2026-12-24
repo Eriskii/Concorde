@@ -284,6 +284,7 @@ impl Fx<'_, '_, '_> {
         } else {
             None
         };
+        let from = self.b.m.n_ops;
         let r = if let Some((ds, ty)) = direct_sc {
             self.call_target(target, args, None, true);
             self.b.op(OP_RETVAL, ty, 0, ds, 0, 0);
@@ -298,6 +299,9 @@ impl Fx<'_, '_, '_> {
         } else {
             self.call_target(target, args, rty, true)
         };
+        if let Some(s) = r {
+            self.note_words(from, s, &rtl);
+        }
         self.note_arg_objs(&arg_objs);
         if self.cx.tkind(ret) == tk::NEVER {
             self.b.trap();

@@ -60,15 +60,18 @@ impl StencilCheck {
             + u32::from(((op.flags >> FLAG_FD_SHIFT) & 7) != 0 && (op.flags & FLAG_REG_ONLY_D) == 0)
     }
 
-    /// Index of the first op in `ops` with no stencil (`Const`, `CopyN` and `Memcpy` are emitted without one on ARM64).
+    /// Index of the first op in `ops` with no stencil (`Const`, `CopyN` and `Memcpy` are emitted without one on ARM64,
+    /// and `ModuleBuf::clear_nonnull` makes additions of type `Ptr` plain ones before).
     pub fn first_missing(&self, ops: &[crate::ir::Op]) -> Option<usize> {
         if let Some(xt) = self.x86 {
-            return ops.iter().position(|op| xt.stencil_id(op) == crate::x86::table::X86_NO_STENCIL);
+            let missing = |op: &crate::ir::Op| xt.stencil_id(op) == crate::x86::table::X86_NO_STENCIL;
+            return ops.iter().position(|op| missing(op) && op.step_as_plain().is_none_or(|p| missing(&p)));
         }
-        ops.iter().position(|op| {
+        let missing = |op: &crate::ir::Op| {
             !matches!(op.code, OP_CONST | OP_COPYN | OP_MEMCPY | OP_RAW_A64)
                 && self.t.stencil_id(op) == tables::NO_STENCIL
-        })
+        };
+        ops.iter().position(|op| missing(op) && op.step_as_plain().is_none_or(|p| missing(&p)))
     }
 }
 
@@ -1106,5 +1109,25 @@ impl CpuBackend {
             return Err(CompileError::Ops(rejects));
         }
         Ok(rejects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Op;
+
+    /// An addition inside of an object has no stencil of its own: it must not count as missing, or lowering replaces the
+    /// whole function by a stub.
+    #[test]
+    fn a_step_inside_an_object_has_the_stencil_of_a_plain_addition() {
+        for x86 in [false, true] {
+            let sc = StencilCheck::for_arch(x86);
+            let op = |code, ty, b| Op { code, ty, flags: 0, d: 32, a: 16, b };
+            assert_eq!(sc.first_missing(&[op(OP_ADD, TY_PTR, 24), op(OP_ADDI, TY_PTR, 8)]), None);
+            assert_eq!(sc.first_missing(&[op(OP_ADDI, TY_PTR, 8), op(OP_MUL, TY_PTR, 24)]), Some(1));
+        }
+        assert_eq!(Op { code: OP_SUB, ty: TY_PTR, ..Op::default() }.step_as_plain(), None);
+        assert_eq!(Op { code: OP_ADDI, ty: TY_I64, ..Op::default() }.step_as_plain(), None);
     }
 }

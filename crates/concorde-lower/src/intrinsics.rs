@@ -378,7 +378,8 @@ impl Fx<'_, '_, '_> {
                 let (p, n) = (sc(self, 0)?, sc(self, 1)?);
                 let (ty, signed) = self.cx.tint(vals[1].1).ok_or("offset count")?;
                 let n64 = self.int_conv(n, ty, TY_I64, signed);
-                Ok(V::Sc(self.scaled_ptr(p, n64, tl.size), TY_PTR))
+                let q = if name == "offset" { self.scaled_ptr(p, n64, tl.size) } else { self.wrapping_ptr(p, n64, tl.size) };
+                Ok(V::Sc(q, TY_PTR))
             }
             "drop_in_place" => {
                 let pt = self.cx.pointee(vals[0].1).ok_or("drop_in_place")?;

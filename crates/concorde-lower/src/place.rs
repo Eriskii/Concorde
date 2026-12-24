@@ -174,8 +174,8 @@ impl Fx<'_, '_, '_> {
             }
             Base::Ptr(s) if p.off == 0 => s,
             Base::Ptr(s) => {
-                let d = self.tmp(TY_PTR);
-                self.b.imm(OP_ADDI, TY_I64, d, s, p.off);
+                let (d, ty) = (self.tmp(TY_PTR), self.step_ty());
+                self.b.imm(OP_ADDI, ty, d, s, p.off);
                 d
             }
         }
@@ -375,11 +375,18 @@ impl Fx<'_, '_, '_> {
         if !nonnull {
             return Err(format!("box pointer field of type {}", self.cx.show(ty)));
         }
+        let from = self.b.m.n_ops;
         let ptr = if self.cx.is_unsized(inner) {
             let (d, m) = self.load_fat(p);
+            if matches!(p.b, Base::Ptr(_)) {
+                self.note_ptr(from, d);
+            }
             Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }
         } else {
             let d = self.ld(p, TY_PTR);
+            if matches!(p.b, Base::Ptr(_)) {
+                self.note_ptr(from, d);
+            }
             Pl { b: Base::Ptr(d), off: 0, meta: None }
         };
         Ok((ptr, inner))

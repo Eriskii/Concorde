@@ -34,7 +34,8 @@ mod prelude;
 mod reduce;
 mod tree;
 
-const BUILD_TIME: Duration = Duration::from_secs(120);
+/// (Many builds at a time wait for each other: only one uses the GPU.)
+const BUILD_TIME: Duration = Duration::from_secs(400);
 const RUN_TIME: Duration = Duration::from_secs(20);
 /// The same while searching for the pass that makes a program hang: every wrong step waits this long.
 const SEARCH_TIME: Duration = Duration::from_secs(4);

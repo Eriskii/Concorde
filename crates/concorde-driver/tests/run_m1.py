@@ -48,6 +48,8 @@ def norm_test(b):
     s = re.sub(rb"finished in \d+\.\d+s", b"finished in $TIME", b)
     return re.sub(rb"(thread '[^']*') \(\d+\)", rb"\1", s)
 
+# Seconds a build may take. Many at a time wait for each other: only one uses the GPU.
+BUILD_TIME = 400
 AUX_DIR = "auxiliary"
 
 def aux_headers(path):
@@ -122,7 +124,7 @@ def build_aux(pset, src, out_dir, concorde):
         # A build killed by a signal with nothing on stderr (or only the OS's launch noise) died at launch (see `run`):
         # retried.
         for _ in range(3):
-            rc, _, err, _ = run(cmd + externs + flags, 120, env, cwd=HERE)
+            rc, _, err, _ = run(cmd + externs + flags, BUILD_TIME, env, cwd=HERE)
             if not (isinstance(rc, int) and rc < 0 and launch_noise(err)):
                 break
         if rc != 0:
@@ -220,7 +222,7 @@ def main():
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry. One
         # killed by a signal too, whatever it printed before: the injector also hits later, in the middle of its warnings.
         for _ in range(3):
-            rc, _, err, _ = run(["rustc", "--edition", edition] + REF_OPT + flags + extra + raux + [src, "-o", ref], 120,
+            rc, _, err, _ = run(["rustc", "--edition", edition] + REF_OPT + flags + extra + raux + [src, "-o", ref], BUILD_TIME,
                                 dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
             if rc == 0 or err.strip() and not (isinstance(rc, int) and rc < 0):
                 break
@@ -240,14 +242,14 @@ def main():
         # report. Retried, and said so, so a real failure is never hidden.
         for attempt in range(3):
             crc, _, cerr, wall = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + OPT + extra + caux,
-                                     120, dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
+                                     BUILD_TIME, dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
             cerr = cerr.decode(errors="replace")
             if not died_at_launch(crc, cerr):
                 break
             print("  note: %s: concorde died at launch (%s, no output); retrying"
                   % (name, "signal %d" % -crc if crc < 0 else "exit %d" % crc))
         if crc == "timeout":
-            fails.append((name, "BUILD: timed out after 120 s (a GPU lock held by another process counts)")); continue
+            fails.append((name, f"BUILD: timed out after {BUILD_TIME} s (waiting for the GPU counts)")); continue
         if crc != 0 or not os.path.exists(mine):
             first = [l for l in cerr.splitlines() if "error" in l]
             how = "signal %d" % -crc if crc < 0 else "exit %d" % crc

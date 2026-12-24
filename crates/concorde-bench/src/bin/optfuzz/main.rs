@@ -1,0 +1,365 @@
+//! optfuzz: random programs, built by rustc and by Concorde's optimizer: do both behave the same?
+//!
+//!     cargo run --release -p concorde-bench --bin optfuzz -- [--seeds 0:100] [--modes O1,O2,O3,Os,Oz]
+//!         [--targets arm64,x64] [--functions 30] [--runs 4] [--jobs 3] [--concorde PATH] [--out DIR] [--no-reduce]
+//!     ... --bin optfuzz -- --file F.rs [--modes O3] [--targets arm64] [--runs 30]     (check one program, find the pass)
+//!     ... --bin optfuzz -- --show SEED
+//!
+//! A seed always gives the same program (`gen.rs`). Every binary runs several times, with other garbage on the stack
+//! and in fresh and freed heap memory each time, so a read of memory nobody wrote or of a freed box shows; runs of one
+//! binary that differ are a failure too. A failure is traced to the pass that causes it (the switches of
+//! `concorde-opt/src/check.rs`: which function, then which of its passes), and the first of each pass is reduced to a
+//! small program. Results are in DIR (target/optfuzz): `<seed>-<target>-<mode>/{p.rs, info.txt, reduced.rs}`. Exits 1 if
+//! anything failed.
+//!
+//! Never more than three Concorde processes run at once, and none once the GPU watchdog's file is there.
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::Path;
+use std::process::{Command, Stdio, exit};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use concorde_bench::*;
+
+mod generate;
+mod prelude;
+mod reduce;
+mod tree;
+
+const BUILD_TIME: Duration = Duration::from_secs(120);
+const RUN_TIME: Duration = Duration::from_secs(20);
+
+/// Where and how a program is built.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Way {
+    mode: String,
+    target: String,
+}
+
+pub struct Tools {
+    concorde: String,
+    path: String,
+    runs: usize,
+    jobs: usize,
+}
+
+/// What went wrong with one build.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    /// `build`, `crash`, `timeout`, `wrong` or `differs` (from run to run).
+    kind: &'static str,
+    what: String,
+}
+
+type Env = Vec<(&'static str, String)>;
+
+/// Runs `cmd` with its output in `out`; the exit code, `None` when it ran out of time.
+fn timed(cmd: &mut Command, out: &Path, limit: Duration) -> Option<i32> {
+    let file = File::create(out).expect("an output file");
+    let err = file.try_clone().expect("an output file");
+    let mut child = match cmd.stdin(Stdio::null()).stdout(file).stderr(err).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::write(out, e.to_string());
+            return Some(-1);
+        }
+    };
+    let t = Instant::now();
+    loop {
+        if let Ok(Some(s)) = child.try_wait() {
+            return Some(s.code().unwrap_or(-1));
+        }
+        if t.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(if t.elapsed().as_millis() < 100 { 2 } else { 20 }));
+    }
+}
+
+fn read(p: &Path) -> String {
+    String::from_utf8_lossy(&std::fs::read(p).unwrap_or_default()).into_owned()
+}
+
+/// The first line in which `got` differs from `want`, after the call it belongs to.
+fn first_difference(got: &str, want: &str) -> String {
+    let (mut g, mut w) = (got.lines(), want.lines());
+    let mut of = String::new();
+    loop {
+        let (a, b) = (g.next(), w.next());
+        // A call's own line starts with its name (`f3.1 = ..`), what it changed follows indented.
+        if let Some(b) = b
+            && b.starts_with(|c: char| c.is_ascii_alphabetic())
+        {
+            of = b.split(' ').next().unwrap_or_default().into();
+        }
+        if a != b {
+            let short = |s: Option<&str>| s.map_or("the end".into(), |s| s.chars().take(200).collect::<String>());
+            return format!("{of}: got `{}`, want `{}`", short(a), short(b));
+        }
+        if a.is_none() {
+            return "same".into();
+        }
+    }
+}
+
+impl Tools {
+    /// What the program prints when rustc builds it; `level` 0 is the fastest to build.
+    fn rustc(&self, dir: &Path, level: u8) -> Result<String, String> {
+        let (exe, out) = (dir.join(format!("ref{level}")), dir.join(format!("ref{level}.txt")));
+        let mut c = Command::new("rustc");
+        c.current_dir(dir).env("PATH", &self.path).args(["p.rs", "--edition", "2024", "-C", "debug-assertions=off"]);
+        c.args(["-C", &format!("opt-level={level}"), "-C", "overflow-checks=off", "-o"]).arg(&exe);
+        if timed(&mut c, &out, BUILD_TIME) != Some(0) {
+            let text = read(&out);
+            return Err(text.lines().find(|l| l.starts_with("error")).unwrap_or("rustc failed").into());
+        }
+        let rc = timed(Command::new(&exe).current_dir(dir), &out, RUN_TIME);
+        let _ = std::fs::remove_file(&exe);
+        if rc == Some(0) { Ok(read(&out)) } else { Err(format!("the reference ended with {rc:?}")) }
+    }
+
+    /// Builds `dir/p.rs` with Concorde and runs it `runs` times.
+    fn check(&self, dir: &Path, way: &Way, env: &Env, want: &str, runs: usize) -> Result<(), Failure> {
+        static SERIAL: AtomicUsize = AtomicUsize::new(0);
+        if gpu_tripped() {
+            println!("optfuzz: the GPU watchdog's file is set: stopped");
+            exit(1);
+        }
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let (exe, out) = (dir.join(format!("mine{id}")), dir.join(format!("mine{id}.txt")));
+        let fail = |kind, what: String| Err(Failure { kind, what });
+        let mut c = Command::new(&self.concorde);
+        c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target]);
+        c.arg(format!("-{}", way.mode)).arg("-o").arg(&exe).envs(env.iter().map(|(k, v)| (*k, v)));
+        let rc = timed(&mut c, &out, BUILD_TIME);
+        let result = if rc != Some(0) || !exe.exists() {
+            let text = read(&out);
+            let line = text.lines().find(|l| l.contains("error") || l.contains("panicked"));
+            fail("build", format!("status {rc:?}: {}", line.unwrap_or_else(|| text.lines().last().unwrap_or(""))))
+        } else {
+            let mut first: Option<(Option<i32>, String)> = None;
+            let mut result = Ok(());
+            for k in 0..runs {
+                let mut c = Command::new(&exe);
+                c.current_dir(dir).arg([0, 165, 255, 1][k % 4].to_string());
+                if k % 2 == 1 {
+                    c.env("MallocPreScribble", "1").env("MallocScribble", "1");
+                }
+                let got = (timed(&mut c, &out, RUN_TIME), read(&out));
+                if let Some(first) = &first
+                    && *first != got
+                {
+                    result = fail("differs", format!("run {k}: {}", first_difference(&got.1, want)));
+                    break;
+                }
+                let line = first_difference(&got.1, want);
+                result = match got.0 {
+                    None => fail("timeout", line),
+                    Some(0) if got.1 == want => Ok(()),
+                    Some(0) => fail("wrong", line),
+                    Some(rc) => fail("crash", format!("status {rc}, {line}")),
+                };
+                first = Some(got);
+            }
+            result
+        };
+        let _ = std::fs::remove_file(&exe);
+        let _ = std::fs::remove_file(&out);
+        result
+    }
+
+    /// Finds what makes the program fail: (a short name to group by, the details).
+    fn blame(&self, dir: &Path, way: &Way, want: &str, kind: &str) -> (String, String) {
+        let runs = if kind == "differs" { 24 } else { self.runs };
+        // (A build that fails with a switch set says nothing about the program.)
+        let bad =
+            |env: &Env| matches!(self.check(dir, way, env, want, runs), Err(f) if f.kind != "build" || kind == "build");
+        let one = |k: &'static str, v: String| vec![(k, v)];
+        const NONE: &str = "4294967290";
+        if !bad(&vec![]) {
+            return ("not again".into(), "the failure did not show again".into());
+        }
+        if bad(&one("CONCORDE_OPT_FN", NONE.into())) {
+            let bare = |v: String| vec![("CONCORDE_OPT_FN", NONE.to_string()), ("CONCORDE_OPT_FID_RANGE", v)];
+            if bad(&bare("0..0".into())) {
+                let passes = "inline peephole nounwind icf vfe opt sroa cfg tco gvn magic_div select licm bce size";
+                let fixed: Vec<String> = passes
+                    .split(' ')
+                    .map(|p| format!("lower.{p}"))
+                    .filter(|p| !bad(&[bare("0..0".into()), one("CONCORDE_OPT_SKIP", p.clone())].concat()))
+                    .collect();
+                let name = fixed.first().cloned().unwrap_or("lowering".into());
+                return (name, format!("before the optimizer; right without any of: {}", fixed.join(", ")));
+            }
+            let n = search(1 << 17, |n| bad(&bare(format!("0..{n}"))));
+            let parts: Vec<&str> = ["peep", "sched"]
+                .into_iter()
+                .filter(|p| !bad(&[bare(format!("0..{n}")), one("CONCORDE_OPT_SKIP", p.to_string())].concat()))
+                .collect();
+            let name = parts.first().map_or("backend".into(), |p| format!("backend {p}"));
+            return (
+                name,
+                format!("CONCORDE_OPT_FN={NONE} CONCORDE_OPT_FID_RANGE=0..{n}: the native code of fn {}", n - 1),
+            );
+        }
+        let n = search(1 << 17, |n| bad(&one("CONCORDE_OPT_FN", format!("0..{n}"))));
+        let upto = |s: usize| vec![("CONCORDE_OPT_FN", format!("0..{n}")), ("CONCORDE_OPT_STEPS", s.to_string())];
+        let s = search(1 << 12, |s| bad(&upto(s)));
+        let trace = dir.join("trace.txt");
+        let mut c = Command::new(&self.concorde);
+        c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target, "-o", "traced"]);
+        c.arg(format!("-{}", way.mode)).envs(upto(s)).env("CONCORDE_OPT_TRACE", "1");
+        timed(&mut c, &trace, BUILD_TIME);
+        let _ = std::fs::remove_file(dir.join("traced"));
+        let text = read(&trace);
+        let _ = std::fs::remove_file(&trace);
+        let step = text.lines().find(|l| l.starts_with(&format!("[opt] fn {} step {s} ", n - 1)));
+        let name = step.and_then(|l| l.split(' ').nth(5)).unwrap_or("unknown").to_string();
+        let f = step.and_then(|l| l.split(' ').nth(6)).unwrap_or("");
+        (name, format!("CONCORDE_OPT_FN=0..{n} CONCORDE_OPT_STEPS={s}: {f}"))
+    }
+}
+
+/// The least `n` up to `most` for which `bad(n)` holds, if it is bad from there on.
+fn search(most: usize, bad: impl Fn(usize) -> bool) -> usize {
+    let (mut good, mut n) = (0, 64.min(most));
+    while n < most && !bad(n) {
+        good = n;
+        n *= 4;
+    }
+    let mut n = n.min(most);
+    while n - good > 1 {
+        let mid = good.midpoint(n);
+        if bad(mid) { n = mid } else { good = mid }
+    }
+    n
+}
+
+fn triple(t: &str) -> String {
+    match t {
+        "arm64" => HOST.into(),
+        "x64" => "x86_64-apple-darwin".into(),
+        t => t.into(),
+    }
+}
+
+fn main() {
+    let functions: usize = arg("--functions", "30").parse().expect("--functions N");
+    if has("--show") {
+        print!("{}", generate::program(arg("--show", "0").parse().expect("--show SEED"), functions).text());
+        return;
+    }
+    let root = root();
+    let out = std::path::absolute(arg("--out", &root.join("target/optfuzz").display().to_string())).expect("--out DIR");
+    let tools = Tools {
+        // (Absolute: builds run in the program's directory.)
+        concorde: std::path::absolute(arg("--concorde", &root.join("target/release/concorde").display().to_string()))
+            .expect("--concorde PATH")
+            .display()
+            .to_string(),
+        path: tool_path(),
+        runs: arg("--runs", "4").parse().expect("--runs N"),
+        jobs: arg("--jobs", "3").parse::<usize>().expect("--jobs N").clamp(1, 3),
+    };
+    let file = arg("--file", "");
+    let modes = arg("--modes", if file.is_empty() { "O1,O2,O3,Os,Oz" } else { "O3" });
+    let ways: Vec<Way> = arg("--targets", "arm64")
+        .split(',')
+        .flat_map(|t| modes.split(',').map(move |m| Way { mode: m.into(), target: triple(t) }))
+        .collect();
+    if !file.is_empty() {
+        exit(one_file(&tools, &out, Path::new(&file), &ways) as i32);
+    }
+    let seeds = arg("--seeds", "0:100");
+    let (a, b) = seeds.split_once(':').expect("--seeds A:B");
+    let seeds: Vec<u64> = (a.parse().expect("--seeds A:B")..b.parse().expect("--seeds A:B")).collect();
+    let t = Instant::now();
+    let work = out.join("work");
+    let found = parallel(tools.jobs, &seeds, |&seed| {
+        let dir = work.join(seed.to_string());
+        std::fs::create_dir_all(&dir).expect("a work directory");
+        let program = generate::program(seed, functions);
+        std::fs::write(dir.join("p.rs"), program.text()).expect("a program");
+        let mut fails = vec![];
+        match tools.rustc(&dir, 0) {
+            Err(e) => println!("seed {seed}: not a program: {e}"),
+            Ok(want) => {
+                for way in &ways {
+                    if let Err(f) = tools.check(&dir, way, &vec![], &want, tools.runs) {
+                        fails.push((way.clone(), f));
+                    }
+                }
+                if !fails.is_empty() && !matches!(tools.rustc(&dir, 3), Ok(w) if w == want) {
+                    println!("seed {seed}: the program has no fixed result (rustc -O0 and -O3 differ)");
+                    fails.clear();
+                }
+                for (way, f) in &fails {
+                    let name = format!("{seed}-{}-{}", way.target.split('-').next().unwrap(), way.mode);
+                    let case = out.join(&name);
+                    std::fs::create_dir_all(&case).expect("a case directory");
+                    std::fs::write(case.join("p.rs"), program.text()).expect("a case");
+                    std::fs::write(case.join("want.txt"), &want).expect("a case");
+                    let (pass, how) = tools.blame(&case, way, &want, f.kind);
+                    let info = format!("{name}: {} [{pass}] {how}\n  {}\n", f.kind, f.what);
+                    print!("{info}");
+                    std::fs::write(case.join("info.txt"), info).expect("a case");
+                    // (Grouped below by what is to blame.)
+                    std::fs::write(case.join("pass.txt"), pass).expect("a case");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        fails.into_iter().map(|(w, f)| (seed, w, f)).collect::<Vec<_>>()
+    });
+    let mut groups: BTreeMap<String, Vec<(u64, Way, Failure)>> = BTreeMap::new();
+    for (seed, way, f) in found.into_iter().flatten() {
+        let case = out.join(format!("{seed}-{}-{}", way.target.split('-').next().unwrap(), way.mode));
+        groups.entry(read(&case.join("pass.txt"))).or_default().push((seed, way, f));
+    }
+    let bad: usize = groups.values().map(Vec::len).sum();
+    let secs = t.elapsed().as_secs();
+    println!("optfuzz: {} programs, {} builds, {bad} failures, {secs} s", seeds.len(), seeds.len() * ways.len());
+    for (pass, cases) in &groups {
+        println!("  {pass}: {}", cases.len());
+        if !has("--no-reduce") {
+            let (seed, way, _) = &cases[0];
+            let case = out.join(format!("{seed}-{}-{}", way.target.split('-').next().unwrap(), way.mode));
+            let small = reduce::reduce(&tools, generate::program(*seed, functions), way, &case);
+            println!("    {} ({} lines)", case.join("reduced.rs").display(), small.lines().count());
+        }
+    }
+    exit((bad > 0) as i32);
+}
+
+/// Checks one program from a file; true if it fails.
+fn one_file(tools: &Tools, out: &Path, file: &Path, ways: &[Way]) -> bool {
+    let dir = out.join("file");
+    std::fs::create_dir_all(&dir).expect("a work directory");
+    std::fs::copy(file, dir.join("p.rs")).expect("--file F.rs");
+    let want = match tools.rustc(&dir, 0) {
+        Ok(w) => w,
+        Err(e) => {
+            println!("not a program: {e}");
+            return true;
+        }
+    };
+    if tools.rustc(&dir, 3).as_ref() != Ok(&want) {
+        println!("rustc -O0 and -O3 differ: the program has no fixed result");
+        return true;
+    }
+    let mut any = false;
+    for way in ways {
+        match tools.check(&dir, way, &vec![], &want, tools.runs) {
+            Ok(()) => println!("ok {} {}", way.target, way.mode),
+            Err(f) => {
+                any = true;
+                let (pass, how) = tools.blame(&dir, way, &want, f.kind);
+                println!("{} {}: {} [{pass}] {how}\n  {}", way.target, way.mode, f.kind, f.what);
+            }
+        }
+    }
+    any
+}

@@ -51,6 +51,7 @@ pub mod mem2reg;
 pub mod mem_opt;
 pub mod peep_a64;
 pub mod regalloc;
+pub mod runcheck;
 pub mod sccp;
 pub mod sched_a64;
 pub mod sroa;
@@ -236,6 +237,7 @@ where
     // Stage 1: Parallel lift + initial SROA/Mem2Reg/pre-inline cleanup.
     let t_lift = Instant::now();
     let lift_view = lift::LiftView::from_module(m);
+    check::begin(m, &lift_view);
     let vtable_fns = if bisect.skip_rodata { Default::default() } else { sccp::build_vtable_fn_map(m) };
     let vt_opt = (!vtable_fns.is_empty()).then_some(&vtable_fns);
     let rodata_opt = (!bisect.skip_rodata && !m.rodata.is_empty()).then_some(m.rodata.as_slice());
@@ -623,7 +625,7 @@ where
 
     // Stage 3.5: Optional post-mid-end hook (Wave 65 SOTA superoptimizer directly on native `SsaFn`s).
     post_mid_hook(&mut fns, &cfg);
-    check::finish();
+    check::finish(&fns);
 
     // Stage 4: BOLT-style hot/cold `__TEXT.__text` function layout order.
     if cfg.hot_cold_layout && !bisect.skip_layout {

@@ -1131,8 +1131,9 @@ impl<'a> Walk<'a> {
         let (lo, hi) = (self.lower(t), self.upper(t));
         let inside = |k: u64| (lo..=hi).contains(&((k & ty.mask_u64()) as i128));
         let mut kept: Vec<(u64, BlockId)> = cases.iter().copied().filter(|c| inside(c.0)).collect();
-        // With an arm for every value left, the last arm can be the default.
-        if hi - lo < kept.len() as i128 {
+        // With an arm for every value left, the last arm can be the default. (No value at all is left where the program
+        // never comes, although that was not seen before.)
+        if lo <= hi && hi - lo < kept.len() as i128 {
             let mut keys: Vec<u64> = kept.iter().map(|c| c.0 & ty.mask_u64()).collect();
             keys.sort_unstable();
             keys.dedup();

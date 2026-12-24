@@ -248,6 +248,15 @@ impl Body<'_> {
                 let (lhs, rhs) = (self.get(pool, ty), self.get(pool, ty));
                 self.b.push(ty, |dst| Inst::IntBin { dst, ty, op, lhs, rhs })
             }
+            4 if self.r.one_in(2) => {
+                // Rarely by 1; not by -1, which overflows.
+                let op = self.r.pick(&[IntBinOp::UDiv, IntBinOp::SDiv, IntBinOp::URem, IntBinOp::SRem]);
+                let d =
+                    self.r.pick(&[1, 2, 3, 7, 10, 64, 100, 255, 641, 1000, 3u64.wrapping_neg(), 10u64.wrapping_neg()]);
+                let d = d & ty.mask_u64();
+                let (lhs, imm) = (self.get(pool, ty), if d == ty.mask_u64() || d == 0 { 5 } else { d });
+                self.b.push(ty, |dst| Inst::IntBinImm { dst, ty, op, lhs, imm })
+            }
             4 => {
                 use IntBinOp::*;
                 let op = self.r.pick(&[Add, Mul, And, Shl, LShr, AShr, Ror, Xor]);
@@ -303,6 +312,18 @@ impl Body<'_> {
         }
         if self.r.one_in(4) {
             let dst_ty = self.r.pick(&[Ty::F32, Ty::F64]);
+            // `x as u64 as f32`, as `f32::from(u8)` and such.
+            let (src, src_ty) = if src_ty != Ty::I64 && self.r.one_in(3) {
+                let dst_ty = Ty::I64;
+                let wide = if self.r.one_in(2) {
+                    self.b.push(dst_ty, |dst| Inst::ZExt { dst, dst_ty, src_ty, src })
+                } else {
+                    self.b.push(dst_ty, |dst| Inst::SExt { dst, dst_ty, src_ty, src })
+                };
+                (wide, dst_ty)
+            } else {
+                (src, src_ty)
+            };
             return self.b.push(dst_ty, |dst| Inst::IntToFlt { dst, dst_ty, src_ty, signed, src });
         }
         let dst_ty = self.r.pick(&INTS);

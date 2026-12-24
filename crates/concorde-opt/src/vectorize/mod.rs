@@ -1,6 +1,7 @@
 //! Vectorization: 128-bit SIMD code from scalar loops and straight-line code.
 pub mod bundle;
 pub mod deps;
+mod divide;
 pub mod emit;
 pub mod expr;
 pub mod legal;

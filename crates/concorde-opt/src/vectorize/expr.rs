@@ -137,7 +137,7 @@ pub const fn lane_mask(e: VecElem) -> u64 {
     u64::MAX >> (64 - e.bits())
 }
 
-fn sext(e: VecElem, v: u64) -> i64 {
+pub fn sext(e: VecElem, v: u64) -> i64 {
     let s = 64 - e.bits();
     ((v << s) as i64) >> s
 }
@@ -830,7 +830,7 @@ impl Graph {
     }
 
     /// The low half of `n` as an operation on `to` lanes, if every value it starts from is an extension or a constant.
-    fn low(&mut self, n: Id, to: VecElem, depth: u32) -> Option<Id> {
+    pub fn low(&mut self, n: Id, to: VecElem, depth: u32) -> Option<Id> {
         use VecBinOp as B;
         use VecUnOp as U;
         let from = self.elem(n)?;
@@ -991,10 +991,10 @@ fn fold_bin(e: VecElem, op: VecBinOp, x: u64, y: u64) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn leaf(g: &mut Graph, elem: VecElem, v: u32) -> Id {
+    pub fn leaf(g: &mut Graph, elem: VecElem, v: u32) -> Id {
         g.add(Node::Splat { elem, val: Val(v) })
     }
 
@@ -1221,13 +1221,13 @@ mod tests {
         }
     }
 
-    struct Eval<'a> {
-        g: &'a Graph,
-        ins: [u64; 3],
+    pub struct Eval<'a> {
+        pub g: &'a Graph,
+        pub ins: [u64; 3],
     }
 
     impl Eval<'_> {
-        fn val(&self, n: Id) -> u64 {
+        pub fn val(&self, n: Id) -> u64 {
             let m = |e| lane_mask(e);
             match self.g.at(n) {
                 Node::Splat { elem, val } => self.ins[val.index()] & m(elem),

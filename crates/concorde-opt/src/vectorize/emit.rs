@@ -24,7 +24,7 @@ use concorde_cpu::FxMap;
 
 use super::bundle::{Bundle, element};
 use super::deps::clashing;
-use super::expr::{Cmp, Conv, Graph, Id, Node, lane_mask};
+use super::expr::{Cmp, Conv, Graph, Id, Node, lane_mask, sext};
 use super::legal::{Access, Check, LiveOut, Plan, Red, RedKind, Stride, identity};
 use super::target::{VecOp, supports};
 use crate::OptTarget;
@@ -40,6 +40,13 @@ struct State {
     ivs: Vec<Val>,
     /// One vector per reduction; the scalar itself for ordered ones.
     accs: Vec<Val>,
+}
+
+/// A factor of a widening product, in lanes of half the width.
+#[derive(Clone, Copy)]
+enum Factor {
+    Of(Id),
+    Const(u64),
 }
 
 struct Gen<'a> {
@@ -1319,7 +1326,7 @@ impl Gen<'_> {
             }
             Node::Bin { op: B::Mul, a, b, .. } if self.widening(elem, a, b).is_some() => {
                 let (half, signed, x, y) = self.widening(elem, a, b).unwrap();
-                let (x, y) = (self.value(x, k / 2), self.value(y, k / 2));
+                let (x, y) = (self.factor(x, half, k / 2), self.factor(y, half, k / 2));
                 let op = match (signed, k & 1) {
                     (true, 0) => B::MulWideLoS,
                     (true, _) => B::MulWideHiS,
@@ -1344,6 +1351,11 @@ impl Gen<'_> {
                         _ => U::FExtHi,
                     };
                     self.un(from, op, a)
+                }
+                // The upper halves.
+                Conv::Trunc if let Some(a) = self.upper(from, a) => {
+                    let (x, y) = (self.value(a, 2 * k), self.value(a, 2 * k + 1));
+                    self.bin(to, B::UnzipOdd, x, y)
                 }
                 Conv::Trunc | Conv::FNarrow => {
                     let (x, y) = (self.value(a, 2 * k), self.value(a, 2 * k + 1));
@@ -1400,19 +1412,47 @@ impl Gen<'_> {
         }
     }
 
+    /// `x` for `n = x >> half the width`.
+    fn upper(&self, elem: VecElem, n: Id) -> Option<Id> {
+        match self.p.graph.at(n) {
+            Node::Un { op: VecUnOp::UShrImm(k) | VecUnOp::SShrImm(k), a, .. } if 2 * k as u32 == elem.bits() => Some(a),
+            _ => None,
+        }
+    }
+
     /// A product of two values that were extended from half the width, or of one and a constant that could have been.
-    fn widening(&self, elem: VecElem, a: Id, b: Id) -> Option<(VecElem, bool, Id, Id)> {
+    fn widening(&self, elem: VecElem, a: Id, b: Id) -> Option<(VecElem, bool, Factor, Factor)> {
         let g = &self.p.graph;
         let ext = |n: Id| match g.at(n) {
             Node::Conv { from, op: Conv::ZExt, a, .. } => Some((from, false, a)),
             Node::Conv { from, op: Conv::SExt, a, .. } => Some((from, true, a)),
             _ => None,
         };
-        let ((h, s, x), (h2, s2, y)) = (ext(a)?, ext(b)?);
-        let ops =
-            if s { [VecBinOp::MulWideLoS, VecBinOp::MulWideHiS] } else { [VecBinOp::MulWideLoU, VecBinOp::MulWideHiU] };
+        let ((h, signed), x, y) = match (ext(a), ext(b)) {
+            (Some((h, s, x)), Some((h2, s2, y))) if (h, s) == (h2, s2) => ((h, s), Factor::Of(x), Factor::Of(y)),
+            (Some((h, s, x)), None) => ((h, s), Factor::Of(x), Factor::Const(g.as_konst(b)?)),
+            (None, Some((h, s, y))) => ((h, s), Factor::Const(g.as_konst(a)?), Factor::Of(y)),
+            _ => return None,
+        };
+        let fits = |x| match x {
+            Factor::Of(_) => true,
+            Factor::Const(c) if signed => sext(h, c) as u64 & lane_mask(elem) == c,
+            Factor::Const(c) => c <= lane_mask(h),
+        };
+        let ops = if signed {
+            [VecBinOp::MulWideLoS, VecBinOp::MulWideHiS]
+        } else {
+            [VecBinOp::MulWideLoU, VecBinOp::MulWideHiU]
+        };
         let has = ops.iter().all(|&op| supports(self.target, VecOp::Bin(op), h));
-        ((h, s) == (h2, s2) && h.widen() == Some(elem) && has).then_some((h, s, x, y))
+        (h.widen() == Some(elem) && has && fits(x) && fits(y)).then_some((h, signed, x, y))
+    }
+
+    fn factor(&mut self, x: Factor, h: VecElem, k: u32) -> Val {
+        match x {
+            Factor::Of(n) => self.value(n, k),
+            Factor::Const(c) => self.splat_const(h, c & lane_mask(h)),
+        }
     }
 
     /// Part `k` of the mask `n`, for lanes as wide as `e`: all bits set where it holds.

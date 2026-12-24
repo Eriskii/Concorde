@@ -641,8 +641,12 @@ impl<'a> Build<'a> {
             Inst::IntToFlt { src_ty, signed, src, .. } => {
                 let e = elem_of(src_ty)?;
                 let x = self.arg(src, e)?;
-                // Widening first is exact; narrowing from 64 bits to `f32` would round twice.
-                if e.bits() > elem.bits() {
+                // Widening first is exact. Of a wider number the low half has to say it all: narrowing the converted
+                // number would round twice.
+                let small = self.g.umax(x) <= i32::MAX as u64;
+                let signed = signed || small;
+                let sext = matches!(self.g.at(x), Node::Conv { op: Conv::SExt, .. });
+                if e.bits() > elem.bits() && !(small || signed && sext) {
                     return None;
                 }
                 let x = self.g.resize(x, elem.to_int(), signed);
@@ -674,6 +678,14 @@ impl<'a> Build<'a> {
     fn int_bin(&mut self, elem: VecElem, op: IntBinOp, x: Id, y: Id) -> Option<Id> {
         use VecBinOp as B;
         let op = match op {
+            IntBinOp::UDiv | IntBinOp::SDiv => {
+                let d = self.g.as_konst(y)?;
+                return self.g.divide(elem, x, d, op == IntBinOp::SDiv);
+            }
+            IntBinOp::URem | IntBinOp::SRem => {
+                let d = self.g.as_konst(y)?;
+                return self.g.remainder(elem, x, d, op == IntBinOp::SRem);
+            }
             IntBinOp::Add => B::Add,
             IntBinOp::Sub => B::Sub,
             IntBinOp::Mul => B::Mul,

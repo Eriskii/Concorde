@@ -170,7 +170,8 @@ impl Fx<'_, '_, '_> {
         }
         let args = self.args.clone();
         let Ok(cv) = self.cx.eval_promoted_raw(self.tb.def, op, &args, t) else { return Ok(None) };
-        Ok(self.install_promoted(&cv, tl.size, min_align)?.map(|pl| (pl, t)))
+        let freeze = self.cx.freeze(t);
+        Ok(self.install_promoted(&cv, tl.size, min_align, freeze)?.map(|pl| (pl, t)))
     }
 
     /// Promotes a borrowed constant item into the data image rather than copying it into the frame.

@@ -45,8 +45,14 @@ fn cg_measure(@builtin(global_invocation_id) gid3: vec3<u32>) {
     if (!is_far && (flags & 4u) != 0u) {
         is_far = ((far_bits_word(gid >> 5u) >> (gid & 31u)) & 1u) != 0u;
     }
-    if (is_far && (op.code == OP_CALL || op.code == OP_TAILCALL) && (op.flags & 7u) == 0u) {
-        op.flags = op.flags | 1u;
+    if (is_far) {
+        let sub = op.flags & 7u;
+        if (op.code == OP_CALL && sub == 0u) {
+            op.flags = op.flags | 1u;
+        } else if (op.code == OP_TAILCALL && op.ty == 3u) {
+            if (sub == 0u || sub == 2u) { op.flags = op.flags | 1u; }
+            else if (sub >= 4u) { op.ty = 7u; }
+        }
     }
     var next_live = false;
     if (gid + 1u < n_ops) {
@@ -61,7 +67,9 @@ fn cg_measure(@builtin(global_invocation_id) gid3: vec3<u32>) {
         can_next = ((block_head_word((gid + 1u) >> 5u) >> ((gid + 1u) & 31u)) & 1u) == 0u;
     }
     var w = 0u;
-    if (op.code == OP_CONST) {
+    if (op.code == OP_RAW_A64) {
+        w = op.b;
+    } else if (op.code == OP_CONST) {
         if (const_zero_store(op)) {
             w = 1u;
         } else {
@@ -82,6 +90,23 @@ fn cg_measure(@builtin(global_invocation_id) gid3: vec3<u32>) {
         }
     } else if (op.code == OP_COPYN || op.code == OP_MEMCPY) {
         w = op_words(op);
+        if (op.code == OP_MEMCPY) {
+            var can_prev = false;
+            if (gid > 0u) {
+                can_prev = ((block_head_word(gid >> 5u) >> (gid & 31u)) & 1u) == 0u;
+                if (can_prev && strip) {
+                    can_prev = ((live_word((gid - 1u) >> 5u) >> ((gid - 1u) & 31u)) & 1u) != 0u;
+                }
+            }
+            var mc_mask = 0u;
+            if (can_prev) {
+                let prev = load_op(gid - 1u);
+                mc_mask = can_forward_memcpy_mask(op_prod_kind(prev), prev, op);
+            }
+            if (mc_mask == 1u || mc_mask == 2u) {
+                w = w - 1u;
+            }
+        }
     } else {
         let id = stencil_id(op);
         if (id == NO_STENCIL) {
@@ -107,19 +132,32 @@ fn cg_measure(@builtin(global_invocation_id) gid3: vec3<u32>) {
                     prev_op = load_op(gid - 1u);
                     prev_prod = op_prod_kind(prev_op);
                 }
+                let is_mem_x9 = op.code == OP_LOAD || op.code == OP_LOAD_IDX
+                    || op.code == OP_STORE || op.code == OP_STORE_IDX;
                 let x9_reg = skip_x9_base_reg(op);
-                var skip_mask = 0u;
-                if (x9_reg != 0u) {
-                    skip_mask = select(1u, 3u, prev_prod != 0u && can_forward_store_val_p(prev_prod, prev_op, op));
+                var skip_w0 = 0u;
+                var skip_w1 = 0u;
+                var skip_w2 = 0u;
+                if (is_mem_x9) {
+                    let fwd_x9_d = x9_reg == 0u && prev_prod != 0u && can_fwd_x9_direct(op)
+                        && can_forward_x9_p(prev_prod, info1, prev_op, op);
+                    skip_w0 = select(0u, 1u, x9_reg != 0u || fwd_x9_d);
+                    skip_w1 = select(0u, 1u,
+                        store_val_cache_reg(op) != 0u || load_idx_cache_reg(op) != 0u
+                        || (x9_reg != 0u && prev_prod != 0u
+                            && can_forward_store_val_p(prev_prod, prev_op, op)));
+                    skip_w2 = select(0u, 1u, store_idx_cache_reg(op) != 0u);
                 } else {
                     let ra_p = patch_ra_reg(op, info1);
                     let rb_p = patch_rb_reg(op, info1);
                     let fwd_w3 = ra_p == 0u && can_prev && can_forward_ovf_w3(prev_op, op);
-                    let skip_w0 = ra_p != 0u || fwd_w3 || can_forward_p(prev_prod, info1, prev_op, op);
-                    let skip_w1 = rb_p != 0u;
-                    skip_mask = select(0u, 1u, skip_w0) | select(0u, 2u, skip_w1);
+                    skip_w0 = select(0u, 1u,
+                        ra_p != 0u || fwd_w3
+                        || (prev_prod != 0u && can_forward_p(prev_prod, info1, prev_op, op)));
+                    skip_w1 = select(0u, 1u, rb_p != 0u);
+                    skip_w2 = 0u;
                 }
-                let n_skip = (skip_mask & 1u) + ((skip_mask >> 1u) & 1u);
+                let n_skip = skip_w0 + skip_w1 + skip_w2;
                 let mov_d = fill_d_mov(op);
                 var skip_st = mov_d != 0u && (op.flags & 0x1000u) != 0u;
                 if (!skip_st && can_next) {

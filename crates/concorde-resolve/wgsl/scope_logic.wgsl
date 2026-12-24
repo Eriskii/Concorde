@@ -331,7 +331,8 @@ fn block_use(n_defs: u32, blocks: ptr<function, array<vec2<u32>, 16>>, nb: u32, 
                                     if (cont != NONE) {
                                         let l = look_in(cont, ns, name, NONE, vec3<u32>(NONE, NONE, NONE), m, ovf);
                                         if (l.status == LK_FOUND && l.res != 0u && l.res != ABSENT
-                                            && res_class(l.res) != RC_ERR) {
+                                            && res_class(l.res) != RC_ERR
+                                            && vis_accessible(l.vis, m, ovf)) {
                                             return l.res;
                                         }
                                     }

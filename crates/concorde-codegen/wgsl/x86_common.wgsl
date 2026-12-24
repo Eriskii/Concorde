@@ -802,7 +802,8 @@ fn x86_try_direct(op: X86Op, do_patch: bool, pc0: U64, counts: vec4<u32>,
         db_store_idx(st, ra, rb, rd, sub, x86_ty_bytes(ty));
         return true;
     }
-    if (c == OP_PTRIDX && ty == TY_PTR && sub <= 3u && ra != 0xFFu && rb != 0xFFu && rd != 0xFFu && op.d <= 0x7FFFFFFFu) {
+    if (c == OP_PTRIDX && (ty == TY_I64 || ty == TY_PTR) && sub <= 3u && ra != 0xFFu && rb != 0xFFu && rd != 0xFFu
+        && op.d <= 0x7FFFFFFFu) {
         db_rex(st, true, rd, rb, ra, false);
         db_put(st, 0x8Du);
         db_mem_idx(st, rd, ra, rb, sub);
@@ -898,8 +899,15 @@ fn x86_try_direct(op: X86Op, do_patch: bool, pc0: U64, counts: vec4<u32>,
         && ra != 0xFFu && rd != 0xFFu && op.b <= 0x7FFFFFFFu && op.d <= 0x7FFFFFFFu) {
         let sz = x86_ty_bytes(ty);
         let w64 = sz == 8u;
-        db_mov_copy(st, rd, ra, sz);
-        if (op.b != 0u) { db_alu_ri(st, 5u, rd, op.b, w64); }
+        if (op.b == 0u) {
+            db_mov_copy(st, rd, ra, sz);
+        } else if (rd != ra) {
+            db_rex(st, w64, rd, 0u, ra, false);
+            db_put(st, 0x8Du);
+            db_mem_disp(st, rd, ra, -i32(op.b));
+        } else {
+            db_alu_ri(st, 5u, rd, op.b, w64);
+        }
         if (!reg_only) { db_store_mem(st, rd, X_RSP, i32(op.d), sz); }
         return true;
     }

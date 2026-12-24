@@ -50,6 +50,47 @@ const SUPER_STOKE_MUT_KERNEL: &str = "superopt_stoke_mutate_score";
 const SHADER_SOURCES: &[(&str, &str)] =
     &[("superopt_eval.metal", include_str!("../shaders/superopt_eval.metal"))];
 
+// WGSL ports of the same five kernels for the WebGPU backend.
+const SUPEROPT_COMMON_WGSL: &str = include_str!("../wgsl/superopt_common.wgsl");
+const SUPEROPT_EVAL_BATCH_WGSL: &str = include_str!("../wgsl/superopt_eval_batch.wgsl");
+const SUPEROPT_EVAL_SUPER_WGSL: &str = include_str!("../wgsl/superopt_eval_super.wgsl");
+const SUPEROPT_FINGERPRINT_SUPER_WGSL: &str = include_str!("../wgsl/superopt_fingerprint_super.wgsl");
+const SUPEROPT_SCORE_SUPER_WGSL: &str = include_str!("../wgsl/superopt_score_super_batch.wgsl");
+const SUPEROPT_STOKE_MUTATE_WGSL: &str = include_str!("../wgsl/superopt_stoke_mutate_score.wgsl");
+
+fn join_wgsl(parts: &[&str]) -> String {
+    parts.join("\n")
+}
+
+/// Registers the WGSL port of every superopt kernel on a WebGPU-backed context (no-op on Metal). The WebGPU
+/// backend keys kernels by name and compiles them lazily, while `add_libraries` is a no-op there, so each kernel
+/// needs its complete WGSL module (shared helpers + its own bindings/entry point) registered before first use.
+fn register_superopt_wgsl(ctx: &mut MetalContext) -> Result<(), String> {
+    ctx.register_wgsl(KERNEL_NAME, &join_wgsl(&[SUPEROPT_COMMON_WGSL, SUPEROPT_EVAL_BATCH_WGSL]))?;
+    ctx.register_wgsl(SUPER_EVAL_KERNEL, &join_wgsl(&[SUPEROPT_COMMON_WGSL, SUPEROPT_EVAL_SUPER_WGSL]))?;
+    ctx.register_wgsl(
+        SUPER_FP_KERNEL,
+        &join_wgsl(&[SUPEROPT_COMMON_WGSL, SUPEROPT_FINGERPRINT_SUPER_WGSL]),
+    )?;
+    ctx.register_wgsl(
+        SUPER_SCORE_KERNEL,
+        &join_wgsl(&[SUPEROPT_COMMON_WGSL, SUPEROPT_SCORE_SUPER_WGSL]),
+    )?;
+    ctx.register_wgsl(
+        SUPER_STOKE_MUT_KERNEL,
+        &join_wgsl(&[SUPEROPT_COMMON_WGSL, SUPEROPT_STOKE_MUTATE_WGSL]),
+    )?;
+    Ok(())
+}
+
+const ALL_KERNELS: &[&str] = &[
+    KERNEL_NAME,
+    SUPER_EVAL_KERNEL,
+    SUPER_FP_KERNEL,
+    SUPER_SCORE_KERNEL,
+    SUPER_STOKE_MUT_KERNEL,
+];
+
 pub const SPEC: LibrarySpec<'static> = LibrarySpec {
     label: "concorde-superopt/eval",
     sources: SHADER_SOURCES,
@@ -951,7 +992,10 @@ impl GpuSession {
         if !ctx.has_device() {
             return Err("no Metal GPU device".to_string());
         }
+        register_superopt_wgsl(&mut ctx)?;
         ctx.add_libraries(&[SPEC])?;
+        // Compile every kernel now so shader errors fail lazily-initialized GPU setup cleanly and fall back to CPU.
+        ctx.prewarm(ALL_KERNELS)?;
         let init_cap = 4096;
         let cands_buf = ctx.alloc_buffer::<GpuCand>(init_cap)?;
         let vecs_buf = ctx.alloc_buffer::<GpuVecs>(1)?;

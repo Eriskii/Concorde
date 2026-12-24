@@ -1876,6 +1876,7 @@ mod tests {
         assert_eq!(h2.join().unwrap(), (104, 108));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn jit_ns_get_argc_argv_matches_args_in_run_and_run_isolated() {
         // Verify macOS `_NSGetArgc()`/`_NSGetArgv()` (read by Rust `std::env::args()`) reflect `args` in both

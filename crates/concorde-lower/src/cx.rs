@@ -1536,7 +1536,9 @@ impl<'a> Cx<'a> {
             Some(raw) => raw.to_string(),
             None => format!("{}{}", self.target.sym_prefix, sym),
         };
-        m.import_weak(&name)
+        let imp = m.import(&name);
+        m.weaken_import(imp);
+        imp
     }
 }
 

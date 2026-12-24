@@ -246,6 +246,7 @@ impl Cx<'_> {
                 discr_done.push((def, v));
             }
         }
+        let had_discr = !discr_done.is_empty();
         if op_done.is_empty() && discr_done.is_empty() {
             return Ok(());
         }
@@ -259,6 +260,12 @@ impl Cx<'_> {
             if let Some(a) = table.adts.get_mut(&def) {
                 a.discrs = Ok(v);
             }
+        }
+        if had_discr {
+            // Evaluating a discriminant can create a value of its enum while the table still holds the placeholder
+            // discriminants used to break the dependency between the expression and the enum's own layout.
+            self.tls.clear();
+            self.lc.take_cache();
         }
         Ok(())
     }
@@ -282,7 +289,10 @@ impl Cx<'_> {
         terms.into_iter().find_map(|t| self.opaque_at(t, ret, op))
     }
 
-    /// The discriminant bits of each variant of enum `def` (`prepare_adt_table`).
+    /// The discriminant bits of each variant of enum `def` (`prepare_adt_table`). While an expression such as
+    /// `A = next_bit(A as u128)` is evaluated, its enum variant value needs the enum's layout; the table therefore
+    /// carries the already-evaluated variants' discriminants (zeros for the not-yet-evaluated ones) as a temporary
+    /// layout, restored to the original error if an expression cannot be evaluated.
     fn discriminants(&mut self, def: u32) -> R<Vec<u128>> {
         let it = self.lc.tcx.table().adts.get(&def).ok_or("no ADT")?.repr.discr_type();
         let bits = it.integer().size() * 8;
@@ -295,33 +305,58 @@ impl Cx<'_> {
             Integer::I128 => 4,
         };
         let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
-        let vars: &[u32] = self.f.variants.get(&def).ok_or("enum without variants")?;
+        let vars = self.f.variants.get(&def).cloned().ok_or("enum without variants")?;
         let prov = self.need_prov("enum_discrs")?;
         let dump = prov.dump;
-        let mut out = Vec::with_capacity(vars.len());
-        let mut next: u128 = 0;
-        for &v in vars {
-            let node = self.w.defs[v as usize].node;
-            let discr = dump.children(node).into_iter().find(|&c| dump.kind(c) == concorde_syntax::ast::DISCR);
-            if let Some(dn) = discr {
-                next = if self.sess.sig_consts.contains_key(&(v, dn)) {
-                    let c = self.eval_anon(v, crate::ceval::SIG_BIT | dn, &[], t)?;
-                    let mut b = [0u8; 16];
-                    b[..c.bytes.len().min(16)].copy_from_slice(&c.bytes[..c.bytes.len().min(16)]);
-                    u128::from_le_bytes(b)
-                } else {
-                    // A literal one (the checker made no const of it).
-                    let p = &self.need_prov("enum_discrs_lit")?.refs.corpus.parsed;
-                    let (t0, t1) =
-                        (p.ast.tok_lo.as_slice()[dn as usize] as usize, p.ast.tok_hi.as_slice()[dn as usize] as usize);
-                    let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
-                    concorde_ty::const_expr::eval(&toks).ok_or("a discriminant that does not evaluate")? as u128
-                };
+        let orig = self
+            .lc
+            .tcx
+            .table()
+            .adts
+            .get(&def)
+            .map(|a| a.discrs.clone())
+            .unwrap_or_else(|| Err("discriminant needs const evaluation".into()));
+        let r: R<Vec<u128>> = (|| {
+            let mut out = Vec::with_capacity(vars.len());
+            let mut next: u128 = 0;
+            for &v in &vars {
+                let mut ph = vec![0u128; vars.len()];
+                ph[..out.len()].copy_from_slice(&out);
+                if let Some(a) = self.lc.tcx.table_mut().and_then(|table| table.adts.get_mut(&def)) {
+                    a.discrs = Ok(ph);
+                }
+                let node = self.w.defs[v as usize].node;
+                let discr =
+                    dump.children(node).into_iter().find(|&c| dump.kind(c) == concorde_syntax::ast::DISCR);
+                if let Some(dn) = discr {
+                    next = if self.sess.sig_consts.contains_key(&(v, dn)) {
+                        let c = self.eval_anon(v, crate::ceval::SIG_BIT | dn, &[], t)?;
+                        let mut b = [0u8; 16];
+                        b[..c.bytes.len().min(16)].copy_from_slice(&c.bytes[..c.bytes.len().min(16)]);
+                        u128::from_le_bytes(b)
+                    } else {
+                        // A literal one (the checker made no const of it).
+                        let p = &self.need_prov("enum_discrs_lit")?.refs.corpus.parsed;
+                        let (t0, t1) = (
+                            p.ast.tok_lo.as_slice()[dn as usize] as usize,
+                            p.ast.tok_hi.as_slice()[dn as usize] as usize,
+                        );
+                        let toks: Vec<String> = (t0..t1).map(|t| p.tok_text(t)).collect();
+                        concorde_ty::const_expr::eval(&toks).ok_or("a discriminant that does not evaluate")? as u128
+                    };
+                }
+                out.push(next & mask);
+                next = next.wrapping_add(1);
             }
-            out.push(next & mask);
-            next = next.wrapping_add(1);
+            Ok(out)
+        })();
+        if let Some(a) = self.lc.tcx.table_mut().and_then(|table| table.adts.get_mut(&def)) {
+            a.discrs = match &r {
+                Ok(v) => Ok(v.clone()),
+                Err(_) => orig,
+            };
         }
-        Ok(out)
+        r
     }
 
     /// The part of `body` (a body's return type) at the position of the opaque `op` in `decl` (its declared one).
@@ -802,7 +837,29 @@ impl Cx<'_> {
                 return Ok(self.cache_tl(t, l));
             }
         }
-        let (any_fixed, any_coro) = if compound { self.prepare_compound_layout(t)? } else { (false, false) };
+        let (any_fixed, any_coro) = if compound {
+            match self.prepare_compound_layout(t) {
+                Ok(v) => v,
+                Err(e) => {
+                    // Shard-order-independent opaque reveals: another shard may have revealed an `FN_DEF`'s
+                    // returned `impl Trait` before this shard's solver saw it. Seed reveals for every `FN_DEF`
+                    // reachable in `t` and recompute shapes/layouts that were attempted unrevealed.
+                    let mut seen = FxSet::default();
+                    if !self.seed_fn_def_opaques(t, &mut seen) {
+                        return Err(e);
+                    }
+                    self.lc.clear_cache();
+                    self.lc.tcx.shapes.clear();
+                    self.shapes_seen.clear();
+                    self.shapes_fixed.clear();
+                    self.coro.seen.clear();
+                    self.coro.has_coro.clear();
+                    self.prepare_compound_layout(t)?
+                }
+            }
+        } else {
+            (false, false)
+        };
         // `&[]` whose element type the checker left open (`[_; 0]`): zero bytes, strictest alignment.
         if k == tk::ARRAY {
             let e = self.ent(t);
@@ -876,7 +933,19 @@ impl Cx<'_> {
     }
 
     pub fn kind_of(&mut self, t: u32) -> Kind<u32> {
-        self.lc.tcx.kind(t)
+        let r = self.lc.tcx.kind(t);
+        if let Kind::Bad(why) = &r {
+            let mut seen = FxSet::default();
+            let seeded = self.seed_fn_def_opaques(t, &mut seen);
+            if seeded {
+                self.lc.tcx.shapes.clear();
+                let r2 = self.lc.tcx.kind(t);
+                if !matches!(r2, Kind::Bad(_)) {
+                    return r2;
+                }
+            }
+        }
+        r
     }
 
     #[inline]

@@ -82,6 +82,15 @@ def check(src, work, name="p.rs"):
             if not (isinstance(mrc, int) and mrc < 0 and not mout and launch_noise(merr)):
                 break
         detail.update(mrc=mrc, mout=mout, merr=merr)
+        if mout != rout or mrc != rrc:
+            # A thread that something else on this machine injects can kill the reference too, in the middle of its output:
+            # what it does twice in a row counts.
+            for _ in range(3):
+                again = run([ref], RUN_TIMEOUT, cwd=work)[:3]
+                if again == (rrc, rout, rerr):
+                    break
+                rrc, rout, rerr = again
+            detail.update(rrc=rrc, rout=rout, rerr=rerr)
         same = mout == rout and mrc == rrc and norm_err(merr) == norm_err(rerr)
         if stubs and not same:
             detail["first"] = detail["stubs"][0]

@@ -4,14 +4,19 @@
 //! written. A pass that deletes or moves an instruction it should not have shows up here at once, in the function and
 //! at the instruction, instead of as a wrong result much later.
 //!
+//! [`lost_flags`] does the same for the flags: nothing between the instruction that sets them and the one that reads them
+//! writes them, a constant 0 included (it is made with `xor`).
+//!
 //! `CONCORDE_X64_CHECK=1` runs it on every function (a debug build always does); `CONCORDE_X64_DUMP=NAME` prints the
 //! functions whose name contains `NAME` after each stage.
 
 use std::sync::OnceLock;
 
 use super::mir::{CALLEE_SAVED_GPR_MASK, RAX, RBP, RCX, RDI, RDX, RSI, RSP, SCRATCH_GPR, SCRATCH_XMM};
-use super::mir::{X64CallTarget, X64Func, X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass};
-use crate::ir::VecElem;
+use super::mir::{
+    X64AluOp, X64CallTarget, X64Func, X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64UnaryOp,
+};
+use crate::ir::{FltUnOp, VecElem};
 
 /// Registers a function may read before it writes them: the arguments (xmm0-7, and rax: the number of vector
 /// arguments of a variadic call), and the stack.
@@ -224,6 +229,87 @@ pub fn undefined_read(mf: &X64Func) -> Option<(usize, usize, String)> {
     found
 }
 
+/// What the flags say at a point of a block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flags {
+    /// Nothing: the start of a block (no flag lives across blocks), or what an instruction left behind that has no use
+    /// for them.
+    Lost,
+    /// An integer result or comparison without a carry: `test`, `and`, `or`, `xor`.
+    Logic,
+    /// The carry or borrow of an addition or subtraction, with the rest of its flags.
+    Carry { is_sub: bool },
+    /// The upper half of a 128-bit addition, subtraction or comparison. No longer number is ever computed, so its carry
+    /// is never added to anything.
+    Upper,
+    /// A comparison of floats.
+    Float,
+}
+
+/// The flags after `inst`, which were `before`. An instruction not named here counts as writing them.
+fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
+    let of = |op: X64AluOp| match op {
+        X64AluOp::Add => Flags::Carry { is_sub: false },
+        X64AluOp::Sub => Flags::Carry { is_sub: true },
+        X64AluOp::And | X64AluOp::Or | X64AluOp::Xor => Flags::Logic,
+    };
+    match inst {
+        X64Inst::Alu { op, .. } | X64Inst::AluImm { op, .. } | X64Inst::AluMem { op, .. } => of(*op),
+        X64Inst::Cmp { .. } | X64Inst::CmpImm { .. } | X64Inst::CmpMem { .. } | X64Inst::CmpMemImm { .. } => {
+            Flags::Carry { is_sub: true }
+        }
+        X64Inst::Unary { op: X64UnaryOp::Neg, .. } => Flags::Carry { is_sub: true },
+        X64Inst::Test { .. } | X64Inst::TestImm { .. } => Flags::Logic,
+        X64Inst::AdcSbb { .. } => Flags::Upper,
+        X64Inst::UComi { .. } => Flags::Float,
+        // The emitter makes 0 with `xor`.
+        X64Inst::MovImm { is64, val, .. } if *val == 0 || !is64 && *val as u32 == 0 => Flags::Lost,
+        X64Inst::Nop
+        | X64Inst::MovImm { .. }
+        | X64Inst::Mov { .. }
+        | X64Inst::ParCopy(_)
+        | X64Inst::Lea { .. }
+        | X64Inst::GlobalAddr { .. }
+        | X64Inst::Extend { .. }
+        | X64Inst::Unary { op: X64UnaryOp::Not | X64UnaryOp::Bswap, .. }
+        | X64Inst::SetCc { .. }
+        | X64Inst::CMov { .. }
+        | X64Inst::Jcc { .. }
+        | X64Inst::JmpFcc { .. }
+        | X64Inst::FltBin { .. }
+        | X64Inst::FltUn { op: FltUnOp::FSqrt, .. }
+        | X64Inst::FpCvt { .. }
+        | X64Inst::IntToFlt { signed: true, .. }
+        | X64Inst::MovGprXmm { .. }
+        | X64Inst::Load { .. }
+        | X64Inst::Store { .. }
+        | X64Inst::VecConst { .. } => before,
+        _ => Flags::Lost,
+    }
+}
+
+/// The first instruction that reads flags which nothing before it in its block set for it: `(block, index)`.
+pub fn lost_flags(mf: &X64Func) -> Option<(usize, usize)> {
+    for (b, blk) in mf.blocks.iter().enumerate() {
+        let mut flags = Flags::Lost;
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let ok = match inst {
+                X64Inst::AdcSbb { is_sub, .. } => flags == Flags::Carry { is_sub: *is_sub },
+                X64Inst::Jcc { .. } | X64Inst::SetCc { .. } | X64Inst::CMov { .. } => {
+                    !matches!(flags, Flags::Lost | Flags::Float)
+                }
+                X64Inst::JmpFcc { .. } | X64Inst::SetFcc { .. } => flags == Flags::Float,
+                _ => true,
+            };
+            if !ok {
+                return Some((b, i));
+            }
+            flags = flags_after(inst, flags);
+        }
+    }
+    None
+}
+
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     cfg!(debug_assertions) || *ON.get_or_init(|| std::env::var_os("CONCORDE_X64_CHECK").is_some())
@@ -246,10 +332,78 @@ pub(super) fn after(stage: &str, name: &str, mf: &X64Func, allocated: bool) {
         }
         eprintln!("{s}");
     }
+    if enabled()
+        && let Some((b, i)) = lost_flags(mf)
+    {
+        let blk = &mf.blocks[b].insts;
+        eprintln!("[x64 check] {name} after {stage}: b{b}[{i}] {:?} reads flags that are not set for it", blk[i]);
+        eprintln!("    after {:?}", &blk[i.saturating_sub(4)..i]);
+    }
     if allocated
         && enabled()
         && let Some((b, i, what)) = undefined_read(mf)
     {
         eprintln!("[x64 check] {name} after {stage}: b{b}[{i}] {:?} reads undefined {what}", mf.blocks[b].insts[i]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::x64::mir::{X64Block, X64Cc};
+
+    /// Where `insts`, run in this order, read flags that are not theirs.
+    fn lost(insts: Vec<X64Inst>) -> Option<usize> {
+        let mf = X64Func {
+            func_id: 0,
+            blocks: vec![X64Block { insts, succs: vec![], loop_depth: 0, is_cold: false }],
+            vreg_class: vec![],
+            vreg_hint: vec![],
+            slots: vec![],
+            slot_offs: vec![],
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            has_fp: false,
+            frameless: true,
+        };
+        lost_flags(&mf).map(|(_, i)| i)
+    }
+
+    #[test]
+    fn flags_must_reach_their_reader() {
+        let (a, b, c) = (X64Reg::phys(RAX), X64Reg::phys(RDX), X64Reg::phys(RCX));
+        let spill = X64Mem::Spill { off: 0 };
+        let alu = |op| X64Inst::Alu { dst: a, is64: true, op, lhs: a, rhs: b };
+        let carry = |is_sub| X64Inst::AdcSbb { dst: c, is64: true, is_sub, lhs: c, rhs: b };
+        let mov = X64Inst::Mov { dst: c, src: b, class: X64RegClass::Gpr };
+        let lea = X64Inst::Lea { dst: a, mem: X64Mem::BaseDisp { base: b, disp: 8 } };
+        let imm = |val| X64Inst::MovImm { dst: c, is64: true, val };
+        let store = X64Inst::Store { src: a, size: X64MemSize::U64, mem: spill };
+        let load = X64Inst::Load { dst: c, size: X64MemSize::U64, mem: spill };
+        let cmp = X64Inst::Cmp { is64: true, lhs: a, rhs: b };
+        let cmov = X64Inst::CMov { dst: a, is64: true, cc: X64Cc::L, fval: a, tval: c };
+        let set = X64Inst::SetCc { dst: a, cc: X64Cc::B };
+        let (add, sub) = (alu(X64AluOp::Add), alu(X64AluOp::Sub));
+
+        // Copies, spill stores, reloads and other constants may stand between.
+        assert_eq!(lost(vec![add.clone(), store.clone(), load.clone(), mov.clone(), carry(false)]), None);
+        assert_eq!(lost(vec![cmp.clone(), imm(7), cmov.clone(), set.clone()]), None);
+        assert_eq!(lost(vec![sub.clone(), carry(true), set.clone()]), None);
+
+        // The addition became a `lea`; whatever set flags earlier is not its carry.
+        assert_eq!(lost(vec![lea.clone(), mov.clone(), carry(false)]), Some(2));
+        assert_eq!(lost(vec![add.clone(), carry(false), lea, mov, carry(false)]), Some(4));
+        // A constant 0 between them is an `xor`.
+        assert_eq!(lost(vec![cmp.clone(), imm(0), cmov]), Some(2));
+        assert_eq!(lost(vec![add.clone(), imm(0), carry(false)]), Some(2));
+        // Another operation, or the flags of the wrong kind.
+        assert_eq!(lost(vec![sub, alu(X64AluOp::And), carry(true)]), Some(2));
+        assert_eq!(lost(vec![add, carry(true)]), Some(1));
+        assert_eq!(lost(vec![cmp, X64Inst::UComi { is64: true, lhs: a, rhs: b }, set.clone()]), Some(2));
+        assert_eq!(lost(vec![set]), Some(0));
     }
 }

@@ -1188,7 +1188,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Adds the live edge from `b` to `s`, a block with several ways in, to what is known at `s`.
-    fn into_merge(&mut self, b: BlockId, s: BlockId) {
+    fn merge_edge(&mut self, b: BlockId, s: BlockId) {
         let m = self.mark();
         self.assume_edge(b, s);
         let l = self.header_of[s.index()];
@@ -1213,14 +1213,14 @@ impl<'a> Walk<'a> {
                 }
             }
             for (i, p) in g.phis.iter_mut().enumerate() {
-                self.into_phi(b, s, i, p);
+                self.merge_phi(b, s, i, p);
             }
             self.merges[s.index()] = Some(g);
         }
         self.back_to(m);
     }
 
-    fn into_phi(&mut self, b: BlockId, s: BlockId, i: usize, p: &mut PhiIn) {
+    fn merge_phi(&mut self, b: BlockId, s: BlockId, i: usize, p: &mut PhiIn) {
         let phi = &self.f.blocks[s.index()].phis[i];
         let arg = phi.args.iter().find(|a| a.0 == b).map(|a| a.1);
         let Some(a) = arg.filter(|&a| phi.ty.is_scalar_gpr() && self.f.val_ty(a).bits() == phi.ty.bits()) else {
@@ -1431,7 +1431,7 @@ impl<'a> Walk<'a> {
         for s in succs {
             self.live[s.index()] = true;
             if self.preds[s.index()].len() > 1 && !self.lpad[s.index()] {
-                self.into_merge(b, s);
+                self.merge_edge(b, s);
             }
         }
     }

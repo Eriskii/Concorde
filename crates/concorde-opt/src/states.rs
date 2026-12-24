@@ -38,7 +38,7 @@ pub fn run(f: &mut SsaFn, opt_mode: u8, tame: bool) -> usize {
     let budget = if opt_mode >= 3 { 400 } else { 150 };
     let mut skip: Vec<Val> = Vec::new();
     while done < MAX_LOOPS {
-        if f.blocks.len() < 3 || !f.blocks.iter().any(|b| b.phis.len() > 0) {
+        if f.blocks.len() < 3 || !f.blocks.iter().any(|b| !b.phis.is_empty()) {
             break;
         }
         let (dom, preds) = DomTree::compute_with_preds(f);
@@ -502,7 +502,7 @@ mod tests {
                 let next = match r.below(6) {
                     0 => st,
                     1 => b.imm(IntBinOp::Xor, st, 1),
-                    2 if seed % 4 == 0 => b.imm(IntBinOp::And, sum, 1),
+                    2 if seed.is_multiple_of(4) => b.imm(IntBinOp::And, sum, 1),
                     _ => ks[r.below(states as usize + 1)],
                 };
                 let y = b.imm(IntBinOp::Xor, y, r.next() % 100);

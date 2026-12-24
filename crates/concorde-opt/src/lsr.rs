@@ -172,7 +172,8 @@ impl Pass<'_> {
 
     fn groups(&self, scev: &mut Scev, l: usize) -> Vec<Group> {
         // What the members of a group have in common, with their addresses' constant parts.
-        let mut found: Vec<(Lin, Lin, Vec<(i64, usize, usize, u32)>)> = Vec::new();
+        type Members = Vec<(i64, usize, usize, u32)>;
+        let mut found: Vec<(Lin, Lin, Members)> = Vec::new();
         let mut n = 0;
         for &b in &self.forest.loops[l].blocks {
             if self.forest.of_block[b.index()] as usize != l {

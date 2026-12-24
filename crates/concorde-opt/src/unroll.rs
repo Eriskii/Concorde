@@ -572,12 +572,12 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
     let before = entry(f, h, &p.latches);
     let clones: Vec<Cloned> = (0..times).map(|_| clone_blocks(f, &p.blocks)).collect();
     let head = |i: usize| clones[i].block(h);
-    for i in 0..times {
+    for (i, copy) in clones.iter().enumerate() {
         if i + 1 < times {
-            p.latches.iter().for_each(|&l| _ = redirect(f, clones[i].block(l), head(i), head(i + 1)));
+            p.latches.iter().for_each(|&l| _ = redirect(f, copy.block(l), head(i), head(i + 1)));
         }
         if i + 1 < times || !p.bottom_tested() {
-            let b = clones[i].block(count.block);
+            let b = copy.block(count.block);
             let on = stay(f, b, exit);
             resolve(f, b, on);
         }

@@ -121,15 +121,12 @@ impl Tools {
         if rc == Some(0) { Ok(read(&out)) } else { Err(format!("the reference ended with {rc:?}")) }
     }
 
-    /// The compiler on `dir/p.rs`. At -O4 always without the GPU: the superoptimizer's kernels have no bound on how
-    /// long they run (docs/GPU-SAFETY.md).
+    /// The compiler on `dir/p.rs`, at -O4 without the GPU.
     fn concorde(&self, dir: &Path, way: &Way) -> Command {
         let mut c = Command::new(&self.concorde);
         c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target]);
         c.arg(format!("-{}", way.mode));
-        if way.mode == "O4" {
-            c.env("CONCORDE_UNITS", "no-gpu");
-        }
+        concorde_bench::no_gpu_for_superopt(&mut c, &way.mode);
         c
     }
 

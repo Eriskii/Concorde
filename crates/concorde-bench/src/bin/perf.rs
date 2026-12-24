@@ -87,6 +87,7 @@ fn concorde_cmd(concorde: &str, file: &str, mode: &str, target: &str, exe: &Path
     let mut c = Command::new(concorde);
     c.arg("build").arg(kernels().join(format!("{file}.rs")));
     c.args(["--edition", "2024", &format!("-{mode}"), "-o"]).arg(exe);
+    concorde_bench::no_gpu_for_superopt(&mut c, mode);
     if target != HOST {
         c.args(["--target", target]);
     }

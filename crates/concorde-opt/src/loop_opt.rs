@@ -4875,14 +4875,16 @@ mod tests {
         }));
     }
 
-    /// `loop { h = (h ^ last) * K; s = s + h; last = X; i += 1 }`, where `X` is the counter or the sum, before or after
-    /// the step: the copies of the body need the right one each. (optfuzz seed 50037: no valid SSA, or wrong numbers.)
+    /// `loop { h = (h ^ last) * K; s = s + h; last = X; j += STEP; i += 1 }`, where `X` is the counter, the sum or `j`,
+    /// after or before the step: the copies of the body need the right one each. (optfuzz seed 50037: no valid SSA, or
+    /// wrong numbers. `j` was right.)
     #[test]
     fn unrolled_loops_hand_on_the_counter_and_the_sum() {
-        for which in 0..4 {
+        // (`j` starts anywhere, so it wraps around, up and down.)
+        for (which, step) in (0..6).map(|w| (w, 3)).chain([(4, 3u64.wrapping_neg()), (5, 3u64.wrapping_neg())]) {
             let mut f = SsaFn::new(0, "hands_on".into());
             let [b_pre, b_hdr, b_body, b_exit] = [(); 4].map(|_| f.new_block());
-            let [n, seed, zero, iv, h, s, last, x, h2, s2, iv2, out] = [(); 12].map(|_| f.new_val(Ty::I64));
+            let [n, seed, zero, iv, h, s, j, last, x, h2, s2, j2, iv2, out] = [(); 14].map(|_| f.new_val(Ty::I64));
             let ty = Ty::I64;
             f.params = vec![(AbiReg::Gpr(0), ty, n), (AbiReg::Gpr(1), ty, seed)];
             let few = f.new_val(ty);
@@ -4894,9 +4896,9 @@ mod tests {
             ];
             f.blocks[b_pre.index()].term = Terminator::Jump(b_hdr);
             let phi = |dst: Val, first: Val, next: Val| Phi { dst, ty, args: vec![(b_pre, first), (b_body, next)] };
-            let kept = [iv2, iv, s2, s][which];
+            let kept = [iv2, iv, s2, s, j2, j][which];
             f.blocks[b_hdr.index()].phis =
-                vec![phi(iv, zero, iv2), phi(h, seed, h2), phi(s, zero, s2), phi(last, n, kept)];
+                vec![phi(iv, zero, iv2), phi(h, seed, h2), phi(s, zero, s2), phi(j, seed, j2), phi(last, n, kept)];
             let (then_bb, else_bb) = (b_body, b_exit);
             f.blocks[b_hdr.index()].term =
                 Terminator::BrICmp { ty, op: ICmpOp::ULt, lhs: iv, rhs: few, then_bb, else_bb };
@@ -4904,11 +4906,13 @@ mod tests {
                 Inst::IntBin { dst: x, ty, op: IntBinOp::Xor, lhs: h, rhs: last },
                 Inst::IntBinImm { dst: h2, ty, op: IntBinOp::Mul, lhs: x, imm: 0x517c_c1b7_2722_0a95 },
                 Inst::IntBin { dst: s2, ty, op: IntBinOp::Add, lhs: s, rhs: h2 },
+                Inst::IntBinImm { dst: j2, ty, op: IntBinOp::Add, lhs: j, imm: step },
                 Inst::IntBinImm { dst: iv2, ty, op: IntBinOp::Add, lhs: iv, imm: 1 },
             ];
             f.blocks[b_body.index()].term = Terminator::Jump(b_hdr);
             f.blocks[b_exit.index()].insts = vec![Inst::IntBin { dst: out, ty, op: IntBinOp::Add, lhs: h, rhs: last }];
-            f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty, out), (AbiReg::Gpr(1), ty, s)]);
+            f.blocks[b_exit.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), ty, out), (AbiReg::Gpr(1), ty, s), (AbiReg::Gpr(2), ty, j)]);
             f.verify().expect("valid before");
             let before = f.clone();
             run(&mut f, &OptConfig::for_mode(3));

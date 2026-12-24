@@ -157,11 +157,11 @@ fn checked<R: Default>(s: &Switches, f: &mut SsaFn, name: &'static str, run: imp
     r
 }
 
-/// Compares what `f` does with what it did before.
 fn world() -> Option<Arc<World>> {
     WORLD.read().unwrap().clone()
 }
 
+/// Compares what `f` does with what it did before.
 fn same(s: &Switches, old: &SsaFn, f: &SsaFn, by: &str) {
     let changed = old.blocks.len() != f.blocks.len()
         || old.blocks.iter().zip(&f.blocks).any(|(a, b)| a.phis != b.phis || a.insts != b.insts || a.term != b.term);

@@ -24,7 +24,6 @@ use std::ops::Range;
 
 use crate::ir::*;
 
-/// What the functions of a module refer to, as it was before the first pass.
 /// What passes may take for granted about a parameter because of its Rust type.
 #[derive(Clone, Copy, Default)]
 pub struct Known {
@@ -37,6 +36,7 @@ pub struct Known {
     pub deref: u32,
 }
 
+/// What the functions of a module refer to, as it was before the first pass.
 #[derive(Default)]
 pub struct World {
     pub fns: Vec<Option<SsaFn>>,
@@ -1114,44 +1114,9 @@ impl Run<'_, '_> {
                 self.m.write(a, 16, get(val))?;
                 return Ok(Then::Go);
             }
-            Inst::VecBin { dst, elem, op, lhs, rhs } => {
-                let (a, b) = (get(lhs), get(rhs));
-                let mut bad = None;
-                let r = lanes(elem, |k| {
-                    vec_bin(op, elem.scalar_ty(), lane(elem, a, k), lane(elem, b, k)).unwrap_or_else(|e| {
-                        bad = Some(e);
-                        V::default()
-                    })
-                });
-                if let Some(e) = bad {
-                    return Err(e);
-                }
-                (dst, r)
-            }
-            Inst::VecUn { dst, elem, op, src } => {
-                let (v, bits) = (get(src), elem.scalar_ty().bits());
-                let shift = |op, x, n: u8| {
-                    let by = V::new(n as u128, 32);
-                    if (n as u32) < bits { int_bin(op, bits, x, by).unwrap_or_default() } else { V::undef(bits) }
-                };
-                let r = lanes(elem, |k| {
-                    let x = lane(elem, v, k);
-                    match op {
-                        VecUnOp::Not => int_un(IntUnOp::Not, bits, x),
-                        VecUnOp::Neg | VecUnOp::Abs if elem.scalar_ty().is_float() => {
-                            let sign = 1 << (bits - 1);
-                            V { v: if op == VecUnOp::Neg { x.v ^ sign } else { x.v & !sign }, u: x.u }
-                        }
-                        VecUnOp::Neg => int_un(IntUnOp::Neg, bits, x),
-                        VecUnOp::Abs if x.v >> (bits - 1) == 0 && x.u == 0 => x,
-                        VecUnOp::Abs => int_un(IntUnOp::Neg, bits, x),
-                        VecUnOp::ShlImm(n) => shift(IntBinOp::Shl, x, n),
-                        VecUnOp::SShrImm(n) => shift(IntBinOp::AShr, x, n),
-                        VecUnOp::UShrImm(n) => shift(IntBinOp::LShr, x, n),
-                    }
-                });
-                (dst, r)
-            }
+            Inst::VecConst { dst, lo, hi } => (dst, V::new(lo as u128 | (hi as u128) << 64, 128)),
+            Inst::VecBin { dst, elem, op, lhs, rhs } => (dst, vec_bin(elem, op, get(lhs), get(rhs))?),
+            Inst::VecUn { dst, elem, op, src } => (dst, vec_un(elem, op, get(src))?),
             Inst::VecBsl { dst, mask, tval, fval } => {
                 let (m, t, f) = (get(mask), get(tval), get(fval));
                 let u = m.u & (t.u | f.u | (t.v ^ f.v)) | !m.u & (m.v & t.u | !m.v & f.u);
@@ -1165,13 +1130,69 @@ impl Run<'_, '_> {
                 (dst, lanes(elem, |i| if i == k as u32 { x } else { lane(elem, v, i) }))
             }
             Inst::VecReduceAdd { dst, dst_ty, elem, vec } => {
-                if elem.scalar_ty().is_float() {
-                    return Err(Stop::Unknown);
+                // (Pairwise. The order only matters to floating-point lanes.)
+                let (mut n, mut sums) = (elem.lanes() as u32, get(vec));
+                while n > 1 {
+                    n /= 2;
+                    sums = try_lanes(elem, |k| {
+                        lane_add(elem, lane(elem, sums, 2 * k % 16), lane(elem, sums, 2 * k % 16 + 1))
+                    })?;
                 }
-                let (v, bits) = (get(vec), elem.scalar_ty().bits());
-                let sum = (1..elem.lanes() as u32)
-                    .try_fold(lane(elem, v, 0), |s, k| int_bin(IntBinOp::Add, bits, s, lane(elem, v, k)))?;
-                (dst, sum.cut(dst_ty.bits()))
+                (dst, lane(elem, sums, 0).cut(dst_ty.bits()))
+            }
+            Inst::VecReduce { dst, elem, op, vec } => {
+                let (v, bits) = (get(vec), elem.bits());
+                let better = match op {
+                    VecRedOp::MinS => ICmpOp::SLt,
+                    VecRedOp::MaxS => ICmpOp::SGt,
+                    VecRedOp::MinU => ICmpOp::ULt,
+                    VecRedOp::MaxU => ICmpOp::UGt,
+                };
+                let one = |a, b| pick(icmp(better, bits, a, b), bits, a, b);
+                (dst, (1..elem.lanes() as u32).fold(lane(elem, v, 0), |r, k| one(r, lane(elem, v, k))))
+            }
+            Inst::VecAnyTrue { dst, vec } => {
+                let v = get(vec);
+                (
+                    dst,
+                    if v.v & !v.u != 0 {
+                        // (Which number is up to the target.)
+                        V::new((v.v >> 64 | v.v) & mask(64) | 1 << 33, 64)
+                    } else if v.u != 0 {
+                        V::undef(64)
+                    } else {
+                        V::default()
+                    },
+                )
+            }
+            Inst::VecFirstTrue { dst, elem, mask: m } => {
+                let (v, all) = (get(m), mask(elem.bits()));
+                let mut first = V::new(elem.lanes() as u128, 64);
+                for k in (0..elem.lanes() as u32).rev() {
+                    let l = lane(elem, v, k);
+                    if l.u != 0 || l.v != 0 && l.v != all {
+                        first = V::undef(64);
+                    } else if l.v == all {
+                        first = V::new(k as u128, 64);
+                    }
+                }
+                (dst, first)
+            }
+            Inst::VecExt { dst, lo, hi, amt } => {
+                let at = |a: u128, b: u128| if amt == 0 { a } else { a >> (8 * amt) | b << (128 - 8 * amt as u32) };
+                let (a, b) = (get(lo), get(hi));
+                (dst, V { v: at(a.v, b.v), u: at(a.u, b.u) })
+            }
+            Inst::VecTbl { dst, table, idx } => {
+                let (t, i) = (get(table), get(idx));
+                (
+                    dst,
+                    lanes(VecElem::I8, |k| match lane(VecElem::I8, i, k) {
+                        k if k.u != 0 => V::undef(8),
+                        k if k.v >= 16 => V::default(),
+                        k => lane(VecElem::I8, t, k.v as u32),
+                    }),
+                )
             }
         };
         vals[dst.index()] = v;
@@ -1315,6 +1336,8 @@ fn int_un(op: IntUnOp, bits: u32, a: V) -> V {
         IntUnOp::Clz => V::new((a.v.leading_zeros() - up) as u128, bits),
         IntUnOp::Rbit => V { v: a.v.reverse_bits() >> up, u: a.u.reverse_bits() >> up },
         IntUnOp::Bswap => V { v: a.v.swap_bytes() >> up, u: a.u.swap_bytes() >> up },
+        IntUnOp::Popcnt if a.u != 0 => V::undef(bits),
+        IntUnOp::Popcnt => V::new(a.v.count_ones() as u128, bits),
     }
 }
 
@@ -1382,44 +1405,209 @@ fn lanes(elem: VecElem, mut f: impl FnMut(u32) -> V) -> V {
     })
 }
 
-fn vec_bin(op: VecBinOp, ty: Ty, a: V, b: V) -> Res<V> {
-    let bits = ty.bits();
-    let int = |op| int_bin(op, bits, a, b);
-    let pick = |op| {
-        let c = icmp(op, bits, a, b);
-        Ok(if c.u != 0 {
-            V::undef(bits)
-        } else if c.v != 0 {
-            a
-        } else {
-            b
+fn try_lanes(elem: VecElem, mut f: impl FnMut(u32) -> Res<V>) -> Res<V> {
+    let mut stop = None;
+    let r = lanes(elem, |k| {
+        f(k).unwrap_or_else(|e| {
+            stop = Some(e);
+            V::default()
         })
+    });
+    stop.map_or(Ok(r), Err)
+}
+
+fn pick(c: V, bits: u32, a: V, b: V) -> V {
+    match (c.u != 0, c.v != 0) {
+        (true, _) => V::undef(bits),
+        (_, true) => a,
+        _ => b,
+    }
+}
+
+fn lane_add(elem: VecElem, a: V, b: V) -> Res<V> {
+    if elem.is_float() {
+        float(elem.scalar_ty(), [a, b, V::default()], |[a, b, _]| a + b, |[a, b, _]| a + b)
+    } else {
+        int_bin(IntBinOp::Add, elem.bits(), a, b)
+    }
+}
+
+/// The integer lanes of twice the width.
+fn wide(elem: VecElem) -> Res<VecElem> {
+    elem.widen().ok_or(Stop::Unknown)
+}
+
+fn vec_bin(elem: VecElem, op: VecBinOp, a: V, b: V) -> Res<V> {
+    let (n, bits) = (elem.lanes() as u32, elem.bits());
+    let (la, lb) = (|k| lane(elem, a, k), |k| lane(elem, b, k));
+    let both = |k| if k < n { la(k) } else { lb(k - n) };
+    let product = |from: u32, signed: bool| {
+        let x = |v: V| if signed { v.sext(bits, 2 * bits) } else { v };
+        try_lanes(wide(elem)?, |k| int_bin(IntBinOp::Mul, 2 * bits, x(la(from + k)), x(lb(from + k))))
     };
-    let cmp = |op| {
-        let c = icmp(op, bits, a, b);
-        Ok(if c.u != 0 { V::undef(bits) } else { V::new(if c.v != 0 { !0 } else { 0 }, bits) })
+    match op {
+        VecBinOp::And => int_bin(IntBinOp::And, 128, a, b),
+        VecBinOp::Or => int_bin(IntBinOp::Or, 128, a, b),
+        VecBinOp::Xor => int_bin(IntBinOp::Xor, 128, a, b),
+        VecBinOp::AddP => try_lanes(elem, |k| lane_add(elem, both(2 * k), both(2 * k + 1))),
+        VecBinOp::MulWideLoS => product(0, true),
+        VecBinOp::MulWideLoU => product(0, false),
+        VecBinOp::MulWideHiS => product(n / 2, true),
+        VecBinOp::MulWideHiU => product(n / 2, false),
+        VecBinOp::ZipLo => Ok(lanes(elem, |k| if k % 2 == 0 { la(k / 2) } else { lb(k / 2) })),
+        VecBinOp::ZipHi => Ok(lanes(elem, |k| if k % 2 == 0 { la((n + k) / 2) } else { lb((n + k) / 2) })),
+        VecBinOp::UnzipEven => Ok(lanes(elem, |k| both(2 * k))),
+        VecBinOp::UnzipOdd => Ok(lanes(elem, |k| both(2 * k + 1))),
+        VecBinOp::FNarrow => Ok(lanes(VecElem::F32, |k| {
+            let x = both(k);
+            if x.u != 0 { V::undef(32) } else { V::new(nan32(f64::from_bits(x.v as u64) as f32), 32) }
+        })),
+        _ => try_lanes(elem, |k| lane_bin(op, elem, la(k), lb(k))),
+    }
+}
+
+/// The operations of which each lane depends only on the same lanes.
+fn lane_bin(op: VecBinOp, elem: VecElem, a: V, b: V) -> Res<V> {
+    let (ty, bits) = (elem.scalar_ty(), elem.bits());
+    let int = |op| int_bin(op, bits, a, b);
+    let choose = |op| Ok(pick(icmp(op, bits, a, b), bits, a, b));
+    let undef = a.u | b.u != 0;
+    let cmp = |int: ICmpOp, flt: FCmpOp| {
+        let c = match ty {
+            _ if elem.is_float() && undef => V::undef(1),
+            Ty::F32 => {
+                V::new(fcmp(flt, f32::from_bits(a.v as u32) as f64, f32::from_bits(b.v as u32) as f64) as u128, 8)
+            }
+            Ty::F64 => V::new(fcmp(flt, f64::from_bits(a.v as u64), f64::from_bits(b.v as u64)) as u128, 8),
+            _ => icmp(int, bits, a, b),
+        };
+        Ok(pick(c, bits, V::new(!0, bits), V::default()))
     };
     let flt = |op| float(ty, [a, b, V::default()], |[a, b, _]| flt_bin(op, a, b), |[a, b, _]| flt_bin(op, a, b));
+    // (By the lane of `b` modulo the lane's bits.)
+    let shift = |op| int_bin(op, bits, a, V { v: b.v & (bits as u128 - 1), u: b.u & (bits as u128 - 1) });
+    // The exact result of an operation on the numbers in the lanes.
+    let exact = |signed: bool, f: &dyn Fn(i128, i128) -> i128| {
+        let x = |v: V| if signed { v.sext(bits, 128).v as i128 } else { v.v as i128 };
+        Ok(if undef { V::undef(bits) } else { V::new(f(x(a), x(b)) as u128, bits) })
+    };
+    let (max_u, max_s, min_s) = (mask(bits) as i128, mask(bits - 1) as i128, -1 - mask(bits - 1) as i128);
     match op {
         VecBinOp::Add => int(IntBinOp::Add),
         VecBinOp::Sub => int(IntBinOp::Sub),
         VecBinOp::Mul => int(IntBinOp::Mul),
-        VecBinOp::And => int(IntBinOp::And),
-        VecBinOp::Or => int(IntBinOp::Or),
-        VecBinOp::Xor => int(IntBinOp::Xor),
-        VecBinOp::MinS => pick(ICmpOp::SLt),
-        VecBinOp::MaxS => pick(ICmpOp::SGt),
-        VecBinOp::MinU => pick(ICmpOp::ULt),
-        VecBinOp::MaxU => pick(ICmpOp::UGt),
-        VecBinOp::CmEq => cmp(ICmpOp::Eq),
-        VecBinOp::CmGtS => cmp(ICmpOp::SGt),
-        VecBinOp::CmLtS => cmp(ICmpOp::SLt),
-        VecBinOp::CmGtU => cmp(ICmpOp::UGt),
+        VecBinOp::MinS => choose(ICmpOp::SLt),
+        VecBinOp::MaxS => choose(ICmpOp::SGt),
+        VecBinOp::MinU => choose(ICmpOp::ULt),
+        VecBinOp::MaxU => choose(ICmpOp::UGt),
+        VecBinOp::CmEq => cmp(ICmpOp::Eq, FCmpOp::Eq),
+        VecBinOp::CmGtS => cmp(ICmpOp::SGt, FCmpOp::Gt),
+        VecBinOp::CmLtS => cmp(ICmpOp::SLt, FCmpOp::Lt),
+        VecBinOp::CmGeS => cmp(ICmpOp::SGe, FCmpOp::Ge),
+        VecBinOp::CmGtU => cmp(ICmpOp::UGt, FCmpOp::Gt),
+        VecBinOp::CmGeU => cmp(ICmpOp::UGe, FCmpOp::Ge),
         VecBinOp::FAdd => flt(FltBinOp::FAdd),
         VecBinOp::FSub => flt(FltBinOp::FSub),
         VecBinOp::FMul => flt(FltBinOp::FMul),
         VecBinOp::FDiv => flt(FltBinOp::FDiv),
-        VecBinOp::FMin | VecBinOp::FMax => Err(Stop::Unknown),
+        VecBinOp::FMin | VecBinOp::FMax => {
+            let less =
+                float(ty, [a, b, V::default()], |[a, b, _]| (a < b) as u8 as f32, |[a, b, _]| (a < b) as u8 as f64)?;
+            let more =
+                float(ty, [a, b, V::default()], |[a, b, _]| (a > b) as u8 as f32, |[a, b, _]| (a > b) as u8 as f64)?;
+            Ok(match (less.u != 0, less.v != 0, more.v != 0) {
+                (true, ..) => V::undef(bits),
+                (_, true, _) => {
+                    if op == VecBinOp::FMin {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                (_, _, true) => {
+                    if op == VecBinOp::FMin {
+                        b
+                    } else {
+                        a
+                    }
+                }
+                // Zeros or NaNs: one of the two.
+                _ => V { v: a.v, u: a.v ^ b.v },
+            })
+        }
+        VecBinOp::Shl => shift(IntBinOp::Shl),
+        VecBinOp::LShr => shift(IntBinOp::LShr),
+        VecBinOp::AShr => shift(IntBinOp::AShr),
+        VecBinOp::AbsDiffU => exact(false, &|a, b| (a - b).abs()),
+        VecBinOp::AbsDiffS => exact(true, &|a, b| (a - b).abs()),
+        VecBinOp::AddSatU => exact(false, &|a, b| (a + b).min(max_u)),
+        VecBinOp::SubSatU => exact(false, &|a, b| (a - b).max(0)),
+        VecBinOp::AddSatS => exact(true, &|a, b| (a + b).clamp(min_s, max_s)),
+        VecBinOp::SubSatS => exact(true, &|a, b| (a - b).clamp(min_s, max_s)),
+        // Above.
+        _ => Err(Stop::Unknown),
+    }
+}
+
+fn vec_un(elem: VecElem, op: VecUnOp, v: V) -> Res<V> {
+    let (n, bits) = (elem.lanes() as u32, elem.bits());
+    let of = |k| lane(elem, v, k);
+    let shift = |op, by: u8| {
+        try_lanes(elem, |k| {
+            if (by as u32) < bits { int_bin(op, bits, of(k), V::new(by as u128, 32)) } else { Ok(V::undef(bits)) }
+        })
+    };
+    let ext = |x: V, signed: bool| if signed { x.sext(bits, 2 * bits) } else { x };
+    let longer = |from: u32, signed| Ok(lanes(wide(elem)?, |k| ext(of(from + k), signed)));
+    let pairs = |signed| {
+        try_lanes(wide(elem)?, |k| int_bin(IntBinOp::Add, 2 * bits, ext(of(2 * k), signed), ext(of(2 * k + 1), signed)))
+    };
+    let float_ext = |from: u32| {
+        Ok(lanes(VecElem::F64, |k| match of(from + k) {
+            x if x.u != 0 => V::undef(64),
+            x => V::new(nan64(f32::from_bits(x.v as u32) as f64), 64),
+        }))
+    };
+    let each = |f: &dyn Fn(V) -> V| Ok(lanes(elem, |k| f(of(k))));
+    // Conversions within a lane: `f` for 32 bits, `d` for 64.
+    let convert = |f: &dyn Fn(u32) -> u32, d: &dyn Fn(u64) -> u64| {
+        each(&|x| match bits {
+            _ if x.u != 0 => V::undef(bits),
+            32 => V::new(f(x.v as u32) as u128, 32),
+            _ => V::new(d(x.v as u64) as u128, 64),
+        })
+    };
+    match op {
+        VecUnOp::Not => Ok(V { v: !v.v, u: v.u }),
+        VecUnOp::Neg | VecUnOp::Abs if elem.is_float() => {
+            let sign = 1 << (bits - 1);
+            each(&|x| V { v: if op == VecUnOp::Neg { x.v ^ sign } else { x.v & !sign }, u: x.u })
+        }
+        VecUnOp::Neg => each(&|x| int_un(IntUnOp::Neg, bits, x)),
+        VecUnOp::Abs => each(&|x| if x.v >> (bits - 1) == 0 && x.u == 0 { x } else { int_un(IntUnOp::Neg, bits, x) }),
+        VecUnOp::ShlImm(n) => shift(IntBinOp::Shl, n),
+        VecUnOp::SShrImm(n) => shift(IntBinOp::AShr, n),
+        VecUnOp::UShrImm(n) => shift(IntBinOp::LShr, n),
+        VecUnOp::ExtLoS => longer(0, true),
+        VecUnOp::ExtLoU => longer(0, false),
+        VecUnOp::ExtHiS => longer(n / 2, true),
+        VecUnOp::ExtHiU => longer(n / 2, false),
+        VecUnOp::FExtLo => float_ext(0),
+        VecUnOp::FExtHi => float_ext(2),
+        VecUnOp::Popcnt => each(&|x| int_un(IntUnOp::Popcnt, bits, x)),
+        VecUnOp::AddPairsWideS => pairs(true),
+        VecUnOp::AddPairsWideU => pairs(false),
+        VecUnOp::FSqrt => {
+            let ty = elem.scalar_ty();
+            try_lanes(elem, |k| float(ty, [of(k), V::default(), V::default()], |[a, ..]| a.sqrt(), |[a, ..]| a.sqrt()))
+        }
+        VecUnOp::Reverse => Ok(lanes(elem, |k| of(n - 1 - k))),
+        VecUnOp::Clz => each(&|x| int_un(IntUnOp::Clz, bits, x)),
+        VecUnOp::Bswap => each(&|x| int_un(IntUnOp::Bswap, bits, x)),
+        VecUnOp::IntToFltS => convert(&|x| (x as i32 as f32).to_bits(), &|x| (x as i64 as f64).to_bits()),
+        VecUnOp::IntToFltU => convert(&|x| (x as f32).to_bits(), &|x| (x as f64).to_bits()),
+        VecUnOp::FltToIntS => convert(&|x| f32::from_bits(x) as i32 as u32, &|x| f64::from_bits(x) as i64 as u64),
+        VecUnOp::FltToIntU => convert(&|x| f32::from_bits(x) as u32, &|x| f64::from_bits(x) as u64),
     }
 }
 
@@ -1707,5 +1895,41 @@ mod tests {
         let w = World::default();
         assert_eq!(differs(&w, &good, &good, 0..4, &mut Ran::default()), None);
         assert!(differs(&w, &good, &wrong, 0..4, &mut Ran::default()).is_some());
+    }
+
+    #[test]
+    fn vector_operations() {
+        let v = |x: u128| V::new(x, 128);
+        let bytes = |b: [u8; 16]| V::new(u128::from_le_bytes(b), 128);
+        let up: [u8; 16] = std::array::from_fn(|k| k as u8);
+        let (a, b) = (bytes(up), bytes(up.map(|x| x + 100)));
+        let bin = |e, op, a, b| vec_bin(e, op, a, b).unwrap();
+        let un = |e, op, a| vec_un(e, op, a).unwrap();
+        use VecElem::*;
+        assert_eq!(
+            bin(I8, VecBinOp::ZipLo, a, b),
+            bytes([0, 100, 1, 101, 2, 102, 3, 103, 4, 104, 5, 105, 6, 106, 7, 107])
+        );
+        assert_eq!(bin(I8, VecBinOp::ZipHi, a, b).v.to_le_bytes()[..4], [8, 108, 9, 109]);
+        assert_eq!(bin(I16, VecBinOp::UnzipOdd, a, b).v.to_le_bytes()[6..10], [14, 15, 102, 103]);
+        assert_eq!(bin(I8, VecBinOp::AddP, a, b).v.to_le_bytes()[6..10], [25, 29, 201, 205]);
+        assert_eq!(bin(I8, VecBinOp::MulWideHiU, a, b).v & 0xFFFF, 8 * 108);
+        assert_eq!(bin(I8, VecBinOp::MulWideLoS, v(0xFF), v(2)), v(0xFFFE));
+        assert_eq!(bin(I8, VecBinOp::AbsDiffS, v(0x80), v(0x7F)), v(0xFF));
+        assert_eq!(bin(I8, VecBinOp::AddSatS, v(0x7F), v(1)), v(0x7F));
+        assert_eq!(bin(I8, VecBinOp::SubSatU, v(1), v(2)), v(0));
+        assert_eq!(bin(I16, VecBinOp::Shl, v(3), v(17)), v(6));
+        let nan = f32::NAN.to_bits() as u128;
+        assert_eq!(bin(F32, VecBinOp::CmEq, v(nan), v(nan)).v as u32, 0);
+        assert_eq!(bin(I32, VecBinOp::CmEq, v(nan), v(nan)).v as u32, !0);
+        assert_eq!(un(I8, VecUnOp::ExtHiS, v(0x80 << 64)), v(0xFF80));
+        assert_eq!(un(I32, VecUnOp::Reverse, v(7)), v(7 << 96));
+        assert_eq!(un(I8, VecUnOp::AddPairsWideU, v(0xFFFF)), v(0x1FE));
+        assert_eq!(un(F32, VecUnOp::FltToIntU, v((-1.5f32).to_bits() as u128)), v(0));
+        assert_eq!(un(I32, VecUnOp::IntToFltU, v(0xFFFF_FFFF)).v as u32, (u32::MAX as f32).to_bits());
+        // An undefined lane stays in its place.
+        let half = V { v: 0, u: 0xFF };
+        assert_eq!(bin(I8, VecBinOp::Add, half, a).u, 0xFF);
+        assert_eq!(bin(I8, VecBinOp::ZipLo, a, half).u, 0xFF00);
     }
 }

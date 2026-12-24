@@ -78,7 +78,11 @@ struct Trial<'a> {
     tick: u32,
 }
 
-impl Trial<'_> {
+impl<'a> Trial<'a> {
+    fn new(f: &'a SsaFn, defs: &'a Defs) -> Trial<'a> {
+        Trial { f, defs, known: vec![None; f.val_ty.len()], seen: vec![0; f.val_ty.len()], tick: 1 }
+    }
+
     fn get(&self, v: Val) -> Option<Known> {
         if self.seen[v.index()] == self.tick {
             return self.known[v.index()];
@@ -153,20 +157,39 @@ impl Trial<'_> {
     }
 }
 
-/// How many instructions `runs` iterations of loop `l` are when their copies are simplified, and how many they execute
-/// now; `None` if they are more than `max` or it takes too long to find out.
-fn trial(f: &SsaFn, defs: &Defs, forest: &LoopForest, l: usize, runs: u64, max: usize) -> Option<(usize, usize)> {
-    let lp = &forest.loops[l];
-    let mut t = Trial { f, defs, known: vec![None; f.val_ty.len()], seen: vec![0; f.val_ty.len()], tick: 1 };
-    for &b in &lp.blocks {
-        let block = &f.blocks[b.index()];
-        block.phis.iter().for_each(|p| t.seen[p.dst.index()] = u32::MAX);
-        block.insts.iter().for_each(|i| i.for_each_def(|v| t.seen[v.index()] = u32::MAX));
-    }
+/// What a loop's iterations come to.
+struct Outcome {
+    runs: u64,
+    /// Instructions left when their copies are simplified, and executed now.
+    left: usize,
+    now: usize,
+}
+
+/// Runs loop `l` for `runs` iterations, or until it is sure to end; `None` if more than `max` instructions are left or it
+/// takes too long to find out.
+fn trial(t: &mut Trial, forest: &LoopForest, l: usize, runs: Option<u64>, max: usize) -> Option<Outcome> {
+    let f = t.f;
+    let mark = |t: &mut Trial, seen: u32| {
+        for &b in &forest.loops[l].blocks {
+            let block = &f.blocks[b.index()];
+            block.phis.iter().for_each(|p| t.seen[p.dst.index()] = seen);
+            block.insts.iter().for_each(|i| i.for_each_def(|v| t.seen[v.index()] = seen));
+        }
+    };
+    mark(t, u32::MAX);
+    let out = run_loop(t, forest, l, runs, max);
+    // For the next loop, these are values from outside.
+    mark(t, 0);
+    out
+}
+
+fn run_loop(t: &mut Trial, forest: &LoopForest, l: usize, runs: Option<u64>, max: usize) -> Option<Outcome> {
+    let (f, lp) = (t.f, &forest.loops[l]);
     let (mut left, mut now, mut steps) = (0, 0, 0);
     // The edges taken in this iteration, those back to the header at the end.
     let mut taken: Vec<(BlockId, BlockId)> = Vec::new();
-    for run in 0..runs {
+    for run in 0..runs.unwrap_or(MAX_RUNS) {
+        let mut sure = runs.is_some();
         let h = &f.blocks[lp.header.index()];
         let next: Vec<Option<Known>> = h
             .phis
@@ -219,18 +242,32 @@ fn trial(f: &SsaFn, defs: &Defs, forest: &LoopForest, l: usize, runs: u64, max: 
                 _ => None,
             };
             match way {
-                Some(s) => taken.push((b, s)),
+                Some(s) => {
+                    taken.push((b, s));
+                    if let Some(Inst::Call(ci)) = block.insts.last() {
+                        taken.extend(ci.lpad.map(|pad| (b, pad)));
+                    }
+                    block.term.for_each_succ(|s| sure |= !forest.contains(l, s));
+                }
                 None => {
                     left += term_weight(&block.term);
                     block.for_each_succ(|s| taken.push((b, s)));
                 }
             }
         }
-        if left > max || steps > MAX_STEPS {
+        // (Without a single way out that is known to be taken or not, there is no telling when it ends.)
+        if left > max || steps > MAX_STEPS || !sure {
             return None;
         }
+        let over = match runs {
+            Some(n) => run + 1 == n,
+            None => !taken.iter().any(|e| e.1 == lp.header),
+        };
+        if over {
+            return Some(Outcome { runs: run + 1, left, now });
+        }
     }
-    Some((left, now))
+    None
 }
 
 // ── Which loops ──────────────────────────────────────────────────────────────────────────────────────────
@@ -273,6 +310,15 @@ impl Analysis {
         }
     }
 
+    /// Whether a variable of loop `l` starts with a known number.
+    fn starts_known(&self, f: &SsaFn, l: usize) -> bool {
+        let lp = &self.forest.loops[l];
+        f.blocks[lp.header.index()].phis.iter().any(|p| {
+            let mut from = p.args.iter().filter(|a| !self.forest.contains(l, a.0));
+            p.ty.is_scalar_gpr() && from.all(|a| self.defs.konst(f, a.1).is_some())
+        })
+    }
+
     fn plan(&self, l: usize, count: Option<Count>) -> Plan {
         let lp = &self.forest.loops[l];
         let outer = |b: &BlockId| self.forest.of_block[b.index()] == NONE;
@@ -295,21 +341,27 @@ pub fn full(f: &mut SsaFn, opt_mode: u8) -> usize {
     let Some(a) = Analysis::of(f) else { return 0 };
     let (max, mut room) = limits(opt_mode);
     let mut plans: Vec<(Plan, usize)> = Vec::new();
+    let mut t: Option<Trial> = None;
     for l in 0..a.forest.loops.len() {
         if plans.len() == MAX_LOOPS || a.size(f, l).is_none() {
             continue;
         }
-        let Some(count) = a.count(f, l) else { continue };
-        let Some(runs) = count.konst.and_then(|n| n.checked_add(1)).filter(|&n| n <= MAX_RUNS) else { continue };
+        // `while e != 0 { ..; e >>= 1 }` for a known `e` has no count, but can be tried.
+        let count = a.count(f, l).filter(|c| c.konst.is_some());
+        let runs = count.as_ref().and_then(|c| c.konst).map(|n| n.saturating_add(1));
+        if runs.is_some_and(|n| n > MAX_RUNS) || (runs.is_none() && !a.starts_known(f, l)) {
+            continue;
+        }
         // Around calls a loop costs nothing.
         let max = if calls(f, &a.forest.loops[l].blocks) { max / 3 } else { max };
         // What disappears is worth up to four times the size.
-        let Some((left, now)) = trial(f, &a.defs, &a.forest, l, runs, (4 * max).min(room)) else { continue };
-        if left * left > max * now {
+        let t = t.get_or_insert_with(|| Trial::new(f, &a.defs));
+        let Some(o) = trial(t, &a.forest, l, runs, (4 * max).min(room)) else { continue };
+        if o.left * o.left > max * o.now {
             continue;
         }
-        room -= left;
-        plans.push((a.plan(l, Some(count)), runs as usize));
+        room -= o.left;
+        plans.push((a.plan(l, count), o.runs as usize));
     }
     let mut clones: Vec<Cloned> = Vec::new();
     for (p, runs) in &plans {
@@ -529,7 +581,8 @@ fn stay(f: &SsaFn, b: BlockId, exit: BlockId) -> BlockId {
 }
 
 /// Puts `times` iterations of a loop into one. If their number is known, the test that ends it says "go on" in all of them
-/// but one. `whole`: they are all iterations, and the loop goes.
+/// but one. `whole`: they are all iterations, and the loop goes; then, if their number is not known by a test, the last
+/// one never gets back to the start.
 fn repeat(f: &mut SsaFn, p: &Plan, times: usize, whole: bool) -> Vec<Cloned> {
     let exit = p.exit(f);
     let clones: Vec<Cloned> = (1..times).map(|_| clone_blocks(f, &p.blocks)).collect();
@@ -553,6 +606,15 @@ fn repeat(f: &mut SsaFn, p: &Plan, times: usize, whole: bool) -> Vec<Cloned> {
             } else if whole {
                 resolve(f, b, exit);
             }
+        }
+    }
+    if whole && p.count.is_none() {
+        let never = f.new_block();
+        f.blocks[never.index()].term = Terminator::Unreachable;
+        for &l in &p.latches {
+            let last = version(times - 1, l);
+            f.blocks[last.index()].term.remap_succs(|s| *s = if *s == p.header { never } else { *s });
+            edge_removed(f, last, p.header);
         }
     }
     if whole {
@@ -728,7 +790,11 @@ mod tests {
             b.to(latch);
             new
         };
-        let j = b.imm(if down { IntBinOp::Sub } else { IntBinOp::Add }, i, step);
+        let j = match r.below(6) {
+            0 if down => b.imm(IntBinOp::LShr, i, 1),
+            1 if !down => b.imm(IntBinOp::Mul, i, 1 + step),
+            _ => b.imm(if down { IntBinOp::Sub } else { IntBinOp::Add }, i, step),
+        };
         if top {
             b.jump(head)
         } else {
@@ -868,6 +934,62 @@ mod tests {
     }
 
     /// `while b != 0 { (a, b) = (b, a % b) }`, tested at the bottom: two iterations need no copies.
+    /// `r = 1; e = start; while e != 0 { if e & 1 == 1 { r = r * x % m }; x = x * x % m; e = step(e) }`
+    fn power(start: Option<u64>, step: IntBinOp, by: u64) -> SsaFn {
+        let (mut b, p) = Build::new(3, 5);
+        let (one, start) = (b.konst(1), start.map(|e| b.konst(e)).unwrap_or(p[2]));
+        let m = b.imm(IntBinOp::Or, p[1], 1);
+        b.jump(1);
+        b.to(1);
+        let (r, x, e) = (b.phi(&[(0, one)]), b.phi(&[(0, p[0])]), b.phi(&[(0, start)]));
+        b.br_imm(ICmpOp::Ne, e, 0, 2, 4);
+        b.to(2);
+        let odd = b.imm(IntBinOp::And, e, 1);
+        let is_odd = b.def(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::Ne, lhs: odd, imm: 0 });
+        let (rx, xx) = (b.bin(IntBinOp::Mul, r, x), b.bin(IntBinOp::Mul, x, x));
+        let rx = b.bin(IntBinOp::URem, rx, m);
+        b.jump(3);
+        b.to(3);
+        let r2 = b.def(Ty::I64, |dst| Inst::Select { dst, ty: Ty::I64, cond: is_odd, tval: rx, fval: r });
+        let xx = b.bin(IntBinOp::URem, xx, m);
+        let e2 = b.imm(step, e, by);
+        b.arg(r, 3, r2);
+        b.arg(x, 3, xx);
+        b.arg(e, 3, e2);
+        b.jump(1);
+        b.to(4);
+        b.ret(&[r]);
+        assert_eq!(b.f.verify(), Ok(()));
+        b.f
+    }
+
+    #[test]
+    fn a_loop_that_ends_when_tried() {
+        // The start, the step and whether it can be known when it ends.
+        let cases = [
+            (Some(65537), IntBinOp::LShr, 1, true),
+            (Some(0), IntBinOp::LShr, 1, true),
+            (Some(1), IntBinOp::LShr, 1, true),
+            (Some(100), IntBinOp::UDiv, 3, true),
+            (None, IntBinOp::LShr, 1, false),
+            // It never ends, or later than anybody waits for.
+            (Some(5), IntBinOp::Or, 1, false),
+            (Some(1 << 40), IntBinOp::Sub, 1 << 20, false),
+        ];
+        for (start, step, by, ends) in cases {
+            let before = power(start, step, by);
+            let mut f = before.clone();
+            assert_eq!(full(&mut f, 3), ends as usize, "{start:?} {step:?} {by}");
+            assert_eq!(loops(&f), !ends as usize, "{start:?} {step:?} {by}: {}", crate::dump::text(&f));
+            if ends {
+                (0..20).for_each(|seed| check(&before, &f, seed));
+                crate::sccp::run(&mut f);
+                (0..20).for_each(|seed| check(&before, &f, seed));
+                assert!(f.blocks.len() <= 2, "{}", crate::dump::text(&f));
+            }
+        }
+    }
+
     #[test]
     fn two_iterations_of_a_loop_that_swaps() {
         let (mut b, p) = Build::new(2, 3);

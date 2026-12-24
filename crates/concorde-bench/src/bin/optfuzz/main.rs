@@ -6,7 +6,7 @@
 //!     ... --bin optfuzz -- --file F.rs [--modes O3] [--targets arm64] [--runs 30]     (check one program, find the pass)
 //!     ... --bin optfuzz -- --show SEED
 //!
-//! A seed always gives the same program (`gen.rs`). Every binary runs several times, with other garbage on the stack
+//! A seed always gives the same program (`generate.rs`). Every binary runs several times, with other garbage on the stack
 //! and in fresh and freed heap memory each time, so a read of memory nobody wrote or of a freed box shows; runs of one
 //! binary that differ are a failure too. A failure is traced to the pass that causes it (the switches of
 //! `concorde-opt/src/check.rs`: which function, then which of its passes), and the first of each pass is reduced to a
@@ -30,6 +30,8 @@ mod tree;
 
 const BUILD_TIME: Duration = Duration::from_secs(120);
 const RUN_TIME: Duration = Duration::from_secs(20);
+/// The same while searching for the pass that makes a program hang: every wrong step waits this long.
+const SEARCH_TIME: Duration = Duration::from_secs(4);
 
 /// Where and how a program is built.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,6 +151,7 @@ impl Tools {
             let line = text.lines().find(|l| l.contains("error") || l.contains("panicked"));
             fail("build", format!("status {rc:?}: {}", line.unwrap_or_else(|| text.lines().last().unwrap_or(""))))
         } else {
+            let limit = if env.is_empty() { RUN_TIME } else { SEARCH_TIME };
             let mut first: Option<(Option<i32>, String)> = None;
             let mut result = Ok(());
             for k in 0..runs {
@@ -156,13 +159,15 @@ impl Tools {
                 // (macOS's malloc, and glibc's.)
                 let heap = [("MallocPreScribble", "1"), ("MallocScribble", "1"), ("MALLOC_PERTURB_", "165")];
                 let env = if k % 2 == 1 { &heap[..] } else { &[] };
-                let mut c = way.target.command(&exe, dir, &[&stack], env, RUN_TIME);
-                let mut rc = timed(&mut c, &out, RUN_TIME + Duration::from_secs(10));
+                let mut c = way.target.command(&exe, dir, &[&stack], env, limit);
+                // (On another machine the program is stopped there; this is for ssh.)
+                let wait = if way.target.ssh.is_some() { limit + Duration::from_secs(10) } else { limit };
+                let mut rc = timed(&mut c, &out, wait);
                 if way.target.ssh.is_some() {
                     // -1: ssh itself was killed (a launch crash of this Mac's); 128 + 9: the program's time was up.
                     for _ in 0..4 {
                         if rc == Some(-1) {
-                            rc = timed(&mut c, &out, RUN_TIME + Duration::from_secs(10));
+                            rc = timed(&mut c, &out, wait);
                         }
                     }
                     rc = rc.filter(|&rc| rc != 128 + 9);
@@ -181,6 +186,9 @@ impl Tools {
                     Some(0) => fail("wrong", line),
                     Some(rc) => fail("crash", format!("status {rc}, {line}")),
                 };
+                if got.0.is_none() {
+                    break;
+                }
                 first = Some(got);
             }
             result
@@ -191,13 +199,23 @@ impl Tools {
     }
 
     /// Finds what makes the program fail: (a short name to group by, the details).
-    fn blame(&self, dir: &Path, way: &Way, want: &str, kind: &str) -> (String, String) {
+    fn blame(&self, dir: &Path, way: &Way, want: &str, failure: &Failure) -> (String, String) {
+        let kind = failure.kind;
         let runs = if kind == "differs" { 24 } else { self.runs };
-        // (A build that fails with a switch set says nothing about the program.)
-        let bad =
-            |env: &Env| matches!(self.check(dir, way, env, want, runs), Err(f) if f.kind != "build" || kind == "build");
+        // The line the program should have printed where it first went wrong. A program may be wrong in two places for
+        // two reasons: only the first is looked for.
+        let place = |f: &Failure| f.what.split_once(", want `").map(|w| w.1.to_string());
+        let same = |f: &Failure| match (kind, f.kind) {
+            ("build", _) => true,
+            // (A build that fails with a switch set says nothing about the program.)
+            (_, "build") => false,
+            ("wrong", "wrong") => place(f) == place(failure),
+            _ => true,
+        };
+        let bad = |env: &Env| self.check(dir, way, env, want, runs).is_err_and(|f| same(&f));
         let one = |k: &'static str, v: String| vec![(k, v)];
         const NONE: &str = "4294967290";
+        let arch = if way.target.starts_with("x86") { "x64" } else { "arm64" };
         if !bad(&vec![]) {
             return ("not again".into(), "the failure did not show again".into());
         }
@@ -210,15 +228,25 @@ impl Tools {
                     .map(|p| format!("lower.{p}"))
                     .filter(|p| !bad(&[bare("0..0".into()), one("CONCORDE_OPT_SKIP", p.clone())].concat()))
                     .collect();
-                let name = fixed.first().cloned().unwrap_or("lowering".into());
-                return (name, format!("before the optimizer; right without any of: {}", fixed.join(", ")));
+                if let Some(name) = fixed.first() {
+                    return (name.clone(), format!("before the optimizer; right without any of: {}", fixed.join(", ")));
+                }
+                let plain = Way { mode: "O0".into(), target: way.target.clone() };
+                return match self.check(dir, &plain, &vec![], want, runs) {
+                    Err(f) if same(&f) => ("lowering".into(), "wrong at -O0 too".into()),
+                    _ => {
+                        let how =
+                            "right at -O0, wrong without any SSA pass or native code: what lowering does only here";
+                        (format!("lowering at -O or the {arch} stencils"), how.into())
+                    }
+                };
             }
             let n = search(1 << 17, |n| bad(&bare(format!("0..{n}"))));
             let parts: Vec<&str> = ["peep", "sched"]
                 .into_iter()
                 .filter(|p| !bad(&[bare(format!("0..{n}")), one("CONCORDE_OPT_SKIP", p.to_string())].concat()))
                 .collect();
-            let name = parts.first().map_or("backend".into(), |p| format!("backend {p}"));
+            let name = parts.first().map_or(format!("{arch} backend"), |p| format!("{arch} backend, {p}"));
             return (
                 name,
                 format!("CONCORDE_OPT_FN={NONE} CONCORDE_OPT_FID_RANGE=0..{n}: the native code of fn {}", n - 1),
@@ -312,7 +340,7 @@ fn main() {
                     std::fs::create_dir_all(&case).expect("a case directory");
                     std::fs::write(case.join("p.rs"), program.text()).expect("a case");
                     std::fs::write(case.join("want.txt"), &want).expect("a case");
-                    let (pass, how) = tools.blame(&case, way, &want, f.kind);
+                    let (pass, how) = tools.blame(&case, way, &want, f);
                     let info = format!("{name}: {} [{pass}] {how}\n  {}\n", f.kind, f.what);
                     print!("{info}");
                     std::fs::write(case.join("info.txt"), info).expect("a case");
@@ -366,7 +394,7 @@ fn one_file(tools: &Tools, out: &Path, file: &Path, ways: &[Way]) -> bool {
             Ok(()) => println!("ok {} {}", way.target.name, way.mode),
             Err(f) => {
                 any = true;
-                let (pass, how) = tools.blame(&dir, way, &want, f.kind);
+                let (pass, how) = tools.blame(&dir, way, &want, &f);
                 println!("{} {}: {} [{pass}] {how}\n  {}", way.target.name, way.mode, f.kind, f.what);
             }
         }

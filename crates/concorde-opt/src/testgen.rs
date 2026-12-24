@@ -3,8 +3,8 @@
 
 use crate::interp::{End, run_with};
 use crate::ir::{
-    AbiReg, BlockId, CallInfo, CallTarget, GlobalKind, ICmpOp, Inst, IntBinOp, OvfOp, SlotId, SsaFn, Terminator, Ty,
-    Val,
+    AbiReg, BlockId, CallInfo, CallTarget, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, SlotId, SsaFn,
+    Terminator, Ty, Val,
 };
 
 pub struct Rng(pub u64);
@@ -175,8 +175,83 @@ impl Gen {
         self.def(ty, |dst| Inst::IntBinImm { dst, ty, op, lhs, imm })
     }
 
+    /// `cond ? x : 0`, or the other way round, as a mask: `x & -(cond as ty)`.
+    fn masked(&mut self, x: Val, cond: Val, ty: Ty, holds: bool) -> Val {
+        let wide = |g: &mut Gen| match ty {
+            Ty::I8 => cond,
+            _ => g.def(ty, |dst| Inst::ZExt { dst, dst_ty: ty, src_ty: Ty::I8, src: cond }),
+        };
+        let m = match (holds, self.r.one_in(2)) {
+            (false, true) => {
+                let lhs = wide(self);
+                self.def(ty, |dst| Inst::IntBinImm { dst, ty, op: IntBinOp::Sub, lhs, imm: 1 })
+            }
+            _ => {
+                let src = wide(self);
+                let m = self.def(ty, |dst| Inst::IntUn { dst, ty, op: IntUnOp::Neg, src });
+                if holds { m } else { self.def(ty, |dst| Inst::IntUn { dst, ty, op: IntUnOp::Not, src: m }) }
+            }
+        };
+        let (lhs, rhs) = if self.r.one_in(2) { (x, m) } else { (m, x) };
+        self.def(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::And, lhs, rhs })
+    }
+
+    /// `cond ? x : y` in one of its spellings.
+    fn choice(&mut self, ty: Ty) -> Val {
+        let (cond, x, y) = (self.cond(1), self.operand(ty), self.operand(ty));
+        match self.r.below(5) {
+            0 => self.masked(x, cond, ty, true),
+            1 => {
+                let d = self.def(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::Xor, lhs: x, rhs: y });
+                let d = self.masked(d, cond, ty, true);
+                self.def(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::Xor, lhs: d, rhs: y })
+            }
+            2 => {
+                let (a, b) = (self.masked(x, cond, ty, true), self.masked(y, cond, ty, false));
+                self.def(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::Or, lhs: a, rhs: b })
+            }
+            3 => {
+                // `s != 0 ? x : 0` with `s = cond ? x : 0`: the niche of an `Option` that is taken apart again.
+                let s = self.masked(x, cond, ty, true);
+                let some = self.def(Ty::I8, |dst| Inst::ICmpImm { dst, ty, op: ICmpOp::Ne, lhs: s, imm: 0 });
+                let zero = self.def(ty, |dst| Inst::Const { dst, ty, val: 0 });
+                // Now and then another value, which makes it something else.
+                let tval = if self.r.one_in(4) { y } else { x };
+                self.def(ty, |dst| Inst::Select { dst, ty, cond: some, tval, fval: zero })
+            }
+            _ => self.def(ty, |dst| Inst::Select { dst, ty, cond, tval: x, fval: y }),
+        }
+    }
+
+    /// One value compared with two constants.
+    fn two_sided(&mut self) -> (Ty, Val, [(ICmpOp, u64); 2]) {
+        let ty = self.r.pick(&[Ty::I64, Ty::I32, Ty::I8]);
+        let x = self.operand(ty);
+        let near = self.r.number();
+        let mut test = || (self.r.pick(&CMP), near.wrapping_add(self.r.next() % 9) & ty.mask_u64());
+        let tests = [test(), test()];
+        (ty, x, tests)
+    }
+
     /// A flag that is 0 or 1.
     fn cond(&mut self, depth: usize) -> Val {
+        if depth > 0 && self.r.one_in(6) {
+            let (ty, lhs, tests) = self.two_sided();
+            let [a, b] = tests.map(|(op, imm)| self.def(Ty::I8, |dst| Inst::ICmpImm { dst, ty, op, lhs, imm }));
+            let ty = Ty::I8;
+            return match self.r.below(4) {
+                0 => {
+                    let fval = self.def(ty, |dst| Inst::Const { dst, ty, val: 0 });
+                    self.def(ty, |dst| Inst::Select { dst, ty, cond: a, tval: b, fval })
+                }
+                1 => {
+                    let tval = self.def(ty, |dst| Inst::Const { dst, ty, val: 1 });
+                    self.def(ty, |dst| Inst::Select { dst, ty, cond: a, tval, fval: b })
+                }
+                2 => self.def(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::And, lhs: a, rhs: b }),
+                _ => self.def(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::Or, lhs: a, rhs: b }),
+            };
+        }
         if depth > 0 && self.r.one_in(4) {
             let (lhs, op) = (self.cond(depth - 1), self.r.pick(&[IntBinOp::And, IntBinOp::Or, IntBinOp::Xor]));
             if op == IntBinOp::Xor {
@@ -196,6 +271,32 @@ impl Gen {
     }
 
     fn branch(&mut self, then_bb: BlockId, else_bb: BlockId) {
+        if self.r.one_in(4) {
+            // Two tests of one value with a common target.
+            let (ty, lhs, tests) = self.two_sided();
+            let mid = self.f.new_block();
+            let common = self.r.pick(&[then_bb, else_bb]);
+            let other = if common == then_bb { else_bb } else { then_bb };
+            for (i, (op, imm)) in tests.into_iter().enumerate() {
+                let on = if i == 0 { mid } else { other };
+                let (then_bb, else_bb) = if self.r.one_in(2) { (on, common) } else { (common, on) };
+                self.end(Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb });
+                self.go(mid);
+                if i == 0 && self.r.one_in(3) {
+                    let j = self.r.below(self.vars.len());
+                    let v = self.operand(self.vars[j].1);
+                    self.set(j, v);
+                }
+            }
+            return;
+        }
+        if self.r.one_in(6) {
+            // Whether there is a value, as an iterator's `next` asks it.
+            let (ty, holds) = (self.r.pick(&[Ty::I64, Ty::I32]), self.r.one_in(2));
+            let (x, cond, op) = (self.operand(ty), self.cond(1), self.r.pick(&[ICmpOp::Eq, ICmpOp::Ne]));
+            let lhs = self.masked(x, cond, ty, holds);
+            return self.end(Terminator::BrICmpImm { ty, op, lhs, imm: 0, then_bb, else_bb });
+        }
         let ty = self.r.pick(&[Ty::I64, Ty::I32]);
         let t = match self.r.below(3) {
             0 => Terminator::BrIf { cond: self.cond(2), then_bb, else_bb },
@@ -359,9 +460,7 @@ impl Gen {
             }
             4 => {
                 let j = self.r.below(self.vars.len());
-                let ty = self.vars[j].1;
-                let (cond, tval, fval) = (self.cond(1), self.operand(ty), self.operand(ty));
-                let v = self.def(ty, |dst| Inst::Select { dst, ty, cond, tval, fval });
+                let v = self.choice(self.vars[j].1);
                 self.set(j, v);
             }
             5 | 6 => self.index(),

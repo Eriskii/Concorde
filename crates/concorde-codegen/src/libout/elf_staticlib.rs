@@ -7,8 +7,8 @@ use concorde_cpu::{FxMap, shared_pool};
 
 use crate::cpu::{CompileError, CpuTimes};
 use crate::elf::{
-    ElfArch, ElfConfig, aarch64_cfi_for_prologue, build_dwarf_cies, collect_live_relocs, fde_byte_len,
-    is_func_live, patch_lsda_offsets,
+    ElfArch, ElfConfig, STB_GLOBAL, STB_WEAK, aarch64_cfi_for_prologue, build_dwarf_cies, collect_live_relocs,
+    fde_byte_len, is_func_live, patch_lsda_offsets,
 };
 use crate::ir::{ModuleBuf, Op, Reloc, RelocTarget, with_far_call};
 use crate::macho::check_ids_opt;
@@ -235,7 +235,8 @@ pub(super) fn compile_elf_staticlib_inner(
             let idx = syms.len() as u32;
             let raw = m.imports.get(imp_idx as usize).map(String::as_str).unwrap_or("abort");
             let noff = add_str(strip_leading_us(raw));
-            syms.push(ElfSym { name: noff, info: 1 << 4, shndx: 0, value: 0, size: 0 });
+            let bind = if m.weak_imports.iter().any(|n| n == raw) { STB_WEAK } else { STB_GLOBAL };
+            syms.push(ElfSym { name: noff, info: bind << 4, shndx: 0, value: 0, size: 0 });
             idx
         })
     };

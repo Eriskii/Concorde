@@ -82,6 +82,7 @@ pub(super) const R_X86_64_TLSDESC: u64 = 36;
 
 pub(super) const STB_LOCAL: u8 = 0;
 pub(super) const STB_GLOBAL: u8 = 1;
+pub(super) const STB_WEAK: u8 = 2;
 pub(super) const STT_NOTYPE: u8 = 0;
 pub(super) const STT_OBJECT: u8 = 1;
 pub(super) const STT_FUNC: u8 = 2;

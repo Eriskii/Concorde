@@ -224,6 +224,9 @@ pub struct ModuleBuf {
     /// Imported symbols (with the leading underscore), libSystem's unless `import_lib` names another library; import
     /// `i` has GOT entry `i`.
     pub imports: Vec<String>,
+    /// The imports (by name, sorted) that may be missing when the program starts: their GOT entry is null then
+    /// (`STB_WEAK` in ELF; Mach-O images are linked against the system they run on, so there it changes nothing).
+    pub weak_imports: Vec<String>,
     /// Native libraries the executable loads after libSystem (`LC_LOAD_DYLIB` by install name, bind ordinals 2, 3,
     /// ..), and the ordinal of each import one of them defines (by name; any other import is libSystem's, 1).
     pub dylibs: Vec<String>,
@@ -363,6 +366,7 @@ impl ModuleBuf {
             rodata: Vec::new(),
             data: Vec::new(),
             imports: Vec::new(),
+            weak_imports: Vec::new(),
             dylibs: Vec::new(),
             import_lib: Default::default(),
             relocs: Vec::new(),
@@ -462,6 +466,14 @@ impl ModuleBuf {
         }
         self.imports.push(name.to_string());
         Import(self.imports.len() as u32 - 1)
+    }
+
+    /// Lets `imp` be missing at launch (`weak_imports`).
+    pub fn weaken_import(&mut self, imp: Import) {
+        let name = &self.imports[imp.0 as usize];
+        if let Err(at) = self.weak_imports.binary_search(name) {
+            self.weak_imports.insert(at, name.clone());
+        }
     }
 
     /// Export function `f` under symbol `name` (Mach-O leading underscore or ELF raw name).

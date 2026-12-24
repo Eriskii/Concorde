@@ -372,7 +372,11 @@ pub(super) fn compile_inner(
     let linked: LinkedArchives = if !m.static_archives.is_empty() {
         let mut init_needs: Vec<String> = Vec::new();
         for (i, name) in m.imports.iter().enumerate() {
-            if live_imp[i] && !name.is_empty() && name != "__tlv_bootstrap" {
+            if live_imp[i]
+                && !name.is_empty()
+                && name != "__tlv_bootstrap"
+                && m.weak_imports.binary_search(name).is_err()
+            {
                 init_needs.push(name.clone());
             }
         }
@@ -1115,9 +1119,16 @@ pub(super) fn compile_inner(
         gh[16..24].copy_from_slice(&bloom.to_le_bytes());
 
         // `.dynsym`: [0] STN_UNDEF, [1..symoffset] UND imports, [symoffset..] defined exports
+        let weak: FxSet<u32> = m
+            .weak_imports
+            .iter()
+            .filter(|&n| !linked.dyn_imports.contains(n) && !linked.got_syms.contains(n))
+            .filter_map(|n| name_to_dynsym.get(n).copied())
+            .collect();
         for (i, &name_off) in imp_sym_names.iter().enumerate() {
             let at = dynsym_off as usize + (i + 1) * SYM_SIZE as usize;
-            write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
+            let bind = if weak.contains(&(i as u32 + 1)) { STB_WEAK } else { STB_GLOBAL };
+            write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, bind, STT_NOTYPE, 0, 0, 0);
         }
         for (i, &(_, _, name_off, kind)) in export_entries.iter().enumerate() {
             let sym_idx = symoffset as usize + i;

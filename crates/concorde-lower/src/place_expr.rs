@@ -212,8 +212,14 @@ impl Fx<'_, '_, '_> {
         if self.cx.is_foreign(def) && self.cx.exported_static(def).is_none() && !self.cx.item_attr(def, "thread_local") {
             let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
             let imp = self.import_c(&raw);
+            if self.cx.import_linkage(def).as_deref() == Some("extern_weak") {
+                self.b.m.weaken_import(imp);
+            }
             let p = self.tmp(TY_PTR);
             self.b.got_addr(p, imp);
+            if self.cx.import_linkage(def).is_some() {
+                return Ok((self.linkage_static(def, t, p)?, t));
+            }
             return Ok((Pl::ptr(p), t));
         }
         let off = self.cx.static_data(self.b.m, def, t)?;
@@ -225,6 +231,20 @@ impl Fx<'_, '_, '_> {
             p
         };
         Ok((Pl::ptr(p), t))
+    }
+
+    /// The place of the extern static `def` with a `#[linkage = ".."]` (std's `weak!`), whose symbol is at `addr`: the
+    /// static is not what the symbol names but a pointer to it, null when an `extern_weak` symbol is missing (rustc's
+    /// `_rust_extern_with_linkage_*` global). Every use fills it in, always with the same value.
+    fn linkage_static(&mut self, def: u32, t: u32, addr: Slot) -> R<Pl> {
+        if self.tl(t)?.size != 8 {
+            return Err(format!("extern static {} with `#[linkage]` is not pointer-sized", self.cx.path(def)));
+        }
+        let off = self.cx.linkage_static_data(self.b.m, def);
+        let p = self.tmp(TY_PTR);
+        self.b.global_addr(p, false, off);
+        self.b.store(TY_PTR, p, addr, 0);
+        Ok(Pl::ptr(p))
     }
 
     /// The place of a field's or index's base `base`, a temporary for a value: extended only when the place is under a

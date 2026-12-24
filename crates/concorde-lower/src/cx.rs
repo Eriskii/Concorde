@@ -1028,6 +1028,11 @@ impl<'a> Cx<'a> {
         self.attr_str(def, "link_name")
     }
 
+    /// The `#[linkage = ".."]` of the extern static `def`, if any.
+    pub fn import_linkage(&self, def: u32) -> Option<String> {
+        self.attr_str(def, "linkage")
+    }
+
     /// The fn of the user crate exported under the symbol the foreign fn `def` imports (`#[no_mangle]` under its
     /// name, `#[export_name = ".."]`): the program defines what it imports (rustc's linker binds the import to it),
     /// so a call goes there.

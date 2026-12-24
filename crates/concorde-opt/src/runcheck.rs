@@ -18,8 +18,8 @@
 //! write bytes it did not write before, nor touch memory outside the objects: an object is as large as what the
 //! function before the pass touches of it, with these arguments and whatever contents of memory. What vector code may
 //! do: read whole vectors around an object, up to the next multiple of 128 bytes; and write a byte's old
-//! value back when the function reads that byte and really writes one close by, on the same page of 4 KiB (other pages
-//! may be read-only, so a quarter of the objects lie across the border of two).
+//! value back when the function reads that byte and really writes one on the same page of 4 KiB (other pages may be
+//! read-only, so a quarter of the objects lie across the border of two).
 
 use concorde_codegen::ir::{ModuleBuf, NativeFn, RelocTarget};
 use concorde_cpu::FxMap;
@@ -1897,7 +1897,7 @@ fn compare(a: &Machine, want: &End, b: &Machine, got: &End) -> Option<String> {
         let bytes = |m: &Machine| m.mem.get(&w).map_or(0, |x| x.2);
         let more = bytes(b) & !bytes(a);
         // A pass may put the old value back where the function reads it anyway (so no other thread writes it) and really
-        // writes close by, on the same page (so the memory is not read-only).
+        // writes something on the same page (so the memory is not read-only).
         let back = || {
             let (now, was) = (b.word(w), b.first(w));
             let read = |at: u64| {
@@ -1905,7 +1905,7 @@ fn compare(a: &Machine, want: &End, b: &Machine, got: &End) -> Option<String> {
             };
             let mut new = (0..8).filter(|k| more >> k & 1 != 0);
             new.all(|k| (now.0 ^ was.0) >> (8 * k) & 0xFF == 0 && read(w * 8 + k))
-                && (w - 8..=w + 8).any(|near| near >> 9 == w >> 9 && a.mem.get(&near).is_some_and(|x| x.2 != 0))
+                && (w & !511..=w | 511).any(|near| a.mem.get(&near).is_some_and(|x| x.2 != 0))
         };
         if w >> 17 != RESULT >> 20 && w >> 37 != HEAP >> 40 && more != 0 && !back() {
             return Some(format!("it writes bytes at {:#x} that it did not write", w * 8));
@@ -2256,7 +2256,8 @@ mod tests {
         let w = World::default();
         let differs = |far: i32| differs(&w, &build(far, false), &build(far, true), 0..200, &mut Ran::default());
         assert_eq!(differs(1), None);
-        assert!(differs(60).is_some_and(|e| e.contains("did not write")), "behind the page border");
-        assert!(differs(100).is_some_and(|e| e.contains("did not write")), "too far away");
+        for far in [8, 60, 500] {
+            assert!(differs(far).is_some_and(|e| e.contains("did not write")), "{far} bytes away, behind the border");
+        }
     }
 }

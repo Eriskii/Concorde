@@ -18,7 +18,7 @@ pub fn compile_fn(f: &SsaFn) -> Option<NativeFn> {
 
 /// Target-aware native ARM64 backend entrypoint (`A64Target::Macos` or `A64Target::Linux`).
 pub fn compile_fn_for_target(f: &SsaFn, target: A64Target) -> Option<NativeFn> {
-    compile_fn_for_target_with_opts(f, target, true, true)
+    compile_fn_for_target_with_opts(f, target, true, true, None)
 }
 
 /// Target-aware native ARM64 backend entrypoint with optional peephole/scheduler bisect toggles.
@@ -27,6 +27,7 @@ pub(crate) fn compile_fn_for_target_with_opts(
     target: A64Target,
     run_peep: bool,
     run_sched: bool,
+    _clobbers: Option<&crate::ipra::Clobbers>,
 ) -> Option<NativeFn> {
     let t = scope("a64.isel");
     let mut mf = crate::isel::select_fn(f)?;
@@ -39,6 +40,24 @@ pub(crate) fn compile_fn_for_target_with_opts(
         crate::peep_a64::run_with_opts(&mut mf, run_sched);
     }
     let _t = scope("a64.emit");
+    emit_mfunc_for_target(&mf, target)
+}
+
+/// For `check.rs`: the stages of this backend, and the code when only the first `n + 1` of them run.
+pub(crate) const STAGES: [&str; 4] =
+    ["instruction selection", "register allocation", "the peephole pass", "the scheduler"];
+
+pub(crate) fn compile_stages(f: &SsaFn, target: A64Target, n: usize) -> Option<NativeFn> {
+    if n > 0 {
+        let mut mf = crate::isel::select_fn(f)?;
+        crate::regalloc::allocate(&mut mf)?;
+        if n > 1 {
+            crate::peep_a64::run_with_opts(&mut mf, n > 2);
+        }
+        return emit_mfunc_for_target(&mf, target);
+    }
+    let mut mf = crate::isel::select_fn(f)?;
+    crate::regalloc::on_stack(&mut mf);
     emit_mfunc_for_target(&mf, target)
 }
 
@@ -2080,7 +2099,7 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ir::*;
     use concorde_codegen::builder::FuncBuilder;
@@ -2091,9 +2110,9 @@ mod tests {
     use concorde_gpu::MetalContext;
 
     /// Loads one or more `NativeFn`s into Apple Silicon `MAP_JIT` and returns a live `JitImage`!
-    fn load_native_jit(fns: Vec<(&str, NativeFn)>) -> JitImage {
+    pub(crate) fn load_native_jit(fns: Vec<(&str, NativeFn)>) -> JitImage {
         let ctx = MetalContext::host_only();
-        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: fns.len().max(1), blocks: 8 }).expect("ModuleBuf");
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64.max(4 * fns.len()), funcs: fns.len().max(1), blocks: 8.max(2 * fns.len()) }).expect("ModuleBuf");
         let mut names: Vec<Box<str>> = Vec::new();
         let mut native_fns: Vec<Option<NativeFn>> = Vec::new();
         for (name, nf) in fns {

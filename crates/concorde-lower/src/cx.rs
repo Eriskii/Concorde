@@ -1108,7 +1108,8 @@ impl<'a> Cx<'a> {
         self.exported = Some(m);
     }
 
-    /// Collects `#[link(name = "..")]` libraries from the given `dk::FOREIGN_MOD` defs.
+    /// Collects `#[link(name = "..")]` libraries from the given `dk::FOREIGN_MOD` defs (`static=NAME` for
+    /// `kind = "static"`).
     pub(crate) fn link_libs_of(&self, foreign_mods: &[u32]) -> Vec<String> {
         let mut v: Vec<String> = vec![];
         for &d in foreign_mods {
@@ -1123,7 +1124,10 @@ impl<'a> Cx<'a> {
                 let rest = &text[i + 6..];
                 let Some(q0) = rest.find('"') else { continue };
                 let Some(q1) = rest[q0 + 1..].find('"') else { continue };
-                let name = rest[q0 + 1..q0 + 1 + q1].to_string();
+                let mut name = rest[q0 + 1..q0 + 1 + q1].to_string();
+                if text.contains("\"static\"") {
+                    name.insert_str(0, "static=");
+                }
                 if !v.contains(&name) {
                     v.push(name);
                 }

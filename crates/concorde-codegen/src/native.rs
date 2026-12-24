@@ -2578,6 +2578,7 @@ mod tests {
         let d0 = m.add_data(&[0x5Au8; 32], 16);
         m.add_reloc(d0, RelocTarget::Func(crate::ir::FuncId(0)), 0);
         m.add_export("_fn_0000", crate::ir::FuncId(0));
+        m.add_data_export("_number", d0 + 16);
         m.import("_write");
         let ubase = (m.rodata.len() as u32 + 15) & !15;
         let uplan_ref = build_native_unwind(&be, &m, None, &nlayout, ubase, 0).expect("uplan_ref");

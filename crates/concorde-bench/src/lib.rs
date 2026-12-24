@@ -1,9 +1,11 @@
 //! What the `perf`, `optcheck` and `optfuzz` tools share: paths, arguments, running programs.
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub mod libs;
 
@@ -62,6 +64,40 @@ pub fn run(cmd: &mut Command) -> (i32, String, String) {
         ),
         Err(e) => (-1, String::new(), e.to_string()),
     }
+}
+
+/// `run`, but `cmd` is killed after `limit`: the exit code is -1 then, and stderr says so at its end.
+pub fn run_for(cmd: &mut Command, limit: Duration) -> (i32, String, String) {
+    let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => return (-1, String::new(), e.to_string()),
+    };
+    fn reader(mut from: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut b = vec![];
+            let _ = from.read_to_end(&mut b);
+            b
+        })
+    }
+    let (out, err) = (reader(child.stdout.take().expect("a pipe")), reader(child.stderr.take().expect("a pipe")));
+    let t = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(None) if t.elapsed() < limit => std::thread::sleep(Duration::from_millis(5)),
+            Ok(s) => break s,
+            Err(_) => break None,
+        }
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let text = |h: JoinHandle<Vec<u8>>| String::from_utf8_lossy(&h.join().unwrap_or_default()).into_owned();
+    let (out, mut err) = (text(out), text(err));
+    if status.is_none() {
+        err += &format!("\nstopped after {} s", limit.as_secs());
+    }
+    (status.and_then(|s| s.code()).unwrap_or(-1), out, err)
 }
 
 /// A target by the tools' name for it (or its triple), and where its programs run: here (x86-64 macOS under Rosetta),

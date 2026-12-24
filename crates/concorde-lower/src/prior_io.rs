@@ -42,7 +42,7 @@ use crate::refs::{Ev, Refs};
 use crate::shared::Shared;
 use crate::worklist::{OptPolicy, Stub, What, class};
 
-const MAGIC: [u8; 8] = *b"CCPR\x00\x04\x00\x00";
+const MAGIC: [u8; 8] = *b"CCPR\x00\x05\x00\x00";
 const HEADER_LEN: usize = 24;
 
 /// Binary persistence handle for pre-lowered `(Prior, ModuleBuf)` packs.
@@ -1143,8 +1143,9 @@ fn write_module_tail(w: &mut Writer, m: &ModuleBuf) {
         w.str(s);
         w.u32(*o);
     }
-    w.u32(m.static_archives.len() as u32);
-    for p in &m.static_archives {
+    w.u32(m.init_array.unwrap_or(u32::MAX));
+    w.u32(m.link_files.len() as u32);
+    for p in &m.link_files {
         w.str(&p.to_string_lossy());
     }
     w.u32(m.vtable_method_relocs.len() as u32);
@@ -1227,8 +1228,9 @@ fn read_module_tail(
     m.exports = (0..n_exp).map(|_| Ok((r.string()?, r.u32()?))).collect::<R<_>>()?;
     let n_dexp = r.u32()? as usize;
     m.data_exports = (0..n_dexp).map(|_| Ok((r.string()?, r.u32()?))).collect::<R<_>>()?;
+    m.init_array = Some(r.u32()?).filter(|&o| o != u32::MAX);
     let n_arch = r.u32()? as usize;
-    m.static_archives = (0..n_arch).map(|_| r.string().map(PathBuf::from)).collect::<R<_>>()?;
+    m.link_files = (0..n_arch).map(|_| r.string().map(PathBuf::from)).collect::<R<_>>()?;
     let n_vmr = r.u32()? as usize;
     m.vtable_method_relocs = (0..n_vmr).map(|_| Ok((r.u32()?, r.u32()?))).collect::<R<_>>()?;
     let n_vc = r.u32()? as usize;
@@ -1828,7 +1830,8 @@ mod tests {
         m.names = vec!["_demo".into()];
         m.exports = vec![("_demo".into(), 0)];
         m.data_exports = vec![("_DATA0".into(), 0)];
-        m.static_archives = vec![PathBuf::from("/tmp/libfoo.a")];
+        m.init_array = Some(8);
+        m.link_files = vec![PathBuf::from("/tmp/libfoo.a")];
         m.vtable_method_relocs = vec![(0, 55)];
         m.virt_called = vec![false, true];
         m.raw_a64 = vec![0xD503_201F];
@@ -1876,6 +1879,7 @@ mod tests {
         assert_eq!(m2.rodata_items, m.rodata_items);
         assert_eq!(m2.compact_eh, m.compact_eh);
         assert_eq!(m2.exports, m.exports);
+        assert_eq!(m2.init_array, m.init_array);
         assert_eq!(m2.names, m.names);
 
         // Verify `load_for_dirty_patch` populates every dirty-essential field and skips the cold tail.

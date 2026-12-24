@@ -1,21 +1,27 @@
-//! In-memory ELF64 static archive (`.a`) and relocatable object (`.o`) linker for `EM_AARCH64` & `EM_X86_64`.
+//! In-memory ELF64 static archive (`.a`) and relocatable object (`.o`) linker for `EM_AARCH64` & `EM_X86_64`, and what
+//! an image has to know of a shared library (`read_shared_lib`).
 //!
-//! Zero-cost when `ModuleBuf::static_archives` is empty: never invoked on normal builds. When static archives or
+//! Zero-cost when `ModuleBuf::link_files` is empty: never invoked on normal builds. When static archives or
 //! objects are supplied (`-l static=...`), parses GNU/SysV/BSD `!<arch>\n` archives and ELF64 `ET_REL` `.o` files,
 //! transitively pulls only members satisfying unresolved symbols, merges `.text*`/`.rodata*`/`.data*`/`.bss*`,
 //! synthesizes tiny GOT-indirect PLT thunks if a linked `.o` calls a remaining dynamic import, and applies static
 //! AArch64 and x86_64 relocations once final virtual addresses are assigned by `elf.rs`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use concorde_cpu::{FxMap, FxSet};
 
 use crate::elf::ElfArch;
 
 const ET_REL: u16 = 1;
+const ET_DYN: u16 = 3;
 const SHT_SYMTAB: u32 = 2;
 const SHT_RELA: u32 = 4;
+const SHT_DYNAMIC: u32 = 6;
 const SHT_NOBITS: u32 = 8;
+const SHT_DYNSYM: u32 = 11;
+
+const DT_SONAME: u64 = 14;
 
 const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
@@ -28,6 +34,7 @@ const SHN_COMMON: u16 = 0xFFF2;
 
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
+const STB_GNU_UNIQUE: u8 = 10;
 
 // AArch64 relocation types.
 const R_AARCH64_NONE: u32 = 0;
@@ -131,6 +138,8 @@ pub struct LinkedArchives {
     pub got_syms: Vec<String>,
     /// Symbols still unresolved after linking (need to be dynamic imports in `.dynsym` + `.got`).
     pub dyn_imports: Vec<String>,
+    /// Those of the undefined symbols that some object cannot do without (the others are weak: they may be missing).
+    pub required: FxSet<String>,
     /// PLT thunks appended to the end of `text`: `(symbol_name, offset_in_text)`.
     plt_thunks: FxMap<String, u64>,
     pending: Vec<PendingReloc>,
@@ -178,28 +187,25 @@ fn cstr(tab: &[u8], off: usize) -> String {
     String::from_utf8_lossy(&tab[off..off + end]).into_owned()
 }
 
-fn parse_elf_rel(bytes: Vec<u8>, label: String, arch: ElfArch) -> Result<ParsedObj, String> {
+/// Checks that `bytes` is an ELF file of the type `e_type` for `arch` and reads its section table.
+fn read_sections(bytes: &[u8], label: &str, arch: ElfArch, e_type: u16) -> Result<Vec<ObjSec>, String> {
     if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
         return Err(format!("elf_link: `{label}` is not an ELF file"));
     }
     if bytes[4] != 2 || bytes[5] != 1 {
         return Err(format!("elf_link: `{label}` is not ELF64 little-endian"));
     }
-    let e_type = u16_le(&bytes, 16);
-    if e_type != ET_REL {
-        return Err(format!("elf_link: `{label}` has e_type={e_type}, expected ET_REL (1)"));
+    let got_type = u16_le(bytes, 16);
+    if got_type != e_type {
+        return Err(format!("elf_link: `{label}` has e_type={got_type}, expected {e_type}"));
     }
-    let e_machine = u16_le(&bytes, 18);
-    let want_machine = match arch {
-        ElfArch::Aarch64 => 183,
-        ElfArch::X86_64 => 62,
-    };
+    let (e_machine, want_machine) = (u16_le(bytes, 18), arch.machine());
     if e_machine != want_machine {
         return Err(format!("elf_link: `{label}` machine {e_machine} != target {want_machine}"));
     }
-    let e_shoff = u64_le(&bytes, 40) as usize;
-    let e_shentsize = u16_le(&bytes, 58) as usize;
-    let e_shnum = u16_le(&bytes, 60) as usize;
+    let e_shoff = u64_le(bytes, 40) as usize;
+    let e_shentsize = u16_le(bytes, 58) as usize;
+    let e_shnum = u16_le(bytes, 60) as usize;
     let sh_table_end = e_shnum
         .checked_mul(e_shentsize)
         .and_then(|sz| e_shoff.checked_add(sz));
@@ -210,39 +216,92 @@ fn parse_elf_rel(bytes: Vec<u8>, label: String, arch: ElfArch) -> Result<ParsedO
     let mut secs = Vec::with_capacity(e_shnum);
     for i in 0..e_shnum {
         let s = e_shoff + i * e_shentsize;
-        let sh_type = u32_le(&bytes, s + 4);
-        let sh_flags = u64_le(&bytes, s + 8);
-        let sh_offset = u64_le(&bytes, s + 24) as usize;
-        let sh_size = u64_le(&bytes, s + 32) as usize;
-        let sh_link = u32_le(&bytes, s + 40);
-        let sh_info = u32_le(&bytes, s + 44);
-        let sh_addralign = u64_le(&bytes, s + 48).max(1);
+        let sh_type = u32_le(bytes, s + 4);
+        let sh_flags = u64_le(bytes, s + 8);
+        let sh_offset = u64_le(bytes, s + 24) as usize;
+        let sh_size = u64_le(bytes, s + 32) as usize;
+        let sh_link = u32_le(bytes, s + 40);
+        let sh_info = u32_le(bytes, s + 44);
+        let sh_addralign = u64_le(bytes, s + 48).max(1);
         if sh_type != SHT_NOBITS && sh_offset.checked_add(sh_size).is_none_or(|end| end > bytes.len()) {
             return Err(format!("elf_link: `{label}` section {i} out of bounds"));
         }
         secs.push(ObjSec { sh_type, sh_flags, sh_offset, sh_size, sh_link, sh_info, sh_addralign });
     }
+    Ok(secs)
+}
 
+/// The string table that the section `s` refers to.
+fn linked_strings<'a>(bytes: &'a [u8], secs: &[ObjSec], s: &ObjSec, label: &str) -> Result<&'a [u8], String> {
+    let t = secs.get(s.sh_link as usize).ok_or_else(|| format!("elf_link: `{label}` bad strtab"))?;
+    if t.sh_type == SHT_NOBITS || t.sh_offset.checked_add(t.sh_size).is_none_or(|end| end > bytes.len()) {
+        return Err(format!("elf_link: `{label}` strtab out of bounds"));
+    }
+    Ok(&bytes[t.sh_offset..t.sh_offset + t.sh_size])
+}
+
+/// The symbols of the first section of type `sh_type` (`SHT_SYMTAB`, `SHT_DYNSYM`).
+fn read_symbols(bytes: &[u8], secs: &[ObjSec], sh_type: u32, label: &str) -> Result<Vec<ObjSym>, String> {
     let mut syms = Vec::new();
-    if let Some(sym_sec) = secs.iter().find(|s| s.sh_type == SHT_SYMTAB) {
-        let str_sec = secs.get(sym_sec.sh_link as usize).ok_or_else(|| format!("elf_link: `{label}` bad strtab"))?;
-        if str_sec.sh_type == SHT_NOBITS || str_sec.sh_offset.checked_add(str_sec.sh_size).is_none_or(|end| end > bytes.len()) {
-            return Err(format!("elf_link: `{label}` strtab out of bounds"));
-        }
-        let strtab = &bytes[str_sec.sh_offset..str_sec.sh_offset + str_sec.sh_size];
+    if let Some(sym_sec) = secs.iter().find(|s| s.sh_type == sh_type) {
+        let strtab = linked_strings(bytes, secs, sym_sec, label)?;
         let n_syms = sym_sec.sh_size / 24;
         syms.reserve(n_syms);
         for i in 0..n_syms {
             let at = sym_sec.sh_offset + i * 24;
-            let st_name = u32_le(&bytes, at) as usize;
+            let st_name = u32_le(bytes, at) as usize;
             let st_info = bytes[at + 4];
-            let shndx = u16_le(&bytes, at + 6);
-            let value = u64_le(&bytes, at + 8);
-            let size = u64_le(&bytes, at + 16);
+            let shndx = u16_le(bytes, at + 6);
+            let value = u64_le(bytes, at + 8);
+            let size = u64_le(bytes, at + 16);
             syms.push(ObjSym { name: cstr(strtab, st_name), bind: st_info >> 4, shndx, value, size });
         }
     }
+    Ok(syms)
+}
 
+/// What an image has to know of a shared library it is linked with.
+#[derive(Debug, PartialEq)]
+pub struct SharedLib {
+    /// The name the image asks the loader for (`DT_SONAME`, else the file's name).
+    pub soname: String,
+    /// The symbols it defines.
+    pub defined: FxSet<String>,
+}
+
+/// Reads the file at `path` as a shared library; `None` if it is something else (an archive, an object).
+pub fn read_shared_lib(path: &Path, arch: ElfArch) -> Result<Option<SharedLib>, String> {
+    let label = path.display().to_string();
+    let bytes = std::fs::read(path).map_err(|e| format!("elf_link: cannot read `{label}`: {e}"))?;
+    if bytes.len() < 18 || !bytes.starts_with(b"\x7fELF") || u16_le(&bytes, 16) != ET_DYN {
+        return Ok(None);
+    }
+    let secs = read_sections(&bytes, &label, arch, ET_DYN)?;
+    if !secs.iter().any(|s| s.sh_type == SHT_DYNSYM) {
+        return Err(format!("elf_link: `{label}` has no table of dynamic symbols"));
+    }
+    let mut soname = None;
+    if let Some(d) = secs.iter().find(|s| s.sh_type == SHT_DYNAMIC) {
+        let strings = linked_strings(&bytes, &secs, d, &label)?;
+        let entries = bytes[d.sh_offset..d.sh_offset + d.sh_size].chunks_exact(16);
+        soname = entries.filter(|e| u64_le(e, 0) == DT_SONAME).map(|e| cstr(strings, u64_le(e, 8) as usize)).next();
+    }
+    let soname = soname
+        .filter(|n| !n.is_empty())
+        .or_else(|| Some(path.file_name()?.to_str()?.to_string()))
+        .ok_or_else(|| format!("elf_link: `{label}` has no name to load it by"))?;
+    let syms = read_symbols(&bytes, &secs, SHT_DYNSYM, &label)?;
+    let defined = syms
+        .into_iter()
+        .filter(|s| s.shndx != SHN_UNDEF && matches!(s.bind, STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE) && !s.name.is_empty())
+        .map(|s| s.name)
+        .collect();
+    Ok(Some(SharedLib { soname, defined }))
+}
+
+fn parse_elf_rel(bytes: Vec<u8>, label: String, arch: ElfArch) -> Result<ParsedObj, String> {
+    let secs = read_sections(&bytes, &label, arch, ET_REL)?;
+    let syms = read_symbols(&bytes, &secs, SHT_SYMTAB, &label)?;
     let mut relas = Vec::new();
     for s in &secs {
         if s.sh_type != SHT_RELA {
@@ -501,6 +560,9 @@ pub fn link_archives(
                 }
                 let Some(sym) = obj.syms.get(r.sym as usize) else { continue };
                 let target = if sym.shndx == SHN_UNDEF {
+                    if sym.bind != STB_WEAK && !out.required.contains(&sym.name) {
+                        out.required.insert(sym.name.clone());
+                    }
                     if !sym.name.is_empty() && seen_needs.insert(sym.name.clone()) {
                         worklist.push(sym.name.clone());
                     }

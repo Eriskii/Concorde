@@ -46,11 +46,13 @@ const UNWIND_SECOND_LEVEL_REGULAR: u32 = 2;
 /// - `R_SYM`: as `R_ABS`, but `pos` is relative to `L[LF_LE_OFF]`: the low half of a symbol's `n_value` in the symbol
 ///   table (`macho.rs`; the high half, `VM_BASE >> 32`, is in the template);
 /// - `R_EXPORT`: `L[LF_TEXT_OFF] + 4 * off(x)` as a `uleb128` of exactly `width` bytes at `L[LF_LE_OFF] + pos`, an
-///   exported function's image offset in `LC_DYLD_EXPORTS_TRIE` (`macho.rs`).
+///   exported function's image offset in `LC_DYLD_EXPORTS_TRIE` (`macho.rs`);
+/// - `R_EXPORT_DATA`: as `R_EXPORT`, an exported static's: the image offset of byte `x` of the data.
 pub const R_ABS: u32 = 0;
 pub const R_DIFF: u32 = 1;
 pub const R_SYM: u32 = 2;
 pub const R_EXPORT: u32 = 3;
+pub const R_EXPORT_DATA: u32 = 4;
 
 /// The two sections, laid out at `base` (a byte offset from `L[LF_RO_OFF]`): `__unwind_info` (`info_len` bytes), then
 /// the LSDAs.
@@ -568,17 +570,19 @@ pub(crate) fn apply(recs: &[[u32; 4]], off: impl Fn(u32) -> u32 + Sync, l: &[u64
         let out = out_addr as *mut u8;
         for r in &recs[lo..hi] {
             let kind = r[1] & 0xFF;
-            let dest = (if kind == R_SYM || kind == R_EXPORT { le } else { ro } + r[0] as u64) as usize;
+            let dest = (if kind >= R_SYM { le } else { ro } + r[0] as u64) as usize;
             let w = (r[1] >> 8) as usize;
             if kind == R_ABS || kind == R_SYM {
                 let v = (l[LF_TEXT_OFF as usize] + 4 * off(r[2])) as u32;
                 // SAFETY: each record writes a disjoint byte range in the output image.
                 unsafe { std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), out.add(dest), 4) };
             } else {
-                let v = if kind == R_DIFF {
-                    4u64.wrapping_mul(off(r[2]).wrapping_sub(off(r[3])))
-                } else {
-                    l[LF_TEXT_OFF as usize] + 4 * off(r[2])
+                let v = match kind {
+                    R_DIFF => 4u64.wrapping_mul(off(r[2]).wrapping_sub(off(r[3]))),
+                    R_EXPORT_DATA => {
+                        l[LF_DATA_VM as usize] - l[LF_TEXT_VM as usize] + l[LF_TEXT_OFF as usize] + r[2] as u64
+                    }
+                    _ => l[LF_TEXT_OFF as usize] + 4 * off(r[2]),
                 };
                 let mut b = [0u8; 8];
                 uleb_fixed(&mut b, v, w);

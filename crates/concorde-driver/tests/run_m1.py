@@ -27,7 +27,8 @@ libtest harness) and they run with `--test-threads=1` and their `//@ run-flags: 
 `finished in` time and the thread ids of captured panic messages taken out. A program names its edition with
 `//@ edition: N` (default 2021), or
 several with `//@ editions: N M ..`: it is then built and compared once per edition, each counted as `name@N`;
-`//@ compile-flags: ..` are given to both compilers (`-C panic=abort`).
+`//@ compile-flags: ..` are given to both compilers (`-C panic=abort`). `//@ linux-lib: libz.so.1` is a library the
+program links that Concorde needs a copy of to build it for Linux.
 Each concorde build is a fresh process; its `--timings` breakdown is parsed and summarized at the end. Both compilers
 run in this directory and get the program by its relative path (`m4/x.rs`), as tests/ui is built: `file!` and panic
 locations show the path as given.
@@ -143,6 +144,23 @@ def build_aux(pset, src, out_dir, concorde):
         args += pm_extern(f)
     return args
 
+def linux_libs(text, out):
+    """`//@ linux-lib: libz.so.1`: a library of the Linux machine the programs run on, copied here for Concorde to link
+    with. Returns the arguments for it (none for other targets)."""
+    names, target = re.findall(r"^//@ linux-lib: (\S+)", text, re.M), os.environ.get("CONCORDE_TEST_TARGET", "")
+    if not names or "-linux-gnu" not in target:
+        return []
+    folder = os.path.join(out, "linux-lib")
+    os.makedirs(folder, exist_ok=True)
+    for n in names:
+        to = os.path.join(folder, n.split(".so")[0] + ".so")
+        if not os.path.exists(to):
+            rc, _, err, _ = run_built("/bin/cp", ["-L", "/usr/lib/%s-linux-gnu/%s" % (target.split("-")[0], n), to], 60)
+            if rc != 0:
+                raise SystemExit("cannot copy %s from the test machine: %s" % (n, err.decode(errors="replace")))
+    return ["-L", folder]
+
+
 def main():
     args = sys.argv[1:]
     out = None
@@ -197,6 +215,7 @@ def main():
         caux = build_aux(pset, src, os.path.join(out, name + ".caux"), True)
         if isinstance(caux, str):
             fails.append((name, "BUILD: " + caux)); continue
+        caux = caux + linux_libs(open(os.path.join(HERE, src)).read(), out)
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry. One
         # killed by a signal too, whatever it printed before: the injector also hits later, in the middle of its warnings.

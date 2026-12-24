@@ -72,20 +72,23 @@ pub fn check_ids(m: &ModuleBuf) -> Result<(), String> {
 }
 
 /// Export trie (`LC_DYLD_EXPORTS_TRIE`, `0x8000_0033`): compressed radix trie mapping exported symbol names to their
-/// `__TEXT`-relative image offsets (`R_EXPORT`, 5-byte fixed ULEB128). Follows the chained fixups in `__LINKEDIT`.
+/// `__TEXT`-relative image offsets (`R_EXPORT`, `R_EXPORT_DATA`, 5-byte fixed ULEB128). Follows the chained fixups in `__LINKEDIT`.
 struct ExportTrie {
     /// Trie bytes padded to 8 bytes (empty when no symbols are exported).
     bytes: Vec<u8>,
-    /// `R_EXPORT` records for each terminal's 5-byte ULEB128 address, relative to `__LINKEDIT`.
+    /// The record for each terminal's 5-byte ULEB128 address, relative to `__LINKEDIT`.
     recs: Vec<[u32; 4]>,
 }
 
+/// A name that other images can find in this one, and the kind and `x` of the record for its address.
+type Export<'a> = (&'a [u8], [u32; 2]);
+
 struct TrieNode<'a> {
-    op: Option<u32>,
+    op: Option<[u32; 2]>,
     edges: Vec<(&'a [u8], usize)>,
 }
 
-fn build_trie_node<'a>(nodes: &mut Vec<TrieNode<'a>>, items: &[(&'a [u8], u32)], prefix_len: usize) -> usize {
+fn build_trie_node<'a>(nodes: &mut Vec<TrieNode<'a>>, items: &[Export<'a>], prefix_len: usize) -> usize {
     let idx = nodes.len();
     nodes.push(TrieNode { op: None, edges: Vec::new() });
     let mut start = 0;
@@ -124,40 +127,35 @@ fn uleb_len(mut v: u64) -> usize {
     n
 }
 
-/// Builds the export trie for live exported functions of `m`, placed at byte `at` of `__LINKEDIT`.
-fn export_trie(m: &ModuleBuf, funcs: Option<&Funcs>, at: u32) -> ExportTrie {
-    if m.exports.is_empty() {
-        return ExportTrie { bytes: Vec::new(), recs: Vec::new() };
-    }
-    let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
-    let mut items: Vec<(&[u8], u32)> = Vec::with_capacity(m.exports.len());
-    for (name, f) in &m.exports {
-        let b = name.as_bytes();
-        if b.is_empty() || b.contains(&0) {
-            continue;
-        }
-        let Some(&first) = ffo.get(*f as usize) else { continue };
-        let live = match funcs {
-            None => true,
-            Some(fs) => {
-                if (*f as usize) < fs.of_id.len() {
-                    let r = fs.of_id[*f as usize];
-                    r == u32::MAX || fs.live[r as usize]
-                } else {
-                    fs.holder(first).is_none_or(|r| fs.live[r])
-                }
-            }
-        };
-        if live {
-            items.push((b, first));
-        }
-    }
+/// The exports of `m`: the functions that `place` finds in the image (the `x` of their `R_EXPORT` record), the statics.
+fn exports(m: &ModuleBuf, place: impl Fn(u32) -> Option<u32>) -> Vec<Export<'_>> {
+    use crate::unwind::{R_EXPORT, R_EXPORT_DATA};
+    let funcs = m.exports.iter().filter_map(|(name, f)| Some((name.as_bytes(), [R_EXPORT, place(*f)?])));
+    let data = m.data_exports.iter().map(|(name, off)| (name.as_bytes(), [R_EXPORT_DATA, *off]));
+    let mut v: Vec<Export> = funcs.chain(data).filter(|e| !e.0.is_empty() && !e.0.contains(&0)).collect();
+    v.sort_unstable();
+    v.dedup_by_key(|x| x.0);
+    v
+}
+
+/// Where the ops of the exported function `f` start, if the image keeps it.
+fn export_op(m: &ModuleBuf, funcs: Option<&Funcs>, f: u32) -> Option<u32> {
+    let first = *m.func_first_op.as_slice()[..m.n_funcs].get(f as usize)?;
+    let live = match funcs {
+        None => true,
+        Some(fs) => match fs.of_id.get(f as usize) {
+            Some(&r) => r == u32::MAX || fs.live[r as usize],
+            None => fs.holder(first).is_none_or(|r| fs.live[r]),
+        },
+    };
+    live.then_some(first)
+}
+
+/// Builds the export trie for `items`, placed at byte `at` of `__LINKEDIT`.
+fn export_trie(items: Vec<Export>, at: u32) -> ExportTrie {
     if items.is_empty() {
         return ExportTrie { bytes: Vec::new(), recs: Vec::new() };
     }
-    items.sort_unstable();
-    items.dedup_by_key(|x| x.0);
-
     let mut nodes = Vec::with_capacity(items.len() * 2);
     build_trie_node(&mut nodes, &items, 0);
 
@@ -186,12 +184,12 @@ fn export_trie(m: &ModuleBuf, funcs: Option<&Funcs>, at: u32) -> ExportTrie {
     let mut recs = Vec::with_capacity(items.len());
     for (k, node) in nodes.iter().enumerate() {
         debug_assert_eq!(bytes.len(), offs[k]);
-        if let Some(op) = node.op {
+        if let Some([kind, x]) = node.op {
             bytes.push(6); // terminalSize = 1 (flags) + 5 (fixed-width ULEB128 image offset)
             bytes.push(0); // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
             let addr_pos = bytes.len() as u32;
             bytes.extend_from_slice(&[0; 5]);
-            recs.push([at + addr_pos, crate::unwind::R_EXPORT | (5 << 8), op, 0]);
+            recs.push([at + addr_pos, kind | (5 << 8), x, 0]);
         } else {
             bytes.push(0);
         }
@@ -1027,7 +1025,11 @@ impl ImagePlan {
                 let out = dst_base as *mut u8;
                 let mut hint = 0usize;
                 for (j, &(mut r)) in recs[lo..hi].iter().enumerate() {
-                    if do_remap && let Some(map) = remap {
+                    // (`x` of `R_EXPORT_DATA` is an offset in the data, not an op.)
+                    if do_remap
+                        && (r[1] & 0xFF) != crate::unwind::R_EXPORT_DATA
+                        && let Some(map) = remap
+                    {
                         r[2] = map(r[2], &mut hint);
                         if (r[1] & 0xFF) == crate::unwind::R_DIFF {
                             r[3] = map(r[3], &mut hint);
@@ -1087,7 +1089,7 @@ fn plan_image_with_far_inner(
         fixups(m, &plan, &it, &mut wf);
         drop(sp);
         let fixups_len = wf.buf.len() as u32;
-        let ex = export_trie(m, fs, fixups_len);
+        let ex = export_trie(exports(m, |f| export_op(m, fs, f)), fixups_len);
         let exports_len = ex.bytes.len() as u32;
         let sp = concorde_cpu::trace::span("image: symbols");
         let sym_plan = match fs {
@@ -1278,86 +1280,11 @@ pub(crate) fn prepare_native_pre_plan(
     let fixups_len = wf.buf.len() as u32;
     let it_ordinal = it.ordinal;
 
-    // Export trie using direct `fn_word_off[fid]` values in `R_EXPORT` records.
-    let ex = {
-        let mut items: Vec<(&[u8], u32)> = Vec::new();
-        for (name, f) in &m.exports {
-            let f = *f;
-            let b = name.as_bytes();
-            if b.is_empty() || b.contains(&0) {
-                continue;
-            }
-            if live_ids.get(f as usize).copied().unwrap_or(false)
-                && let Some(&w) = fn_word_off.get(f as usize).filter(|&&o| o != u32::MAX)
-            {
-                items.push((b, w));
-            }
-        }
-        if items.is_empty() {
-            ExportTrie { bytes: Vec::new(), recs: Vec::new() }
-        } else {
-            items.sort_unstable();
-            items.dedup_by_key(|x| x.0);
-            let mut nodes = Vec::with_capacity(items.len() * 2);
-            build_trie_node(&mut nodes, &items, 0);
-            let n = nodes.len();
-            let mut offs = vec![0u32; n];
-            let mut term_sizes = vec![0usize; n];
-            for (i, nd) in nodes.iter().enumerate() {
-                if nd.op.is_some() {
-                    term_sizes[i] = 6;
-                }
-            }
-            loop {
-                let mut changed = false;
-                let mut cur = 0u32;
-                for i in 0..n {
-                    if offs[i] != cur {
-                        offs[i] = cur;
-                        changed = true;
-                    }
-                    let ts = term_sizes[i];
-                    cur += (uleb_len(ts as u64) + ts + 1) as u32;
-                    for &(label, child) in &nodes[i].edges {
-                        cur += (label.len() + 1 + uleb_len(offs[child] as u64)) as u32;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-            let total = offs.last().copied().unwrap_or(0) as usize + 64;
-            let mut bytes = Vec::with_capacity(total);
-            let mut recs = Vec::with_capacity(items.len());
-            let push_uleb = |b: &mut Vec<u8>, mut v: u64| loop {
-                let x = (v & 0x7F) as u8;
-                v >>= 7;
-                if v == 0 {
-                    b.push(x);
-                    return;
-                }
-                b.push(x | 0x80);
-            };
-            for (i, nd) in nodes.iter().enumerate() {
-                let ts = term_sizes[i];
-                push_uleb(&mut bytes, ts as u64);
-                if let Some(word_off) = nd.op {
-                    bytes.push(0);
-                    let pos = fixups_len + bytes.len() as u32;
-                    recs.push([pos, crate::unwind::R_EXPORT | (5 << 8), word_off, 0]);
-                    bytes.extend_from_slice(&[0; 5]);
-                }
-                bytes.push(nd.edges.len() as u8);
-                for &(label, child) in &nd.edges {
-                    bytes.extend_from_slice(label);
-                    bytes.push(0);
-                    push_uleb(&mut bytes, offs[child] as u64);
-                }
-            }
-            bytes.resize(bytes.len().next_multiple_of(8), 0);
-            ExportTrie { bytes, recs }
-        }
+    let kept_at = |f: u32| {
+        let live = live_ids.get(f as usize).copied().unwrap_or(false);
+        fn_word_off.get(f as usize).copied().filter(|&o| live && o != u32::MAX)
     };
+    let ex = export_trie(exports(m, kept_at), fixups_len);
 
     // Symbol table (`LC_SYMTAB`) using direct `fn_word_off[fid]` in `R_SYM` records, ordered by ascending word offset.
     let mut sym_items: Vec<(u32, u32)> = Vec::with_capacity(m.names.len().min(m.n_funcs));
@@ -1567,86 +1494,11 @@ pub(crate) fn build_image_for_native(
     fixups(m, &plan, &it, &mut wf);
     let fixups_len = wf.buf.len() as u32;
 
-    // Export trie using direct `fn_word_off[fid]` values in `R_EXPORT` records.
-    let ex = {
-        let mut items: Vec<(&[u8], u32)> = Vec::new();
-        for (name, f) in &m.exports {
-            let f = *f;
-            let b = name.as_bytes();
-            if b.is_empty() || b.contains(&0) {
-                continue;
-            }
-            if live_ids.get(f as usize).copied().unwrap_or(false)
-                && let Some(&w) = fn_word_off.get(f as usize).filter(|&&o| o != u32::MAX)
-            {
-                items.push((b, w));
-            }
-        }
-        if items.is_empty() {
-            ExportTrie { bytes: Vec::new(), recs: Vec::new() }
-        } else {
-            items.sort_unstable();
-            items.dedup_by_key(|x| x.0);
-            let mut nodes = Vec::with_capacity(items.len() * 2);
-            build_trie_node(&mut nodes, &items, 0);
-            let n = nodes.len();
-            let mut offs = vec![0u32; n];
-            let mut term_sizes = vec![0usize; n];
-            for (i, nd) in nodes.iter().enumerate() {
-                if nd.op.is_some() {
-                    term_sizes[i] = 6;
-                }
-            }
-            loop {
-                let mut changed = false;
-                let mut cur = 0u32;
-                for i in 0..n {
-                    if offs[i] != cur {
-                        offs[i] = cur;
-                        changed = true;
-                    }
-                    let ts = term_sizes[i];
-                    cur += (uleb_len(ts as u64) + ts + 1) as u32;
-                    for &(label, child) in &nodes[i].edges {
-                        cur += (label.len() + 1 + uleb_len(offs[child] as u64)) as u32;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-            let total = offs.last().copied().unwrap_or(0) as usize + 64;
-            let mut bytes = Vec::with_capacity(total);
-            let mut recs = Vec::with_capacity(items.len());
-            let push_uleb = |b: &mut Vec<u8>, mut v: u64| loop {
-                let x = (v & 0x7F) as u8;
-                v >>= 7;
-                if v == 0 {
-                    b.push(x);
-                    return;
-                }
-                b.push(x | 0x80);
-            };
-            for (i, nd) in nodes.iter().enumerate() {
-                let ts = term_sizes[i];
-                push_uleb(&mut bytes, ts as u64);
-                if let Some(word_off) = nd.op {
-                    bytes.push(0);
-                    let pos = fixups_len + bytes.len() as u32;
-                    recs.push([pos, crate::unwind::R_EXPORT | (5 << 8), word_off, 0]);
-                    bytes.extend_from_slice(&[0; 5]);
-                }
-                bytes.push(nd.edges.len() as u8);
-                for &(label, child) in &nd.edges {
-                    bytes.extend_from_slice(label);
-                    bytes.push(0);
-                    push_uleb(&mut bytes, offs[child] as u64);
-                }
-            }
-            bytes.resize(bytes.len().next_multiple_of(8), 0);
-            ExportTrie { bytes, recs }
-        }
+    let kept_at = |f: u32| {
+        let live = live_ids.get(f as usize).copied().unwrap_or(false);
+        fn_word_off.get(f as usize).copied().filter(|&o| live && o != u32::MAX)
     };
+    let ex = export_trie(exports(m, kept_at), fixups_len);
     let exports_len = ex.bytes.len() as u32;
 
     let ubase = (m.rodata.len() as u32 + 15) & !15;

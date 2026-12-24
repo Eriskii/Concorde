@@ -7,6 +7,13 @@
 //! - Zero-reloc inline PIE PC-relative 32-bit jump tables (`JmpTable`).
 //! - Complete baseline x86_64 + SSE2 + SSE4.1 encodings (no BMI/LZCNT/AVX2 CPUID assumptions).
 //! - Exact `X64Reloc`, `X64CallSite` (`call_end - 1` for variable-length x86_64 calls), and `X64Unwind`.
+//!
+//! **Registers the emitter borrows.** An instruction may change only: the registers it names as results,
+//! `implicit_writes`, `clobber_gpr_mask` and `clobber_xmm_mask`, and the scratch registers `SCRATCH_GPR` and
+//! `SCRATCH_XMM`. Code that needs any other register must save it first and restore it on every way out. The
+//! allocator depends on this inside the function, and so do the function's callers: `ipra::overwritten` tells them which
+//! registers a call leaves alone, and it knows only what is listed here. A register changed in silence costs a caller
+//! one of its values, in another function than the one with the mistake.
 
 use std::cell::Cell;
 
@@ -2989,6 +2996,7 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::x64::mir::{CALLER_SAVED_GPR_MASK, CALLER_SAVED_XMM_MASK};
     use crate::x64::mir::{R12, RDI, RSI, X64Block};
 
     fn make_func(blocks: Vec<X64Block>) -> X64Func {
@@ -3041,6 +3049,8 @@ mod tests {
             arg_xmm_mask: 0,
             ret_gpr_mask: 1 << RAX,
             ret_xmm_mask: 0,
+            clobber_gpr: CALLER_SAVED_GPR_MASK,
+            clobber_xmm: CALLER_SAVED_XMM_MASK,
             lpad: None,
             lpad_catch: false,
         };
@@ -3130,6 +3140,8 @@ mod tests {
                         arg_xmm_mask: 0,
                         ret_gpr_mask: 1 << RAX,
                         ret_xmm_mask: 0,
+                        clobber_gpr: CALLER_SAVED_GPR_MASK,
+                        clobber_xmm: CALLER_SAVED_XMM_MASK,
                         lpad: Some(2),
                         lpad_catch: false,
                     },

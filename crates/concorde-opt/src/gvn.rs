@@ -236,9 +236,7 @@ fn expr_key(inst: &Inst) -> Option<ExprKey> {
             let (a, b) = if is_commutative_int(op) && rhs < lhs { (rhs, lhs) } else { (lhs, rhs) };
             ExprKey::IntBin(ty, op, a, b)
         }
-        Inst::IntBinImm { ty, op, lhs, imm, .. }
-            if !matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem) || imm != 0 =>
-        {
+        Inst::IntBinImm { ty, op, lhs, imm, .. } if !op.may_trap_by(ty, imm) => {
             ExprKey::IntBinImm(ty, op, lhs, imm & ty.mask_u64())
         }
         Inst::IntUn { ty, op, src, .. } => ExprKey::IntUn(ty, op, src),
@@ -3712,6 +3710,15 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 inst = Inst::Const { dst, ty, val: 0 };
                                 changed = true;
                             }
+                            // (`MIN / -1` does not get here: the program tests for it.)
+                            IntBinOp::SDiv if c == mask => {
+                                inst = Inst::IntUn { dst, ty, op: IntUnOp::Neg, src: lhs };
+                                changed = true;
+                            }
+                            IntBinOp::SRem if c == mask => {
+                                inst = Inst::Const { dst, ty, val: 0 };
+                                changed = true;
+                            }
                             IntBinOp::UDiv if c.is_power_of_two() => {
                                 inst = Inst::IntBinImm { dst, ty, op: IntBinOp::LShr, lhs, imm: c.trailing_zeros() as u64 };
                                 changed = true;
@@ -5301,9 +5308,7 @@ fn is_speculable(inst: &Inst) -> bool {
         | Inst::Bitcast { .. }
         | Inst::PtrIdx { .. } => true,
         Inst::IntBin { op, .. } => !matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem),
-        Inst::IntBinImm { op, imm, .. } => {
-            !matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem) || imm != 0
-        }
+        Inst::IntBinImm { ty, op, imm, .. } => !op.may_trap_by(ty, imm),
         _ => false,
     }
 }
@@ -7044,6 +7049,52 @@ fn dce_pass(f: &mut SsaFn) -> bool {
 mod tests {
     use super::*;
     use crate::ir::{AbiReg, OvfOp, Phi};
+
+    /// `x.checked_div(d).unwrap_or(y)`: a division by -1 stays behind the test for `MIN`, as x86-64 traps on `MIN / -1`.
+    /// (optfuzz seed 200026) Divisions by other constants may run early.
+    #[test]
+    fn a_division_by_minus_one_does_not_run_early() {
+        use crate::testgen::Build;
+        for ty in [Ty::I32, Ty::I64] {
+            let (min, all) = (1u64 << (ty.bits() - 1), ty.mask_u64());
+            for (op, d) in [IntBinOp::SDiv, IntBinOp::SRem].into_iter().flat_map(|o| [(o, all), (o, u64::MAX), (o, 7)]) {
+                let (mut b, p) = Build::new(3, 3);
+                let x = b.def(ty, |dst| match ty {
+                    Ty::I64 => Inst::Copy { dst, ty, src: p[0] },
+                    _ => Inst::Trunc { dst, dst_ty: ty, src_ty: Ty::I64, src: p[0] },
+                });
+                b.f.blocks[0].term = Terminator::BrICmpImm {
+                    ty,
+                    op: ICmpOp::Eq,
+                    lhs: x,
+                    imm: min,
+                    then_bb: BlockId(2),
+                    else_bb: BlockId(1),
+                };
+                b.to(1);
+                let q = b.def(ty, |dst| Inst::IntBinImm { dst, ty, op, lhs: x, imm: d });
+                let q = b.def(Ty::I64, |dst| match ty {
+                    Ty::I64 => Inst::Copy { dst, ty, src: q },
+                    _ => Inst::ZExt { dst, dst_ty: Ty::I64, src_ty: ty, src: q },
+                });
+                b.jump(2);
+                b.to(2);
+                let out = b.phi(&[(0, p[1]), (1, q)]);
+                b.ret(&[out]);
+                let before = b.f;
+                before.verify().unwrap();
+                let mut f = before.clone();
+                assert_eq!(if_convert_diamonds(&mut f), d == 7, "{ty:?} {op:?} {d}");
+                // The whole pass makes a negation or a 0 of it, which may.
+                let mut f = before.clone();
+                run(&mut f, 3);
+                let divides = |i: &Inst| matches!(i, Inst::IntBinImm { op: IntBinOp::SDiv | IntBinOp::SRem, .. });
+                assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(divides), "{}", crate::dump::text(&f));
+                let world = crate::runcheck::World::default();
+                assert_eq!(crate::runcheck::differs(&world, &before, &f, 0..60, &mut Default::default()), None);
+            }
+        }
+    }
 
     #[test]
     fn granlund_montgomery_magic_div_exact_u32_u64_i32_i64() {

@@ -17,6 +17,7 @@ use concorde_codegen::libout::{
     compile_elf_staticlib_bytes, compile_macho_arm64_staticlib_collect, compile_macho_x86_staticlib_bytes,
 };
 use concorde_codegen::opcodes::*;
+use concorde_codegen::strip::Funcs;
 use concorde_gpu::MetalContext;
 
 /// Extract a named object member (e.g. `"concorde.o"`) from a GNU or BSD `ar` archive.
@@ -1017,4 +1018,30 @@ fn elf_staticlib_holds_the_optimized_functions() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pointer to a function that dead-stripping left out by mistake: an error that names it, not a pointer to whatever is
+/// first in `.text`.
+#[test]
+fn elf_staticlib_pointer_to_a_stripped_function_is_an_error() {
+    let ctx = MetalContext::empty().expect("MetalContext");
+    for cfg in [ElfConfig::AARCH64_LINUX_GNU, ElfConfig::X86_64_LINUX_GNU] {
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 4, blocks: 8 }).unwrap();
+        let (f_run, f_gone) = (m.declare_func(), m.declare_func());
+        for f in [f_run, f_gone] {
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let _ = b.block();
+            let x = b.konst_new(TY_I64, 1);
+            b.ret_val(TY_I64, x);
+            b.finish();
+        }
+        m.names = vec!["run".into(), "gone".into()];
+        m.data = vec![0; 16];
+        m.entry_func = u32::MAX;
+        m.add_export("run", f_run);
+        m.strip_plan = Some(Box::new(Funcs::reachable(&m)));
+        m.add_reloc(8, RelocTarget::Func(f_gone), 0);
+        let err = compile_elf_staticlib_bytes(&mut m, cfg).map(|_| ()).expect_err("a pointer to nothing");
+        assert!(err.contains("function 1 (gone)"), "{err}");
+    }
 }

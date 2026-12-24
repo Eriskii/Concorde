@@ -68,6 +68,8 @@ pub(super) const DT_RELAENT: u64 = 9;
 pub(super) const DT_STRSZ: u64 = 10;
 pub(super) const DT_SYMENT: u64 = 11;
 pub(super) const DT_SONAME: u64 = 14;
+pub(super) const DT_INIT_ARRAY: u64 = 25;
+pub(super) const DT_INIT_ARRAYSZ: u64 = 27;
 pub(super) const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
 pub(super) const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
 pub(super) const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
@@ -112,7 +114,8 @@ pub enum ElfArch {
 }
 
 impl ElfArch {
-    pub(super) const fn machine(self) -> u16 {
+    /// The file header's `e_machine`.
+    pub const fn machine(self) -> u16 {
         match self {
             ElfArch::Aarch64 => EM_AARCH64,
             ElfArch::X86_64 => EM_X86_64,
@@ -457,6 +460,7 @@ pub(super) struct LiveFn {
 
 mod dwarf;
 mod emit;
+mod glibc;
 mod stubs;
 
 pub(crate) use dwarf::{

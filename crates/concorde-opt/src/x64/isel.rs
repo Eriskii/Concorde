@@ -1657,6 +1657,8 @@ impl<'a> SelCx<'a> {
                             out.push(X64Inst::Unary { dst: d, is64, op: X64UnaryOp::Lzcnt, src: clean });
                         }
                     }
+                    // (Not in the baseline; `idiom.rs` does without.)
+                    IntUnOp::Popcnt => return None,
                     IntUnOp::Rbit => {
                         if matches!(ty, Ty::I8 | Ty::I16) {
                             return None;
@@ -2268,6 +2270,14 @@ impl<'a> SelCx<'a> {
             Inst::VecReduceAdd { dst, elem, vec, .. } => {
                 out.push(X64Inst::VecReduceAdd { dst: self.vreg(dst), elem, vec: self.vreg(vec) });
             }
+
+            // Never created for x86-64: `vectorize::target::supports` does not offer them.
+            Inst::VecConst { .. }
+            | Inst::VecReduce { .. }
+            | Inst::VecAnyTrue { .. }
+            | Inst::VecFirstTrue { .. }
+            | Inst::VecExt { .. }
+            | Inst::VecTbl { .. } => return None,
 
             // ---- SysV AMD64 Call ----
             Inst::Call(ci) => {

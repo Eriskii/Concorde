@@ -75,7 +75,11 @@ fn switches() -> &'static Switches {
     static S: OnceLock<Switches> = OnceLock::new();
     S.get_or_init(|| {
         let on = |k: &str| std::env::var(k).is_ok_and(|v| v != "0" && !v.is_empty());
-        let (verify, trace, dump) = (on("CONCORDE_OPT_VERIFY"), on("CONCORDE_OPT_TRACE"), on("CONCORDE_OPT_DUMP"));
+        let (verify, trace, dump) = (
+            on("CONCORDE_OPT_VERIFY"),
+            on("CONCORDE_OPT_TRACE"),
+            std::env::var("CONCORDE_OPT_DUMP").is_ok_and(|v| v == "1"),
+        );
         let fns = std::env::var("CONCORDE_OPT_FN").ok().and_then(|s| range(&s));
         let steps = std::env::var("CONCORDE_OPT_STEPS").ok().and_then(|s| s.trim().parse().ok());
         let run = match std::env::var("CONCORDE_OPT_RUN").ok().filter(|v| v != "0").and_then(|v| range(&v)) {
@@ -146,7 +150,7 @@ fn checked<R: Default>(s: &Switches, f: &mut SsaFn, name: &'static str, run: imp
     if !enter(s, f.func_id, name, &f.name) {
         return R::default();
     }
-    let before = (s.dump && named(s, f.func_id)).then(|| format!("{f:#?}"));
+    let before = (s.dump && named(s, f.func_id)).then(|| crate::dump::text(f));
     // (A step of a pass has a dot in its name.)
     let verify = |f: &SsaFn| {
         if name.contains('.') { f.verify_step() } else { f.verify() }.and_then(|()| crate::verify::escapes(f))
@@ -161,7 +165,7 @@ fn checked<R: Default>(s: &Switches, f: &mut SsaFn, name: &'static str, run: imp
         report(s, f, name, &e);
     }
     if let Some(before) = before {
-        let after = format!("{f:#?}");
+        let after = crate::dump::text(f);
         if after != before {
             eprintln!("[opt] fn {} after {name}: {after}", f.func_id);
         }

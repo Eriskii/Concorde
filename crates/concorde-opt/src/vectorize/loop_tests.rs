@@ -1,0 +1,757 @@
+//! Random loops, vectorized and compared with themselves before: same memory, no access outside what the loop itself
+//! touches.
+
+use std::collections::BTreeMap;
+
+use super::interp::{End, Mem, Region, run};
+use super::vectorize_loops;
+use crate::OptTarget;
+use crate::ir::*;
+
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 16
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    pub fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    pub fn pick<T: Copy>(&mut self, l: &[T]) -> T {
+        l[self.below(l.len() as u64) as usize]
+    }
+}
+
+/// How the loop uses one of its pointers: element `i * step + off` for a few `off`.
+#[derive(Clone, Debug)]
+pub struct Array {
+    pub ty: Ty,
+    pub step: i64,
+    pub lo: i64,
+    pub hi: i64,
+    pub written: bool,
+}
+
+/// A function `(p0, p1, p2, p3, n, m, out, x)` with one loop over `n` iterations, some of which also ends on
+/// iteration `m`. Results go to `out`.
+pub struct Case {
+    pub f: SsaFn,
+    pub arrays: Vec<Array>,
+}
+
+struct Builder {
+    f: SsaFn,
+    cur: BlockId,
+}
+
+impl Builder {
+    fn block(&mut self) -> BlockId {
+        self.f.blocks.push(Block::empty());
+        BlockId(self.f.blocks.len() as u32 - 1)
+    }
+
+    fn out(&mut self, i: Inst) {
+        self.f.blocks[self.cur.index()].insts.push(i);
+    }
+
+    fn push(&mut self, ty: Ty, make: impl FnOnce(Val) -> Inst) -> Val {
+        let dst = self.f.new_val(ty);
+        self.out(make(dst));
+        dst
+    }
+
+    fn konst(&mut self, ty: Ty, val: u64) -> Val {
+        self.push(ty, |dst| Inst::Const { dst, ty, val: val & ty.mask_u64() })
+    }
+
+    fn end(&mut self, t: Terminator, next: BlockId) {
+        self.f.blocks[self.cur.index()].term = t;
+        self.cur = next;
+    }
+
+    fn phi(&mut self, b: BlockId, ty: Ty, args: Vec<(BlockId, Val)>) -> Val {
+        let dst = self.f.new_val(ty);
+        self.f.blocks[b.index()].phis.push(Phi { dst, ty, args });
+        dst
+    }
+}
+
+const INTS: [Ty; 4] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
+const ICMPS: [ICmpOp; 10] = [
+    ICmpOp::Eq,
+    ICmpOp::Ne,
+    ICmpOp::ULt,
+    ICmpOp::ULe,
+    ICmpOp::UGt,
+    ICmpOp::UGe,
+    ICmpOp::SLt,
+    ICmpOp::SLe,
+    ICmpOp::SGt,
+    ICmpOp::SGe,
+];
+const FCMPS: [FCmpOp; 6] = [FCmpOp::Eq, FCmpOp::Ne, FCmpOp::Lt, FCmpOp::Le, FCmpOp::Gt, FCmpOp::Ge];
+
+/// Values that a body may use.
+type Pool = Vec<Val>;
+
+struct Body<'a> {
+    b: &'a mut Builder,
+    r: &'a mut Rng,
+    arrays: Vec<Array>,
+    /// Address of element 0 of each array on this iteration.
+    at: Vec<Val>,
+    main: Ty,
+}
+
+impl Body<'_> {
+    fn get(&mut self, pool: &Pool, ty: Ty) -> Val {
+        let l: Vec<Val> = pool.iter().copied().filter(|v| self.b.f.val_ty(*v) == ty).collect();
+        if l.is_empty() || self.r.one_in(6) {
+            let k = match ty {
+                Ty::F32 => (self.r.below(9) as f32 - 4.0).to_bits() as u64,
+                Ty::F64 => (self.r.below(9) as f64 / 2.0).to_bits(),
+                _ => match self.r.below(4) {
+                    0 => self.r.next(),
+                    1 => u64::MAX,
+                    _ => self.r.below(9),
+                },
+            };
+            return self.b.konst(ty, k);
+        }
+        // Prefer recent ones, so that expressions grow deep.
+        let i = l.len() - 1 - (self.r.below(l.len() as u64).min(self.r.below(l.len() as u64)) as usize);
+        l[i]
+    }
+
+    fn place(&mut self, a: usize) -> i64 {
+        let off = if self.r.one_in(2) { 0 } else { self.r.below(4) as i64 - 1 };
+        self.arrays[a].lo = self.arrays[a].lo.min(off);
+        self.arrays[a].hi = self.arrays[a].hi.max(off);
+        off
+    }
+
+    fn load(&mut self, pool: &mut Pool) {
+        let a = self.r.below(self.arrays.len() as u64) as usize;
+        let ty = self.arrays[a].ty;
+        let off = self.place(a) * ty.bytes() as i64;
+        let ptr = self.at[a];
+        pool.push(self.b.push(ty, |dst| Inst::Load { dst, ty, ptr, off: off as i32 }));
+    }
+
+    fn store(&mut self, pool: &Pool) {
+        let l: Vec<usize> = (0..self.arrays.len()).filter(|&a| self.arrays[a].step.abs() == 1).collect();
+        if l.is_empty() {
+            return;
+        }
+        let a = self.r.pick(&l);
+        let ty = self.arrays[a].ty;
+        let off = (self.place(a) * ty.bytes() as i64) as i32;
+        let (val, ptr) = (self.get(pool, ty), self.at[a]);
+        self.arrays[a].written = true;
+        self.b.out(Inst::Store { ty, ptr, off, val });
+    }
+
+    /// Stores all (or now and then not all) fields of a struct, computed alike or not, with other accesses in between.
+    fn store_struct(&mut self, pool: &mut Pool) {
+        let l: Vec<usize> = (0..self.arrays.len()).filter(|&a| self.arrays[a].step >= 2).collect();
+        if l.is_empty() {
+            return self.store(pool);
+        }
+        let a = self.r.pick(&l);
+        let (ty, n) = (self.arrays[a].ty, self.arrays[a].step);
+        let from = self.r.pick(&l);
+        let first = if self.r.one_in(2) { 0 } else { self.r.below(3) as i64 - 1 };
+        let (like, k) = (self.r.one_in(2), self.get(pool, ty));
+        let mut order: Vec<i64> = (0..n).collect();
+        if self.r.one_in(3) {
+            order.reverse();
+        }
+        let ptr = self.at[a];
+        let mut vals = Vec::new();
+        for &j in &order {
+            let val = if like && (self.arrays[from].ty, self.arrays[from].step) == (ty, n) {
+                self.arrays[from].hi = self.arrays[from].hi.max(j);
+                let (ptr, off) = (self.at[from], (j * ty.bytes() as i64) as i32);
+                let x = self.b.push(ty, |dst| Inst::Load { dst, ty, ptr, off });
+                let c = self.b.konst(ty, if ty.is_float() { 0 } else { j as u64 * 3 + 1 });
+                if ty.is_float() {
+                    let y = self.b.push(ty, |dst| Inst::FltBin { dst, ty, op: FltBinOp::FMul, lhs: x, rhs: k });
+                    self.b.push(ty, |dst| Inst::FltBin { dst, ty, op: FltBinOp::FAdd, lhs: y, rhs: c })
+                } else {
+                    let (lhs, rhs) = if j & 1 == 0 { (x, k) } else { (k, x) };
+                    let y = self.b.push(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::Mul, lhs, rhs });
+                    self.b.push(ty, |dst| Inst::IntBin { dst, ty, op: IntBinOp::Xor, lhs: y, rhs: c })
+                }
+            } else {
+                if self.r.one_in(3) {
+                    self.load(pool);
+                }
+                self.get(pool, ty)
+            };
+            vals.push(val);
+        }
+        let at_once = self.r.one_in(2);
+        for (&j, &val) in order.iter().zip(&vals) {
+            if self.r.one_in(40) {
+                continue;
+            }
+            if !at_once && self.r.one_in(4) {
+                self.load(pool);
+            }
+            let at = first + j;
+            self.arrays[a].lo = self.arrays[a].lo.min(at);
+            self.arrays[a].hi = self.arrays[a].hi.max(at);
+            self.b.out(Inst::Store { ty, ptr, off: (at * ty.bytes() as i64) as i32, val });
+        }
+        self.arrays[a].written = true;
+    }
+
+    fn cond(&mut self, pool: &Pool) -> Val {
+        let ty = if self.r.one_in(3) { self.r.pick(&INTS) } else { self.main };
+        if ty.is_float() {
+            let (lhs, rhs, op) = (self.get(pool, ty), self.get(pool, ty), self.r.pick(&FCMPS));
+            return self.b.push(Ty::I8, |dst| Inst::FCmp { dst, ty, op, lhs, rhs });
+        }
+        let (lhs, op) = (self.get(pool, ty), self.r.pick(&ICMPS));
+        if self.r.one_in(2) {
+            let imm = self.r.below(200) & ty.mask_u64();
+            return self.b.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty, op, lhs, imm });
+        }
+        let rhs = self.get(pool, ty);
+        self.b.push(Ty::I8, |dst| Inst::ICmp { dst, ty, op, lhs, rhs })
+    }
+
+    fn step(&mut self, pool: &mut Pool) {
+        let ty = if self.r.one_in(4) {
+            self.r.pick(&[Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::F32, Ty::F64])
+        } else {
+            self.main
+        };
+        let v = match self.r.below(12) {
+            0..=4 if ty.is_float() => {
+                let op = self.r.pick(&[FltBinOp::FAdd, FltBinOp::FSub, FltBinOp::FMul, FltBinOp::FDiv]);
+                let (lhs, rhs) = (self.get(pool, ty), self.get(pool, ty));
+                self.b.push(ty, |dst| Inst::FltBin { dst, ty, op, lhs, rhs })
+            }
+            0..=3 => {
+                use IntBinOp::*;
+                let op = self.r.pick(&[Add, Sub, And, Or, Xor, Add, Sub, Mul, Shl, LShr, AShr]);
+                let (lhs, rhs) = (self.get(pool, ty), self.get(pool, ty));
+                self.b.push(ty, |dst| Inst::IntBin { dst, ty, op, lhs, rhs })
+            }
+            4 => {
+                use IntBinOp::*;
+                let op = self.r.pick(&[Add, Mul, And, Shl, LShr, AShr, Ror, Xor]);
+                let (lhs, imm) = (self.get(pool, ty), self.r.below(ty.bits() as u64));
+                self.b.push(ty, |dst| Inst::IntBinImm { dst, ty, op, lhs, imm })
+            }
+            5 if ty.is_float() => {
+                let src = self.get(pool, ty);
+                self.b.push(ty, |dst| Inst::FltUn { dst, ty, op: FltUnOp::FNeg, src })
+            }
+            5 => {
+                let ops = [IntUnOp::Neg, IntUnOp::Not, IntUnOp::Popcnt];
+                let ops = if ty.bits() < 32 { &ops[..2] } else { &ops };
+                let (src, op) = (self.get(pool, ty), self.r.pick(ops));
+                self.b.push(ty, |dst| Inst::IntUn { dst, ty, op, src })
+            }
+            6 | 7 => {
+                let cond = self.cond(pool);
+                let (tval, fval) = (self.get(pool, ty), self.get(pool, ty));
+                self.b.push(ty, |dst| Inst::Select { dst, ty, cond, tval, fval })
+            }
+            8 | 9 => self.convert(pool),
+            _ => {
+                // Minimum or maximum, as `if a < b { a } else { b }`.
+                let (a, b) = (self.get(pool, ty), self.get(pool, ty));
+                let (c, x, y) = if self.r.one_in(2) { (ty, a, b) } else { (ty, b, a) };
+                let cond = if c.is_float() {
+                    self.b.push(Ty::I8, |dst| Inst::FCmp { dst, ty, op: FCmpOp::Lt, lhs: a, rhs: b })
+                } else {
+                    let op = self.r.pick(&[ICmpOp::ULt, ICmpOp::SLt, ICmpOp::UGe, ICmpOp::SGt]);
+                    self.b.push(Ty::I8, |dst| Inst::ICmp { dst, ty, op, lhs: a, rhs: b })
+                };
+                self.b.push(ty, |dst| Inst::Select { dst, ty, cond, tval: x, fval: y })
+            }
+        };
+        pool.push(v);
+    }
+
+    fn convert(&mut self, pool: &Pool) -> Val {
+        let ty = if self.r.one_in(3) { self.r.pick(&INTS) } else { self.main };
+        let src = self.get(pool, ty);
+        let src_ty = self.b.f.val_ty(src);
+        let signed = self.r.one_in(2);
+        if src_ty.is_float() {
+            return match self.r.below(3) {
+                0 if src_ty == Ty::F32 => self.b.push(Ty::F64, |dst| Inst::FpExt { dst, src }),
+                0 => self.b.push(Ty::F32, |dst| Inst::FpTrunc { dst, src }),
+                _ => {
+                    let dst_ty = self.r.pick(&INTS);
+                    self.b.push(dst_ty, |dst| Inst::FltToInt { dst, dst_ty, src_ty, signed, src })
+                }
+            };
+        }
+        if self.r.one_in(4) {
+            let dst_ty = self.r.pick(&[Ty::F32, Ty::F64]);
+            return self.b.push(dst_ty, |dst| Inst::IntToFlt { dst, dst_ty, src_ty, signed, src });
+        }
+        let dst_ty = self.r.pick(&INTS);
+        if dst_ty.bits() < src_ty.bits() {
+            self.b.push(dst_ty, |dst| Inst::Trunc { dst, dst_ty, src_ty, src })
+        } else if dst_ty == src_ty {
+            src
+        } else if signed {
+            self.b.push(dst_ty, |dst| Inst::SExt { dst, dst_ty, src_ty, src })
+        } else {
+            self.b.push(dst_ty, |dst| Inst::ZExt { dst, dst_ty, src_ty, src })
+        }
+    }
+
+    /// `if c { .. } else { .. }` with values and accumulators that join after it.
+    fn branch(&mut self, pool: &mut Pool, accs: &mut [Val]) {
+        let c = self.cond(pool);
+        let (t, e, j) = (self.b.block(), self.b.block(), self.b.block());
+        let one_sided = self.r.one_in(2);
+        let from = self.b.cur;
+        self.b.end(Terminator::BrIf { cond: c, then_bb: t, else_bb: if one_sided { j } else { e } }, t);
+        let arm = |s: &mut Self, run: bool| {
+            let mut p = pool.clone();
+            let mut a = accs.to_vec();
+            if run {
+                for _ in 0..1 + s.r.below(3) {
+                    match s.r.below(8) {
+                        0 => s.load(&mut p),
+                        1 => s.store(&p),
+                        _ => s.step(&mut p),
+                    }
+                }
+                for x in &mut a {
+                    if s.r.one_in(2) {
+                        *x = s.accumulate(&p, *x);
+                    }
+                }
+            }
+            (*p.last().unwrap(), a, s.b.cur)
+        };
+        let (x, xa, xb) = arm(self, true);
+        self.b.end(Terminator::Jump(j), if one_sided { j } else { e });
+        let (y, ya, yb) = if one_sided {
+            (*pool.last().unwrap(), accs.to_vec(), from)
+        } else {
+            let r = arm(self, true);
+            self.b.end(Terminator::Jump(j), j);
+            r
+        };
+        if self.b.f.val_ty(x) == self.b.f.val_ty(y) {
+            let ty = self.b.f.val_ty(x);
+            pool.push(self.b.phi(j, ty, vec![(xb, x), (yb, y)]));
+        }
+        for (i, a) in accs.iter_mut().enumerate() {
+            if xa[i] != ya[i] {
+                let ty = self.b.f.val_ty(*a);
+                *a = self.b.phi(j, ty, vec![(xb, xa[i]), (yb, ya[i])]);
+            }
+        }
+        if one_sided {
+            self.b.f.blocks[e.index()].term = Terminator::Unreachable;
+        }
+    }
+
+    /// `acc op something`, always the same operation for one type.
+    fn accumulate(&mut self, pool: &Pool, acc: Val) -> Val {
+        let ty = self.b.f.val_ty(acc);
+        let x = if !ty.is_float() && self.r.one_in(2) {
+            let c = self.cond(pool);
+            match ty {
+                Ty::I8 => c,
+                _ => self.b.push(ty, |dst| Inst::ZExt { dst, dst_ty: ty, src_ty: Ty::I8, src: c }),
+            }
+        } else {
+            self.get(pool, ty)
+        };
+        if ty.is_float() {
+            let op = if self.r.one_in(5) { FltBinOp::FSub } else { FltBinOp::FAdd };
+            return self.b.push(ty, |dst| Inst::FltBin { dst, ty, op, lhs: acc, rhs: x });
+        }
+        match (acc.0 ^ self.main.bits()) % 7 {
+            0..=2 => {
+                let op = if self.r.one_in(4) { IntBinOp::Sub } else { IntBinOp::Add };
+                self.b.push(ty, |dst| Inst::IntBin { dst, ty, op, lhs: acc, rhs: x })
+            }
+            3 => {
+                let op = self.r.pick(&[IntBinOp::Or, IntBinOp::And, IntBinOp::Xor, IntBinOp::Mul]);
+                self.b.push(ty, |dst| Inst::IntBin { dst, ty, op, lhs: x, rhs: acc })
+            }
+            4 => {
+                let c = self.cond(pool);
+                let k = self.b.konst(ty, 77);
+                self.b.push(ty, |dst| Inst::Select { dst, ty, cond: c, tval: k, fval: acc })
+            }
+            _ => {
+                let op = self.r.pick(&[ICmpOp::ULt, ICmpOp::SGt]);
+                let c = self.b.push(Ty::I8, |dst| Inst::ICmp { dst, ty, op, lhs: x, rhs: acc });
+                self.b.push(ty, |dst| Inst::Select { dst, ty, cond: c, tval: x, fval: acc })
+            }
+        }
+    }
+}
+
+pub fn random_case(r: &mut Rng) -> Case {
+    let mut b = Builder { f: SsaFn::new(0, "case".into()), cur: BlockId::ENTRY };
+    b.block();
+    let tys = [Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::I64, Ty::I64, Ty::Ptr, Ty::I64];
+    let params: Vec<Val> = tys.iter().map(|&t| b.f.new_val(t)).collect();
+    b.f.params = params.iter().enumerate().map(|(i, &v)| (AbiReg::Gpr(i as u8), tys[i], v)).collect();
+    let defs = b.f.params.iter().map(|&(reg, ty, dst)| Inst::Param { dst, ty, reg });
+    b.f.blocks[0].insts = defs.collect();
+    let (n, m, res, x) = (params[4], params[5], params[6], params[7]);
+    let main = r.pick(&[Ty::I8, Ty::I8, Ty::I16, Ty::I32, Ty::I32, Ty::I64, Ty::F32, Ty::F64]);
+    let arrays: Vec<Array> = (0..1 + r.below(4))
+        .map(|_| {
+            let ty = if r.one_in(4) { r.pick(&[Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::F32, Ty::F64]) } else { main };
+            let step = if r.one_in(4) { r.pick(&[-1, 0, 2, 3, 4, -2]) } else { 1 };
+            Array { ty, step, lo: 0, hi: 0, written: false }
+        })
+        .collect();
+    // Invariants: `x` in every type.
+    let mut pool: Pool = Vec::new();
+    for ty in [Ty::I8, Ty::I32] {
+        pool.push(b.push(ty, |dst| Inst::Trunc { dst, dst_ty: ty, src_ty: Ty::I64, src: x }));
+    }
+    pool.push(b.push(Ty::F32, |dst| Inst::IntToFlt { dst, dst_ty: Ty::F32, src_ty: Ty::I64, signed: true, src: x }));
+    let inits: Vec<Val> = (0..r.below(3))
+        .map(|_| {
+            let ty = if r.one_in(2) { main } else { r.pick(&[Ty::I32, Ty::I64, Ty::I64]) };
+            let k = if ty.is_float() { 0 } else { r.below(3) };
+            b.konst(ty, k)
+        })
+        .collect();
+    let bumped = r.one_in(3);
+    let top = r.one_in(3);
+    let two_exits = r.one_in(5);
+    let zero = b.konst(Ty::I64, 0);
+    let (pre, head, exit) = (b.block(), b.block(), b.block());
+    let entry = b.cur;
+    // A bottom-tested loop has the test for no iterations in front.
+    b.end(
+        if top {
+            Terminator::Jump(pre)
+        } else {
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: n, imm: 0, then_bb: exit, else_bb: pre }
+        },
+        pre,
+    );
+    b.end(Terminator::Jump(head), head);
+    let i = b.phi(head, Ty::I64, vec![(pre, zero)]);
+    let accs: Vec<Val> = inits.iter().map(|&v| b.phi(head, b.f.val_ty(v), vec![(pre, v)])).collect();
+    let mut ptrs = Vec::new();
+    if bumped {
+        for a in 0..arrays.len() {
+            ptrs.push(b.phi(head, Ty::Ptr, vec![(pre, params[a])]));
+        }
+    }
+    let mut leaves: Vec<(BlockId, Vec<Val>)> = Vec::new();
+    if top {
+        let body = b.block();
+        leaves.push((head, accs.clone()));
+        b.end(Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: i, rhs: n, then_bb: body, else_bb: exit }, body);
+    }
+    let mut at = Vec::new();
+    for (a, arr) in arrays.iter().enumerate() {
+        if bumped {
+            at.push(ptrs[a]);
+        } else {
+            let imm = (arr.step * arr.ty.bytes() as i64) as u64;
+            let o = b.push(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Mul, lhs: i, imm });
+            let base = params[a];
+            at.push(b.push(Ty::Ptr, |dst| Inst::PtrIdx { dst, base, idx: o, scale: 0 }));
+        }
+    }
+    if r.one_in(3) {
+        let ty = r.pick(&INTS);
+        pool.push(if ty == Ty::I64 {
+            i
+        } else {
+            b.push(ty, |dst| Inst::Trunc { dst, dst_ty: ty, src_ty: Ty::I64, src: i })
+        });
+    }
+    // The counter's increment, and what a reduction has so far.
+    if r.one_in(6) {
+        pool.push(b.push(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: i, imm: 1 }));
+    }
+    let shown = r.one_in(12);
+    if shown {
+        pool.extend(accs.first());
+    }
+    let mut g = Body { b: &mut b, r, arrays, at, main };
+    let mut now = accs.clone();
+    g.load(&mut pool);
+    for _ in 0..1 + g.r.below(3) {
+        match g.r.below(6) {
+            0 | 1 => g.load(&mut pool),
+            2 if g.r.one_in(2) => g.store_struct(&mut pool),
+            2 => g.store(&pool),
+            3 => g.branch(&mut pool, &mut now),
+            _ => {
+                for _ in 0..1 + g.r.below(3) {
+                    g.step(&mut pool);
+                }
+            }
+        }
+    }
+    if two_exits {
+        let go = g.b.block();
+        leaves.push((g.b.cur, now.clone()));
+        // The counter, a multiple of it (which may step past `m`), or a pointer that never is null.
+        let (lhs, rhs) = match g.r.below(4) {
+            0 | 1 => (i, m),
+            2 => {
+                let imm = 2 + g.r.below(3);
+                let ty = Ty::I64;
+                (g.b.push(ty, |dst| Inst::IntBinImm { dst, ty, op: IntBinOp::Mul, lhs: i, imm }), m)
+            }
+            _ => {
+                let src = g.at[0];
+                (g.b.push(Ty::I64, |dst| Inst::Bitcast { dst, dst_ty: Ty::I64, src }), zero)
+            }
+        };
+        g.b.end(Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs, rhs, then_bb: exit, else_bb: go }, go);
+    }
+    if shown {
+        pool.extend(now.first());
+    }
+    if g.r.one_in(2) || accs.is_empty() {
+        if g.r.one_in(3) { g.store_struct(&mut pool) } else { g.store(&pool) }
+    }
+    for a in &mut now {
+        if g.r.one_in(2) {
+            *a = g.accumulate(&pool, *a);
+        }
+    }
+    let arrays = g.arrays;
+    let next = b.push(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: i, imm: 1 });
+    let bumps: Vec<Val> = ptrs
+        .iter()
+        .zip(&arrays)
+        .map(|(&p, a)| {
+            let imm = (a.step * a.ty.bytes() as i64) as u64;
+            b.push(Ty::Ptr, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: p, imm })
+        })
+        .collect();
+    let mut latch = b.cur;
+    if top {
+        b.end(Terminator::Jump(head), exit);
+    } else {
+        leaves.push((latch, now.clone()));
+        let back = if r.one_in(2) { b.block() } else { head };
+        b.end(
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: next, rhs: n, then_bb: exit, else_bb: back },
+            exit,
+        );
+        if back != head {
+            latch = back;
+            b.f.blocks[back.index()].term = Terminator::Jump(head);
+        }
+    }
+    for (k, v) in std::iter::once(next).chain(now.iter().copied()).chain(bumps).enumerate() {
+        b.f.blocks[head.index()].phis[k].args.push((latch, v));
+    }
+    // Results: the accumulators, and the last `i` that is known.
+    for (k, &init) in inits.iter().enumerate() {
+        let ty = b.f.val_ty(init);
+        let mut args: Vec<(BlockId, Val)> = leaves.iter().map(|(b, v)| (*b, v[k])).collect();
+        if !top {
+            args.push((entry, init));
+        }
+        let v = b.phi(exit, ty, args);
+        b.out(Inst::Store { ty, ptr: res, off: 8 * k as i32, val: v });
+    }
+    if !top && !two_exits && r.one_in(2) {
+        let v = b.phi(exit, Ty::I64, vec![(latch_of(&b.f, exit, entry), next), (entry, n)]);
+        b.out(Inst::Store { ty: Ty::I64, ptr: res, off: 24, val: v });
+    }
+    b.f.blocks[exit.index()].term = Terminator::Ret(Vec::new());
+    crate::sccp::simplify_cfg(&mut b.f);
+    Case { f: b.f, arrays }
+}
+
+fn latch_of(f: &SsaFn, exit: BlockId, entry: BlockId) -> BlockId {
+    f.preds()[exit.index()].iter().copied().find(|&b| b != entry).expect("the latch")
+}
+
+fn fill(r: &mut Rng, ty: Ty, out: &mut [u8]) {
+    for c in out.chunks_mut(ty.bytes() as usize) {
+        let v = match (ty, r.below(8)) {
+            (Ty::F32, 0) => f32::NAN.to_bits() as u64,
+            (Ty::F32, _) => ((r.below(64) as f32 - 30.0) / 4.0).to_bits() as u64,
+            (Ty::F64, 0) => f64::INFINITY.to_bits(),
+            (Ty::F64, _) => ((r.below(64) as f64 - 30.0) / 4.0).to_bits(),
+            (_, 0) => u64::MAX,
+            (_, 1) => 1 << (ty.bits() - 1),
+            (_, 2) => ty.mask_u64() >> 1,
+            (_, 3) => 0,
+            (_, 4 | 5) => r.below(200),
+            _ => r.next() | r.next() << 48,
+        };
+        c.copy_from_slice(&v.to_le_bytes()[..c.len()]);
+    }
+}
+
+/// Memory with exactly the bytes that `n` iterations may touch, and the arguments.
+pub fn setup(r: &mut Rng, c: &Case, n: u64, base: u64) -> (Vec<Region>, Vec<u128>) {
+    let mut args = vec![base; 8];
+    let mut regions = Vec::new();
+    let extent = |a: &Array| {
+        let (s, last) = (a.ty.bytes() as i64, a.step * (n.max(1) as i64 - 1));
+        ((a.lo + last.min(0)) * s, (a.hi + 1 + last.max(0)) * s)
+    };
+    let mut at = base;
+    if r.one_in(2) && c.arrays.len() > 1 {
+        // All in one piece, close together: they may overlap.
+        let start: Vec<i64> = c
+            .arrays
+            .iter()
+            .map(|a| (r.below(80) as i64 - 40) * if r.one_in(4) { 1 } else { a.ty.bytes() as i64 })
+            .collect();
+        let lo = c.arrays.iter().zip(&start).map(|(a, s)| s + extent(a).0).min().unwrap();
+        let hi = c.arrays.iter().zip(&start).map(|(a, s)| s + extent(a).1).max().unwrap();
+        let mut data = vec![0; (hi - lo) as usize];
+        fill(r, c.arrays[0].ty, &mut data);
+        regions.push(Region { base: at, data, writable: true });
+        for (i, s) in start.iter().enumerate() {
+            args[i] = at + (s - lo) as u64;
+        }
+    } else {
+        for (i, a) in c.arrays.iter().enumerate() {
+            let (lo, hi) = extent(a);
+            let mut data = vec![0; (hi - lo) as usize];
+            fill(r, a.ty, &mut data);
+            args[i] = (at as i64 - lo) as u64;
+            at += data.len() as u64 + 64 + r.below(8);
+            regions.push(Region { base: args[i].wrapping_add(lo as u64), data, writable: a.written });
+        }
+    }
+    let res = base + (1 << 20);
+    regions.push(Region { base: res, data: vec![0; 32], writable: true });
+    args[4] = n;
+    args[5] = if r.one_in(2) { r.below(70) } else { u64::MAX };
+    args[6] = res;
+    args[7] = r.pick(&[0, 1, 5, u64::MAX, 200, 1 << 31]);
+    (regions, args.into_iter().map(|a| a as u128).collect())
+}
+
+/// What of `regions` the accesses `seen` prove to be there: the 64-byte blocks with an access, writable only if some
+/// access stores to the region. A program may rely on no more, whatever its conditions are.
+fn needed(regions: &[Region], seen: &[(u64, usize, bool)]) -> Vec<Region> {
+    let mut out = Vec::new();
+    for r in regions {
+        let end = r.base + r.data.len() as u64;
+        let mine: Vec<_> = seen.iter().filter(|a| a.0 >= r.base && a.0 < end).collect();
+        let writable = mine.iter().any(|a| a.2);
+        let blocks: std::collections::BTreeSet<u64> =
+            mine.iter().flat_map(|a| a.0 / 64..=(a.0 + a.1 as u64 - 1) / 64).collect();
+        let mut last: Option<Region> = None;
+        for b in blocks {
+            let (from, to) = ((b * 64).max(r.base), (b * 64 + 64).min(end));
+            let data = &r.data[(from - r.base) as usize..(to - r.base) as usize];
+            match &mut last {
+                Some(l) if l.base + l.data.len() as u64 == from => l.data.extend_from_slice(data),
+                _ => out.extend(last.replace(Region { base: from, data: data.to_vec(), writable })),
+            }
+        }
+        out.extend(last);
+    }
+    out
+}
+
+/// Vectorizes `cases` random loops with `uf` vectors per round and compares. Returns how many were vectorized and why
+/// the others were not.
+fn compare(seed: u64, cases: usize, target: OptTarget, uf: Option<u32>) -> (usize, BTreeMap<&'static str, usize>) {
+    let mut done = 0;
+    let mut whys = BTreeMap::new();
+    for c in 0..cases {
+        let mut r = Rng(seed ^ (c as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut case = random_case(&mut r);
+        // As the passes before leave it: with the test at the bottom, behind a copy of the test.
+        if c % 2 == 0 && crate::rotate::run(&mut case.f) > 0 {
+            crate::sccp::run(&mut case.f);
+        }
+        case.f.verify().unwrap_or_else(|e| panic!("case {c}: {e}\n{}", crate::dump::text(&case.f)));
+        let mut v = case.f.clone();
+        let n = vectorize_loops(&mut v, target, uf, &mut |_, _, why| {
+            if let Some(w) = why {
+                *whys.entry(w).or_insert(0) += 1;
+            }
+        });
+        if n == 0 {
+            assert_eq!((v.blocks.len(), v.val_ty.len()), (case.f.blocks.len(), case.f.val_ty.len()));
+            continue;
+        }
+        done += 1;
+        v.verify().unwrap_or_else(|e| panic!("case {c}: {e}\n{}", crate::dump::text(&v)));
+        for n in 0..68 {
+            // All counts for one case in a few, some for the others.
+            if c % 8 != 0 && r.below(4) != 0 {
+                continue;
+            }
+            let (regions, args) = setup(&mut r, &case, n, 0x10_0000);
+            let mut a = Mem::new(regions.clone());
+            let want = run(&case.f, &args, &mut a, 100_000);
+            let mut b = Mem::new(needed(&regions, &a.1));
+            let after = needed(&a.0, &a.1);
+            let got = run(&v, &args, &mut b, 200_000);
+            let show =
+                || format!("case {c}, n {n}, seed {seed}\n{}\n{}", crate::dump::text(&case.f), crate::dump::text(&v));
+            let want = want.unwrap_or_else(|e| panic!("the loop itself: {e}\n{}", show()));
+            let got = got.unwrap_or_else(|e| panic!("vectorized: {e}\n{}", show()));
+            assert_eq!(want.end, End::Ret(Vec::new()));
+            assert_eq!(want.end, got.end, "{}", show());
+            assert!(after == b.0, "memory differs, {}", show());
+        }
+    }
+    (done, whys)
+}
+
+#[test]
+fn random_loops_compute_the_same() {
+    let mut whys: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut done = 0;
+    for (i, uf) in [1, 2, 4].into_iter().enumerate() {
+        let (d, w) = compare(77 + i as u64, 1500, OptTarget::Arm64Macos, Some(uf));
+        done += d;
+        w.into_iter().for_each(|(k, n)| *whys.entry(k).or_insert(0) += n);
+    }
+    eprintln!("{done} vectorized; not: {whys:#?}");
+    assert!(done > 1500, "{done}");
+}
+
+#[test]
+fn random_loops_for_x86_compute_the_same() {
+    let (done, whys) = compare(5, 1500, OptTarget::X86_64Linux, Some(2));
+    eprintln!("{done} vectorized; not: {whys:#?}");
+}
+
+#[test]
+fn show_case() {
+    let k: usize = std::env::var("CASE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let mut r = Rng(5 ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut c = random_case(&mut r);
+    if std::env::var("ROTATE").is_ok() {
+        crate::rotate::run(&mut c.f);
+        crate::sccp::run(&mut c.f);
+    }
+    eprintln!("{}", crate::dump::text(&c.f));
+    let mut f = c.f.clone();
+    vectorize_loops(&mut f, OptTarget::Arm64Macos, Some(2), &mut |_, _, why| eprintln!("{why:?}"));
+    eprintln!("{}", crate::dump::text(&f));
+}

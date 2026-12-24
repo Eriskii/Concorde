@@ -322,7 +322,11 @@ fn for_each_phys_def(inst: &MInst, mut f: impl FnMut(u8, bool)) {
         | MInst::VecBin { dst, .. }
         | MInst::VecUn { dst, .. }
         | MInst::VecBsl { dst, .. }
-        | MInst::VecInsert { dst, .. } => g(*dst, false),
+        | MInst::VecInsert { dst, .. }
+        | MInst::Neon1 { dst, .. }
+        | MInst::Neon2 { dst, .. }
+        | MInst::NeonAcc { dst, .. }
+        | MInst::VecMovi { dst, .. } => g(*dst, false),
         MInst::Mov { dst, class, .. } => g(*dst, *class == RegClass::Gpr),
         MInst::FMovGpr { dst, to_fpr, .. } => g(*dst, !*to_fpr),
         MInst::LoadStackParam { dst, size, .. }
@@ -387,6 +391,10 @@ fn for_each_gpr_use(inst: &MInst, mut f: impl FnMut(u8)) {
         | MInst::VecBsl { .. }
         | MInst::VecExtract { .. }
         | MInst::VecReduceAdd { .. }
+        | MInst::Neon1 { .. }
+        | MInst::Neon2 { .. }
+        | MInst::NeonAcc { .. }
+        | MInst::VecMovi { .. }
         | MInst::Jump(_)
         | MInst::BCond { .. }
         | MInst::Ret { .. }
@@ -910,7 +918,7 @@ fn update_block_state(
         MInst::AtomicStore { .. } | MInst::Fence { .. } | MInst::StrReg { .. } => {
             sp_cache.clear();
         }
-        MInst::VecBsl { .. } | MInst::VecInsert { .. } | MInst::VecReduceAdd { .. } => {
+        MInst::VecBsl { .. } | MInst::VecInsert { .. } | MInst::VecReduceAdd { .. } | MInst::NeonAcc { .. } => {
             clear_scratch_fpr(fpr_spill, sp_cache);
         }
         MInst::StrImm { size, base, off, .. } => {
@@ -3915,6 +3923,10 @@ fn rewrite_safe_gpr_uses(inst: &mut MInst, copy_src: &[u8; 29]) {
         | MInst::VecBsl { .. }
         | MInst::VecExtract { .. }
         | MInst::VecReduceAdd { .. }
+        | MInst::Neon1 { .. }
+        | MInst::Neon2 { .. }
+        | MInst::NeonAcc { .. }
+        | MInst::VecMovi { .. }
         | MInst::LdpPost { .. }
         | MInst::LdrPost { .. }
         | MInst::StrPost { .. }

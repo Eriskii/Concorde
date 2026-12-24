@@ -38,13 +38,30 @@ impl<T> DisjointMut<T> {
 }
 
 pub mod attrs;
+pub mod classes;
+pub mod clone;
+pub mod cond;
+pub mod dump;
+#[cfg(test)]
+mod interp;
+#[cfg(test)]
+mod testgen;
+pub mod loops;
+pub mod lsr;
+pub mod ranges;
+pub mod rotate;
+pub mod scev;
 pub mod check;
 pub mod emit_a64;
+#[cfg(test)]
+mod exec;
 pub mod gvn;
+pub mod idiom;
 pub mod inline;
 pub mod ipra;
 pub mod ir;
 pub mod isel;
+pub mod isel_vec;
 pub mod layout;
 pub mod lift;
 pub mod loop_opt;
@@ -57,9 +74,16 @@ pub mod regalloc;
 pub mod runcheck;
 pub mod sccp;
 pub mod sched_a64;
+pub mod sink;
 pub mod sroa;
+pub mod split;
+pub mod states;
+pub mod sums;
 pub mod timing;
+pub mod ub;
 mod verify;
+pub mod unroll;
+pub mod vectorize;
 pub mod x64;
 
 pub use ir::{Block, BlockId, DomTree, Inst, Phi, SlotId, SsaFn, StackSlot, Terminator, Ty, Val};
@@ -92,7 +116,7 @@ pub struct OptConfig {
     pub opt_mode: u8,
     /// Native backend target (all targets share Stages 1–4 Fat-LTO SSA + Wave 65 Stage 3.5 `SsaFn` superopt).
     pub target: OptTarget,
-    /// Enable aggressive `-O3`/`-O4` loop unrolling and 128-bit SIMD auto-vectorization.
+    /// Enable 128-bit SIMD vectorization, and from `-O3` on loop unrolling.
     pub vectorize: bool,
     /// Enable whole-program Fat-LTO cross-crate SSA inlining.
     pub fat_lto_inline: bool,
@@ -117,7 +141,7 @@ impl OptConfig {
         OptConfig {
             opt_mode,
             target,
-            vectorize: matches!(opt_mode, 3 | 4),
+            vectorize: matches!(opt_mode, 2 | 3 | 4),
             fat_lto_inline: opt_mode >= 1,
             hot_cold_layout: opt_mode >= 1,
             stats,
@@ -297,6 +321,7 @@ where
         }
     });
     stats.lifted_fns = lifted_cnt.load(Ordering::Relaxed);
+    dump::all(&fns, "lift");
     stats.lift_ms = t_lift.elapsed().as_secs_f64() * 1000.0;
     timing::phase("1 lift, clean up", t_lift);
     timing::census("lifted", &fns);
@@ -468,6 +493,7 @@ where
         }
     }
     stats.inline_ms = t_inl.elapsed().as_secs_f64() * 1000.0;
+    dump::all(&fns, "inline");
 
     timing::census("inlined", &fns);
     let t_attrs = Instant::now();
@@ -561,7 +587,9 @@ where
         for r in 0..rounds {
             let mut ch = false;
             let skip_redundant_r0 = r == 0 && !modified_after_mid && s_tot == 0 && p_tot == 0;
-            if !skip_redundant_r0 {
+            let ub_ch = cfg.opt_mode >= 2 && check::pass(f, "ub", |f| ub::run(f, false));
+            ch |= ub_ch;
+            if !skip_redundant_r0 || ub_ch {
                 if !bisect.skip_sccp {
                     ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
                 }
@@ -578,8 +606,8 @@ where
                 false
             };
             // When `mem_opt` forwards `sret_copy`/`field_once_written`/`RLE` loads in `r == 0`, fold & CSE them via
-            // `sccp + gvn` BEFORE `loop_opt` runs `run_bce -> vectorize -> unroll -> loop_rotation` so `run_bce` and
-            // `try_vectorize_loop` see 100% clean SSA bounds before loop shapes are rotated or unrolled!
+            // `sccp + gvn` BEFORE `loop_opt` runs `ranges -> vectorize -> unroll -> loop_rotation` so `ranges` and
+            // `vectorize` see 100% clean SSA bounds before loop shapes are rotated or unrolled!
             let mut post_mem_ch = false;
             if r == 0 && mem_ch && cfg.opt_mode >= 2 {
                 if !bisect.skip_sccp {
@@ -589,6 +617,34 @@ where
                     post_mem_ch |= gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
                 }
             }
+            // Fields beside arrays that are indexed, as values: the counter of `for x in [a, b, c]`.
+            // Tables that are copied to the stack to be read there: the constant itself.
+            if cfg.opt_mode >= 2 && !bisect.skip_mem2reg && !bisect.skip_gvn && !bisect.skip_sccp {
+                let clean = |g: &mut SsaFn| {
+                    mem2reg::run(g);
+                    sccp::run_with_all_data(g, vt_opt, rodata_opt, ro_post_opt);
+                    gvn::run_with_attrs(g, cfg.opt_mode, fn_attrs_opt);
+                };
+                let constant = |kind, off: i64, len| match kind {
+                    ir::GlobalKind::Rodata(o) => {
+                        off >= 0 && rodata_opt.is_some_and(|r| o as i64 + off + len <= r.len() as i64)
+                    }
+                    ir::GlobalKind::Data(o) => ro_post_opt.is_some_and(|d| d.never_written(o, off, len)),
+                    _ => false,
+                };
+                if check::pass(f, "split", |f| split::run(f, constant, clean)) {
+                    post_mem_ch = true;
+                    if !bisect.skip_sroa && sroa::run_with_attrs(f, fn_attrs_opt) > 0 {
+                        mem2reg::run(f);
+                        gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+                    }
+                }
+            }
+            // `ranges` (in `gvn`) has used what unreachable arms say about their conditions.
+            if cfg.opt_mode >= 2 && check::pass(f, "ub.arms", |f| ub::run(f, true)) {
+                post_mem_ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
+            }
+            dump::stage(f, "before loop_opt");
             let mut ls_changed = false;
             if !bisect.skip_loop_opt && cfg.opt_mode >= 2 {
                 let ls = loop_opt::run_with_attrs(f, &cfg, fn_attrs_opt);
@@ -596,6 +652,16 @@ where
                 vec_cnt.fetch_add(ls.vectorized_loops, Ordering::Relaxed);
                 bce_cnt.fetch_add(ls.bce_removed, Ordering::Relaxed);
                 tce_cnt.fetch_add(ls.tce_applied, Ordering::Relaxed);
+                dump::stage(f, "after loop_opt");
+                // An array on the stack that a loop went through may be read and written at known places now.
+                if ls.unrolled > 0 && !bisect.skip_sroa && !bisect.skip_mem2reg && f.slots.iter().any(|s| !s.dead) {
+                    if !bisect.skip_gvn {
+                        gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+                    }
+                    if sroa::run_with_attrs(f, fn_attrs_opt) > 0 {
+                        mem2reg::run(f);
+                    }
+                }
             }
             let post_gvn_ch = mem_ch || post_mem_ch || ls_changed;
             ch |= post_gvn_ch;
@@ -604,6 +670,9 @@ where
                 break;
             }
         }
+        if !bisect.skip_loop_opt {
+            need_final_cleanup |= loop_opt::finish(f, &cfg);
+        }
         if cfg.opt_mode >= 2 && need_final_cleanup {
             if !bisect.skip_sccp {
                 sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
@@ -611,6 +680,10 @@ where
             if !bisect.skip_gvn {
                 gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
             }
+        }
+        // Last of all: nothing below reads what a comparison is about.
+        if cfg.opt_mode >= 2 && !f.is_cold {
+            classes::finish(f);
         }
         if !bisect.skip_layout {
             layout::order_blocks_with_cold(f, cold_fns_ref, imports_ref);
@@ -626,6 +699,7 @@ where
     timing::phase("3 middle", t_mid);
     timing::census("optimized", &fns);
 
+    dump::all(&fns, "final");
     // Stage 3.5: Optional post-mid-end hook (Wave 65 SOTA superoptimizer directly on native `SsaFn`s).
     post_mid_hook(&mut fns, &cfg);
     check::finish(&fns);

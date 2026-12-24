@@ -11,7 +11,7 @@ use concorde_codegen::opcodes::OP_GLOBALADDR;
 use crate::attrs::FnAttrs;
 use crate::inline::compute_fn_op_ranges;
 use crate::ir::{
-    BlockId, CallTarget, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, SsaFn,
+    Block, BlockId, CallTarget, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, SsaFn,
     Terminator, Ty, Val,
 };
 use concorde_cpu::{FxMap, FxSet, shared_pool};
@@ -135,6 +135,7 @@ pub(crate) fn fold_int_un(ty: Ty, op: IntUnOp, src: u64) -> Option<u64> {
             Ty::I32 => (a as u32).swap_bytes() as u64,
             _ => a.swap_bytes(),
         },
+        IntUnOp::Popcnt => a.count_ones() as u64,
     };
     Some(res & mask)
 }
@@ -345,6 +346,13 @@ fn load_rodata_const(rodata: &[u8], base: u32, off: i64, ty: Ty) -> Option<u64> 
     }
 }
 
+fn func_of(m: &ModuleBuf, r: &concorde_codegen::ir::Reloc) -> Option<u32> {
+    match r.target {
+        RelocTarget::Func(fid) if r.addend == 0 && (fid.0 as usize) < m.n_funcs => Some(fid.0),
+        _ => None,
+    }
+}
+
 /// Builds a read-only map `data_byte_off -> FuncId` for immutable Rust vtable method slots (`slot >= 3`)
 /// recorded in `m.vtable_method_relocs` and backed by an unambiguous `RelocTarget::Func` with `addend == 0`.
 pub(crate) fn build_vtable_fn_map(m: &ModuleBuf) -> FxMap<u32, u32> {
@@ -355,10 +363,7 @@ pub(crate) fn build_vtable_fn_map(m: &ModuleBuf) -> FxMap<u32, u32> {
     let mut func_reloc_at: FxMap<u32, Option<u32>> = FxMap::default();
     func_reloc_at.reserve(m.relocs.len());
     for r in &m.relocs {
-        let entry = match r.target {
-            RelocTarget::Func(fid) if r.addend == 0 && (fid.0 as usize) < m.n_funcs => Some(fid.0),
-            _ => None,
-        };
+        let entry = func_of(m, r);
         func_reloc_at
             .entry(r.at)
             .and_modify(|prev| {
@@ -391,6 +396,10 @@ enum UseSite {
 pub(crate) struct ReadOnlyData<'a> {
     data: &'a [u8],
     ro_ranges: Vec<(u32, u32)>,
+    /// The items those are in, whole: also with the addresses in them.
+    ro_items: Vec<(u32, u32)>,
+    /// Places in those items that hold the address of a function, and which, in order: `const F: fn() = ..`.
+    fn_slots: Vec<(u32, u32)>,
 }
 
 impl<'a> ReadOnlyData<'a> {
@@ -409,10 +418,10 @@ impl<'a> ReadOnlyData<'a> {
         let data = m.data.as_slice();
         let data_len = data.len();
         if data_len == 0 || m.n_funcs == 0 {
-            return Self { data, ro_ranges: Vec::new() };
+            return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         }
         let Ok(data_len_u32) = u32::try_from(data_len) else {
-            return Self { data, ro_ranges: Vec::new() };
+            return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         };
 
         let n_funcs = m.n_funcs.min(fns.len());
@@ -471,7 +480,7 @@ impl<'a> ReadOnlyData<'a> {
                 }
             }
             if offs.is_empty() {
-                return Self { data, ro_ranges: Vec::new() };
+                return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
             }
             offs.sort_unstable();
             offs.dedup();
@@ -524,7 +533,7 @@ impl<'a> ReadOnlyData<'a> {
             }
         }
         if abort_all.load(Ordering::Relaxed) {
-            return Self { data, ro_ranges: Vec::new() };
+            return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         }
 
         // 3. Parallel scan across ALL lifted & unlifted functions in the closed program.
@@ -695,15 +704,20 @@ impl<'a> ReadOnlyData<'a> {
         });
 
         if abort_all.load(Ordering::Relaxed) {
-            return Self { data, ro_ranges: Vec::new() };
+            return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         }
 
         // 4. Carve out every 8-byte `m.relocs` slot `[r.at .. r.at + 8)` from immutable items.
+        let mut slots: Vec<(u32, Option<u32>)> = m.relocs.iter().map(|r| (r.at, func_of(m, r))).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let mut fn_slots: Vec<(u32, u32)> = Vec::new();
         let mut reloc_ats: Vec<u32> = m.relocs.iter().map(|r| r.at).collect();
         reloc_ats.sort_unstable();
         reloc_ats.dedup();
 
         let mut ro_ranges: Vec<(u32, u32)> = Vec::new();
+        let mut ro_items: Vec<(u32, u32)> = Vec::new();
         for (i, &(lo, len)) in items.iter().enumerate() {
             if len == 0 || mutable[i].load(Ordering::Relaxed) {
                 continue;
@@ -711,6 +725,16 @@ impl<'a> ReadOnlyData<'a> {
             let hi = lo.saturating_add(len).min(data_len_u32);
             if hi <= lo {
                 continue;
+            }
+            ro_items.push((lo, hi));
+            for s in slots.partition_point(|x| x.0 < lo)..slots.partition_point(|x| x.0.saturating_add(8) <= hi) {
+                let alone = |t: Option<&(u32, Option<u32>)>| t.is_none_or(|t| t.0.abs_diff(slots[s].0) >= 8);
+                if let (at, Some(fid)) = slots[s]
+                    && alone(slots.get(s + 1))
+                    && alone(s.checked_sub(1).and_then(|p| slots.get(p)))
+                {
+                    fn_slots.push((at, fid));
+                }
             }
             let mut cur = lo;
             let mut ri = reloc_ats.partition_point(|&a| a.saturating_add(8) <= lo);
@@ -728,12 +752,25 @@ impl<'a> ReadOnlyData<'a> {
             }
         }
 
-        Self { data, ro_ranges }
+        Self { data, ro_ranges, ro_items, fn_slots }
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.ro_ranges.is_empty()
+        self.ro_ranges.is_empty() && self.fn_slots.is_empty()
+    }
+
+    /// Whether nothing ever writes the `len` bytes from `base + off` on, all in one item.
+    pub(crate) fn never_written(&self, base: u32, off: i64, len: i64) -> bool {
+        let lo = base as i64 + off;
+        let k = self.ro_items.partition_point(|i| i.0 as i64 <= lo);
+        k > 0 && len >= 0 && lo + len <= self.ro_items[k - 1].1 as i64
+    }
+
+    /// The function whose address `base + off` holds, always.
+    fn load_fn(&self, base: u32, off: i64) -> Option<u32> {
+        let at = u32::try_from((base as i64).checked_add(off)?).ok()?;
+        self.fn_slots.binary_search_by_key(&at, |s| s.0).ok().map(|i| self.fn_slots[i].1)
     }
 
     /// Reads an immutable little-endian scalar constant of type `ty` at `base + off` iff the ENTIRE byte range
@@ -1167,6 +1204,10 @@ fn run_sccp(
                             && let Some(&fid) = vt.get(&slot_off)
                         {
                             Lat::FuncAddr(fid)
+                        } else if matches!(ty, Ty::Ptr | Ty::I64)
+                            && let Some(fid) = ro_data.and_then(|ro| ro.load_fn(base, off as i64))
+                        {
+                            Lat::FuncAddr(fid)
                         } else if let Some(val) = ro_data.and_then(|ro| ro.load_const(base, off as i64, ty)) {
                             Lat::Const(val)
                         } else {
@@ -1193,6 +1234,10 @@ fn run_sccp(
                                 && let Some(vt) = vtable_fns
                                 && let Some(slot_off) = (b_off as i64).checked_add(disp).and_then(|v| u32::try_from(v).ok())
                                 && let Some(&fid) = vt.get(&slot_off)
+                            {
+                                Lat::FuncAddr(fid)
+                            } else if matches!(ty, Ty::Ptr | Ty::I64)
+                                && let Some(fid) = ro_data.and_then(|ro| ro.load_fn(b_off, disp))
                             {
                                 Lat::FuncAddr(fid)
                             } else if let Some(val) = ro_data.and_then(|ro| ro.load_const(b_off, disp, ty)) {
@@ -1421,6 +1466,14 @@ fn run_sccp(
             if matches!(inst, Inst::Const { .. } | Inst::Const128 { .. }) {
                 continue;
             }
+            if let Inst::Load { dst, .. } | Inst::LoadIdx { dst, .. } = *inst
+                && let Lat::FuncAddr(fid) = lat[dst.index()]
+                && f.val_ty[dst.index()] == Ty::Ptr
+            {
+                *inst = Inst::GlobalAddr { dst, kind: GlobalKind::Func(fid) };
+                changed = true;
+                continue;
+            }
             if let Some(dst) = inst.dst()
                 && let Lat::Const(c) = lat[dst.index()]
             {
@@ -1564,6 +1617,7 @@ pub(crate) fn simplify_cfg(f: &mut SsaFn) -> bool {
         round |= compact_unreachable_blocks(f);
         round |= simplify_trivial_phis(f);
         round |= thread_empty_jumps(f);
+        round |= drop_empty_blocks(f);
         round |= merge_single_pred_blocks(f);
         if !round {
             break;
@@ -1720,6 +1774,47 @@ fn thread_empty_jumps(f: &mut SsaFn) -> bool {
     changed
 }
 
+/// Takes out blocks `T` that only lead on to an `S` with phis: the edges `P -> T` lead to `S`, unless `P` does already
+/// (`S` could not tell its two edges apart). Instruction selection splits an edge that needs copies.
+fn drop_empty_blocks(f: &mut SsaFn) -> bool {
+    let empty = |b: &Block| b.phis.is_empty() && b.insts.is_empty() && matches!(b.term, Terminator::Jump(_));
+    if !f.blocks[1..].iter().any(empty) {
+        return false;
+    }
+    let mut preds = f.preds();
+    let is_lpad = collect_lpad_targets(f);
+    let mut changed = false;
+    for t in 1..f.blocks.len() {
+        let Terminator::Jump(s) = f.blocks[t].term else { continue };
+        let si = s.index();
+        if !empty(&f.blocks[t])
+            || si == t
+            || is_lpad[t]
+            || is_lpad[si]
+            || f.blocks[si].phis.is_empty()
+            || preds[t].is_empty()
+            || preds[t].iter().any(|p| p.index() == t || preds[si].contains(p))
+        {
+            continue;
+        }
+        let from = std::mem::take(&mut preds[t]);
+        for p in &from {
+            f.blocks[p.index()].term.remap_succs(|x| *x = if x.index() == t { s } else { *x });
+        }
+        for phi in &mut f.blocks[si].phis {
+            if let Some(at) = phi.args.iter().position(|a| a.0.index() == t) {
+                let v = phi.args.remove(at).1;
+                phi.args.extend(from.iter().map(|&p| (p, v)));
+            }
+        }
+        preds[si].retain(|p| p.index() != t);
+        preds[si].extend(from);
+        f.blocks[t].term = Terminator::Unreachable;
+        changed = true;
+    }
+    changed
+}
+
 /// Merges `A -> B` when `A` terminates in `Jump(B)`, `B != ENTRY`, `B` has `A` as its sole predecessor,
 /// `B != A`, and `B` is not a landing pad target.
 fn merge_single_pred_blocks(f: &mut SsaFn) -> bool {
@@ -1798,6 +1893,30 @@ fn merge_single_pred_blocks(f: &mut SsaFn) -> bool {
 mod tests {
     use super::*;
     use crate::ir::Phi;
+
+    /// A hundred phis with one way in, one behind the other, last first: what a loop leaves that was unrolled a hundred
+    /// times and hands a value through.
+    #[test]
+    fn a_long_chain_of_replaced_values() {
+        let mut f = SsaFn::new(0, "chain".into());
+        let blocks: Vec<BlockId> = (0..=101).map(|_| f.new_block()).collect();
+        let vals: Vec<Val> = (0..=101).map(|_| f.new_val(Ty::I64)).collect();
+        let reg = crate::ir::AbiReg::Gpr(0);
+        f.blocks[0].insts.push(Inst::Param { dst: vals[0], ty: Ty::I64, reg });
+        for i in 1..=101 {
+            let args = vec![(blocks[i - 1], vals[i - 1])];
+            f.blocks[i].phis.push(Phi { dst: vals[i], ty: Ty::I64, args });
+            f.blocks[i - 1].term = Terminator::Jump(blocks[i]);
+        }
+        f.blocks[101].term = Terminator::Ret(vec![(reg, Ty::I64, vals[101])]);
+        let mut repl: Vec<Val> = (0..=101).map(|i: u32| Val(i.saturating_sub(1))).collect();
+        let mut g = f.clone();
+        assert!(apply_val_replacements(&mut g, &mut repl));
+        assert!(matches!(&g.blocks[101].term, Terminator::Ret(r) if r[0].2 == vals[0]));
+        run(&mut f);
+        assert_eq!(f.verify(), Ok(()));
+        assert!(matches!(&f.blocks[0].term, Terminator::Ret(r) if r[0].2 == vals[0]));
+    }
 
     #[test]
     fn sccp_folds_constant_branch_and_merges_cfg() {
@@ -2083,6 +2202,8 @@ mod tests {
         assert_eq!(ro_data.load_const(16, 0, Ty::I64), None, "mutable static COUNTER must NEVER fold!");
         assert_eq!(ro_data.load_const(24, 0, Ty::I64), None, "relocated word at off 24 must NEVER fold!");
         assert_eq!(ro_data.load_const(24, 8, Ty::I64), Some(42), "non-relocated field at off 32 must fold!");
+        // The address of a function is known where nobody can have changed it.
+        assert_eq!([ro_data.load_fn(24, 0), ro_data.load_fn(24, 8), ro_data.load_fn(16, 0)], [Some(0), None, None]);
 
         assert!(run_with_all_data(&mut f0, None, None, Some(&ro_data)));
         f0.verify().expect("valid SSA after read-only m.data SCCP");
@@ -2100,5 +2221,17 @@ mod tests {
             f0.blocks[0].insts.iter().any(|i| matches!(i, Inst::Load { dst, .. } if *dst == fn_ptr)),
             "relocated fn_ptr load must remain live!"
         );
+
+        // `const F: fn() = f; F` is `f`.
+        let mut f2 = SsaFn::new(2, "_by_constant".into());
+        let b = f2.new_block();
+        let (at, func) = (f2.new_val(Ty::Ptr), f2.new_val(Ty::Ptr));
+        f2.blocks[b.index()].insts = vec![
+            Inst::GlobalAddr { dst: at, kind: GlobalKind::Data(24) },
+            Inst::Load { dst: func, ty: Ty::Ptr, ptr: at, off: 0 },
+        ];
+        f2.blocks[b.index()].term = Terminator::Ret(vec![(crate::ir::AbiReg::Gpr(0), Ty::Ptr, func)]);
+        assert!(run_with_all_data(&mut f2, None, None, Some(&ro_data)));
+        assert!(matches!(f2.blocks[0].insts[1], Inst::GlobalAddr { dst, kind: GlobalKind::Func(0) } if dst == func));
     }
 }

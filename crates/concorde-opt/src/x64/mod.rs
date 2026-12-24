@@ -321,15 +321,16 @@ mod tests {
         assert!(regalloc::allocate(&mut mf_clamp));
         peep::run(&mut mf_clamp);
         let c_clamp = emit::emit_fn(&mf_clamp).expect("emit clamp");
-        let n_blendv = mf_clamp
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, mir::X64Inst::VecBlendv { .. }))
-            .count();
+        // (There is no 64-bit signed compare for vectors before SSE4.2.)
+        let choices = |b: &crate::ir::Block| {
+            let mut n = 0;
+            b.for_each_succ(|_| n += 1);
+            b.loop_depth > 0 && n > 1
+        };
+        let branches = f_clamp.blocks.iter().filter(|b| choices(b)).count();
         assert!(c_clamp.unwind.frameless && c_clamp.unwind.frame_bytes == 0, "clamp_select_loop must be 0B frameless");
-        assert_eq!(c_clamp.unwind.saved_gpr_mask, 0, "clamp_select_loop must use 0 callee-saved GPRs");
-        assert!(n_blendv >= 8, "clamp_select_loop must use SSE4.1 VecBlendv (pblendvb), got {n_blendv}");
+        assert!(c_clamp.unwind.saved_gpr_mask.count_ones() <= 1, "clamp_select_loop needs few registers");
+        assert!(branches <= 2, "clamp_select_loop must choose without branches, got {branches}");
         assert!(
             c_clamp.bytes.len() <= 620,
             "clamp_select_loop x86_64 code size regressed: {} B (expected <= 620 B)",

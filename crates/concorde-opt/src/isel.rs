@@ -136,6 +136,8 @@ pub enum ShiftKind {
     Lsl = 0,
     Lsr = 1,
     Asr = 2,
+    /// Only for `and`, `orr`, `eor` and their negated forms.
+    Ror = 3,
 }
 
 /// ARM64 extended-register extension mode (`option[2:0]`) for `add/sub xd, xn, wm, ext [#imm3]`.
@@ -359,6 +361,16 @@ pub enum MInst {
     VecExtract { dst: VReg, elem: VecElem, vec: VReg, lane: u8 },
     VecInsert { dst: VReg, elem: VecElem, vec: VReg, lane: u8, val: VReg },
     VecReduceAdd { dst: VReg, elem: VecElem, vec: VReg },
+    /// Any NEON instruction with registers in `Rd` and `Rn` only; `word` has those fields zero (`isel_vec`). `dst` may
+    /// be a scalar floating-point register (`umaxv`).
+    Neon1 { dst: VReg, src: VReg, word: u32 },
+    /// Any NEON instruction `word rd, rn, rm`.
+    Neon2 { dst: VReg, lhs: VReg, rhs: VReg, word: u32 },
+    /// Any NEON instruction that also reads `rd` (`mla`, `uadalp`, `sri`): `acc` is copied to `dst` first when they are
+    /// different registers. `rhs` is `VReg::INVALID` when the instruction has no `rm`.
+    NeonAcc { dst: VReg, acc: VReg, lhs: VReg, rhs: VReg, word: u32 },
+    /// `movi`/`mvni`/`fmov` of a vector immediate.
+    VecMovi { dst: VReg, word: u32 },
 
     // ---- Calls & Control Flow ----
     /// Function call. Live physical ABI arg regs (`x0..x8`/`d0..d7`) are already moved right before `Call` via
@@ -635,19 +647,19 @@ pub fn select_fn(f: &SsaFn) -> Option<MFunc> {
     Some(mf)
 }
 
-struct SelCx<'a> {
-    f: &'a SsaFn,
-    mf: &'a mut MFunc,
+pub(crate) struct SelCx<'a> {
+    pub(crate) f: &'a SsaFn,
+    pub(crate) mf: &'a mut MFunc,
     val_vreg: &'a [VReg],
     val_hi: &'a [VReg],
     use_cnt: &'a [u32],
-    def_loc: &'a [Option<(usize, usize)>],
-    fused: &'a mut [Vec<bool>],
+    pub(crate) def_loc: &'a [Option<(usize, usize)>],
+    pub(crate) fused: &'a mut [Vec<bool>],
 }
 
 impl<'a> SelCx<'a> {
     #[inline]
-    fn vreg(&self, v: Val) -> VReg {
+    pub(crate) fn vreg(&self, v: Val) -> VReg {
         self.val_vreg[v.index()]
     }
 
@@ -657,7 +669,7 @@ impl<'a> SelCx<'a> {
     }
 
     #[inline]
-    fn single_use_in_block(&self, v: Val, bi: usize) -> Option<usize> {
+    pub(crate) fn single_use_in_block(&self, v: Val, bi: usize) -> Option<usize> {
         if !v.is_valid() || self.use_cnt[v.index()] != 1 {
             return None;
         }
@@ -668,6 +680,11 @@ impl<'a> SelCx<'a> {
     /// Returns `true` if the ARM64 instruction defining `val` unconditionally zeroes all upper bits `>= bits`
     /// across the entire 64-bit physical register (eliminating redundant `uxtb`/`uxth`/`mov w, w`).
     fn is_known_zext(&self, val: Val, bits: u32) -> bool {
+        self.is_known_zext_within(val, bits, 4)
+    }
+
+    /// The same, looking through up to `depth` instructions that put clean values together.
+    fn is_known_zext_within(&self, val: Val, bits: u32, depth: u32) -> bool {
         if !val.is_valid() {
             return false;
         }
@@ -689,6 +706,21 @@ impl<'a> SelCx<'a> {
                 let w = ty.bits();
                 let sh = (imm as u32) & (w - 1);
                 w - sh <= bits
+            }
+            // Flags put together: `a < b && c < d`, `(a < b) != (a < c)`.
+            Inst::IntBin { ty: Ty::I8 | Ty::I16, op, lhs, rhs, .. } if depth > 0 => {
+                let clean = |v: Val| self.is_known_zext_within(v, bits, depth - 1);
+                match op {
+                    IntBinOp::And => clean(lhs) || clean(rhs),
+                    IntBinOp::Or | IntBinOp::Xor => clean(lhs) && clean(rhs),
+                    _ => false,
+                }
+            }
+            Inst::IntBinImm { ty: Ty::I8 | Ty::I16, op: IntBinOp::Or | IntBinOp::Xor, lhs, imm: 1, .. } if depth > 0 => {
+                self.is_known_zext_within(lhs, bits, depth - 1)
+            }
+            Inst::Select { ty: Ty::I8 | Ty::I16, tval, fval, .. } if depth > 0 => {
+                [tval, fval].iter().all(|&v| self.is_known_zext_within(v, bits, depth - 1))
             }
             Inst::ZExt { dst_ty, src_ty, .. } => dst_ty != Ty::I128 && src_ty.bits() <= bits,
             Inst::IntOvf { dst_ovf, .. } => val == dst_ovf,
@@ -757,6 +789,17 @@ impl<'a> SelCx<'a> {
         }
     }
 
+    /// The kind of shifted operand that `op` takes for the result of the shift `shift`.
+    fn operand_shift(op: IntBinOp, shift: IntBinOp) -> Option<ShiftKind> {
+        match shift {
+            IntBinOp::Shl => Some(ShiftKind::Lsl),
+            IntBinOp::LShr => Some(ShiftKind::Lsr),
+            IntBinOp::AShr => Some(ShiftKind::Asr),
+            IntBinOp::Ror if matches!(op, IntBinOp::And | IntBinOp::Or | IntBinOp::Xor) => Some(ShiftKind::Ror),
+            _ => None,
+        }
+    }
+
     /// Helper: returns `Some((shift_kind, amt))` if `inst` is a fusible `Shl`/`LShr`/`AShr` immediate shift for `ty`.
     #[inline]
     fn fusible_shift_imm(inst: &Inst, ty: Ty) -> Option<(Val, ShiftKind, u8)> {
@@ -810,7 +853,7 @@ impl<'a> SelCx<'a> {
         }
     }
 
-    fn mark_fused(&mut self, bi: usize, idx: usize) {
+    pub(crate) fn mark_fused(&mut self, bi: usize, idx: usize) {
         self.fused[bi][idx] = true;
     }
 
@@ -1025,11 +1068,11 @@ impl<'a> SelCx<'a> {
                                 continue;
                             }
                         }
-                        // Try shifted-register ALU: `op(a, Shl/LShr/AShrImm(b, s))` (only 32/64-bit clean width).
+                        // Try shifted-register ALU: `op(a, Shl/LShr/AShr/RorImm(b, s))` (only 32/64-bit clean width).
                         if matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
                             if let Some(di) = self.single_use_in_block(*rhs, bi)
                                 && let Inst::IntBinImm { op: sop, imm, .. } = blk.insts[di]
-                                && matches!(sop, IntBinOp::Shl | IntBinOp::LShr | IntBinOp::AShr)
+                                && Self::operand_shift(*op, sop).is_some()
                                 && imm < ty.bits() as u64
                             {
                                 self.mark_fused(bi, di);
@@ -1038,7 +1081,7 @@ impl<'a> SelCx<'a> {
                             if *op != IntBinOp::Sub
                                 && let Some(di) = self.single_use_in_block(*lhs, bi)
                                 && let Inst::IntBinImm { op: sop, imm, .. } = blk.insts[di]
-                                && matches!(sop, IntBinOp::Shl | IntBinOp::LShr | IntBinOp::AShr)
+                                && Self::operand_shift(*op, sop).is_some()
                                 && imm < ty.bits() as u64
                             {
                                 self.mark_fused(bi, di);
@@ -1135,6 +1178,7 @@ impl<'a> SelCx<'a> {
                 Inst::VecLoad { ptr, off, .. } | Inst::VecStore { ptr, off, .. } => {
                     self.premark_mem_addr(bi, *ptr, *off, Ty::V128);
                 }
+                inst @ Inst::VecBin { .. } => self.premark_vec(bi, inst),
                 _ => {}
             }
         }
@@ -1646,7 +1690,7 @@ impl<'a> SelCx<'a> {
                             return Some(());
                         }
                     }
-                    // 4. Shifted-register ALU (`add/sub/and/orr/eor rd, rn, rm, lsl/lsr/asr #s`)
+                    // 4. Shifted-register ALU (`add/sub/and/orr/eor rd, rn, rm, lsl/lsr/asr/ror #s`)
                     let alu_op = match op {
                         IntBinOp::Add => AluOp::Add,
                         IntBinOp::Sub => AluOp::Sub,
@@ -1656,12 +1700,7 @@ impl<'a> SelCx<'a> {
                     };
                     if let Some(di) = self.def_loc[rhs.index()].filter(|&(b, i)| b == bi && self.fused[b][i]).map(|(_, i)| i)
                         && let Inst::IntBinImm { op: sop, lhs: sl, imm, .. } = self.f.blocks[bi].insts[di]
-                        && let Some(sk) = match sop {
-                            IntBinOp::Shl => Some(ShiftKind::Lsl),
-                            IntBinOp::LShr => Some(ShiftKind::Lsr),
-                            IntBinOp::AShr => Some(ShiftKind::Asr),
-                            _ => None,
-                        }
+                        && let Some(sk) = Self::operand_shift(op, sop)
                     {
                         out.push(MInst::AluShift {
                             dst: d,
@@ -1677,12 +1716,7 @@ impl<'a> SelCx<'a> {
                     if op != IntBinOp::Sub
                         && let Some(di) = self.def_loc[lhs.index()].filter(|&(b, i)| b == bi && self.fused[b][i]).map(|(_, i)| i)
                         && let Inst::IntBinImm { op: sop, lhs: sl, imm, .. } = self.f.blocks[bi].insts[di]
-                        && let Some(sk) = match sop {
-                            IntBinOp::Shl => Some(ShiftKind::Lsl),
-                            IntBinOp::LShr => Some(ShiftKind::Lsr),
-                            IntBinOp::AShr => Some(ShiftKind::Asr),
-                            _ => None,
-                        }
+                        && let Some(sk) = Self::operand_shift(op, sop)
                     {
                         out.push(MInst::AluShift {
                             dst: d,
@@ -1904,6 +1938,10 @@ impl<'a> SelCx<'a> {
                 let is64 = ty.is_64();
                 if matches!(op, IntUnOp::Clz | IntUnOp::Rbit) && !matches!(ty, Ty::I32 | Ty::I64) {
                     return None;
+                }
+                if op == IntUnOp::Popcnt {
+                    self.select_popcnt(self.vreg(dst), self.vreg(src), ty, out);
+                    return Some(());
                 }
                 if op == IntUnOp::Bswap && ty == Ty::I8 {
                     out.push(MInst::Mov { dst: self.vreg(dst), src: self.vreg(src), class: RegClass::Gpr });
@@ -2470,55 +2508,26 @@ impl<'a> SelCx<'a> {
             }
             Inst::Fence { ord } => out.push(MInst::Fence { ord }),
 
-            // ---- 128-bit ARM64 NEON SIMD ----
-            Inst::VecSplat { dst, elem, src } => {
-                // Integer `dup vD.t, wzr/xzr` (`Rn = 31` is ZR) materializes all-zero NEON vectors in 1 insn with 0 GPRs!
-                let is_const_zero = !matches!(elem, VecElem::F32 | VecElem::F64)
-                    && self
-                        .def_loc
-                        .get(src.index())
-                        .copied()
-                        .flatten()
-                        .is_some_and(|(db, di)| matches!(self.f.blocks[db].insts[di], Inst::Const { val: 0, .. }));
-                let src_v = if is_const_zero { VReg::phys(31) } else { self.vreg(src) };
-                out.push(MInst::VecSplat { dst: self.vreg(dst), elem, src: src_v });
-            }
+            // ---- 128-bit ARM64 NEON SIMD (`isel_vec`) ----
             Inst::VecLoad { dst, ptr, off } => {
                 self.emit_mem_load(bi, self.vreg(dst), MemSize::V128, ptr, off, out);
             }
             Inst::VecStore { ptr, off, val } => {
                 self.emit_mem_store(bi, self.vreg(val), MemSize::V128, ptr, off, out);
             }
-            Inst::VecBin { dst, elem, op, lhs, rhs } => {
-                // Note: ARM64 NEON has no 2×i64 `mul v.2d` or 2×i64 `smin/smax/umin/umax`; bail cleanly for those
-                // (or `loop_opt` only emits native ARM64 NEON ops!).
-                if elem == VecElem::I64
-                    && matches!(op, VecBinOp::Mul | VecBinOp::MinS | VecBinOp::MaxS | VecBinOp::MinU | VecBinOp::MaxU)
-                {
-                    return None;
-                }
-                out.push(MInst::VecBin { dst: self.vreg(dst), elem, op, lhs: self.vreg(lhs), rhs: self.vreg(rhs) });
-            }
-            Inst::VecUn { dst, elem, op, src } => {
-                out.push(MInst::VecUn { dst: self.vreg(dst), elem, op, src: self.vreg(src) });
-            }
-            Inst::VecBsl { dst, mask, tval, fval } => {
-                out.push(MInst::VecBsl {
-                    dst: self.vreg(dst),
-                    mask: self.vreg(mask),
-                    tval: self.vreg(tval),
-                    fval: self.vreg(fval),
-                });
-            }
-            Inst::VecExtract { dst, dst_ty: _, elem, vec, lane } => {
-                out.push(MInst::VecExtract { dst: self.vreg(dst), elem, vec: self.vreg(vec), lane });
-            }
-            Inst::VecInsert { dst, elem, vec, lane, val } => {
-                out.push(MInst::VecInsert { dst: self.vreg(dst), elem, vec: self.vreg(vec), lane, val: self.vreg(val) });
-            }
-            Inst::VecReduceAdd { dst, dst_ty: _, elem, vec } => {
-                out.push(MInst::VecReduceAdd { dst: self.vreg(dst), elem, vec: self.vreg(vec) });
-            }
+            Inst::VecSplat { .. }
+            | Inst::VecConst { .. }
+            | Inst::VecBin { .. }
+            | Inst::VecUn { .. }
+            | Inst::VecBsl { .. }
+            | Inst::VecExtract { .. }
+            | Inst::VecInsert { .. }
+            | Inst::VecReduceAdd { .. }
+            | Inst::VecReduce { .. }
+            | Inst::VecAnyTrue { .. }
+            | Inst::VecFirstTrue { .. }
+            | Inst::VecExt { .. }
+            | Inst::VecTbl { .. } => self.select_vec(bi, inst, out)?,
         }
         Some(())
     }
@@ -3098,5 +3107,65 @@ impl<'a> SelCx<'a> {
             }
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AbiReg, Block, SsaFn};
+
+    /// `(a < b) != (a < c)` picks a value: the flags are clean bytes, and so is what `^` makes of them. A sum of two
+    /// bytes is not.
+    #[test]
+    fn flags_put_together_need_no_extension() {
+        let extensions = |op: IntBinOp| {
+            let mut f = SsaFn::new(0, "f".into());
+            let b = f.new_block();
+            let p: Vec<Val> = (0..3).map(|_| f.new_val(Ty::I64)).collect();
+            let v: Vec<Val> = (0..3).map(|_| f.new_val(Ty::I8)).collect();
+            let r = f.new_val(Ty::I64);
+            let mut insts: Vec<Inst> = Vec::new();
+            for (n, &dst) in p.iter().enumerate() {
+                insts.push(Inst::Param { dst, ty: Ty::I64, reg: AbiReg::Gpr(n as u8) });
+            }
+            insts.push(Inst::ICmp { dst: v[0], ty: Ty::I64, op: ICmpOp::ULt, lhs: p[0], rhs: p[1] });
+            insts.push(Inst::ICmp { dst: v[1], ty: Ty::I64, op: ICmpOp::ULt, lhs: p[0], rhs: p[2] });
+            insts.push(Inst::IntBin { dst: v[2], ty: Ty::I8, op, lhs: v[0], rhs: v[1] });
+            insts.push(Inst::Select { dst: r, ty: Ty::I64, cond: v[2], tval: p[1], fval: p[2] });
+            let term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+            f.blocks[b.index()] = Block { insts, term, ..Block::empty() };
+            f.verify().expect("valid");
+            let mf = select_fn(&f).expect("selected");
+            mf.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MInst::Extend { .. })).count()
+        };
+        assert_eq!([IntBinOp::Xor, IntBinOp::Or, IntBinOp::And, IntBinOp::Add].map(extensions), [0, 0, 0, 1]);
+    }
+
+    /// `a op (b rotated by 7)`: one instruction for `&`, `|` and `^`; additions take no rotated operand.
+    #[test]
+    fn rotated_operands() {
+        let shifts = |op: IntBinOp, first: bool| {
+            let mut f = SsaFn::new(0, "f".into());
+            let b = f.new_block();
+            let [x, y, t, r] = std::array::from_fn(|_| f.new_val(Ty::I32));
+            let insts = vec![
+                Inst::Param { dst: x, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: y, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+                Inst::IntBinImm { dst: t, ty: Ty::I32, op: IntBinOp::Ror, lhs: y, imm: 7 },
+                Inst::IntBin { dst: r, ty: Ty::I32, op, lhs: if first { t } else { x }, rhs: if first { x } else { t } },
+            ];
+            let term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, r)]);
+            f.blocks[b.index()] = Block { insts, term, ..Block::empty() };
+            f.verify().expect("valid");
+            let mf = select_fn(&f).expect("selected");
+            let all: Vec<_> = mf.blocks.iter().flat_map(|b| &b.insts).collect();
+            let rotated = |i: &MInst| matches!(i, MInst::AluShift { shift: ShiftKind::Ror, amt: 7, lhs, rhs, .. } if lhs != rhs);
+            (all.iter().filter(|i| rotated(i)).count(), all.iter().filter(|i| matches!(i, MInst::ShiftImm { .. })).count())
+        };
+        for op in [IntBinOp::And, IntBinOp::Or, IntBinOp::Xor] {
+            assert_eq!((shifts(op, false), shifts(op, true)), ((1, 0), (1, 0)), "{op:?}");
+        }
+        assert_eq!((shifts(IntBinOp::Add, false), shifts(IntBinOp::Sub, true)), ((0, 1), (0, 1)));
     }
 }

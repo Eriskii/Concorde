@@ -133,7 +133,8 @@ crates/
 Each crate's shaders live in `crates/<name>/shaders/`, registered into the shared `MetalContext` by a `register`
 function; kernel names are prefixed with the crate (`lex_`, `syn_`, ...). The stages and their contracts are in the
 area docs: docs/MIDDLE.md and the front's `FRONT.md` (load to collect), docs/TYPES.md and `CHECK.md` (the check),
-docs/LOWER.md (lowering), `concorde-codegen/IR.md` (the IR and the back end), the crates' `FORMAT.md`s.
+docs/LOWER.md (lowering), docs/LOOPS.md (loop passes and value ranges of the optimizer), `concorde-codegen/IR.md` (the IR
+and the back end), the crates' `FORMAT.md`s.
 
 ## Shared source model
 

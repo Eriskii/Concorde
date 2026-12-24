@@ -150,6 +150,7 @@ fn for_each_vreg_use(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::LdrSlot { .. }
         | MInst::LdrSpill { .. }
         | MInst::SlotCopy { .. }
+        | MInst::VecMovi { .. }
         | MInst::Fence { .. }
         | MInst::Cset { .. }
         | MInst::Jump(_)
@@ -183,6 +184,7 @@ fn for_each_vreg_use(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::VecUn { src, .. }
         | MInst::VecExtract { vec: src, .. }
         | MInst::VecReduceAdd { vec: src, .. }
+        | MInst::Neon1 { src, .. }
         | MInst::Cbz { reg: src, .. }
         | MInst::Tbz { reg: src, .. } => g(*src),
         MInst::AluShift { lhs, rhs, .. }
@@ -207,11 +209,14 @@ fn for_each_vreg_use(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::AtomicStore { ptr: lhs, val: rhs, .. }
         | MInst::AtomicRmw { ptr: lhs, val: rhs, .. }
         | MInst::VecBin { lhs, rhs, .. }
+        | MInst::Neon2 { lhs, rhs, .. }
         | MInst::VecInsert { vec: lhs, val: rhs, .. } => {
             g(*lhs);
             g(*rhs);
         }
-        MInst::MAdd { lhs, rhs, acc, .. } | MInst::FMAdd { lhs, rhs, acc, .. } => {
+        MInst::MAdd { lhs, rhs, acc, .. }
+        | MInst::FMAdd { lhs, rhs, acc, .. }
+        | MInst::NeonAcc { lhs, rhs, acc, .. } => {
             g(*lhs);
             g(*rhs);
             g(*acc);
@@ -302,7 +307,11 @@ fn for_each_vreg_def(inst: &MInst, mut f: impl FnMut(VReg)) {
         | MInst::VecBsl { dst, .. }
         | MInst::VecExtract { dst, .. }
         | MInst::VecInsert { dst, .. }
-        | MInst::VecReduceAdd { dst, .. } => g(*dst),
+        | MInst::VecReduceAdd { dst, .. }
+        | MInst::Neon1 { dst, .. }
+        | MInst::Neon2 { dst, .. }
+        | MInst::NeonAcc { dst, .. }
+        | MInst::VecMovi { dst, .. } => g(*dst),
         MInst::IntOvf { dst_val, dst_ovf, .. } => {
             g(*dst_val);
             g(*dst_ovf);
@@ -359,7 +368,8 @@ fn for_each_vreg_mut(inst: &mut MInst, mut f: impl FnMut(&mut VReg)) {
         | MInst::TlsAddr { dst, .. }
         | MInst::Cset { dst, .. }
         | MInst::LdrSlot { dst, .. }
-        | MInst::LdrSpill { dst, .. } => g(dst),
+        | MInst::LdrSpill { dst, .. }
+        | MInst::VecMovi { dst, .. } => g(dst),
         MInst::StoreStackArg { src, .. }
         | MInst::CmpImm { lhs: src, .. }
         | MInst::TstImm { lhs: src, .. }
@@ -385,7 +395,8 @@ fn for_each_vreg_mut(inst: &mut MInst, mut f: impl FnMut(&mut VReg)) {
         | MInst::VecSplat { dst, src, .. }
         | MInst::VecUn { dst, src, .. }
         | MInst::VecExtract { dst, vec: src, .. }
-        | MInst::VecReduceAdd { dst, vec: src, .. } => {
+        | MInst::VecReduceAdd { dst, vec: src, .. }
+        | MInst::Neon1 { dst, src, .. } => {
             g(dst);
             g(src);
         }
@@ -412,6 +423,7 @@ fn for_each_vreg_mut(inst: &mut MInst, mut f: impl FnMut(&mut VReg)) {
         | MInst::LdrReg { dst, base: lhs, idx: rhs, .. }
         | MInst::AtomicRmw { dst, ptr: lhs, val: rhs, .. }
         | MInst::VecBin { dst, lhs, rhs, .. }
+        | MInst::Neon2 { dst, lhs, rhs, .. }
         | MInst::VecInsert { dst, vec: lhs, val: rhs, .. } => {
             g(dst);
             g(lhs);
@@ -431,7 +443,9 @@ fn for_each_vreg_mut(inst: &mut MInst, mut f: impl FnMut(&mut VReg)) {
             g(src2);
             g(base);
         }
-        MInst::MAdd { dst, lhs, rhs, acc, .. } | MInst::FMAdd { dst, lhs, rhs, acc, .. } => {
+        MInst::MAdd { dst, lhs, rhs, acc, .. }
+        | MInst::FMAdd { dst, lhs, rhs, acc, .. }
+        | MInst::NeonAcc { dst, lhs, rhs, acc, .. } => {
             g(dst);
             g(lhs);
             g(rhs);
@@ -1512,6 +1526,10 @@ pub fn allocate(mf: &mut MFunc) -> Option<()> {
                         }
                     }
                 }
+                MInst::NeonAcc { dst, acc, .. } if !dst.is_phys() && !acc.is_phys() => {
+                    add_buddy(dst.index(), acc.0);
+                    add_buddy(acc.index(), dst.0);
+                }
                 _ => {}
             }
         }
@@ -2591,6 +2609,20 @@ fn rewrite_inst(inst: MInst, alloc: &[Option<Loc>], classes: &[RegClass], out: &
             let v = cx.r(vec);
             MInst::VecReduceAdd { dst: cx.w(dst, 0), elem, vec: v }
         }
+        MInst::Neon1 { dst, src, word } => {
+            let s = cx.r(src);
+            MInst::Neon1 { dst: cx.w(dst, 0), src: s, word }
+        }
+        MInst::Neon2 { dst, lhs, rhs, word } => {
+            let (l, r) = (cx.r(lhs), cx.r(rhs));
+            MInst::Neon2 { dst: cx.w(dst, 0), lhs: l, rhs: r, word }
+        }
+        MInst::NeonAcc { dst, acc, lhs, rhs, word } => {
+            let (a, l) = (cx.r(acc), cx.r(lhs));
+            let r = if rhs == VReg::INVALID { rhs } else { cx.r(rhs) };
+            MInst::NeonAcc { dst: cx.w(dst, 0), acc: a, lhs: l, rhs: r, word }
+        }
+        MInst::VecMovi { dst, word } => MInst::VecMovi { dst: cx.w(dst, 0), word },
         MInst::Call { target, arg_gpr_mask, arg_fpr_mask, ret_gpr_mask, ret_fpr_mask, lpad, lpad_catch } => {
             let t = match target {
                 MCallTarget::Indirect(v) => MCallTarget::Indirect(cx.r(v)),

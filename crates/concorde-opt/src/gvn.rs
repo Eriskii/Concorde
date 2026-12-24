@@ -2,9 +2,10 @@
 //! branchless diamond if-conversion (`Select`), and Dead Code Elimination (DCE).
 
 use crate::attrs::FnAttrs;
+use crate::check;
 use crate::ir::{
     AbiReg, BlockId, CallTarget, DomTree, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp,
-    OvfOp, SlotId, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem, VecUnOp,
+    SlotId, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem, VecUnOp,
 };
 use crate::sccp::{apply_val_replacements, fold_fcmp, fold_flt_bin, fold_flt_un, fold_icmp, fold_int_bin, fold_int_un};
 use concorde_cpu::{FxMap, FxSet};
@@ -290,14 +291,18 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
     let mut changed = false;
     let (mut dom, mut preds) = DomTree::compute_with_preds(f);
     if opt_mode >= 2 {
-        // Run range/branch-fact BCE BEFORE `instcombine` lowers `URem(x, K)` into Granlund-Montgomery magic-mul!
-        let (db0_inst, db0_cfg) = elim_dominated_branches(f, &dom, &preds);
-        if db0_inst || db0_cfg {
+        changed |= check::pass(f, "gvn.cond", crate::cond::values);
+        if check::pass(f, "gvn.cond_branches", |f| crate::cond::branches(f, &mut preds)) {
             changed = true;
-            if db0_cfg {
-                crate::sccp::simplify_cfg(f);
-                (dom, preds) = DomTree::compute_with_preds(f);
-            }
+            crate::sccp::simplify_cfg(f);
+            (dom, preds) = DomTree::compute_with_preds(f);
+        }
+        // Run range/branch-fact BCE BEFORE `instcombine` lowers `URem(x, K)` into Granlund-Montgomery magic-mul!
+        let decided = check::pass(f, "gvn.ranges", |f| crate::ranges::run(f, &dom, &preds));
+        changed |= decided != Default::default();
+        if decided.branches > 0 {
+            crate::sccp::simplify_cfg(f);
+            (dom, preds) = DomTree::compute_with_preds(f);
         }
     }
     let (ic1, cfg1) = instcombine(f, opt_mode, &dom, &preds);
@@ -306,16 +311,6 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
         (dom, preds) = DomTree::compute_with_preds(f);
     }
     if opt_mode >= 2 {
-        if ic1 || cfg1 {
-            let (db_inst, db_cfg) = elim_dominated_branches(f, &dom, &preds);
-            if db_inst || db_cfg {
-                changed = true;
-                if db_cfg {
-                    crate::sccp::simplify_cfg(f);
-                    (dom, preds) = DomTree::compute_with_preds(f);
-                }
-            }
-        }
         if simplify_branch_implied(f, &dom, &preds) {
             changed = true;
             let (ic2, cfg2) = instcombine(f, opt_mode, &dom, &preds);
@@ -328,17 +323,6 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
     let gvn_changed = dom_gvn(f, attrs, &dom, &preds);
     changed |= gvn_changed;
     if opt_mode >= 2 {
-        if gvn_changed {
-            // Re-run dominated branch/bounds-check CSE after GVN unifies identical index/len computations!
-            let (db_inst, db_cfg) = elim_dominated_branches(f, &dom, &preds);
-            if db_inst || db_cfg {
-                changed = true;
-                if db_cfg {
-                    crate::sccp::simplify_cfg(f);
-                    (dom, preds) = DomTree::compute_with_preds(f);
-                }
-            }
-        }
         let mut cfg_dirty = false;
         if fold_switch_chains_with_preds(f, &preds) {
             changed = true;
@@ -2115,6 +2099,20 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>
     crate::check::pass(f, "gvn.instcombine", |f| instcombine_pass(f, opt_mode, dom, preds))
 }
 
+/// `x` and `k`, if `lhs op rhs` is `x` rotated right by `k`: `(x >> k) | (x << (bits - k))`, also with `^` or `+`.
+fn rotation(ty: Ty, op: IntBinOp, lhs: Val, rhs: Val, defs: &[DefInfo]) -> Option<(Val, u64)> {
+    if !matches!(op, IntBinOp::Or | IntBinOp::Xor | IntBinOp::Add) || !matches!(ty, Ty::I32 | Ty::I64) {
+        return None;
+    }
+    let shift = |v: Val| match defs[v.index()] {
+        DefInfo::BinImm(t, op @ (IntBinOp::Shl | IntBinOp::LShr), x, k) if t == ty => Some((op, x, k)),
+        _ => None,
+    };
+    let ((a, x, j), (b, y, k)) = (shift(lhs)?, shift(rhs)?);
+    let whole = x == y && a != b && j > 0 && k > 0 && j + k == ty.bits() as u64;
+    whole.then_some((x, if a == IntBinOp::LShr { j } else { k }))
+}
+
 fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
     let rpo = &dom.rpo;
     let nv = f.val_ty.len();
@@ -2295,6 +2293,12 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         repl[dst.index()] = b;
                         changed = true;
                         continue;
+                    } else if let Some((src, imm)) = rotation(ty, op, lhs, rhs, &defs)
+                        && use_cnt[lhs.index()] == 1
+                        && use_cnt[rhs.index()] == 1
+                    {
+                        inst = Inst::IntBinImm { dst, ty, op: IntBinOp::Ror, lhs: src, imm };
+                        changed = true;
                     } else if matches!(op, IntBinOp::Add | IntBinOp::Sub)
                         && (matches!(ty, Ty::I32 | Ty::I64) || (ty == Ty::Ptr && op == IntBinOp::Add))
                     {
@@ -3320,6 +3324,23 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         changed = true;
                     }
                 }
+                // An index that is known by now: `a[i]` in a loop that is unrolled.
+                Inst::LoadIdx { dst, ty, base, idx, scale } => {
+                    if let Some(DefInfo::Const(c)) = defs.get(idx.index()).copied()
+                        && c < 1 << 24
+                    {
+                        inst = Inst::Load { dst, ty, ptr: base, off: (c << scale) as i32 };
+                        changed = true;
+                    }
+                }
+                Inst::StoreIdx { ty, base, idx, scale, val } => {
+                    if let Some(DefInfo::Const(c)) = defs.get(idx.index()).copied()
+                        && c < 1 << 24
+                    {
+                        inst = Inst::Store { ty, ptr: base, off: (c << scale) as i32, val };
+                        changed = true;
+                    }
+                }
                 Inst::Load { dst, ty, ptr, off: 0 } => {
                     if let Some(DefInfo::PtrIdx(base, idx, scale)) = defs.get(ptr.index()).copied()
                         && (scale == 0 || scale == ty.log2())
@@ -4207,1243 +4228,6 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
         crate::sccp::simplify_cfg(f);
     }
     (changed, cfg_changed)
-}
-
-#[derive(Clone, Copy)]
-enum DomCmpFact {
-    Bin(Ty, ICmpOp, Val, Val),
-    Imm(Ty, ICmpOp, Val, u64),
-}
-
-#[inline]
-fn fact_implies_bin(fact_op: ICmpOp, q_op: ICmpOp) -> Option<bool> {
-    if fact_op == q_op {
-        return Some(true);
-    }
-    if fact_op == q_op.invert() {
-        return Some(false);
-    }
-    match fact_op {
-        ICmpOp::Eq => match q_op {
-            ICmpOp::ULe | ICmpOp::UGe | ICmpOp::SLe | ICmpOp::SGe => Some(true),
-            ICmpOp::ULt | ICmpOp::UGt | ICmpOp::SLt | ICmpOp::SGt | ICmpOp::Ne => Some(false),
-            _ => None,
-        },
-        ICmpOp::ULt => match q_op {
-            ICmpOp::ULe | ICmpOp::Ne => Some(true),
-            ICmpOp::UGe | ICmpOp::UGt | ICmpOp::Eq => Some(false),
-            _ => None,
-        },
-        ICmpOp::UGt => match q_op {
-            ICmpOp::UGe | ICmpOp::Ne => Some(true),
-            ICmpOp::ULe | ICmpOp::ULt | ICmpOp::Eq => Some(false),
-            _ => None,
-        },
-        ICmpOp::SLt => match q_op {
-            ICmpOp::SLe | ICmpOp::Ne => Some(true),
-            ICmpOp::SGe | ICmpOp::SGt | ICmpOp::Eq => Some(false),
-            _ => None,
-        },
-        ICmpOp::SGt => match q_op {
-            ICmpOp::SGe | ICmpOp::Ne => Some(true),
-            ICmpOp::SLe | ICmpOp::SLt | ICmpOp::Eq => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-#[inline]
-fn fact_implies_imm(ty: Ty, fact_op: ICmpOp, fk: u64, q_op: ICmpOp, qk: u64) -> Option<bool> {
-    if fact_op == ICmpOp::Eq {
-        return fold_icmp(ty, q_op, fk, qk).map(|r| r != 0);
-    }
-    if fk == qk
-        && let Some(r) = fact_implies_bin(fact_op, q_op)
-    {
-        return Some(r);
-    }
-    let mask = ty.mask_u64();
-    match fact_op {
-        ICmpOp::ULt => match q_op {
-            ICmpOp::ULt if qk >= fk => Some(true),
-            ICmpOp::UGe | ICmpOp::Eq if qk >= fk => Some(false),
-            ICmpOp::Ne if qk >= fk => Some(true),
-            ICmpOp::ULe if fk > 0 && qk >= fk - 1 => Some(true),
-            ICmpOp::UGt if fk > 0 && qk >= fk - 1 => Some(false),
-            _ => None,
-        },
-        ICmpOp::ULe => match q_op {
-            ICmpOp::ULe if qk >= fk => Some(true),
-            ICmpOp::UGt if qk >= fk => Some(false),
-            ICmpOp::ULt | ICmpOp::Ne if qk > fk => Some(true),
-            ICmpOp::UGe | ICmpOp::Eq if qk > fk => Some(false),
-            _ => None,
-        },
-        ICmpOp::UGe => match q_op {
-            ICmpOp::UGe if qk <= fk => Some(true),
-            ICmpOp::ULt if qk <= fk => Some(false),
-            ICmpOp::UGt | ICmpOp::Ne if qk < fk => Some(true),
-            ICmpOp::ULe | ICmpOp::Eq if qk < fk => Some(false),
-            _ => None,
-        },
-        ICmpOp::UGt => match q_op {
-            ICmpOp::UGt if qk <= fk => Some(true),
-            ICmpOp::ULe | ICmpOp::Eq if qk <= fk => Some(false),
-            ICmpOp::Ne if qk <= fk => Some(true),
-            ICmpOp::UGe if fk < mask && qk <= fk + 1 => Some(true),
-            ICmpOp::ULt if fk < mask && qk <= fk + 1 => Some(false),
-            _ => None,
-        },
-        ICmpOp::SLt | ICmpOp::SLe | ICmpOp::SGe | ICmpOp::SGt => {
-            let (smin, smax) = signed_ty_bounds(ty);
-            let sf = sext_ty_i64(fk, ty);
-            let sq = sext_ty_i64(qk, ty);
-            match fact_op {
-                ICmpOp::SLt => match q_op {
-                    ICmpOp::SLt if sq >= sf => Some(true),
-                    ICmpOp::SGe | ICmpOp::Eq if sq >= sf => Some(false),
-                    ICmpOp::Ne if sq >= sf => Some(true),
-                    ICmpOp::SLe if sf > smin && sq >= sf - 1 => Some(true),
-                    ICmpOp::SGt if sf > smin && sq >= sf - 1 => Some(false),
-                    _ => None,
-                },
-                ICmpOp::SLe => match q_op {
-                    ICmpOp::SLe if sq >= sf => Some(true),
-                    ICmpOp::SGt if sq >= sf => Some(false),
-                    ICmpOp::SLt | ICmpOp::Ne if sq > sf => Some(true),
-                    ICmpOp::SGe | ICmpOp::Eq if sq > sf => Some(false),
-                    _ => None,
-                },
-                ICmpOp::SGe => match q_op {
-                    ICmpOp::SGe if sq <= sf => Some(true),
-                    ICmpOp::SLt if sq <= sf => Some(false),
-                    ICmpOp::SGt | ICmpOp::Ne if sq < sf => Some(true),
-                    ICmpOp::SLe | ICmpOp::Eq if sq < sf => Some(false),
-                    _ => None,
-                },
-                ICmpOp::SGt => match q_op {
-                    ICmpOp::SGt if sq <= sf => Some(true),
-                    ICmpOp::SLe | ICmpOp::Eq if sq <= sf => Some(false),
-                    ICmpOp::Ne if sq <= sf => Some(true),
-                    ICmpOp::SGe if sf < smax && sq <= sf + 1 => Some(true),
-                    ICmpOp::SLt if sf < smax && sq <= sf + 1 => Some(false),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-#[inline]
-fn eval_bin_direct(facts: &[DomCmpFact], ty: Ty, q_op: ICmpOp, ql: Val, qr: Val) -> Option<bool> {
-    for &fact in facts.iter().rev() {
-        if let DomCmpFact::Bin(fty, fop, fl, fr) = fact
-            && fty == ty
-        {
-            if fl == ql && fr == qr {
-                if let Some(r) = fact_implies_bin(fop, q_op) {
-                    return Some(r);
-                }
-            } else if fl == qr && fr == ql {
-                if let Some(r) = fact_implies_bin(fop, q_op.swap()) {
-                    return Some(r);
-                }
-            }
-        }
-    }
-    None
-}
-
-#[inline]
-fn eval_bin_against_facts(facts: &[DomCmpFact], ty: Ty, q_op: ICmpOp, ql: Val, qr: Val) -> Option<bool> {
-    if let Some(r) = eval_bin_direct(facts, ty, q_op, ql, qr) {
-        return Some(r);
-    }
-    // 1-hop equality substitution (`a == b` -> e.g. `assert_eq!(a.len(), b.len())` unlocks `b[i]` after `i < a.len()`)
-    // and 1-hop unsigned transitivity (`ql <u mid && mid <=u qr` -> `ql <u qr`).
-    for &fact in facts.iter().rev() {
-        let DomCmpFact::Bin(fty, fop, fl, fr) = fact else { continue };
-        if fty != ty {
-            continue;
-        }
-        if fop == ICmpOp::Eq {
-            if fl == ql && fr != ql {
-                if let Some(r) = eval_bin_direct(facts, ty, q_op, fr, qr) {
-                    return Some(r);
-                }
-            } else if fr == ql && fl != ql {
-                if let Some(r) = eval_bin_direct(facts, ty, q_op, fl, qr) {
-                    return Some(r);
-                }
-            } else if fl == qr && fr != qr {
-                if let Some(r) = eval_bin_direct(facts, ty, q_op, ql, fr) {
-                    return Some(r);
-                }
-            } else if fr == qr && fl != qr {
-                if let Some(r) = eval_bin_direct(facts, ty, q_op, ql, fl) {
-                    return Some(r);
-                }
-            }
-        } else if matches!(q_op, ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGe | ICmpOp::UGt | ICmpOp::Eq | ICmpOp::Ne) {
-            let mid = match fop {
-                ICmpOp::ULt if fl == ql => Some(fr),
-                ICmpOp::UGt if fr == ql => Some(fl),
-                _ => None,
-            };
-            if let Some(m) = mid
-                && eval_bin_direct(facts, ty, ICmpOp::ULe, m, qr) == Some(true)
-            {
-                return fact_implies_bin(ICmpOp::ULt, q_op);
-            }
-            let mid_rev = match fop {
-                ICmpOp::ULt if fl == qr => Some(fr),
-                ICmpOp::UGt if fr == qr => Some(fl),
-                _ => None,
-            };
-            if let Some(m) = mid_rev
-                && eval_bin_direct(facts, ty, ICmpOp::ULe, m, ql) == Some(true)
-            {
-                return fact_implies_bin(ICmpOp::UGt, q_op);
-            }
-        }
-    }
-    None
-}
-
-#[inline]
-fn eval_imm_against_facts(facts: &[DomCmpFact], ty: Ty, q_op: ICmpOp, ql: Val, qk: u64) -> Option<bool> {
-    let qk = qk & ty.mask_u64();
-    for &fact in facts.iter().rev() {
-        if let DomCmpFact::Imm(fty, fop, fl, fk) = fact
-            && fty == ty
-            && fl == ql
-            && let Some(r) = fact_implies_imm(ty, fop, fk, q_op, qk)
-        {
-            return Some(r);
-        }
-    }
-    None
-}
-
-/// Evaluates `ql <q_op> qk` using unsigned known upper bound `max_u[ql]` (sound for all `[0, max_u]` ranges:
-/// `AndImm`, `ZExt(I8/I16/I32)`, `Trunc`, `LShrImm`, `URem`, `ICmp`, `Select`, `Const`).
-#[inline]
-fn eval_imm_against_max_u(max_u: &[u64], ty: Ty, q_op: ICmpOp, ql: Val, qk: u64) -> Option<bool> {
-    let mask = ty.mask_u64();
-    if mask == 0 {
-        return None;
-    }
-    let umax = max_u.get(ql.index()).copied().unwrap_or(mask) & mask;
-    if umax >= mask {
-        return None;
-    }
-    let qk = qk & mask;
-    match q_op {
-        ICmpOp::ULt if umax < qk => Some(true),
-        ICmpOp::UGe if umax < qk => Some(false),
-        ICmpOp::ULe if umax <= qk => Some(true),
-        ICmpOp::UGt if umax <= qk => Some(false),
-        ICmpOp::Eq if umax < qk => Some(false),
-        ICmpOp::Ne if umax < qk => Some(true),
-        ICmpOp::SLt | ICmpOp::SLe | ICmpOp::SGt | ICmpOp::SGe => {
-            let smax = mask >> 1;
-            if umax <= smax {
-                if qk <= smax {
-                    match q_op {
-                        ICmpOp::SLt if umax < qk => Some(true),
-                        ICmpOp::SGe if umax < qk => Some(false),
-                        ICmpOp::SLe if umax <= qk => Some(true),
-                        ICmpOp::SGt if umax <= qk => Some(false),
-                        _ => None,
-                    }
-                } else {
-                    Some(matches!(q_op, ICmpOp::SGt | ICmpOp::SGe))
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Compact inline symbolic unsigned upper bounds for a single SSA value:
-/// - `ubs[..len]`: `(bound_val, strict_lt)` where `strict_lt == true` means `v <u bound_val`, else `v <=u bound_val`.
-/// - `sub1_of`: if valid, `v == sub1_of - 1` (so whenever `sub1_of != 0`, `v <u sub1_of`!).
-/// - `add1_of`: if valid, `v == add1_of + 1` (so whenever `add1_of <u qr`, `v <=u qr` without wrapping!).
-#[derive(Clone, Copy)]
-struct SymUb {
-    ubs: [(Val, bool); 2],
-    len: u8,
-    sub1_of: Val,
-    add1_of: Val,
-}
-
-impl Default for SymUb {
-    #[inline]
-    fn default() -> Self {
-        Self { ubs: [(Val::INVALID, false); 2], len: 0, sub1_of: Val::INVALID, add1_of: Val::INVALID }
-    }
-}
-
-impl SymUb {
-    #[inline]
-    fn push(&mut self, bound: Val, strict: bool) {
-        if !bound.is_valid() {
-            return;
-        }
-        let n = self.len as usize;
-        for i in 0..n {
-            if self.ubs[i].0 == bound {
-                self.ubs[i].1 |= strict;
-                return;
-            }
-        }
-        if n < 2 {
-            self.ubs[n] = (bound, strict);
-            self.len += 1;
-        }
-    }
-}
-
-#[inline]
-fn is_nonzero_in_facts(facts: &[DomCmpFact], const_val: &[Option<u64>], ty: Ty, v: Val) -> bool {
-    let mask = ty.mask_u64();
-    if mask == 0 {
-        return false;
-    }
-    if const_val.get(v.index()).copied().flatten().is_some_and(|c| (c & mask) != 0) {
-        return true;
-    }
-    if eval_imm_against_facts(facts, ty, ICmpOp::Ne, v, 0) == Some(true) {
-        return true;
-    }
-    for &fact in facts.iter().rev() {
-        if let DomCmpFact::Bin(fty, fop, fl, fr) = fact
-            && fty == ty
-            && ((fop == ICmpOp::ULt && fr == v) || (fop == ICmpOp::UGt && fl == v))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Proves `ql <u qr` (`Some(ULt)`) or `ql <=u qr` (`Some(ULe)`) via symbolic upper bounds (`And`, `URem`,
-/// `LShr`, `UDiv`, `Sub 1`, `min`-`Select`) and dominating facts (bounded depth `<= 2`).
-fn prove_u_rel(
-    facts: &[DomCmpFact],
-    const_val: &[Option<u64>],
-    defs: &[DefInfo],
-    sym_ub: &[SymUb],
-    ty: Ty,
-    ql: Val,
-    qr: Val,
-    depth: u8,
-) -> Option<ICmpOp> {
-    if eval_bin_against_facts(facts, ty, ICmpOp::ULt, ql, qr) == Some(true) {
-        return Some(ICmpOp::ULt);
-    }
-    let ub = sym_ub.get(ql.index()).copied().unwrap_or_default();
-    if ub.sub1_of == qr && is_nonzero_in_facts(facts, const_val, ty, qr) {
-        return Some(ICmpOp::ULt);
-    }
-    // Also handle `ql == base - 1` with `base <=u qr` and `base != 0` -> `ql <u base <=u qr`!
-    if ub.sub1_of.is_valid()
-        && ub.sub1_of != qr
-        && is_nonzero_in_facts(facts, const_val, ty, ub.sub1_of)
-        && eval_bin_against_facts(facts, ty, ICmpOp::ULe, ub.sub1_of, qr) == Some(true)
-    {
-        return Some(ICmpOp::ULt);
-    }
-    // Also handle `ql == base + 1` with `base <u qr` -> `ql <=u qr` without wrapping (kills `&slice[..i + 1]` / `&slice[i + 1..]`!).
-    let mut best: Option<ICmpOp> = None;
-    if ub.add1_of.is_valid()
-        && (eval_bin_against_facts(facts, ty, ICmpOp::ULt, ub.add1_of, qr) == Some(true)
-            || (depth < 2
-                && prove_u_rel(facts, const_val, defs, sym_ub, ty, ub.add1_of, qr, depth + 1)
-                    == Some(ICmpOp::ULt)))
-    {
-        best = Some(ICmpOp::ULe);
-    }
-    for i in 0..ub.len as usize {
-        let (u, strict) = ub.ubs[i];
-        if u == qr {
-            if strict {
-                return Some(ICmpOp::ULt);
-            }
-            best = Some(ICmpOp::ULe);
-            continue;
-        }
-        if strict {
-            if eval_bin_against_facts(facts, ty, ICmpOp::ULe, u, qr) == Some(true) {
-                return Some(ICmpOp::ULt);
-            }
-            if depth < 2
-                && let Some(ICmpOp::ULt | ICmpOp::ULe) =
-                    prove_u_rel(facts, const_val, defs, sym_ub, ty, u, qr, depth + 1)
-            {
-                return Some(ICmpOp::ULt);
-            }
-        } else {
-            if eval_bin_against_facts(facts, ty, ICmpOp::ULt, u, qr) == Some(true) {
-                return Some(ICmpOp::ULt);
-            }
-            if depth < 2 {
-                match prove_u_rel(facts, const_val, defs, sym_ub, ty, u, qr, depth + 1) {
-                    Some(ICmpOp::ULt) => return Some(ICmpOp::ULt),
-                    Some(ICmpOp::ULe) => best = Some(ICmpOp::ULe),
-                    _ => {}
-                }
-            }
-        }
-    }
-    if best.is_none()
-        && depth == 0
-        && let Some(DefInfo::Select(_, a, b)) = defs.get(ql.index()).copied()
-        && let (Some(ra), Some(rb)) = (
-            prove_u_rel(facts, const_val, defs, sym_ub, ty, a, qr, 1),
-            prove_u_rel(facts, const_val, defs, sym_ub, ty, b, qr, 1),
-        )
-    {
-        return Some(if ra == ICmpOp::ULt && rb == ICmpOp::ULt { ICmpOp::ULt } else { ICmpOp::ULe });
-    }
-    best
-}
-
-/// Evaluates `ql <q_op> qr` using dominating `cmp_facts`, `ZExt` order-preservation, symbolic upper bounds,
-/// constant operands, and `max_u`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn eval_bin_with_ranges(
-    facts: &[DomCmpFact],
-    max_u: &[u64],
-    const_val: &[Option<u64>],
-    zext_src: &[Option<(Ty, Val)>],
-    defs: &[DefInfo],
-    sym_ub: &[SymUb],
-    ty: Ty,
-    q_op: ICmpOp,
-    ql: Val,
-    qr: Val,
-) -> Option<bool> {
-    if let Some(r) = eval_bin_against_facts(facts, ty, q_op, ql, qr) {
-        return Some(r);
-    }
-    let is_unsigned_or_eq = matches!(
-        q_op,
-        ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGt | ICmpOp::UGe | ICmpOp::Eq | ICmpOp::Ne
-    );
-    if is_unsigned_or_eq {
-        let mask = ty.mask_u64();
-        if mask != 0 {
-            // `max_u[ql] <u qr` or `max_u[ql] <=u qr` via dominating immediate bounds on `qr` (e.g. `len >= 16` + `h & 15`).
-            let umax_l = max_u.get(ql.index()).copied().unwrap_or(mask) & mask;
-            if umax_l < mask {
-                if eval_imm_against_facts(facts, ty, ICmpOp::UGt, qr, umax_l) == Some(true)
-                    && let Some(r) = fact_implies_bin(ICmpOp::ULt, q_op)
-                {
-                    return Some(r);
-                }
-                if eval_imm_against_facts(facts, ty, ICmpOp::UGe, qr, umax_l) == Some(true)
-                    && let Some(r) = fact_implies_bin(ICmpOp::ULe, q_op)
-                {
-                    return Some(r);
-                }
-            }
-            let umax_r = max_u.get(qr.index()).copied().unwrap_or(mask) & mask;
-            if umax_r < mask {
-                if eval_imm_against_facts(facts, ty, ICmpOp::UGt, ql, umax_r) == Some(true)
-                    && let Some(r) = fact_implies_bin(ICmpOp::UGt, q_op)
-                {
-                    return Some(r);
-                }
-                if eval_imm_against_facts(facts, ty, ICmpOp::UGe, ql, umax_r) == Some(true)
-                    && let Some(r) = fact_implies_bin(ICmpOp::UGe, q_op)
-                {
-                    return Some(r);
-                }
-            }
-        }
-        // `ZExt` order preservation (same-width pair OR cross-width transitivity: `a <u b` in `I32` + `ZExt(b) <=u qr` in `I64`).
-        let zl = zext_src.get(ql.index()).copied().flatten();
-        let zr = zext_src.get(qr.index()).copied().flatten();
-        if let (Some((st1, al)), Some((st2, ar))) = (zl, zr)
-            && st1 == st2
-        {
-            if al == ar
-                && let Some(r) = fact_implies_bin(ICmpOp::Eq, q_op)
-            {
-                return Some(r);
-            }
-            if let Some(r) = eval_bin_against_facts(facts, st1, q_op, al, ar) {
-                return Some(r);
-            }
-        }
-        if let Some((st, al)) = zl {
-            for &fact in facts.iter().rev() {
-                let DomCmpFact::Bin(fty, fop, fl, fr) = fact else { continue };
-                if fty != ty {
-                    continue;
-                }
-                let (m, rel_m_qr) = if fr == qr {
-                    (fl, fop)
-                } else if fl == qr {
-                    (fr, fop.swap())
-                } else {
-                    continue;
-                };
-                if let Some((stm, am)) = zext_src.get(m.index()).copied().flatten()
-                    && stm == st
-                {
-                    let m_le_qr = fact_implies_bin(rel_m_qr, ICmpOp::ULe) == Some(true);
-                    let m_lt_qr = fact_implies_bin(rel_m_qr, ICmpOp::ULt) == Some(true);
-                    if (m_le_qr && eval_bin_against_facts(facts, st, ICmpOp::ULt, al, am) == Some(true))
-                        || (m_lt_qr
-                            && (al == am || eval_bin_against_facts(facts, st, ICmpOp::ULe, al, am) == Some(true)))
-                    {
-                        if let Some(r) = fact_implies_bin(ICmpOp::ULt, q_op) {
-                            return Some(r);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((st, ar)) = zr {
-            for &fact in facts.iter().rev() {
-                let DomCmpFact::Bin(fty, fop, fl, fr) = fact else { continue };
-                if fty != ty {
-                    continue;
-                }
-                let (m, rel_m_ql) = if fr == ql {
-                    (fl, fop)
-                } else if fl == ql {
-                    (fr, fop.swap())
-                } else {
-                    continue;
-                };
-                if let Some((stm, am)) = zext_src.get(m.index()).copied().flatten()
-                    && stm == st
-                {
-                    let m_le_ql = fact_implies_bin(rel_m_ql, ICmpOp::ULe) == Some(true);
-                    let m_lt_ql = fact_implies_bin(rel_m_ql, ICmpOp::ULt) == Some(true);
-                    if (m_le_ql && eval_bin_against_facts(facts, st, ICmpOp::ULt, ar, am) == Some(true))
-                        || (m_lt_ql
-                            && (ar == am || eval_bin_against_facts(facts, st, ICmpOp::ULe, ar, am) == Some(true)))
-                    {
-                        if let Some(r) = fact_implies_bin(ICmpOp::UGt, q_op) {
-                            return Some(r);
-                        }
-                    }
-                }
-            }
-        }
-        // Symbolic upper bounds (`x & (len - 1) <u len`, `x % len <u len`, `x & mask <u len`, `x >> k <u len`, `min`).
-        if let Some(rel) = prove_u_rel(facts, const_val, defs, sym_ub, ty, ql, qr, 0)
-            && let Some(r) = fact_implies_bin(rel, q_op)
-        {
-            return Some(r);
-        }
-        if let Some(rel) = prove_u_rel(facts, const_val, defs, sym_ub, ty, qr, ql, 0)
-            && let Some(r) = fact_implies_bin(rel.swap(), q_op)
-        {
-            return Some(r);
-        }
-    }
-    if let Some(qk) = const_val.get(qr.index()).copied().flatten() {
-        if let Some(r) = eval_imm_with_ranges(facts, max_u, zext_src, ty, q_op, ql, qk) {
-            return Some(r);
-        }
-    }
-    if let Some(qk) = const_val.get(ql.index()).copied().flatten() {
-        let sw = q_op.swap();
-        if let Some(r) = eval_imm_with_ranges(facts, max_u, zext_src, ty, sw, qr, qk) {
-            return Some(r);
-        }
-    }
-    None
-}
-
-/// Evaluates `ql <q_op> qk` using dominating `cmp_facts`, `ZExt` order-preservation, and `max_u` known upper bounds.
-#[inline]
-fn eval_imm_with_ranges(
-    facts: &[DomCmpFact],
-    max_u: &[u64],
-    zext_src: &[Option<(Ty, Val)>],
-    ty: Ty,
-    q_op: ICmpOp,
-    ql: Val,
-    qk: u64,
-) -> Option<bool> {
-    if let Some(r) = eval_imm_against_facts(facts, ty, q_op, ql, qk) {
-        return Some(r);
-    }
-    if let Some(r) = eval_imm_against_max_u(max_u, ty, q_op, ql, qk) {
-        return Some(r);
-    }
-    let is_unsigned_or_eq = matches!(
-        q_op,
-        ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGt | ICmpOp::UGe | ICmpOp::Eq | ICmpOp::Ne
-    );
-    let qkm = qk & ty.mask_u64();
-    if is_unsigned_or_eq
-        && let Some((st, al)) = zext_src.get(ql.index()).copied().flatten()
-        && qkm <= st.mask_u64()
-        && let Some(r) = eval_imm_against_facts(facts, st, q_op, al, qkm)
-    {
-        return Some(r);
-    }
-    None
-}
-
-/// Returns true if `x +u k` (in integer type `ty`) is mathematically guaranteed not to overflow unsigned `ty::MAX`.
-#[inline]
-fn proven_add_u_no_ovf(facts: &[DomCmpFact], max_u: &[u64], ty: Ty, x: Val, k: u64) -> bool {
-    let mask = ty.mask_u64();
-    if mask == 0 {
-        return false;
-    }
-    let k = k & mask;
-    if k == 0 {
-        return true;
-    }
-    let lim = mask - k;
-    if (max_u.get(x.index()).copied().unwrap_or(mask) & mask) <= lim {
-        return true;
-    }
-    if eval_imm_against_facts(facts, ty, ICmpOp::ULe, x, lim) == Some(true) {
-        return true;
-    }
-    // Any unsigned `x <u y` guarantees `x <= mask - 1`, so `x +u 1` can NEVER overflow (`Vec::push`, `0..len`!).
-    if k == 1 {
-        for &fact in facts.iter().rev() {
-            if let DomCmpFact::Bin(fty, fop, fl, fr) = fact
-                && fty == ty
-                && ((fop == ICmpOp::ULt && fl == x) || (fop == ICmpOp::UGt && fr == x))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Returns true if `x -u k` (in integer type `ty`) is mathematically guaranteed not to underflow `0`.
-#[inline]
-fn proven_sub_u_no_ovf(facts: &[DomCmpFact], ty: Ty, x: Val, k: u64) -> bool {
-    let mask = ty.mask_u64();
-    if mask == 0 {
-        return false;
-    }
-    let k = k & mask;
-    if k == 0 {
-        return true;
-    }
-    if eval_imm_against_facts(facts, ty, ICmpOp::UGe, x, k) == Some(true) {
-        return true;
-    }
-    if k == 1 {
-        for &fact in facts.iter().rev() {
-            if let DomCmpFact::Bin(fty, fop, fl, fr) = fact
-                && fty == ty
-                && ((fop == ICmpOp::UGt && fl == x) || (fop == ICmpOp::ULt && fr == x))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Single-pass `O(B + I)` dominator-tree branch-fact, range-BCE, and unsigned-overflow elimination:
-/// - Computes unsigned upper bounds (`max_u`) from `Const`/`ZExt`/`Trunc`/`And`/`LShr`/`URem`/`ICmp`/`Select`
-///   to eliminate fixed-table bounds checks (`table[byte as usize]`, `lut[x & 15]`, `arr[x % K]`).
-/// - Propagates proven edge comparisons (`BrICmp`, `BrICmpImm`, `BrIf`, unique `Switch` arms) down single-pred
-///   dominator subtrees to fold redundant dominated bounds checks, duplicate comparisons, and constant switches.
-/// - Folds proven-overflow-free `IntOvf(AddU/SubU, x, k)` (e.g. `len + 1` after `len < cap`, `u32 as usize + 1`,
-///   `n - 1` after `n != 0`) into plain `IntBinImm` + `Const(0)` so the overflow panic branch vanishes!
-fn elim_dominated_branches(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
-    crate::check::pass(f, "gvn.dominated_branches", |f| elim_dominated_branches_pass(f, dom, preds))
-}
-
-fn elim_dominated_branches_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
-    if f.blocks.is_empty() || dom.rpo.is_empty() {
-        return (false, false);
-    }
-    if f.blocks.len() == 1 {
-        let b0 = &f.blocks[0];
-        let has_cmp = matches!(
-            b0.term,
-            Terminator::BrIf { .. } | Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. } | Terminator::Switch { .. }
-        ) || b0
-            .insts
-            .iter()
-            .any(|i| matches!(i, Inst::ICmp { .. } | Inst::ICmpImm { .. } | Inst::Select { .. } | Inst::IntOvf { .. }));
-        if !has_cmp {
-            return (false, false);
-        }
-    }
-    let nv = f.val_ty.len();
-    let mut defs = vec![DefInfo::None; nv];
-    let mut max_u: Vec<u64> = f.val_ty.iter().map(|t| t.mask_u64()).collect();
-    let mut const_val: Vec<Option<u64>> = vec![None; nv];
-    let mut zext_src: Vec<Option<(Ty, Val)>> = vec![None; nv];
-    let mut sym_ub: Vec<SymUb> = vec![SymUb::default(); nv];
-    let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
-    let mut is_lpad = vec![false; f.blocks.len()];
-    let mut visited_blk = vec![false; f.blocks.len()];
-    for &b in &dom.rpo {
-        for phi in &f.blocks[b.index()].phis {
-            if phi.dst.index() < nv {
-                def_block[phi.dst.index()] = Some(b);
-                if phi.ty.is_scalar_gpr()
-                    && !phi.args.is_empty()
-                    && phi.args.iter().all(|&(p, v)| {
-                        p.index() < visited_blk.len() && visited_blk[p.index()] && v != phi.dst
-                    })
-                {
-                    let mask = phi.ty.mask_u64();
-                    let mut mu = 0u64;
-                    for &(_, v) in &phi.args {
-                        mu = mu.max(max_u[v.index()] & mask);
-                    }
-                    max_u[phi.dst.index()] = mu;
-                }
-            }
-        }
-        for inst in &f.blocks[b.index()].insts {
-            inst.for_each_def(|d| {
-                if d.index() < nv {
-                    def_block[d.index()] = Some(b);
-                }
-            });
-            if let Inst::Call(ci) = inst
-                && let Some(lp) = ci.lpad
-            {
-                is_lpad[lp.index()] = true;
-            }
-            record_def(inst, &mut defs);
-            match *inst {
-                Inst::Const { dst, ty, val } => {
-                    let m = val & ty.mask_u64();
-                    max_u[dst.index()] = m;
-                    const_val[dst.index()] = Some(m);
-                }
-                Inst::Copy { dst, src, .. } => {
-                    max_u[dst.index()] = max_u[src.index()];
-                    const_val[dst.index()] = const_val[src.index()];
-                    zext_src[dst.index()] = zext_src[src.index()];
-                    sym_ub[dst.index()] = sym_ub[src.index()];
-                }
-                Inst::Bitcast { dst, dst_ty, src } if dst_ty.bytes() == f.val_ty[src.index()].bytes() => {
-                    max_u[dst.index()] = max_u[src.index()];
-                    const_val[dst.index()] = const_val[src.index()];
-                    zext_src[dst.index()] = zext_src[src.index()];
-                    sym_ub[dst.index()] = sym_ub[src.index()];
-                }
-                Inst::ZExt { dst, src_ty, src, .. } => {
-                    max_u[dst.index()] = max_u[src.index()].min(src_ty.mask_u64());
-                    zext_src[dst.index()] = Some((src_ty, src));
-                }
-                Inst::Trunc { dst, dst_ty, src, .. } => {
-                    max_u[dst.index()] = max_u[src.index()].min(dst_ty.mask_u64());
-                }
-                Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs, imm } => {
-                    max_u[dst.index()] = max_u[lhs.index()].min(imm & ty.mask_u64());
-                    sym_ub[dst.index()].push(lhs, false);
-                }
-                Inst::IntBinImm { dst, ty, op: IntBinOp::LShr, lhs, imm } => {
-                    let bits = ty.bits();
-                    if bits > 0 {
-                        let sh = (imm as u32) & (bits - 1);
-                        max_u[dst.index()] = (max_u[lhs.index()] & ty.mask_u64()) >> sh;
-                    }
-                    sym_ub[dst.index()].push(lhs, false);
-                }
-                Inst::IntBinImm { dst, ty, op: IntBinOp::UDiv, lhs, imm } => {
-                    let k = imm & ty.mask_u64();
-                    if k >= 1 {
-                        max_u[dst.index()] = (max_u[lhs.index()] & ty.mask_u64()) / k;
-                        sym_ub[dst.index()].push(lhs, false);
-                    }
-                }
-                Inst::IntBinImm { dst, ty, op: IntBinOp::Or, lhs, imm } => {
-                    let mask = ty.mask_u64();
-                    let hi = ((max_u[lhs.index()] & mask) | (imm & mask)) & mask;
-                    max_u[dst.index()] = if hi == 0 { 0 } else { (u64::MAX >> hi.leading_zeros()) & mask };
-                }
-                Inst::IntBinImm { dst, ty, op: IntBinOp::URem, imm, .. } => {
-                    let k = imm & ty.mask_u64();
-                    if k > 0 {
-                        max_u[dst.index()] = k - 1;
-                    }
-                }
-                Inst::IntUn { dst, ty, op: IntUnOp::Clz, .. } => {
-                    max_u[dst.index()] = ty.bits() as u64;
-                }
-                Inst::IntBinImm { dst, op: IntBinOp::Sub, lhs, imm: 1, .. } => {
-                    sym_ub[dst.index()].sub1_of = lhs;
-                }
-                Inst::IntBinImm { dst, op: IntBinOp::Add, lhs, imm: 1, .. } => {
-                    sym_ub[dst.index()].add1_of = lhs;
-                }
-                Inst::IntBin { dst, ty, op: IntBinOp::Sub, lhs, rhs } => {
-                    if const_val[rhs.index()].is_some_and(|c| (c & ty.mask_u64()) == 1) {
-                        sym_ub[dst.index()].sub1_of = lhs;
-                    }
-                }
-                Inst::IntBin { dst, ty, op: IntBinOp::Add, lhs, rhs } => {
-                    if const_val[rhs.index()].is_some_and(|c| (c & ty.mask_u64()) == 1) {
-                        sym_ub[dst.index()].add1_of = lhs;
-                    } else if const_val[lhs.index()].is_some_and(|c| (c & ty.mask_u64()) == 1) {
-                        sym_ub[dst.index()].add1_of = rhs;
-                    }
-                }
-                Inst::IntBin { dst, ty, op: IntBinOp::And, lhs, rhs } => {
-                    let mask = ty.mask_u64();
-                    max_u[dst.index()] = (max_u[lhs.index()] & mask).min(max_u[rhs.index()] & mask);
-                    sym_ub[dst.index()].push(lhs, false);
-                    sym_ub[dst.index()].push(rhs, false);
-                }
-                Inst::IntBin { dst, ty, op: IntBinOp::URem, rhs, .. } => {
-                    let rm = max_u[rhs.index()] & ty.mask_u64();
-                    if rm > 0 {
-                        max_u[dst.index()] = rm - 1;
-                    }
-                    sym_ub[dst.index()].push(rhs, true);
-                }
-                Inst::ICmp { dst, .. } | Inst::ICmpImm { dst, .. } | Inst::FCmp { dst, .. } => {
-                    max_u[dst.index()] = 1;
-                }
-                Inst::IntOvf { dst_ovf, .. } => {
-                    max_u[dst_ovf.index()] = 1;
-                }
-                Inst::Select { dst, ty, cond, tval, fval } => {
-                    let mask = ty.mask_u64();
-                    max_u[dst.index()] = (max_u[tval.index()] & mask).max(max_u[fval.index()] & mask);
-                    // Recognize unsigned `min(a, b)` select: `dst <=u a` and `dst <=u b`!
-                    match defs.get(cond.index()).copied() {
-                        Some(DefInfo::ICmp(cty, ICmpOp::ULt | ICmpOp::ULe, a, b))
-                            if cty == ty && tval == a && fval == b =>
-                        {
-                            sym_ub[dst.index()].push(a, false);
-                            sym_ub[dst.index()].push(b, false);
-                        }
-                        Some(DefInfo::ICmp(cty, ICmpOp::UGt | ICmpOp::UGe, a, b))
-                            if cty == ty && tval == b && fval == a =>
-                        {
-                            sym_ub[dst.index()].push(a, false);
-                            sym_ub[dst.index()].push(b, false);
-                        }
-                        Some(DefInfo::ICmpImm(cty, ICmpOp::ULt | ICmpOp::ULe, a, k))
-                            if cty == ty && tval == a && const_val[fval.index()] == Some(k & mask) =>
-                        {
-                            sym_ub[dst.index()].push(a, false);
-                            max_u[dst.index()] = max_u[dst.index()].min(k & mask);
-                        }
-                        Some(DefInfo::ICmpImm(cty, ICmpOp::UGt | ICmpOp::UGe, a, k))
-                            if cty == ty && fval == a && const_val[tval.index()] == Some(k & mask) =>
-                        {
-                            sym_ub[dst.index()].push(a, false);
-                            max_u[dst.index()] = max_u[dst.index()].min(k & mask);
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        visited_blk[b.index()] = true;
-    }
-
-    let push_imm = |out_cmp: &mut Vec<DomCmpFact>,
-                    out_eq: &mut Option<&mut Vec<(Val, Ty, u64)>>,
-                    ty: Ty,
-                    eff: ICmpOp,
-                    lhs: Val,
-                    k: u64| {
-        let km = k & ty.mask_u64();
-        out_cmp.push(DomCmpFact::Imm(ty, eff, lhs, km));
-        if eff == ICmpOp::Eq
-            && let Some(eqs) = out_eq.as_deref_mut()
-        {
-            eqs.push((lhs, ty, km));
-        }
-        if let Some((src_ty, src)) = zext_src.get(lhs.index()).copied().flatten()
-            && matches!(eff, ICmpOp::Eq | ICmpOp::Ne | ICmpOp::ULt | ICmpOp::ULe | ICmpOp::UGt | ICmpOp::UGe)
-            && km <= src_ty.mask_u64()
-        {
-            out_cmp.push(DomCmpFact::Imm(src_ty, eff, src, km));
-            if eff == ICmpOp::Eq
-                && let Some(eqs) = out_eq.as_deref_mut()
-            {
-                eqs.push((src, src_ty, km));
-            }
-        }
-    };
-
-    let collect_edge_facts = |blocks: &[crate::ir::Block],
-                              pred: BlockId,
-                              bb: BlockId,
-                              out_cmp: &mut Vec<DomCmpFact>,
-                              mut out_bool: Option<&mut Vec<(Val, bool)>>,
-                              mut out_eq: Option<&mut Vec<(Val, Ty, u64)>>| {
-        match &blocks[pred.index()].term {
-            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if then_bb != else_bb => {
-                let is_then = *then_bb == bb;
-                if is_then || *else_bb == bb {
-                    let eff = if is_then { *op } else { op.invert() };
-                    out_cmp.push(DomCmpFact::Bin(*ty, eff, *lhs, *rhs));
-                    if let Some(k) = const_val.get(rhs.index()).copied().flatten() {
-                        push_imm(out_cmp, &mut out_eq, *ty, eff, *lhs, k);
-                    } else if let Some(k) = const_val.get(lhs.index()).copied().flatten() {
-                        push_imm(out_cmp, &mut out_eq, *ty, eff.swap(), *rhs, k);
-                    }
-                }
-            }
-            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if then_bb != else_bb => {
-                let is_then = *then_bb == bb;
-                if is_then || *else_bb == bb {
-                    let eff = if is_then { *op } else { op.invert() };
-                    let k = *imm & ty.mask_u64();
-                    push_imm(out_cmp, &mut out_eq, *ty, eff, *lhs, k);
-                    if k <= 1
-                        && let Some(bs) = out_bool.as_deref_mut()
-                        && let Some(b_val) = unwrap_bool01(*lhs, &defs)
-                    {
-                        if (eff == ICmpOp::Ne && k == 0) || (eff == ICmpOp::Eq && k == 1) {
-                            bs.push((b_val, true));
-                        } else if (eff == ICmpOp::Eq && k == 0) || (eff == ICmpOp::Ne && k == 1) {
-                            bs.push((b_val, false));
-                        }
-                    }
-                }
-            }
-            Terminator::BrIf { cond, then_bb, else_bb } if then_bb != else_bb => {
-                let is_then = *then_bb == bb;
-                if is_then || *else_bb == bb {
-                    let c_val = *cond;
-                    if let Some(bs) = out_bool.as_deref_mut() {
-                        bs.push((c_val, is_then));
-                    }
-                    let base_b = unwrap_bool01(c_val, &defs).unwrap_or(c_val);
-                    if base_b != c_val
-                        && let Some(bs) = out_bool.as_deref_mut()
-                    {
-                        bs.push((base_b, is_then));
-                    }
-                    match defs.get(base_b.index()).copied() {
-                        Some(DefInfo::ICmp(ty, op, lhs, rhs)) => {
-                            let eff = if is_then { op } else { op.invert() };
-                            out_cmp.push(DomCmpFact::Bin(ty, eff, lhs, rhs));
-                            if let Some(k) = const_val.get(rhs.index()).copied().flatten() {
-                                push_imm(out_cmp, &mut out_eq, ty, eff, lhs, k);
-                            } else if let Some(k) = const_val.get(lhs.index()).copied().flatten() {
-                                push_imm(out_cmp, &mut out_eq, ty, eff.swap(), rhs, k);
-                            }
-                        }
-                        Some(DefInfo::ICmpImm(ty, op, lhs, imm)) => {
-                            let eff = if is_then { op } else { op.invert() };
-                            push_imm(out_cmp, &mut out_eq, ty, eff, lhs, imm);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Terminator::Switch { ty, val, cases, default } => {
-                if *default != bb {
-                    let mut matched_k: Option<u64> = None;
-                    let mut unique = true;
-                    for &(k, target) in cases {
-                        if target == bb {
-                            if matched_k.is_some() {
-                                unique = false;
-                                break;
-                            }
-                            matched_k = Some(k);
-                        }
-                    }
-                    if unique && let Some(k) = matched_k {
-                        push_imm(out_cmp, &mut out_eq, *ty, ICmpOp::Eq, *val, k);
-                    }
-                } else if cases.len() <= 8 {
-                    let mask = ty.mask_u64();
-                    let mut excl_mask = 0u16;
-                    for &(k, target) in cases {
-                        if target != bb {
-                            let km = k & mask;
-                            push_imm(out_cmp, &mut out_eq, *ty, ICmpOp::Ne, *val, km);
-                            if km < 16 {
-                                excl_mask |= 1u16 << km;
-                            }
-                        }
-                    }
-                    let hi = max_u[val.index()] & mask;
-                    if hi <= 15 {
-                        let all_mask = ((1u32 << (hi + 1)) - 1) as u16;
-                        let rem = all_mask & !excl_mask;
-                        if rem.count_ones() == 1 {
-                            push_imm(out_cmp, &mut out_eq, *ty, ICmpOp::Eq, *val, rem.trailing_zeros() as u64);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    };
-
-    enum Step {
-        Enter(BlockId),
-        Exit(usize, usize, usize),
-    }
-
-    let mut cmp_facts: Vec<DomCmpFact> = Vec::with_capacity(32);
-    let mut bool_facts: Vec<(Val, bool)> = Vec::with_capacity(16);
-    let mut eq_const_facts: Vec<(Val, Ty, u64)> = Vec::with_capacity(16);
-    let mut edge_buf: Vec<DomCmpFact> = Vec::with_capacity(8);
-    let mut edge_all: Vec<Vec<DomCmpFact>> = Vec::with_capacity(8);
-    let mut stack: Vec<Step> = Vec::with_capacity(dom.rpo.len().min(64) * 2);
-    stack.push(Step::Enter(BlockId::ENTRY));
-
-    let mut inst_changed = false;
-    let mut cfg_changed = false;
-
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Exit(cb, bb_len, eb) => {
-                cmp_facts.truncate(cb);
-                bool_facts.truncate(bb_len);
-                eq_const_facts.truncate(eb);
-            }
-            Step::Enter(bb) => {
-                let bi = bb.index();
-                let cmp_base = cmp_facts.len();
-                let bool_base = bool_facts.len();
-                let eq_base = eq_const_facts.len();
-
-                // Record edge facts strictly when `bb` is NOT a landing pad (an unwind edge can enter a
-                // landing pad mid-block BEFORE `pred.term` ever executes!).
-                if bi != BlockId::ENTRY.index() && !is_lpad[bi] {
-                    if preds[bi].len() == 1 {
-                        let pred = preds[bi][0];
-                        collect_edge_facts(&f.blocks, pred, bb, &mut cmp_facts, Some(&mut bool_facts), Some(&mut eq_const_facts));
-                    } else if (2..=8).contains(&preds[bi].len()) {
-                        // Multi-predecessor intersection: any fact implied on EVERY incoming edge holds at `bb`!
-                        edge_all.clear();
-                        let mut any_empty = false;
-                        for &pred in &preds[bi] {
-                            edge_buf.clear();
-                            collect_edge_facts(&f.blocks, pred, bb, &mut edge_buf, None, None);
-                            if edge_buf.is_empty() {
-                                any_empty = true;
-                                break;
-                            }
-                            edge_all.push(edge_buf.clone());
-                        }
-                        if !any_empty && !edge_all.is_empty() {
-                            for &cand in &edge_all[0] {
-                                let implied_all = edge_all[1..].iter().all(|pf| match cand {
-                                    DomCmpFact::Bin(ty, op, l, r) => eval_bin_direct(pf, ty, op, l, r) == Some(true),
-                                    DomCmpFact::Imm(ty, op, l, k) => eval_imm_against_facts(pf, ty, op, l, k) == Some(true),
-                                });
-                                if implied_all {
-                                    cmp_facts.push(cand);
-                                }
-                            }
-                            // Multi-pred Phi upper-bound guard propagation (rotated loops & guarded diamonds!):
-                            // if EVERY incoming edge `(pk, ak) -> bb` implies `ak <u bound` where `bound`
-                            // strictly dominates `bb`, then `phi.dst <u bound` holds across `bb`'s subtree!
-                            for phi in &f.blocks[bi].phis {
-                                if !phi.ty.is_scalar_gpr() || phi.args.len() != preds[bi].len() {
-                                    continue;
-                                }
-                                let pty = phi.ty;
-                                // Match each `(pred, edge_facts)` to its corresponding incoming `phi` arg.
-                                let first_arg = phi.args.iter().find(|&&(p, _)| p == preds[bi][0]).map(|&(_, a)| a);
-                                let Some(a0) = first_arg else { continue };
-                                let a0_const = const_val.get(a0.index()).copied().flatten();
-                                let mut cands: [Val; 4] = [Val::INVALID; 4];
-                                let mut nc = 0usize;
-                                for &ef in &edge_all[0] {
-                                    let bnd = match ef {
-                                        DomCmpFact::Bin(fty, ICmpOp::ULt, l, r) if fty == pty && l == a0 => Some(r),
-                                        DomCmpFact::Bin(fty, ICmpOp::UGt, l, r) if fty == pty && r == a0 => Some(l),
-                                        DomCmpFact::Imm(fty, ICmpOp::Ne | ICmpOp::UGt, b, 0)
-                                            if fty == pty && a0_const == Some(0) =>
-                                        {
-                                            Some(b)
-                                        }
-                                        DomCmpFact::Imm(fty, ICmpOp::UGe, b, k)
-                                            if fty == pty && a0_const.is_some_and(|c| c < k) =>
-                                        {
-                                            Some(b)
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some(b) = bnd
-                                        && nc < 4
-                                        && !cands[..nc].contains(&b)
-                                        && def_block
-                                            .get(b.index())
-                                            .copied()
-                                            .flatten()
-                                            .is_some_and(|db| db != bb && dom.dominates(db, bb))
-                                    {
-                                        cands[nc] = b;
-                                        nc += 1;
-                                    }
-                                }
-                                for &bound in &cands[..nc] {
-                                    let mut all_lt = true;
-                                    for (pi, pf) in edge_all[1..].iter().enumerate() {
-                                        let pred = preds[bi][pi + 1];
-                                        let Some(ak) = phi.args.iter().find(|&&(p, _)| p == pred).map(|&(_, a)| a) else {
-                                            all_lt = false;
-                                            break;
-                                        };
-                                        let ok = eval_bin_direct(pf, pty, ICmpOp::ULt, ak, bound) == Some(true)
-                                            || const_val.get(ak.index()).copied().flatten().is_some_and(|c| {
-                                                eval_imm_against_facts(pf, pty, ICmpOp::UGt, bound, c) == Some(true)
-                                            });
-                                        if !ok {
-                                            all_lt = false;
-                                            break;
-                                        }
-                                    }
-                                    if all_lt {
-                                        cmp_facts.push(DomCmpFact::Bin(pty, ICmpOp::ULt, phi.dst, bound));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Fold dominated/range-proven `ICmp`, `ICmpImm`, and overflow-free `IntOvf` instructions.
-                let mut extra_consts: Vec<(usize, Inst)> = Vec::new();
-                for (ii, inst) in f.blocks[bi].insts.iter_mut().enumerate() {
-                    match *inst {
-                        Inst::ICmp { dst, ty, op, lhs, rhs } => {
-                            if let Some(truth) = eval_bin_with_ranges(
-                                &cmp_facts, &max_u, &const_val, &zext_src, &defs, &sym_ub, ty, op, lhs, rhs,
-                            ) {
-                                let dty = f.val_ty[dst.index()];
-                                *inst = Inst::Const { dst, ty: dty, val: u64::from(truth) };
-                                bool_facts.push((dst, truth));
-                                inst_changed = true;
-                            }
-                        }
-                        Inst::ICmpImm { dst, ty, op, lhs, imm } => {
-                            if let Some(truth) = eval_imm_with_ranges(&cmp_facts, &max_u, &zext_src, ty, op, lhs, imm) {
-                                let dty = f.val_ty[dst.index()];
-                                *inst = Inst::Const { dst, ty: dty, val: u64::from(truth) };
-                                bool_facts.push((dst, truth));
-                                inst_changed = true;
-                            }
-                        }
-                        Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => {
-                            let folded = match op {
-                                OvfOp::AddU => {
-                                    if let Some(k) = const_val.get(rhs.index()).copied().flatten()
-                                        && proven_add_u_no_ovf(&cmp_facts, &max_u, ty, lhs, k)
-                                    {
-                                        Some((IntBinOp::Add, lhs, k))
-                                    } else if let Some(k) = const_val.get(lhs.index()).copied().flatten()
-                                        && proven_add_u_no_ovf(&cmp_facts, &max_u, ty, rhs, k)
-                                    {
-                                        Some((IntBinOp::Add, rhs, k))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                OvfOp::SubU => {
-                                    if let Some(k) = const_val.get(rhs.index()).copied().flatten()
-                                        && proven_sub_u_no_ovf(&cmp_facts, ty, lhs, k)
-                                    {
-                                        Some((IntBinOp::Sub, lhs, k))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            };
-                            if let Some((bin_op, x, k)) = folded {
-                                let ovf_ty = f.val_ty[dst_ovf.index()];
-                                *inst = Inst::IntBinImm { dst: dst_val, ty, op: bin_op, lhs: x, imm: k };
-                                extra_consts.push((ii, Inst::Const { dst: dst_ovf, ty: ovf_ty, val: 0 }));
-                                bool_facts.push((dst_ovf, false));
-                                eq_const_facts.push((dst_ovf, ovf_ty, 0));
-                                cmp_facts.push(DomCmpFact::Imm(ovf_ty, ICmpOp::Eq, dst_ovf, 0));
-                                inst_changed = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if !extra_consts.is_empty() {
-                    for (ii, c_inst) in extra_consts.into_iter().rev() {
-                        f.blocks[bi].insts.insert(ii + 1, c_inst);
-                    }
-                }
-
-                // Fold dominated / range-proven conditional branches & switches directly to `Terminator::Jump`!
-                let folded_target = match &f.blocks[bi].term {
-                    Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => eval_bin_with_ranges(
-                        &cmp_facts, &max_u, &const_val, &zext_src, &defs, &sym_ub, *ty, *op, *lhs, *rhs,
-                    )
-                    .map(|t| if t { *then_bb } else { *else_bb }),
-                    Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-                        eval_imm_with_ranges(&cmp_facts, &max_u, &zext_src, *ty, *op, *lhs, *imm)
-                            .map(|t| if t { *then_bb } else { *else_bb })
-                    }
-                    Terminator::BrIf { cond, then_bb, else_bb } => {
-                        let c_val = *cond;
-                        let mut truth = bool_facts.iter().rev().find(|&&(v, _)| v == c_val).map(|&(_, t)| t);
-                        if truth.is_none()
-                            && let Some(b_val) = unwrap_bool01(c_val, &defs)
-                        {
-                            truth = bool_facts.iter().rev().find(|&&(v, _)| v == b_val).map(|&(_, t)| t);
-                            if truth.is_none() {
-                                truth = match defs.get(b_val.index()).copied() {
-                                    Some(DefInfo::ICmp(ty, op, lhs, rhs)) => eval_bin_with_ranges(
-                                        &cmp_facts, &max_u, &const_val, &zext_src, &defs, &sym_ub, ty, op, lhs, rhs,
-                                    ),
-                                    Some(DefInfo::ICmpImm(ty, op, lhs, imm)) => {
-                                        eval_imm_with_ranges(&cmp_facts, &max_u, &zext_src, ty, op, lhs, imm)
-                                    }
-                                    _ => None,
-                                };
-                            }
-                        }
-                        truth.map(|t| if t { *then_bb } else { *else_bb })
-                    }
-                    Terminator::Switch { ty, val, cases, default } => eq_const_facts
-                        .iter()
-                        .rev()
-                        .find(|&&(v, fty, _)| v == *val && fty == *ty)
-                        .map(|&(_, _, k)| {
-                            let mask = ty.mask_u64();
-                            cases.iter().find(|&&(ck, _)| (ck & mask) == k).map_or(*default, |&(_, tgt)| tgt)
-                        }),
-                    _ => None,
-                };
-                if let Some(target) = folded_target {
-                    f.blocks[bi].term = Terminator::Jump(target);
-                    cfg_changed = true;
-                }
-
-                stack.push(Step::Exit(cmp_base, bool_base, eq_base));
-                for &ch in dom.children[bi].iter().rev() {
-                    stack.push(Step::Enter(ch));
-                }
-            }
-        }
-    }
-
-    (inst_changed, cfg_changed)
 }
 
 /// Sinks pure hot-path defs (especially panic `Location` `GlobalAddr`/`Const`/`StackAddr` + derived offset ops)
@@ -8275,35 +7059,40 @@ fn dce_pass(f: &mut SsaFn) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{AbiReg, Phi};
+    use crate::ir::{AbiReg, OvfOp, Phi};
 
     /// `x.checked_div(d).unwrap_or(y)`: a division by -1 stays behind the test for `MIN`, as x86-64 traps on `MIN / -1`.
     /// (optfuzz seed 200026) Divisions by other constants may run early.
     #[test]
     fn a_division_by_minus_one_does_not_run_early() {
+        use crate::testgen::Build;
         for ty in [Ty::I32, Ty::I64] {
             let (min, all) = (1u64 << (ty.bits() - 1), ty.mask_u64());
             for (op, d) in [IntBinOp::SDiv, IntBinOp::SRem].into_iter().flat_map(|o| [(o, all), (o, u64::MAX), (o, 7)]) {
-                // Block 0 tests for `MIN`, block 1 divides, block 2 returns the quotient or the second parameter.
-                let mut f = SsaFn::new(0, "test".into());
-                let [entry, divide, end] = [f.new_block(), f.new_block(), f.new_block()];
-                let [p, y, wide, out] = [(); 4].map(|_| f.new_val(Ty::I64));
-                let [x, q] = [(); 2].map(|_| f.new_val(ty));
-                let is_wide = ty == Ty::I64;
-                f.blocks[0].insts = vec![
-                    Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-                    Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
-                    if is_wide { Inst::Copy { dst: x, ty, src: p } } else { Inst::Trunc { dst: x, dst_ty: ty, src_ty: Ty::I64, src: p } },
-                ];
-                f.blocks[0].term = Terminator::BrICmpImm { ty, op: ICmpOp::Eq, lhs: x, imm: min, then_bb: end, else_bb: divide };
-                f.blocks[1].insts = vec![
-                    Inst::IntBinImm { dst: q, ty, op, lhs: x, imm: d },
-                    if is_wide { Inst::Copy { dst: wide, ty, src: q } } else { Inst::ZExt { dst: wide, dst_ty: Ty::I64, src_ty: ty, src: q } },
-                ];
-                f.blocks[1].term = Terminator::Jump(end);
-                f.blocks[2].phis = vec![Phi { dst: out, ty: Ty::I64, args: vec![(entry, y), (divide, wide)] }];
-                f.blocks[2].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
-                let before = f;
+                let (mut b, p) = Build::new(3, 3);
+                let x = b.def(ty, |dst| match ty {
+                    Ty::I64 => Inst::Copy { dst, ty, src: p[0] },
+                    _ => Inst::Trunc { dst, dst_ty: ty, src_ty: Ty::I64, src: p[0] },
+                });
+                b.f.blocks[0].term = Terminator::BrICmpImm {
+                    ty,
+                    op: ICmpOp::Eq,
+                    lhs: x,
+                    imm: min,
+                    then_bb: BlockId(2),
+                    else_bb: BlockId(1),
+                };
+                b.to(1);
+                let q = b.def(ty, |dst| Inst::IntBinImm { dst, ty, op, lhs: x, imm: d });
+                let q = b.def(Ty::I64, |dst| match ty {
+                    Ty::I64 => Inst::Copy { dst, ty, src: q },
+                    _ => Inst::ZExt { dst, dst_ty: Ty::I64, src_ty: ty, src: q },
+                });
+                b.jump(2);
+                b.to(2);
+                let out = b.phi(&[(0, p[1]), (1, q)]);
+                b.ret(&[out]);
+                let before = b.f;
                 before.verify().unwrap();
                 let mut f = before.clone();
                 assert_eq!(if_convert_diamonds(&mut f), d == 7, "{ty:?} {op:?} {d}");
@@ -8311,7 +7100,7 @@ mod tests {
                 let mut f = before.clone();
                 run(&mut f, 3);
                 let divides = |i: &Inst| matches!(i, Inst::IntBinImm { op: IntBinOp::SDiv | IntBinOp::SRem, .. });
-                assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(divides), "{:?}", f.blocks);
+                assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(divides), "{}", crate::dump::text(&f));
                 let world = crate::runcheck::World::default();
                 assert_eq!(crate::runcheck::differs(&world, &before, &f, 0..60, &mut Default::default()), None);
             }
@@ -11304,6 +10093,8 @@ mod tests {
         run(&mut f, 3);
         crate::loop_opt::run(&mut f, &cfg);
         run(&mut f, 3);
+        // (That `cur` is not null in the loop is decided last.)
+        crate::sccp::simplify_cfg(&mut f);
         f.verify().expect("valid SSA");
 
         // The rotated loop body block (`loop_depth > 0` or self-looping block) MUST have ZERO `MAdd` and ZERO `Neg`!
@@ -11321,7 +10112,7 @@ mod tests {
                 self_loop
             })
             .collect();
-        assert!(!loop_blks.is_empty(), "stride-40 Iter::next loop must rotate into a single-block bottom-tested loop: {:?}", f.blocks);
+        assert!(!loop_blks.is_empty(), "stride-40 Iter::next loop must rotate into a single-block bottom-tested loop: {}", crate::dump::text(&f));
         for &(_, blk) in &loop_blks {
             assert!(
                 !blk.insts.iter().any(|i| matches!(i, Inst::MAdd { .. } | Inst::IntUn { op: IntUnOp::Neg, .. })),
@@ -11329,8 +10120,8 @@ mod tests {
                 blk.insts
             );
             assert!(
-                matches!(blk.term, Terminator::BrICmp { op: ICmpOp::Ne, .. }),
-                "rotated stride-40 loop latch MUST fold to direct `BrICmp(Ne, cur_next, end)`: {:?}",
+                matches!(blk.term, Terminator::BrICmp { op: ICmpOp::Ne, .. } | Terminator::BrICmpImm { op: ICmpOp::Ne, imm: 0, .. }),
+                "rotated stride-40 loop latch MUST fold to direct `BrICmp(Ne, cur_next, end)`, or count down: {:?}",
                 blk.term
             );
         }
@@ -11864,6 +10655,43 @@ mod tests {
             let to = if threaded { body } else { header };
             assert_eq!(f.blocks[entry.index()].term, Terminator::Jump(to), "{next:?}");
         }
+    }
+
+    #[test]
+    fn two_shifts_that_fill_each_other_are_a_rotation() {
+        use IntBinOp::{Add, LShr, Or, Shl, Sub, Xor};
+        // `(x a j) op (y b k)`, and what it is rotated right by.
+        let run = |ty: Ty, op, (a, j): (IntBinOp, u64), (b, k): (IntBinOp, u64), same: bool| {
+            let mut f = SsaFn::new(0, "rotation".into());
+            let entry = f.new_block();
+            let [x, y, s, t, r] = std::array::from_fn(|_| f.new_val(ty));
+            f.params = vec![(AbiReg::Gpr(0), ty, x), (AbiReg::Gpr(1), ty, y)];
+            f.blocks[entry.index()].insts = vec![
+                Inst::Param { dst: x, ty, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: y, ty, reg: AbiReg::Gpr(1) },
+                Inst::IntBinImm { dst: s, ty, op: a, lhs: x, imm: j },
+                Inst::IntBinImm { dst: t, ty, op: b, lhs: if same { x } else { y }, imm: k },
+                Inst::IntBin { dst: r, ty, op, lhs: s, rhs: t },
+            ];
+            f.blocks[entry.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty, r)]);
+            let before = f.clone();
+            super::run(&mut f, 3);
+            f.verify().expect("valid SSA");
+            let world = crate::runcheck::World::default();
+            assert_eq!(crate::runcheck::differs(&world, &before, &f, 0..40, &mut Default::default()), None);
+            f.blocks[0].insts.iter().find_map(|i| match *i {
+                Inst::IntBinImm { op: IntBinOp::Ror, imm, .. } => Some(imm),
+                _ => None,
+            })
+        };
+        assert_eq!(run(Ty::I32, Or, (Shl, 7), (LShr, 25), true), Some(25));
+        assert_eq!(run(Ty::I32, Xor, (LShr, 25), (Shl, 7), true), Some(25));
+        assert_eq!(run(Ty::I64, Add, (Shl, 1), (LShr, 63), true), Some(63));
+        assert_eq!(run(Ty::I64, Or, (Shl, 7), (LShr, 25), true), None);
+        assert_eq!(run(Ty::I32, Or, (Shl, 7), (LShr, 25), false), None);
+        assert_eq!(run(Ty::I32, Sub, (Shl, 7), (LShr, 25), true), None);
+        assert_eq!(run(Ty::I32, Or, (LShr, 16), (LShr, 16), true), None);
+        assert_eq!(run(Ty::I16, Or, (Shl, 8), (LShr, 8), true), None);
     }
 
     #[test]

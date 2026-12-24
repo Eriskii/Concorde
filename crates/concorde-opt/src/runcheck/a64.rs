@@ -1168,8 +1168,8 @@ impl Cpu<'_> {
             float(fty, a, |[a, b, _]| a + b, |[a, b, _]| a + b)?
         } else if w & 0x9F20_0400 == 0x0E20_0400 {
             let op = at(w, 11, 5);
-            let same = |op: VecBinOp| on(&|a, b| vec_bin(op, elem_of(size).scalar_ty(), a, b));
-            let fsame = |op: VecBinOp| each(width, fb, |k| vec_bin(op, fty, part(n, fb, k), part(m, fb, k)));
+            let same = |op: VecBinOp| on(&|a, b| lane_bin(op, elem_of(size), a, b));
+            let fsame = |op: VecBinOp| each(width, fb, |k| lane_bin(op, fe, part(n, fb, k), part(m, fb, k)));
             match (op, u) {
                 (3, 0) => match size {
                     0 => and(n, m, width),
@@ -1201,9 +1201,9 @@ impl Cpu<'_> {
                 (0x06, _) => same(VecBinOp::CmGtU)?,
                 (0x07, _) => {
                     let op = if u == 0 { VecBinOp::CmLtS } else { VecBinOp::CmGtU };
-                    let ty = elem_of(size).scalar_ty();
+                    let elem = elem_of(size);
                     // a >= b: not a < b, not b > a.
-                    on(&|a, b| Ok(not(if u == 0 { vec_bin(op, ty, a, b)? } else { vec_bin(op, ty, b, a)? }, bits)))?
+                    on(&|a, b| Ok(not(if u == 0 { lane_bin(op, elem, a, b)? } else { lane_bin(op, elem, b, a)? }, bits)))?
                 }
                 (0x11, 0) => on(&|a, b| {
                     let c = icmp(ICmpOp::Ne, bits, and(a, b, bits), zero());
@@ -1226,12 +1226,12 @@ impl Cpu<'_> {
                         (_, 0) => VecBinOp::MinS,
                         _ => VecBinOp::MinU,
                     };
-                    vec_bin(op, elem_of(size).scalar_ty(), a, b)
+                    lane_bin(op, elem_of(size), a, b)
                 })?,
                 (0x1A, 0) => fsame(if size & 2 == 0 { VecBinOp::FAdd } else { VecBinOp::FSub })?,
                 (0x1A, _) if size & 2 == 0 => each(width, fb, |k| {
                     let (a, b) = pair(k, fb);
-                    vec_bin(VecBinOp::FAdd, fty, a, b)
+                    lane_bin(VecBinOp::FAdd, fe, a, b)
                 })?,
                 (0x1B, 1) if size & 2 == 0 => fsame(VecBinOp::FMul)?,
                 (0x1F, 1) if size & 2 == 0 => fsame(VecBinOp::FDiv)?,
@@ -1333,8 +1333,8 @@ impl Cpu<'_> {
                 }
                 _ => return unknown(w),
             };
-            let ty = elem_of(size).scalar_ty();
-            (1..lanes).try_fold(part(n, bits, 0), |s, k| vec_bin(op, ty, s, part(n, bits, k)))?
+            let elem = elem_of(size);
+            (1..lanes).try_fold(part(n, bits, 0), |s, k| lane_bin(op, elem, s, part(n, bits, k)))?
         } else if w & 0x9FE0_8400 == 0x0E00_0400 {
             let imm5 = at(w, 16, 5);
             let log = imm5.trailing_zeros();

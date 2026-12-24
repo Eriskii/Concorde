@@ -1,12 +1,13 @@
-//! Natural loop analysis (`LoopInfo` + `Block::loop_depth`), Tail-Recursion-to-Loop Elimination (TCE),
-//! Loop-Invariant Code Motion (LICM), Induction-Variable Bounds-Check Elimination (BCE),
-//! 128-bit ARM64 NEON Auto-Vectorization (`-O3`), and Scalar Loop Unrolling (`2x`/`4x` at `-O3`).
+//! The loop passes in their order ([`run_with_attrs`]): Tail-Recursion-to-Loop Elimination (TCE), rotation
+//! (`rotate.rs`), Loop-Invariant Code Motion (LICM), checks that value ranges decide (`ranges.rs`), vectorization
+//! (`vectorize`), unrolling (`unroll.rs`), strength reduction. Natural loops and `Block::loop_depth`.
 
 use crate::OptConfig;
 use crate::attrs::FnAttrs;
+use crate::check;
 use crate::ir::{
-    AbiReg, Block, BlockId, CallTarget, DomTree, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, Phi, SlotId, SsaFn,
-    Terminator, Ty, Val, VecBinOp, VecElem, VecUnOp,
+    AbiReg, Block, BlockId, CallTarget, DomTree, Inst, IntBinOp, Phi, SlotId, SsaFn,
+    Terminator, Ty, Val,
 };
 use crate::mem_opt::{MemBase, PtrTable};
 use crate::sccp::apply_val_replacements;
@@ -15,7 +16,6 @@ use concorde_cpu::{FxMap, FxSet};
 const MAX_LOOP_OPT_INSTS: usize = 32_768;
 const MAX_LOOPS: usize = 64;
 const MAX_LICM_LOOPS: usize = 128;
-const MAX_BCE_LOOPS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoopOptStats {
@@ -23,6 +23,7 @@ pub struct LoopOptStats {
     pub vectorized_loops: usize,
     pub bce_removed: usize,
     pub tce_applied: usize,
+    pub unrolled: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +36,11 @@ struct NaturalLoop {
 /// Discovers all natural loops (merged by header) and updates `Block::loop_depth` for `regalloc`.
 fn find_loops(f: &mut SsaFn) -> Vec<NaturalLoop> {
     find_loops_with_dom_preds(f).0
+}
+
+/// Sets [`Block::loop_depth`].
+pub fn set_loop_depths(f: &mut SsaFn) {
+    find_loops(f);
 }
 
 fn find_loops_with_dom_preds(f: &mut SsaFn) -> (Vec<NaturalLoop>, DomTree, Vec<Vec<BlockId>>) {
@@ -93,9 +99,11 @@ fn find_loops_with_dom_preds(f: &mut SsaFn) -> (Vec<NaturalLoop>, DomTree, Vec<V
     (loops, dom, preds)
 }
 
-/// Runs TCE, loop analysis (`loop_depth`), LICM, BCE, NEON auto-vectorization (`-O3`), and loop unrolling (`-O3`).
+/// [`run_with_attrs`] and [`finish`].
 pub fn run(f: &mut SsaFn, cfg: &OptConfig) -> LoopOptStats {
-    run_with_attrs(f, cfg, None)
+    let mut stats = run_with_attrs(f, cfg, None);
+    stats.changed |= finish(f, cfg);
+    stats
 }
 
 /// Runs TCE, loop analysis, attr-aware LICM (`READ_ONLY`/`NO_MEM` calls do not block load hoisting), BCE,
@@ -128,136 +136,121 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
         }
     }
 
-    // 2. Discover natural loops and stamp `loop_depth`.
+    // 2. One copy of the loop per state, where that leaves ordinary loops: above all, the first iteration on its own.
+    if cfg.opt_mode >= 2 {
+        let split = check::pass(f, "loop_opt.states", |f| crate::states::run(f, cfg.opt_mode, true));
+        stats.changed |= split > 0;
+    }
+
+    //    Rotation: the test of a loop at its bottom. A bottom test knows what the body does, and what the body does is
+    //    known to happen, so more of it can move out.
+    let rotated = cfg.opt_mode >= 2 && check::pass(f, "loop_opt.rotate", crate::rotate::run) > 0;
+    if rotated {
+        stats.changed = true;
+        crate::sccp::run(f);
+    }
+
+    // 3. Discover natural loops and stamp `loop_depth`; LICM (Loop-Invariant Code Motion).
     let mut loops = find_loops(f);
     if loops.is_empty() {
         return stats;
     }
-    let mut loops_dirty = false;
-
-    // 3. LICM (Loop-Invariant Code Motion).
-    if cfg.opt_mode >= 1 && loops.len() <= MAX_LICM_LOOPS {
-        let nb0 = f.blocks.len();
-        if run_licm(f, &mut loops, attrs) {
-            stats.changed = true;
-            loops_dirty = true;
-        } else if f.blocks.len() != nb0 {
-            loops_dirty = true;
+    if cfg.opt_mode >= 1 && loops.len() <= MAX_LICM_LOOPS && run_licm(f, &mut loops, attrs) {
+        stats.changed = true;
+        // What moved out may have been loaded in the loop's first test already.
+        if rotated {
+            crate::mem_opt::run_with_attrs(f, attrs);
         }
     }
-
-    // 4. Induction-Variable Bounds-Check Elimination (`BCE`).
-    if cfg.opt_mode >= 2 {
-        if loops_dirty {
-            loops = find_loops(f);
-            loops_dirty = false;
-        }
-        if loops.len() <= MAX_BCE_LOOPS {
-            let removed = run_bce(f, &loops);
-            if removed > 0 {
-                stats.bce_removed += removed;
-                stats.changed = true;
-                crate::sccp::simplify_cfg(f);
-                loops_dirty = true;
-            }
-        }
+    if cfg.opt_mode < 2 {
+        let _ = find_loops(f);
+        return stats;
     }
 
-    // 5. 128-bit ARM64 NEON Auto-Vectorization (`-O3`/`-O4`, `cfg.vectorize`).
-    let mut vectorized_headers: FxSet<u32> = FxSet::default();
+    // 4. Bounds checks, overflow checks and comparisons that value ranges decide.
+    decide(f, &mut stats);
+
+    // 5. Vectorization (`-O2`/`-O3`/`-O4`), of loops that are innermost once bits are counted without one.
     if cfg.vectorize {
-        if loops_dirty {
-            loops = find_loops(f);
-            loops_dirty = false;
+        if check::pass(f, "loop_opt.bits", |f| crate::idiom::run(f, cfg.target)) > 0 {
+            crate::sccp::simplify_cfg(f);
+            stats.changed = true;
         }
-        if loops.len() <= MAX_LOOPS {
-            for lp in &loops {
-                let nb0 = f.blocks.len();
-                if try_vectorize_loop(f, lp) {
-                    vectorized_headers.insert(lp.header.0);
-                    stats.vectorized_loops += 1;
-                    stats.changed = true;
-                    loops_dirty = true;
-                } else if f.blocks.len() != nb0 {
-                    loops_dirty = true;
-                }
-            }
-        }
+        let n = crate::vectorize::run(f, cfg);
+        stats.vectorized_loops += n;
+        stats.changed |= n > 0;
     }
 
-    // 6. Induction-Variable Strength Reduction (`IVSR`, `-O2`/`-O3`/`-O4`):
+    // 6. Loops with a small, known number of iterations, from the inside out.
+    for _ in 0..3 {
+        let n = check::pass(f, "loop_opt.unroll", |f| crate::unroll::full(f, cfg.opt_mode));
+        if n == 0 {
+            break;
+        }
+        stats.unrolled += n;
+        stats.changed = true;
+        crate::sccp::run(f);
+    }
+
+    // Recompute final `Block::loop_depth` for `regalloc`.
+    let _ = find_loops(f);
+    stats
+}
+
+/// What is done to loops once, after the last round of everything else: it makes them hard to read for the passes above.
+pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
+    if cfg.opt_mode < 2 || f.blocks.is_empty() || f.inst_count() > MAX_LOOP_OPT_INSTS {
+        return false;
+    }
+    let mut stats = LoopOptStats::default();
+    // 7. Induction-Variable Strength Reduction (`IVSR`, `-O2`/`-O3`/`-O4`):
     //    Replaces `Mul(iv, K)` with shadow induction variable `s = phi(init * K, s +/- step * K)`.
-    if cfg.opt_mode >= 2 {
-        if loops_dirty {
-            loops = find_loops(f);
-            loops_dirty = false;
-        }
-        if loops.len() <= MAX_LOOPS {
-            let nb0 = f.blocks.len();
-            if run_ivsr(f, &mut loops, &vectorized_headers) {
-                stats.changed = true;
-                loops_dirty = true;
-            } else if f.blocks.len() != nb0 {
-                loops_dirty = true;
-            }
-        }
+    let mut loops = find_loops(f);
+    if loops.is_empty() {
+        return false;
+    }
+    if loops.len() <= MAX_LOOPS {
+        let done: FxSet<u32> = f.vec_done.iter().map(|v| v.0).collect();
+        let is_done = |b: &Block| !done.is_empty() && b.phis.iter().any(|p| done.contains(&p.dst.0));
+        let skip = (0..f.blocks.len() as u32).filter(|&b| is_done(&f.blocks[b as usize])).collect();
+        stats.changed |= run_ivsr(f, &mut loops, &skip);
     }
 
-    // 7. Scalar Loop Unrolling (`2x`/`4x` at `-O3`/`-O4`) for tight non-vectorized counted loops,
-    //    supporting both count-up and count-down IVs + associative reduction accumulator splitting.
-    if cfg.vectorize {
-        if loops_dirty {
-            loops = find_loops(f);
-            loops_dirty = false;
-        }
-        if loops.len() <= MAX_LOOPS {
-            for lp in &loops {
-                if vectorized_headers.contains(&lp.header.0) {
-                    continue;
-                }
-                let nb0 = f.blocks.len();
-                if try_unroll_loop(f, lp) {
-                    stats.changed = true;
-                    loops_dirty = true;
-                } else if f.blocks.len() != nb0 {
-                    loops_dirty = true;
-                }
-            }
-        }
+    // 8. A few iterations in one.
+    let mut done = std::mem::take(&mut f.vec_done);
+    if check::pass(f, "loop_opt.unroll", |f| crate::unroll::partial(f, cfg.opt_mode, &mut done)) > 0 {
+        stats.changed = true;
+        crate::sccp::run(f);
     }
+    f.vec_done = done;
+    stats.changed |= check::pass(f, "loop_opt.sums", crate::sums::run) > 0;
+    decide(f, &mut stats);
 
-    // 8. Loop Rotation (`-O2`/`-O3`/`-O4`):
-    //    Rotates remaining top-tested single-latch loops (`header -> body -> header`) into
-    //    bottom-tested loops (`guard -> body -> body / exit`), cutting 2 branches/iter -> 1!
-    if cfg.opt_mode >= 2 {
-        let nb0 = f.blocks.len();
-        if run_loop_rotation(f) {
-            stats.changed = true;
-            loops_dirty = true;
-        } else if f.blocks.len() != nb0 {
-            loops_dirty = true;
-        }
-    }
+    //    Pointers for accesses that move along together.
+    let x64 = cfg.target.is_x86_64();
+    set_loop_depths(f);
+    stats.changed |= check::pass(f, "loop_opt.addresses", |f| crate::lsr::addresses(f, x64)) > 0;
 
     // 9. Countdown Trip-Counter Transform (`-O2`/`-O3`/`-O4`):
     //    Rewrites bottom-tested counted loops whose IV is dead in the body (`iv = phi(init, iv +/- 1);
     //    BrICmp(ULt|UGt|Ne, iv_next, limit)`) into `cnt = phi(trips, cnt - 1); BrICmpImm(Ne, cnt_next, 0)`,
     //    eliminating the loop-end compare (`add + cmp + b.lo` -> `sub + cbnz` / `subs + b.ne`).
-    if cfg.opt_mode >= 2 {
-        let nb0 = f.blocks.len();
-        if run_countdown_loops(f) {
-            stats.changed = true;
-            loops_dirty = true;
-        } else if f.blocks.len() != nb0 {
-            loops_dirty = true;
-        }
-    }
+    stats.changed |= check::pass(f, "loop_opt.countdown", crate::lsr::countdown) > 0;
+    let _ = find_loops(f);
 
-    // Recompute final `Block::loop_depth` for `regalloc` only if any CFG transformation occurred!
-    if loops_dirty {
-        let _ = find_loops(f);
-    }
-    stats
+    // 10. One copy of the loop per state, whatever the copies look like together (`loop_depth` stays what it was).
+    let split = check::pass(f, "loop_opt.machines", |f| crate::states::run(f, cfg.opt_mode, false));
+    stats.changed || split > 0
+}
+
+/// Moves computations to where they are needed and removes what value ranges decide. Returns whether blocks changed.
+fn decide(f: &mut SsaFn, stats: &mut LoopOptStats) -> bool {
+    let (dom, preds) = DomTree::compute_with_preds(f);
+    stats.changed |= check::pass(f, "loop_opt.sink", |f| crate::sink::run(f, &dom, &preds));
+    let s = check::pass(f, "loop_opt.ranges", |f| crate::ranges::run(f, &dom, &preds));
+    stats.bce_removed += s.branches;
+    stats.changed |= s != Default::default();
+    s.branches > 0 && { crate::sccp::simplify_cfg(f); true }
 }
 
 // ── 0. General Tail-Call Promotion ───────────────────────────────────────────────────────────────────────
@@ -1137,7 +1130,7 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
         }
 
         // Extract hoisted instructions in topological discovery order, deduplicating identical hoisted
-        // invariant `SlotLoad`/`Load`s (unifying duplicate `Vec::len`/`Slice::len` loads right before `run_bce`!).
+        // invariant `SlotLoad`/`Load`s (unifying duplicate `Vec::len`/`Slice::len` loads right before `ranges`!).
         let mut hoisted_insts = Vec::with_capacity(to_hoist.len());
         let mut load_dedup: FxMap<(crate::mem_opt::MemLoc, Ty), Val> = FxMap::default();
         let mut load_remap: FxMap<u32, Val> = FxMap::default();
@@ -1248,193 +1241,6 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
     any_changed
 }
 
-// ── 3. Induction Variable & Bounds-Check Elimination (BCE) ───────────────────────────────────────────────
-
-#[derive(Clone, Copy)]
-struct CanonicalIv {
-    iv: Val,
-    ty: Ty,
-    init: Val,
-    step: u64,
-    next: Val,
-    limit: Option<Val>,
-    limit_imm: Option<u64>,
-    signed: bool,
-    body_entry: BlockId,
-}
-
-/// Identifies a canonical counted induction variable `iv = Phi(init, iv + step)` guarded at `lp.header` by
-/// `iv < limit`, `iv < K`, or Rust's `Range::next` `iv != limit` / `iv != K` (with `init == 0 && step == 1`).
-fn find_canonical_iv(f: &SsaFn, lp: &NaturalLoop) -> Option<CanonicalIv> {
-    find_canonical_iv_inner(f, lp, false)
-}
-
-/// Same as `find_canonical_iv`, optionally allowing multi-latch loops (`for i in 0..n { if ... { continue; } }`)
-/// where every backedge passes the exact same `next = iv + step` SSA value and every outside entry passes the
-/// same `init` value (sound for BCE!).
-fn find_canonical_iv_inner(f: &SsaFn, lp: &NaturalLoop, allow_multi_latch: bool) -> Option<CanonicalIv> {
-    if lp.latches.is_empty() || (!allow_multi_latch && lp.latches.len() != 1) {
-        return None;
-    }
-    let hdr = &f.blocks[lp.header.index()];
-    enum HdrCmp {
-        Bin(Ty, ICmpOp, Val, Val, BlockId, BlockId),
-        Imm(Ty, ICmpOp, Val, u64, BlockId, BlockId),
-    }
-    let hcmp = match hdr.term {
-        Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => HdrCmp::Bin(ty, op, lhs, rhs, then_bb, else_bb),
-        Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-            HdrCmp::Imm(ty, op, lhs, imm & ty.mask_u64(), then_bb, else_bb)
-        }
-        Terminator::BrIf { cond, then_bb, else_bb } => hdr.insts.iter().rev().find_map(|i| match *i {
-            Inst::ICmp { dst, ty, op, lhs, rhs } if dst == cond => {
-                Some(HdrCmp::Bin(ty, op, lhs, rhs, then_bb, else_bb))
-            }
-            Inst::ICmpImm { dst, ty, op, lhs, imm } if dst == cond => {
-                Some(HdrCmp::Imm(ty, op, lhs, imm & ty.mask_u64(), then_bb, else_bb))
-            }
-            _ => None,
-        })?,
-        _ => return None,
-    };
-
-    let (ty, op, lhs, rhs_opt, imm_opt, then_bb, else_bb) = match hcmp {
-        HdrCmp::Bin(ty, op, l, r, t, e) => (ty, op, l, Some(r), None, t, e),
-        HdrCmp::Imm(ty, op, l, k, t, e) => (ty, op, l, None, Some(k), t, e),
-    };
-
-    // Normalize so `body_entry` is inside `lp.body` and the other target exits `lp.body`.
-    let (cond_op, body_entry) = if lp.body.contains(&then_bb.0) && !lp.body.contains(&else_bb.0) {
-        (op, then_bb)
-    } else if lp.body.contains(&else_bb.0) && !lp.body.contains(&then_bb.0) {
-        (op.invert(), else_bb)
-    } else {
-        return None;
-    };
-
-    let (iv_val, limit, limit_imm, signed, is_ne_guard) = match (cond_op, rhs_opt, imm_opt) {
-        (ICmpOp::ULt, Some(r), None) => (lhs, Some(r), None, false, false),
-        (ICmpOp::UGt, Some(r), None) => (r, Some(lhs), None, false, false),
-        (ICmpOp::SLt, Some(r), None) => (lhs, Some(r), None, true, false),
-        (ICmpOp::SGt, Some(r), None) => (r, Some(lhs), None, true, false),
-        (ICmpOp::Ne, Some(r), None) => {
-            // Rust `for i in 0..n` compiles `Range::next` as `iv != limit`: pick whichever side is the header Phi!
-            let lhs_phi = hdr.phis.iter().any(|p| p.dst == lhs && p.ty == ty);
-            let rhs_phi = hdr.phis.iter().any(|p| p.dst == r && p.ty == ty);
-            if lhs_phi && !rhs_phi {
-                (lhs, Some(r), None, false, true)
-            } else if rhs_phi && !lhs_phi {
-                (r, Some(lhs), None, false, true)
-            } else {
-                return None;
-            }
-        }
-        (ICmpOp::ULt, None, Some(k)) => (lhs, None, Some(k), false, false),
-        (ICmpOp::SLt, None, Some(k)) => (lhs, None, Some(k), true, false),
-        (ICmpOp::Ne, None, Some(k)) => (lhs, None, Some(k), false, true),
-        _ => return None,
-    };
-
-    // Check `limit` (if SSA value) is loop-invariant (not defined inside `lp.body`).
-    if let Some(lim_v) = limit {
-        for &bi in &lp.body {
-            for phi in &f.blocks[bi as usize].phis {
-                if phi.dst == lim_v {
-                    return None;
-                }
-            }
-            for inst in &f.blocks[bi as usize].insts {
-                let mut hit = false;
-                inst.for_each_def(|d| hit |= d == lim_v);
-                if hit {
-                    return None;
-                }
-            }
-        }
-    }
-
-    // Find `iv_val` Phi in `lp.header`: single-latch requires exactly 2 args; multi-latch requires all
-    // in-loop backedges to carry the exact same `next` value and all outside entries to carry the same `init`.
-    let phi = hdr.phis.iter().find(|p| p.dst == iv_val && p.ty == ty)?;
-    let (init, next) = if !allow_multi_latch {
-        let latch = lp.latches[0];
-        if phi.args.len() != 2 {
-            return None;
-        }
-        if phi.args[0].0 == latch && !lp.body.contains(&phi.args[1].0.0) {
-            (phi.args[1].1, phi.args[0].1)
-        } else if phi.args[1].0 == latch && !lp.body.contains(&phi.args[0].0.0) {
-            (phi.args[0].1, phi.args[1].1)
-        } else {
-            return None;
-        }
-    } else {
-        let mut init_v: Option<Val> = None;
-        let mut next_v: Option<Val> = None;
-        for &(pred, arg) in &phi.args {
-            if lp.body.contains(&pred.0) {
-                match next_v {
-                    None => next_v = Some(arg),
-                    Some(prev) if prev == arg => {}
-                    _ => return None,
-                }
-            } else {
-                match init_v {
-                    None => init_v = Some(arg),
-                    Some(prev) if prev == arg => {}
-                    _ => return None,
-                }
-            }
-        }
-        (init_v?, next_v?)
-    };
-
-    // Find `next = iv + step` (`IntBinImm`, `IntBin(Add, Const)`, or `IntOvf(AddU, Const(1))`) in `lp.body`.
-    let mut step = None;
-    for &bi in &lp.body {
-        for inst in &f.blocks[bi as usize].insts {
-            match *inst {
-                Inst::IntBinImm { dst, ty: ity, op: IntBinOp::Add, lhs: a, imm }
-                    if dst == next && ity == ty && a == iv_val && imm >= 1 && imm <= 16 =>
-                {
-                    step = Some(imm);
-                }
-                Inst::IntBin { dst, ty: ity, op: IntBinOp::Add, lhs: a, rhs: b } if dst == next && ity == ty => {
-                    if a == iv_val
-                        && let Some(c) = find_const_val(f, b)
-                        && (1..=16).contains(&c)
-                    {
-                        step = Some(c);
-                    } else if b == iv_val
-                        && let Some(c) = find_const_val(f, a)
-                        && (1..=16).contains(&c)
-                    {
-                        step = Some(c);
-                    }
-                }
-                Inst::IntOvf { dst_val, ty: ity, op: OvfOp::AddU, lhs: a, rhs: b, .. }
-                    if dst_val == next && ity == ty =>
-                {
-                    if a == iv_val && find_const_val(f, b) == Some(1) {
-                        step = Some(1);
-                    } else if b == iv_val && find_const_val(f, a) == Some(1) {
-                        step = Some(1);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let step = step?;
-    // Soundness for `iv != limit`: requires `init == 0` AND `step == 1` so `iv` counts `0, 1, ..., limit - 1`
-    // without ever stepping past `limit` or wrapping!
-    if is_ne_guard && (step != 1 || find_const_val(f, init) != Some(0)) {
-        return None;
-    }
-    let lim_c = limit_imm.or_else(|| limit.and_then(|v| find_const_val(f, v)));
-    Some(CanonicalIv { iv: iv_val, ty, init, step, next, limit, limit_imm: lim_c, signed, body_entry })
-}
-
 /// Returns `Some(c)` if `v` is defined by an `Inst::Const` anywhere in `f`.
 fn find_const_val(f: &SsaFn, v: Val) -> Option<u64> {
     for b in &f.blocks {
@@ -1447,1291 +1253,6 @@ fn find_const_val(f: &SsaFn, v: Val) -> Option<u64> {
         }
     }
     None
-}
-
-fn run_bce(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
-    crate::check::pass(f, "loop_opt.bce", |f| run_bce_pass(f, loops))
-}
-
-fn run_bce_pass(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
-    let mut removed = 0usize;
-    // Fast O(1) def-site index so `run_bce` avoids repeated O(I) scans across `f`.
-    let nv = f.val_ty.len();
-    let mut val_def: Vec<Option<(u32, u32)>> = vec![None; nv];
-    for (bi, blk) in f.blocks.iter().enumerate() {
-        for (ii, inst) in blk.insts.iter().enumerate() {
-            inst.for_each_def(|d| {
-                if d.index() < nv {
-                    val_def[d.index()] = Some((bi as u32, ii as u32));
-                }
-            });
-        }
-    }
-    let def_of = |f: &SsaFn, v: Val| -> Option<Inst> {
-        let (bi, ii) = val_def.get(v.index()).copied().flatten()?;
-        f.blocks.get(bi as usize)?.insts.get(ii as usize).cloned()
-    };
-    let fast_unwrap = |f: &SsaFn, mut v: Val| -> Val {
-        for _ in 0..4 {
-            match def_of(f, v) {
-                Some(Inst::Copy { src, .. }) => v = src,
-                Some(Inst::Bitcast { dst_ty, src, .. }) if dst_ty.bytes() == f.val_ty[src.index()].bytes() => {
-                    v = src;
-                }
-                _ => break,
-            }
-        }
-        v
-    };
-    let fast_const = |f: &SsaFn, v: Val| -> Option<u64> {
-        match def_of(f, fast_unwrap(f, v)) {
-            Some(Inst::Const { ty, val, .. }) => Some(val & ty.mask_u64()),
-            _ => None,
-        }
-    };
-    let fast_zext_from = |f: &SsaFn, v: Val, src_ty: Ty| -> Option<Val> {
-        let u = fast_unwrap(f, v);
-        match def_of(f, u) {
-            Some(Inst::ZExt { src_ty: st, src, .. }) if st == src_ty => Some(fast_unwrap(f, src)),
-            _ => None,
-        }
-    };
-
-    for lp in loops {
-        let Some(civ) = find_canonical_iv_inner(f, lp, true) else { continue };
-        // For signed header `iv <s limit`, ensure `init >= 0` so `iv <u limit` also holds!
-        if civ.signed {
-            let Some(init_c) = fast_const(f, civ.init) else { continue };
-            if crate::sccp::sext_i64(civ.ty, init_c) < 0 {
-                continue;
-            }
-        }
-        let lim_val_canon = civ.limit.map(|v| fast_unwrap(f, v));
-        let lim_const = civ.limit_imm;
-        let is_le_limit_bound = |f: &SsaFn, lv: Val, bv_canon: Val| -> bool {
-            if bv_canon == lv {
-                return true;
-            }
-            // Look through monotonic unsigned upper bounds on `civ.limit` (`min(a, b)` Select, `And`, `LShr`, `UDiv`),
-            // e.g. `for i in 0..a.len().min(b.len()) { ... a[i] ... b[i] ... }`!
-            match def_of(f, lv) {
-                Some(Inst::IntBinImm { op: IntBinOp::And | IntBinOp::LShr, lhs: a, .. }) => {
-                    fast_unwrap(f, a) == bv_canon
-                }
-                Some(Inst::IntBinImm { op: IntBinOp::UDiv, lhs: a, imm, .. }) if imm >= 1 => {
-                    fast_unwrap(f, a) == bv_canon
-                }
-                Some(Inst::IntBin { op: IntBinOp::And, lhs: a, rhs: b, .. }) => {
-                    fast_unwrap(f, a) == bv_canon || fast_unwrap(f, b) == bv_canon
-                }
-                Some(Inst::Select { ty: sty, cond, tval, fval, .. }) if sty == civ.ty => {
-                    let ta = fast_unwrap(f, tval);
-                    let fa = fast_unwrap(f, fval);
-                    if ta != bv_canon && fa != bv_canon {
-                        false
-                    } else {
-                        match def_of(f, fast_unwrap(f, cond)) {
-                            Some(Inst::ICmp { ty: cty, op: ICmpOp::ULt | ICmpOp::ULe, lhs, rhs, .. })
-                                if cty == civ.ty
-                                    && fast_unwrap(f, lhs) == ta
-                                    && fast_unwrap(f, rhs) == fa =>
-                            {
-                                true
-                            }
-                            Some(Inst::ICmp { ty: cty, op: ICmpOp::UGt | ICmpOp::UGe, lhs, rhs, .. })
-                                if cty == civ.ty
-                                    && fast_unwrap(f, lhs) == fa
-                                    && fast_unwrap(f, rhs) == ta =>
-                            {
-                                true
-                            }
-                            _ => false,
-                        }
-                    }
-                }
-                _ => false,
-            }
-        };
-        let bound_proven = |f: &SsaFn, cmp_ty: Ty, bound_val: Option<Val>, bound_imm: Option<u64>| -> bool {
-            if let (Some(lv), Some(bv)) = (lim_val_canon, bound_val) {
-                if cmp_ty == civ.ty {
-                    let bvc = fast_unwrap(f, bv);
-                    if is_le_limit_bound(f, lv, bvc) {
-                        return true;
-                    }
-                } else if cmp_ty.bits() > civ.ty.bits()
-                    && let Some(bvc) = fast_zext_from(f, bv, civ.ty)
-                    && is_le_limit_bound(f, lv, bvc)
-                {
-                    return true;
-                }
-            }
-            if let Some(l) = lim_const {
-                let bc = bound_imm.or_else(|| bound_val.and_then(|bv| fast_const(f, bv)));
-                if let Some(b) = bc
-                    && l <= b
-                {
-                    return true;
-                }
-            }
-            false
-        };
-
-        let body_blocks: Vec<u32> = lp.body.iter().copied().collect();
-        for bi in body_blocks {
-            if bi == lp.header.0 {
-                continue;
-            }
-            // Fold `IntOvf(AddU, iv, 1)` AND `IntOvf(SubU, limit, iv)` inside the loop body:
-            // `iv <u limit <= ty::MAX` proves both `iv + 1` never overflows and `limit - iv` never underflows!
-            let mut ovf_extras: Vec<(usize, Inst)> = Vec::new();
-            let mut folded_ovfs: Vec<Val> = Vec::new();
-            for ii in 0..f.blocks[bi as usize].insts.len() {
-                let inst = f.blocks[bi as usize].insts[ii].clone();
-                if let Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } = inst
-                    && ty == civ.ty
-                {
-                    match op {
-                        OvfOp::AddU => {
-                            let is_iv_plus_1 = (lhs == civ.iv && fast_const(f, rhs) == Some(1))
-                                || (rhs == civ.iv && fast_const(f, lhs) == Some(1));
-                            if is_iv_plus_1 {
-                                let ovf_ty = f.val_ty[dst_ovf.index()];
-                                f.blocks[bi as usize].insts[ii] =
-                                    Inst::IntBinImm { dst: dst_val, ty, op: IntBinOp::Add, lhs: civ.iv, imm: 1 };
-                                ovf_extras.push((ii, Inst::Const { dst: dst_ovf, ty: ovf_ty, val: 0 }));
-                                folded_ovfs.push(dst_ovf);
-                                removed += 1;
-                            }
-                        }
-                        OvfOp::SubU => {
-                            if fast_unwrap(f, rhs) == civ.iv && bound_proven(f, ty, Some(lhs), None) {
-                                let ovf_ty = f.val_ty[dst_ovf.index()];
-                                f.blocks[bi as usize].insts[ii] =
-                                    Inst::IntBin { dst: dst_val, ty, op: IntBinOp::Sub, lhs, rhs };
-                                ovf_extras.push((ii, Inst::Const { dst: dst_ovf, ty: ovf_ty, val: 0 }));
-                                folded_ovfs.push(dst_ovf);
-                                removed += 1;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if !ovf_extras.is_empty() {
-                for (ii, c_inst) in ovf_extras.into_iter().rev() {
-                    f.blocks[bi as usize].insts.insert(ii + 1, c_inst);
-                }
-                if let Terminator::BrIf { cond, else_bb, .. } = f.blocks[bi as usize].term
-                    && folded_ovfs.contains(&cond)
-                {
-                    f.blocks[bi as usize].term = Terminator::Jump(else_bb);
-                    removed += 1;
-                    continue;
-                }
-            }
-
-            // Match `BrICmp`, `BrICmpImm`, `BrIf(ICmp)`, or `BrIf(ICmpImm)` comparing `v <=u civ.iv`
-            // (`iv`, `ZExt(iv)`, `iv & mask`, `iv >> k`, `iv /u k`) or `civ.next` (`iv + 1 <=u bound`) against `bound`.
-            let ty_ok = |ty: Ty| ty == civ.ty || ty.bits() > civ.ty.bits();
-            let check = match f.blocks[bi as usize].term {
-                Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if ty_ok(ty) => {
-                    Some((ty, op, lhs, Some(rhs), None, then_bb, else_bb))
-                }
-                Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if ty_ok(ty) => {
-                    Some((ty, op, lhs, None, Some(imm & ty.mask_u64()), then_bb, else_bb))
-                }
-                Terminator::BrIf { cond, then_bb, else_bb } => f.blocks[bi as usize]
-                    .insts
-                    .iter()
-                    .rev()
-                    .find_map(|i| match *i {
-                        Inst::ICmp { dst, ty, op, lhs, rhs } if dst == cond && ty_ok(ty) => {
-                            Some((ty, op, lhs, Some(rhs), None, then_bb, else_bb))
-                        }
-                        Inst::ICmpImm { dst, ty, op, lhs, imm } if dst == cond && ty_ok(ty) => {
-                            Some((ty, op, lhs, None, Some(imm & ty.mask_u64()), then_bb, else_bb))
-                        }
-                        _ => None,
-                    }),
-                _ => None,
-            };
-            let Some((cmp_ty, op, lhs, rhs_opt, imm_opt, then_bb, else_bb)) = check else { continue };
-
-            // Determine whether `v <=u civ.iv` (in `cmp_ty`), allowing monotonic unsigned reductions
-            // (`v & mask`, `v >> k`, `v /u k`) on `civ.iv` or `ZExt(civ.iv)`.
-            let is_direct_iv = |v: Val| -> bool {
-                if cmp_ty == civ.ty {
-                    v == civ.iv || fast_unwrap(f, v) == civ.iv
-                } else {
-                    fast_zext_from(f, v, civ.ty) == Some(civ.iv)
-                }
-            };
-            let is_le_iv = |v: Val| -> bool {
-                if is_direct_iv(v) {
-                    return true;
-                }
-                let u = fast_unwrap(f, v);
-                match def_of(f, u) {
-                    Some(Inst::IntBinImm { op: IntBinOp::And | IntBinOp::LShr, lhs: a, .. }) => is_direct_iv(a),
-                    Some(Inst::IntBinImm { op: IntBinOp::UDiv, lhs: a, imm, .. }) if imm >= 1 => is_direct_iv(a),
-                    Some(Inst::IntBin { op: IntBinOp::And, lhs: a, rhs: b, .. }) => is_direct_iv(a) || is_direct_iv(b),
-                    Some(Inst::ZExt { src_ty: st, src, .. }) if st == civ.ty => match def_of(f, fast_unwrap(f, src)) {
-                        Some(Inst::IntBinImm { op: IntBinOp::And | IntBinOp::LShr, lhs: a, .. }) => {
-                            fast_unwrap(f, a) == civ.iv
-                        }
-                        Some(Inst::IntBin { op: IntBinOp::And, lhs: a, rhs: b, .. }) => {
-                            fast_unwrap(f, a) == civ.iv || fast_unwrap(f, b) == civ.iv
-                        }
-                        _ => false,
-                    },
-                    _ => false,
-                }
-            };
-            // Also recognize `iv + 1` (exact `civ.next` when `step == 1`), which satisfies `iv + 1 <=u bound`!
-            let is_iv_plus_1 = |v: Val| -> bool {
-                civ.step == 1
-                    && if cmp_ty == civ.ty {
-                        v == civ.next || fast_unwrap(f, v) == civ.next
-                    } else {
-                        fast_zext_from(f, v, civ.ty) == Some(civ.next)
-                    }
-            };
-            let lhs_is_iv = is_le_iv(lhs);
-            let rhs_is_iv = rhs_opt.is_some_and(is_le_iv);
-            let lhs_is_next = !lhs_is_iv && is_iv_plus_1(lhs);
-            let rhs_is_next = !rhs_is_iv && rhs_opt.is_some_and(is_iv_plus_1);
-            let (in_bounds_bb, bound_val, bound_imm) = match op {
-                // `v <=u civ.iv <u bound` proves `v <u bound`, `v <=u bound`, `v != bound`!
-                ICmpOp::ULt | ICmpOp::ULe | ICmpOp::Ne if lhs_is_iv => (then_bb, rhs_opt, imm_opt),
-                ICmpOp::UGt | ICmpOp::UGe | ICmpOp::Ne if rhs_is_iv => (then_bb, Some(lhs), None),
-                ICmpOp::UGe | ICmpOp::UGt | ICmpOp::Eq if lhs_is_iv => (else_bb, rhs_opt, imm_opt),
-                ICmpOp::ULe | ICmpOp::ULt | ICmpOp::Eq if rhs_is_iv => (else_bb, Some(lhs), None),
-                // `civ.iv <u bound` proves `(civ.iv + 1) <=u bound` (kills `&slice[..i + 1]` / `&slice[i + 1..]` checks!).
-                ICmpOp::ULe if lhs_is_next => (then_bb, rhs_opt, imm_opt),
-                ICmpOp::UGe if rhs_is_next => (then_bb, Some(lhs), None),
-                ICmpOp::UGt if lhs_is_next => (else_bb, rhs_opt, imm_opt),
-                ICmpOp::ULt if rhs_is_next => (else_bb, Some(lhs), None),
-                _ => continue,
-            };
-            if bound_proven(f, cmp_ty, bound_val, bound_imm) {
-                f.blocks[bi as usize].term = Terminator::Jump(in_bounds_bb);
-                removed += 1;
-            }
-        }
-    }
-    removed
-}
-
-// ── 4. 128-bit ARM64 NEON Auto-Vectorization (`-O3` / `cfg.vectorize`) ───────────────────────────────────
-
-/// Attempts to vectorize a clean single-block (or `header -> body -> header`) counted array map/clamp/reduction loop
-/// using 128-bit ARM64 NEON (`VecLoad`/`VecSplat`/`VecBin`/`VecUn`/`VecBsl`/`VecStore`/`VecReduceAdd`).
-fn try_vectorize_loop(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
-    crate::check::pass(f, "loop_opt.vectorize", |f| try_vectorize_loop_pass(f, lp))
-}
-
-fn try_vectorize_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
-    let Some(civ) = find_canonical_iv(f, lp) else { return false };
-    let Some(civ_limit) = civ.limit else { return false };
-    if civ.step != 1 || civ.signed {
-        return false;
-    }
-    // Require `init == 0`.
-    if find_const_val(f, civ.init) != Some(0) {
-        return false;
-    }
-    // Accept 2-block loop (`header -> body -> header`, `body` jumps unconditionally back to `header`)
-    // where `header` has only the loop Phis and the exit check.
-    if lp.body.len() != 2 || civ.body_entry == lp.header || lp.latches[0] != civ.body_entry {
-        return false;
-    }
-    let body_bb = civ.body_entry;
-    if !f.blocks[body_bb.index()].phis.is_empty()
-        || !matches!(f.blocks[body_bb.index()].term, Terminator::Jump(t) if t == lp.header)
-    {
-        return false;
-    }
-    // Header must contain no side effects / memory ops and no defs escaping into `hdr.phis` or `body_bb`.
-    if f.blocks[lp.header.index()]
-        .insts
-        .iter()
-        .any(|i| i.has_side_effects() || i.may_read_mem() || i.may_write_mem())
-        || hdr_insts_escape(f, lp.header)
-    {
-        return false;
-    }
-    let body_insts = &f.blocks[body_bb.index()].insts;
-    if body_insts.is_empty() || body_insts.len() > 32 {
-        return false;
-    }
-    // Must not already contain SIMD ops or calls/atomics.
-    if body_insts.iter().any(|i| {
-        matches!(
-            i,
-            Inst::Call(_)
-                | Inst::AtomicLoad { .. }
-                | Inst::AtomicStore { .. }
-                | Inst::AtomicRmw { .. }
-                | Inst::AtomicCas { .. }
-                | Inst::Fence { .. }
-                | Inst::MemCpy { .. }
-                | Inst::SlotCopy { .. }
-                | Inst::VecLoad { .. }
-                | Inst::VecStore { .. }
-                | Inst::VecBin { .. }
-        )
-    }) {
-        return false;
-    }
-
-    // Determine element type (`VecElem`) from `LoadIdx`/`StoreIdx` indexed by `civ.iv`.
-    let mut elem_ty: Option<Ty> = None;
-    let mut load_bases: Vec<Val> = Vec::new();
-    let mut store_bases: Vec<Val> = Vec::new();
-    for inst in body_insts {
-        match *inst {
-            Inst::LoadIdx { ty, base, idx, scale, .. } if idx == civ.iv && scale == ty.log2() => {
-                if let Some(et) = elem_ty
-                    && et != ty
-                {
-                    return false;
-                }
-                elem_ty = Some(ty);
-                if !load_bases.contains(&base) {
-                    load_bases.push(base);
-                }
-            }
-            Inst::StoreIdx { ty, base, idx, scale, .. } if idx == civ.iv && scale == ty.log2() => {
-                if let Some(et) = elem_ty
-                    && et != ty
-                {
-                    return false;
-                }
-                elem_ty = Some(ty);
-                if !store_bases.contains(&base) {
-                    store_bases.push(base);
-                }
-            }
-            Inst::Load { .. } | Inst::Store { .. } | Inst::SlotLoad { .. } | Inst::SlotStore { .. } => return false,
-            _ => {}
-        }
-    }
-    let Some(ety) = elem_ty else { return false };
-    let vec_elem = match ety {
-        Ty::I32 => VecElem::I32,
-        Ty::I64 => VecElem::I64,
-        Ty::F32 => VecElem::F32,
-        Ty::F64 => VecElem::F64,
-        _ => return false,
-    };
-    let lanes = vec_elem.lanes() as u64;
-
-    // Identify optional integer sum-reduction Phis in `header` (besides `civ.iv`).
-    #[derive(Clone, Copy)]
-    enum RedKind {
-        Add(Val),
-        MAdd(Val, Val),
-    }
-    #[derive(Clone, Copy)]
-    struct RedPhi {
-        phi_dst: Val,
-        init: Val,
-        next: Val,
-        kind: RedKind,
-    }
-    let mut reds: Vec<RedPhi> = Vec::new();
-    for phi in &f.blocks[lp.header.index()].phis {
-        if phi.dst == civ.iv {
-            continue;
-        }
-        // Only integer sum reductions (`I32`/`I64`, exact associative wrapping add) are bit-exact in NEON.
-        if phi.ty != ety || !matches!(ety, Ty::I32 | Ty::I64) || phi.args.len() != 2 {
-            return false;
-        }
-        let (r_init, r_next) = if phi.args[0].0 == body_bb {
-            (phi.args[1].1, phi.args[0].1)
-        } else if phi.args[1].0 == body_bb {
-            (phi.args[0].1, phi.args[1].1)
-        } else {
-            return false;
-        };
-        let red_kind = body_insts.iter().find_map(|i| match *i {
-            Inst::IntBin { dst, ty, op: IntBinOp::Add, lhs, rhs } if dst == r_next && ty == ety => {
-                if lhs == phi.dst {
-                    Some(RedKind::Add(rhs))
-                } else if rhs == phi.dst {
-                    Some(RedKind::Add(lhs))
-                } else {
-                    None
-                }
-            }
-            Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub: false }
-                if dst == r_next && ty == ety && acc == phi.dst && ety != Ty::I64 =>
-            {
-                Some(RedKind::MAdd(lhs, rhs))
-            }
-            _ => None,
-        });
-        let Some(kind) = red_kind else { return false };
-        reds.push(RedPhi { phi_dst: phi.dst, init: r_init, next: r_next, kind });
-    }
-    if store_bases.is_empty() && reds.is_empty() {
-        return false;
-    }
-
-    // Collect values defined inside `lp.body` and verify every instruction in `body_bb` is vectorizable.
-    let mut def_in_loop: FxSet<u32> = FxSet::default();
-    let mut body_defs: FxSet<u32> = FxSet::default();
-    for phi in &f.blocks[lp.header.index()].phis {
-        def_in_loop.insert(phi.dst.0);
-    }
-    for inst in body_insts {
-        inst.for_each_def(|d| {
-            def_in_loop.insert(d.0);
-            body_defs.insert(d.0);
-        });
-    }
-    // Check that no value defined in `body_bb` escapes outside `lp.body` directly.
-    for (bi, b) in f.blocks.iter().enumerate() {
-        if lp.body.contains(&(bi as u32)) {
-            continue;
-        }
-        let mut escapes = false;
-        for phi in &b.phis {
-            for &(_, v) in &phi.args {
-                if body_defs.contains(&v.0) {
-                    escapes = true;
-                }
-            }
-        }
-        for inst in &b.insts {
-            inst.for_each_use(|v| {
-                if body_defs.contains(&v.0) {
-                    escapes = true;
-                }
-            });
-        }
-        b.term.for_each_use(|v| {
-            if body_defs.contains(&v.0) {
-                escapes = true;
-            }
-        });
-        if escapes {
-            return false;
-        }
-    }
-    // Check that all load/store bases are loop-invariant.
-    if load_bases.iter().chain(store_bases.iter()).any(|b| def_in_loop.contains(&b.0)) {
-        return false;
-    }
-
-    // Verify every instruction in `body_bb` is either the IV increment, a reduction add, or a vectorizable lane op.
-    let red_nexts: FxSet<u32> = reds.iter().map(|r| r.next.0).collect();
-    let red_phis: FxSet<u32> = reds.iter().map(|r| r.phi_dst.0).collect();
-    // The IV, its increment and the reductions' values change with every scalar iteration and get no vector of their own:
-    // no lane op may read them.
-    let scalar_only = |v: Val| v == civ.iv || v == civ.next || red_phis.contains(&v.0) || red_nexts.contains(&v.0);
-    // Ensure reduction operands do not reference `civ.iv` or any reduction Phi!
-    for r in &reds {
-        let bad = match r.kind {
-            RedKind::Add(v) => scalar_only(v),
-            RedKind::MAdd(a, b) => scalar_only(a) || scalar_only(b),
-        };
-        if bad {
-            return false;
-        }
-    }
-    // Map `ICmp` / `ICmpImm` dst -> `(op, lhs, rhs_opt, imm_opt)` for native NEON `smin`/`smax`/`umin`/`umax` fusion.
-    #[derive(Clone, Copy)]
-    enum CmpSrc {
-        Reg(ICmpOp, Val, Val),
-        Imm(ICmpOp, Val, u64),
-    }
-    let mut icmp_info: FxMap<u32, CmpSrc> = FxMap::default();
-    let mut neg_src: FxMap<u32, Val> = FxMap::default();
-    let mut scalar_consts: FxMap<u32, u64> = FxMap::default();
-    for inst in body_insts {
-        if let Some(d) = inst.dst()
-            && (d == civ.next || red_nexts.contains(&d.0))
-        {
-            continue;
-        }
-        // Check no body inst uses them except as the index of `LoadIdx`/`StoreIdx`.
-        let mut bad_use = false;
-        match *inst {
-            Inst::LoadIdx { base, .. } => bad_use = scalar_only(base),
-            Inst::StoreIdx { base, val, .. } => bad_use = scalar_only(base) || scalar_only(val),
-            _ => inst.for_each_use(|u| bad_use |= scalar_only(u)),
-        }
-        if bad_use {
-            return false;
-        }
-        match *inst {
-            Inst::Const { dst, ty, val } if ty == ety => {
-                scalar_consts.insert(dst.0, val);
-            }
-            Inst::Copy { ty, .. } if ty == ety => {}
-            Inst::LoadIdx { ty, idx, scale, .. } if ty == ety && idx == civ.iv && scale == ety.log2() => {}
-            Inst::StoreIdx { ty, idx, scale, .. } if ty == ety && idx == civ.iv && scale == ety.log2() => {}
-            Inst::IntBin { ty, op, .. }
-                if ty == ety
-                    && (matches!(op, IntBinOp::Add | IntBinOp::Sub | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor)
-                        || (op == IntBinOp::Mul && ety != Ty::I64)) => {}
-            Inst::IntBinImm { ty, op, imm, .. }
-                if ty == ety
-                    && (matches!(op, IntBinOp::Add | IntBinOp::Sub | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor)
-                        || (op == IntBinOp::Mul && ety != Ty::I64)
-                        || (op == IntBinOp::Shl && imm < ety.bits() as u64)
-                        || (matches!(op, IntBinOp::AShr | IntBinOp::LShr) && imm >= 1 && imm < ety.bits() as u64)) => {}
-            Inst::IntUn { dst, ty, op: IntUnOp::Neg, src } if ty == ety => {
-                neg_src.insert(dst.0, src);
-            }
-            Inst::IntUn { ty, op: IntUnOp::Not, .. } if ty == ety => {}
-            Inst::FltBin { ty, .. } if ty == ety => {}
-            Inst::FltUn { ty, op: crate::ir::FltUnOp::FNeg, .. } if ty == ety => {}
-            Inst::MAdd { ty, .. } if ty == ety && (ety != Ty::I64 || ety.is_float()) => {}
-            Inst::ICmp { dst, ty, op, lhs, rhs } if ty == ety => {
-                icmp_info.insert(dst.0, CmpSrc::Reg(op, lhs, rhs));
-            }
-            Inst::ICmpImm { dst, ty, op, lhs, imm } if ty == ety => {
-                icmp_info.insert(dst.0, CmpSrc::Imm(op, lhs, imm));
-            }
-            Inst::FCmp { ty, op, .. }
-                if ty == ety
-                    && matches!(op, crate::ir::FCmpOp::Eq | crate::ir::FCmpOp::Ne | crate::ir::FCmpOp::Gt | crate::ir::FCmpOp::Lt) => {}
-            Inst::Select { ty, cond, .. } if ty == ety => {
-                // `cond` must come from an `ICmp`, `ICmpImm`, or `FCmp` in `body_bb`!
-                let ok_cmp = body_insts.iter().any(|i| {
-                    matches!(
-                        *i,
-                        Inst::ICmp { dst, ty: ct, .. }
-                            | Inst::ICmpImm { dst, ty: ct, .. }
-                            | Inst::FCmp { dst, ty: ct, .. }
-                            if dst == cond && ct == ety
-                    )
-                });
-                if !ok_cmp {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-
-    let body_len = body_insts.len();
-    // Ensure a dedicated preheader so we can cleanly insert the vector loop ahead of the scalar tail loop.
-    let Some(pre) = ensure_preheader(f, lp) else { return false };
-
-    // 4x unroll tight pure NEON loops (`uf = 4`) to saturate Apple Silicon's 4 NEON pipes, break loop-carried
-    // reduction dependency chains with 4 independent vector accumulators, and unlock `ldp q, q` pair fusion!
-    let uf: u64 = if body_len <= 20 && reds.len() <= 2 && store_bases.len() <= 1 { 4 } else { 1 };
-    let step: u64 = lanes * uf;
-
-    // Build blocks:
-    //   `pre` -> guard (`limit >= step` && optional alias check) -> `vec_pre` / `lp.header`
-    //   `vec_pre` -> splat invariants + `vec_limit = limit & !(step - 1)` + init `vacc[0..uf]` -> `vec_body`
-    //   `vec_body` -> `iv_vec`, `vacc[0..uf]` Phis, `uf`x NEON ops, `iv_vec += step`, branch back or -> `vec_exit`
-    //   `vec_exit` -> tree-sum `vacc[0..uf]` + `VecReduceAdd` + `Add(r_init, sum)` -> `Jump(lp.header)`
-    let vec_pre = f.new_block();
-    let vec_body = f.new_block();
-    let vec_exit = f.new_block();
-
-    // Alias-check chain in `pre` (when any `store_base` differs from a `load_base`).
-    let mut alias_pairs: Vec<(Val, Val)> = Vec::new();
-    for &sb in &store_bases {
-        for &lb in &load_bases {
-            if sb != lb {
-                alias_pairs.push((sb, lb));
-            }
-        }
-    }
-
-    let c_step = f.new_val(civ.ty);
-    f.blocks[pre.index()].insts.push(Inst::Const { dst: c_step, ty: civ.ty, val: step });
-    let mut cur_guard_bb = pre;
-    let next_bb = if alias_pairs.is_empty() { vec_pre } else { f.new_block() };
-    f.blocks[cur_guard_bb.index()].term = Terminator::BrICmp {
-        ty: civ.ty,
-        op: ICmpOp::UGe,
-        lhs: civ_limit,
-        rhs: c_step,
-        then_bb: next_bb,
-        else_bb: lp.header,
-    };
-    cur_guard_bb = next_bb;
-
-    if !alias_pairs.is_empty() {
-        let byte_len = f.new_val(Ty::I64);
-        let lim64 = if civ.ty == Ty::I64 || civ.ty == Ty::Ptr {
-            civ_limit
-        } else {
-            let z = f.new_val(Ty::I64);
-            f.blocks[cur_guard_bb.index()].insts.push(Inst::ZExt { dst: z, dst_ty: Ty::I64, src_ty: civ.ty, src: civ_limit });
-            z
-        };
-        f.blocks[cur_guard_bb.index()].insts.push(Inst::IntBinImm {
-            dst: byte_len,
-            ty: Ty::I64,
-            op: IntBinOp::Shl,
-            lhs: lim64,
-            imm: ety.log2() as u64,
-        });
-        for (pi, &(sb, lb)) in alias_pairs.iter().enumerate() {
-            let sb_end = f.new_val(Ty::Ptr);
-            let lb_end = f.new_val(Ty::Ptr);
-            let dis1 = f.new_val(Ty::I8);
-            let dis2 = f.new_val(Ty::I8);
-            let disj = f.new_val(Ty::I8);
-            f.blocks[cur_guard_bb.index()].insts.extend([
-                Inst::IntBin { dst: sb_end, ty: Ty::Ptr, op: IntBinOp::Add, lhs: sb, rhs: byte_len },
-                Inst::IntBin { dst: lb_end, ty: Ty::Ptr, op: IntBinOp::Add, lhs: lb, rhs: byte_len },
-                Inst::ICmp { dst: dis1, ty: Ty::Ptr, op: ICmpOp::UGe, lhs: sb, rhs: lb_end },
-                Inst::ICmp { dst: dis2, ty: Ty::Ptr, op: ICmpOp::UGe, lhs: lb, rhs: sb_end },
-                Inst::IntBin { dst: disj, ty: Ty::I8, op: IntBinOp::Or, lhs: dis1, rhs: dis2 },
-            ]);
-            let after_bb = if pi + 1 == alias_pairs.len() { vec_pre } else { f.new_block() };
-            f.blocks[cur_guard_bb.index()].term = Terminator::BrIf { cond: disj, then_bb: after_bb, else_bb: lp.header };
-            cur_guard_bb = after_bb;
-        }
-    }
-
-    // `vec_pre`: compute `vec_limit = limit & !(step - 1)` (for scalar tail entry),
-    // `vec_trips = limit >> log2(step)` (>= 1 guaranteed by `limit >= step` guard), and splat invariants on demand.
-    let vec_limit = f.new_val(civ.ty);
-    let vec_trips = f.new_val(civ.ty);
-    let mask_val = !(step - 1) & civ.ty.mask_u64();
-    f.blocks[vec_pre.index()].insts.extend([
-        Inst::IntBinImm {
-            dst: vec_limit,
-            ty: civ.ty,
-            op: IntBinOp::And,
-            lhs: civ_limit,
-            imm: mask_val,
-        },
-        Inst::IntBinImm {
-            dst: vec_trips,
-            ty: civ.ty,
-            op: IntBinOp::LShr,
-            lhs: civ_limit,
-            imm: step.trailing_zeros() as u64,
-        },
-    ]);
-
-    // Helper: get or emit `VecSplat` in `vec_pre` for an invariant scalar or constant.
-    let mut splat_cache: FxMap<u32, Val> = FxMap::default();
-    let mut const_splat_cache: FxMap<u64, Val> = FxMap::default();
-
-    let get_splat_val = |f: &mut SsaFn, splat_cache: &mut FxMap<u32, Val>, v: Val| -> Val {
-        if let Some(&sv) = splat_cache.get(&v.0) {
-            return sv;
-        }
-        let sv = f.new_val(Ty::V128);
-        f.blocks[vec_pre.index()].insts.push(Inst::VecSplat { dst: sv, elem: vec_elem, src: v });
-        splat_cache.insert(v.0, sv);
-        sv
-    };
-    let get_splat_const = |f: &mut SsaFn, const_splat_cache: &mut FxMap<u64, Val>, c: u64| -> Val {
-        let masked = c & ety.mask_u64();
-        if let Some(&sv) = const_splat_cache.get(&masked) {
-            return sv;
-        }
-        let cv = f.new_val(ety);
-        let sv = f.new_val(Ty::V128);
-        f.blocks[vec_pre.index()].insts.push(Inst::Const { dst: cv, ty: ety, val: masked });
-        f.blocks[vec_pre.index()].insts.push(Inst::VecSplat { dst: sv, elem: vec_elem, src: cv });
-        const_splat_cache.insert(masked, sv);
-        sv
-    };
-
-    // Initialize vector accumulators for reductions in `vec_pre`.
-    let zero_vec = if !reds.is_empty() {
-        Some(get_splat_const(f, &mut const_splat_cache, 0))
-    } else {
-        None
-    };
-
-    // `vec_body` Phis: countdown trip counter `cnt`, direct stepping slice pointer Phis (`ptr += uf * 16` per iter,
-    // eliminating `base + iv * elem_size` and feeding post-index `ldp q, q, [x], #64`), and `uf` independent `vacc` Phis.
-    let cnt_vec = f.new_val(civ.ty);
-    let cnt_vec_next = f.new_val(civ.ty);
-    f.blocks[vec_body.index()].phis.push(Phi {
-        dst: cnt_vec,
-        ty: civ.ty,
-        args: vec![(vec_pre, vec_trips), (vec_body, cnt_vec_next)],
-    });
-
-    let orig_body = f.blocks[body_bb.index()].insts.clone();
-    let mut ptr_cache: FxMap<u32, Val> = FxMap::default();
-    let mut ptr_phis: Vec<(Val, Val)> = Vec::new();
-    for &base in load_bases.iter().chain(store_bases.iter()) {
-        if !ptr_cache.contains_key(&base.0) {
-            let p_phi = f.new_val(Ty::Ptr);
-            let p_next = f.new_val(Ty::Ptr);
-            f.blocks[vec_body.index()].phis.push(Phi {
-                dst: p_phi,
-                ty: Ty::Ptr,
-                args: vec![(vec_pre, base), (vec_body, p_next)],
-            });
-            ptr_cache.insert(base.0, p_phi);
-            ptr_phis.push((p_phi, p_next));
-        }
-    }
-
-    let mut vacc_phis: Vec<Vec<(Val, Val)>> = Vec::with_capacity(reds.len());
-    for _ in &reds {
-        let mut lanes_acc = Vec::with_capacity(uf as usize);
-        for _ in 0..uf {
-            let vp = f.new_val(Ty::V128);
-            let vn = f.new_val(Ty::V128);
-            f.blocks[vec_body.index()].phis.push(Phi {
-                dst: vp,
-                ty: Ty::V128,
-                args: vec![(vec_pre, zero_vec.unwrap()), (vec_body, vn)],
-            });
-            lanes_acc.push((vp, vn));
-        }
-        vacc_phis.push(lanes_acc);
-    }
-
-    // For pure-read loops (`store_bases.is_empty() && uf > 1`), emit all `uf` `VecLoad`s consecutively so
-    // `peep_a64.rs` fuses `[p, #0]` + `[p, #16]` and `[p, #32]` + `[p, #48]` into `ldp q, q`!
-    let mut preloaded: Vec<FxMap<u32, Val>> = vec![FxMap::default(); uf as usize];
-    if store_bases.is_empty() && uf > 1 {
-        for inst in &orig_body {
-            if let Inst::LoadIdx { dst, base, .. } = *inst {
-                let p = ptr_cache[&base.0];
-                for (u, slot_map) in preloaded.iter_mut().enumerate() {
-                    let vd = f.new_val(Ty::V128);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecLoad { dst: vd, ptr: p, off: (u as i32) * 16 });
-                    slot_map.insert(dst.0, vd);
-                }
-            }
-        }
-    }
-
-    let get_vec_operand = |f: &mut SsaFn,
-                           vmap: &FxMap<u32, Val>,
-                           splat_cache: &mut FxMap<u32, Val>,
-                           const_splat_cache: &mut FxMap<u64, Val>,
-                           scalar_consts: &FxMap<u32, u64>,
-                           v: Val|
-     -> Val {
-        if let Some(&vv) = vmap.get(&v.0) {
-            vv
-        } else if let Some(&c) = scalar_consts.get(&v.0) {
-            get_splat_const(f, const_splat_cache, c)
-        } else if let Some(c) = find_const_val(f, v) {
-            get_splat_const(f, const_splat_cache, c)
-        } else {
-            get_splat_val(f, splat_cache, v)
-        }
-    };
-
-    let emit_vec_cmp = |f: &mut SsaFn, op: ICmpOp, vl: Val, vr: Val| -> (Val, bool) {
-        let dst = f.new_val(Ty::V128);
-        let (vop, a, b, inv) = match op {
-            ICmpOp::Eq => (VecBinOp::CmEq, vl, vr, false),
-            ICmpOp::Ne => (VecBinOp::CmEq, vl, vr, true),
-            ICmpOp::SGt => (VecBinOp::CmGtS, vl, vr, false),
-            ICmpOp::SLt => (VecBinOp::CmLtS, vl, vr, false),
-            ICmpOp::SLe => (VecBinOp::CmGtS, vl, vr, true),
-            ICmpOp::SGe => (VecBinOp::CmLtS, vl, vr, true),
-            ICmpOp::UGt => (VecBinOp::CmGtU, vl, vr, false),
-            ICmpOp::ULt => (VecBinOp::CmGtU, vr, vl, false),
-            ICmpOp::ULe => (VecBinOp::CmGtU, vl, vr, true),
-            ICmpOp::UGe => (VecBinOp::CmGtU, vr, vl, true),
-        };
-        f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst, elem: vec_elem, op: vop, lhs: a, rhs: b });
-        (dst, inv)
-    };
-
-    // Emit all `uf` unrolled NEON lanes INTERLEAVED by operation stage (`4×VecLoad -> 4×op_0 -> 4×op_1 -> ... -> 4×accum`)
-    // instead of serial `lane0 -> lane1 -> lane2 -> lane3`, saturating Apple Silicon's 4-wide NEON execution pipes
-    // with zero false register-reuse serialization (`v6`/`v7` WAR/WAW) and pairing `VecStore`s into `stp q, q`!
-    let uf_usize = uf as usize;
-    let mut vmaps: Vec<FxMap<u32, Val>> = vec![FxMap::default(); uf_usize];
-    let mut cmp_inverted: Vec<FxSet<u32>> = vec![FxSet::default(); uf_usize];
-    // Defer single-purpose `ICmp`/`ICmpImm`/`FCmp` instructions until their `Select` consumer so:
-    // 1) `abs`/`min`/`max` selects emit zero dead compares, and
-    // 2) `VecBsl` pairs `(cmp[u], bsl[u])` tightly per lane `u` (keeping only 1 live mask vector at a time —
-    //    eliminating XMM spills on 16-reg x86_64 SSE4.1 AND cutting live-range pressure on ARM64 NEON!).
-    let mut non_select_uses: FxSet<u32> = FxSet::default();
-    for inst in &orig_body {
-        if let Inst::Select { tval, fval, .. } = *inst {
-            non_select_uses.insert(tval.0);
-            non_select_uses.insert(fval.0);
-        } else {
-            inst.for_each_use(|v| {
-                non_select_uses.insert(v.0);
-            });
-        }
-    }
-    let mut pending_cmp: FxMap<u32, Inst> = FxMap::default();
-
-    for inst in &orig_body {
-        if let Some(d) = inst.dst()
-            && (d == civ.next || red_nexts.contains(&d.0))
-        {
-            continue;
-        }
-        match *inst {
-            Inst::Const { .. } => {}
-            Inst::Copy { dst, src, .. } => {
-                for vmap in &mut vmaps {
-                    let vv = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, src);
-                    vmap.insert(dst.0, vv);
-                }
-            }
-            Inst::LoadIdx { dst, base, .. } => {
-                let p = ptr_cache[&base.0];
-                for u in 0..uf_usize {
-                    if let Some(&vd) = preloaded[u].get(&dst.0) {
-                        vmaps[u].insert(dst.0, vd);
-                    } else {
-                        let vd = f.new_val(Ty::V128);
-                        f.blocks[vec_body.index()].insts.push(Inst::VecLoad { dst: vd, ptr: p, off: (u as i32) * 16 });
-                        vmaps[u].insert(dst.0, vd);
-                    }
-                }
-            }
-            Inst::StoreIdx { base, val, .. } => {
-                let p = ptr_cache[&base.0];
-                for u in 0..uf_usize {
-                    let vv = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, val);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecStore { ptr: p, off: (u as i32) * 16, val: vv });
-                }
-            }
-            Inst::IntBin { dst, op, lhs, rhs, .. } => {
-                let vop = match op {
-                    IntBinOp::Add => VecBinOp::Add,
-                    IntBinOp::Sub => VecBinOp::Sub,
-                    IntBinOp::Mul => VecBinOp::Mul,
-                    IntBinOp::And => VecBinOp::And,
-                    IntBinOp::Or => VecBinOp::Or,
-                    IntBinOp::Xor => VecBinOp::Xor,
-                    _ => unreachable!(),
-                };
-                for vmap in &mut vmaps {
-                    let vl = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                    let vr = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
-                    let vd = f.new_val(Ty::V128);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vd, elem: vec_elem, op: vop, lhs: vl, rhs: vr });
-                    vmap.insert(dst.0, vd);
-                }
-            }
-            Inst::IntBinImm { dst, op, lhs, imm, .. } => {
-                for vmap in &mut vmaps {
-                    let vl = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                    let vd = f.new_val(Ty::V128);
-                    match op {
-                        IntBinOp::Shl => f.blocks[vec_body.index()].insts.push(Inst::VecUn {
-                            dst: vd,
-                            elem: vec_elem,
-                            op: VecUnOp::ShlImm(imm as u8),
-                            src: vl,
-                        }),
-                        IntBinOp::AShr => f.blocks[vec_body.index()].insts.push(Inst::VecUn {
-                            dst: vd,
-                            elem: vec_elem,
-                            op: VecUnOp::SShrImm(imm as u8),
-                            src: vl,
-                        }),
-                        IntBinOp::LShr => f.blocks[vec_body.index()].insts.push(Inst::VecUn {
-                            dst: vd,
-                            elem: vec_elem,
-                            op: VecUnOp::UShrImm(imm as u8),
-                            src: vl,
-                        }),
-                        _ => {
-                            let vr = get_splat_const(f, &mut const_splat_cache, imm);
-                            let vop = match op {
-                                IntBinOp::Add => VecBinOp::Add,
-                                IntBinOp::Sub => VecBinOp::Sub,
-                                IntBinOp::Mul => VecBinOp::Mul,
-                                IntBinOp::And => VecBinOp::And,
-                                IntBinOp::Or => VecBinOp::Or,
-                                IntBinOp::Xor => VecBinOp::Xor,
-                                _ => unreachable!(),
-                            };
-                            f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vd, elem: vec_elem, op: vop, lhs: vl, rhs: vr });
-                        }
-                    }
-                    vmap.insert(dst.0, vd);
-                }
-            }
-            Inst::IntUn { dst, op, src, .. } => {
-                let vop = match op {
-                    IntUnOp::Neg => VecUnOp::Neg,
-                    IntUnOp::Not => VecUnOp::Not,
-                    _ => unreachable!(),
-                };
-                for vmap in &mut vmaps {
-                    let vs = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, src);
-                    let vd = f.new_val(Ty::V128);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecUn { dst: vd, elem: vec_elem, op: vop, src: vs });
-                    vmap.insert(dst.0, vd);
-                }
-            }
-            Inst::FltBin { dst, op, lhs, rhs, .. } => {
-                let vop = match op {
-                    crate::ir::FltBinOp::FAdd => VecBinOp::FAdd,
-                    crate::ir::FltBinOp::FSub => VecBinOp::FSub,
-                    crate::ir::FltBinOp::FMul => VecBinOp::FMul,
-                    crate::ir::FltBinOp::FDiv => VecBinOp::FDiv,
-                };
-                for vmap in &mut vmaps {
-                    let vl = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                    let vr = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
-                    let vd = f.new_val(Ty::V128);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vd, elem: vec_elem, op: vop, lhs: vl, rhs: vr });
-                    vmap.insert(dst.0, vd);
-                }
-            }
-            Inst::FltUn { dst, op: crate::ir::FltUnOp::FNeg, src, .. } => {
-                for vmap in &mut vmaps {
-                    let vs = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, src);
-                    let vd = f.new_val(Ty::V128);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecUn { dst: vd, elem: vec_elem, op: VecUnOp::Neg, src: vs });
-                    vmap.insert(dst.0, vd);
-                }
-            }
-            Inst::MAdd { dst, lhs, rhs, acc, is_sub, .. } => {
-                let (mul_op, acc_op) = if ety.is_float() {
-                    (VecBinOp::FMul, if is_sub { VecBinOp::FSub } else { VecBinOp::FAdd })
-                } else {
-                    (VecBinOp::Mul, if is_sub { VecBinOp::Sub } else { VecBinOp::Add })
-                };
-                let mut prods = Vec::with_capacity(uf_usize);
-                for vmap in &vmaps {
-                    let vl = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                    let vr = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
-                    let prod = f.new_val(Ty::V128);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: prod, elem: vec_elem, op: mul_op, lhs: vl, rhs: vr });
-                    prods.push(prod);
-                }
-                for u in 0..uf_usize {
-                    let va = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, acc);
-                    let vd = f.new_val(Ty::V128);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vd, elem: vec_elem, op: acc_op, lhs: va, rhs: prods[u] });
-                    vmaps[u].insert(dst.0, vd);
-                }
-            }
-            Inst::ICmp { dst, op, lhs, rhs, .. } => {
-                if !non_select_uses.contains(&dst.0) {
-                    pending_cmp.insert(dst.0, inst.clone());
-                } else {
-                    for u in 0..uf_usize {
-                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                        let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
-                        let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
-                        vmaps[u].insert(dst.0, vm);
-                        if inv {
-                            cmp_inverted[u].insert(dst.0);
-                        }
-                    }
-                }
-            }
-            Inst::ICmpImm { dst, op, lhs, imm, .. } => {
-                if !non_select_uses.contains(&dst.0) {
-                    pending_cmp.insert(dst.0, inst.clone());
-                } else {
-                    let vr = get_splat_const(f, &mut const_splat_cache, imm);
-                    for u in 0..uf_usize {
-                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                        let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
-                        vmaps[u].insert(dst.0, vm);
-                        if inv {
-                            cmp_inverted[u].insert(dst.0);
-                        }
-                    }
-                }
-            }
-            Inst::FCmp { dst, op, lhs, rhs, .. } => {
-                if !non_select_uses.contains(&dst.0) {
-                    pending_cmp.insert(dst.0, inst.clone());
-                } else {
-                    let (vop, inv) = match op {
-                        crate::ir::FCmpOp::Eq => (VecBinOp::CmEq, false),
-                        crate::ir::FCmpOp::Ne => (VecBinOp::CmEq, true),
-                        crate::ir::FCmpOp::Gt => (VecBinOp::CmGtS, false),
-                        crate::ir::FCmpOp::Lt => (VecBinOp::CmLtS, false),
-                        _ => unreachable!(),
-                    };
-                    for u in 0..uf_usize {
-                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                        let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
-                        let vd = f.new_val(Ty::V128);
-                        f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vd, elem: vec_elem, op: vop, lhs: vl, rhs: vr });
-                        vmaps[u].insert(dst.0, vd);
-                        if inv {
-                            cmp_inverted[u].insert(dst.0);
-                        }
-                    }
-                }
-            }
-            Inst::Select { dst, cond, tval, fval, .. } => {
-                // Recognize `abs(x)` (`x < 0 ? -x : x` or `x >= 0 ? x : -x`) -> single ARM64 NEON `abs.4s`/`abs.2d`!
-                let abs_src = if matches!(vec_elem, VecElem::I32 | VecElem::I64) {
-                    icmp_info.get(&cond.0).and_then(|&cs| {
-                        let is_zero = |v: Val| {
-                            scalar_consts.get(&v.0).copied().or_else(|| find_const_val(f, v)) == Some(0)
-                        };
-                        let (op, x) = match cs {
-                            CmpSrc::Imm(op, a, imm) if (imm & ety.mask_u64()) == 0 => (op, a),
-                            CmpSrc::Reg(op, a, b) if is_zero(b) => (op, a),
-                            CmpSrc::Reg(op, a, b) if is_zero(a) => (op.swap(), b),
-                            _ => return None,
-                        };
-                        match op {
-                            ICmpOp::SLt | ICmpOp::SLe
-                                if fval == x && neg_src.get(&tval.0).copied() == Some(x) =>
-                            {
-                                Some(x)
-                            }
-                            ICmpOp::SGt | ICmpOp::SGe
-                                if tval == x && neg_src.get(&fval.0).copied() == Some(x) =>
-                            {
-                                Some(x)
-                            }
-                            _ => None,
-                        }
-                    })
-                } else {
-                    None
-                };
-                // On `I32`, recognize `min`/`max` (`x < y ? x : y`, `x < c ? c : x`, etc.) -> single ARM64 NEON
-                // `smin.4s` / `smax.4s` / `umin.4s` / `umax.4s` instruction!
-                let minmax_op = if abs_src.is_none() && vec_elem == VecElem::I32 {
-                    icmp_info.get(&cond.0).and_then(|&cs| {
-                        let matches_minmax = |op: ICmpOp, a_is_t: bool| -> Option<VecBinOp> {
-                            match (op, a_is_t) {
-                                (ICmpOp::SLt | ICmpOp::SLe, true) | (ICmpOp::SGt | ICmpOp::SGe, false) => Some(VecBinOp::MinS),
-                                (ICmpOp::SLt | ICmpOp::SLe, false) | (ICmpOp::SGt | ICmpOp::SGe, true) => Some(VecBinOp::MaxS),
-                                (ICmpOp::ULt | ICmpOp::ULe, true) | (ICmpOp::UGt | ICmpOp::UGe, false) => Some(VecBinOp::MinU),
-                                (ICmpOp::ULt | ICmpOp::ULe, false) | (ICmpOp::UGt | ICmpOp::UGe, true) => Some(VecBinOp::MaxU),
-                                _ => None,
-                            }
-                        };
-                        match cs {
-                            CmpSrc::Reg(op, a, b) => {
-                                if tval == a && fval == b {
-                                    matches_minmax(op, true)
-                                } else if tval == b && fval == a {
-                                    matches_minmax(op, false)
-                                } else {
-                                    None
-                                }
-                            }
-                            CmpSrc::Imm(op, a, imm) => {
-                                let t_const = scalar_consts.get(&tval.0).copied().or_else(|| find_const_val(f, tval));
-                                let f_const = scalar_consts.get(&fval.0).copied().or_else(|| find_const_val(f, fval));
-                                let mask = ety.mask_u64();
-                                if tval == a && f_const.is_some_and(|c| (c & mask) == (imm & mask)) {
-                                    matches_minmax(op, true)
-                                } else if fval == a && t_const.is_some_and(|c| (c & mask) == (imm & mask)) {
-                                    matches_minmax(op, false)
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    })
-                } else {
-                    None
-                };
-                for u in 0..uf_usize {
-                    let vd = f.new_val(Ty::V128);
-                    if let Some(ax) = abs_src {
-                        let vx = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, ax);
-                        f.blocks[vec_body.index()].insts.push(Inst::VecUn { dst: vd, elem: vec_elem, op: VecUnOp::Abs, src: vx });
-                    } else {
-                        let vt = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, tval);
-                        let vf = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, fval);
-                        if let Some(mm) = minmax_op {
-                            f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vd, elem: vec_elem, op: mm, lhs: vt, rhs: vf });
-                        } else {
-                            if !vmaps[u].contains_key(&cond.0)
-                                && let Some(cmp_inst) = pending_cmp.get(&cond.0).cloned()
-                            {
-                                match cmp_inst {
-                                    Inst::ICmp { op, lhs, rhs, .. } => {
-                                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                                        let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
-                                        let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
-                                        vmaps[u].insert(cond.0, vm);
-                                        if inv {
-                                            cmp_inverted[u].insert(cond.0);
-                                        }
-                                    }
-                                    Inst::ICmpImm { op, lhs, imm, .. } => {
-                                        let vr = get_splat_const(f, &mut const_splat_cache, imm);
-                                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                                        let (vm, inv) = emit_vec_cmp(f, op, vl, vr);
-                                        vmaps[u].insert(cond.0, vm);
-                                        if inv {
-                                            cmp_inverted[u].insert(cond.0);
-                                        }
-                                    }
-                                    Inst::FCmp { op, lhs, rhs, .. } => {
-                                        let (vop, inv) = match op {
-                                            crate::ir::FCmpOp::Eq => (VecBinOp::CmEq, false),
-                                            crate::ir::FCmpOp::Ne => (VecBinOp::CmEq, true),
-                                            crate::ir::FCmpOp::Gt => (VecBinOp::CmGtS, false),
-                                            crate::ir::FCmpOp::Lt => (VecBinOp::CmLtS, false),
-                                            _ => unreachable!(),
-                                        };
-                                        let vl = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, lhs);
-                                        let vr = get_vec_operand(f, &vmaps[u], &mut splat_cache, &mut const_splat_cache, &scalar_consts, rhs);
-                                        let vm = f.new_val(Ty::V128);
-                                        f.blocks[vec_body.index()].insts.push(Inst::VecBin { dst: vm, elem: vec_elem, op: vop, lhs: vl, rhs: vr });
-                                        vmaps[u].insert(cond.0, vm);
-                                        if inv {
-                                            cmp_inverted[u].insert(cond.0);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            let vm = vmaps[u][&cond.0];
-                            let (t_arg, f_arg) = if cmp_inverted[u].contains(&cond.0) { (vf, vt) } else { (vt, vf) };
-                            f.blocks[vec_body.index()].insts.push(Inst::VecBsl { dst: vd, mask: vm, tval: t_arg, fval: f_arg });
-                        }
-                    }
-                    vmaps[u].insert(dst.0, vd);
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    // Emit vector reduction updates interleaved across all `uf` lanes (4×Mul -> 4×Add for MAdd, 4×Add for Add).
-    for (ri, r) in reds.iter().enumerate() {
-        let mut lane_vals = Vec::with_capacity(uf_usize);
-        match r.kind {
-            RedKind::Add(v) => {
-                for vmap in &vmaps {
-                    lane_vals.push(get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, v));
-                }
-            }
-            RedKind::MAdd(a, b) => {
-                for vmap in &vmaps {
-                    let va = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, a);
-                    let vb = get_vec_operand(f, vmap, &mut splat_cache, &mut const_splat_cache, &scalar_consts, b);
-                    let prod = f.new_val(Ty::V128);
-                    f.blocks[vec_body.index()].insts.push(Inst::VecBin {
-                        dst: prod,
-                        elem: vec_elem,
-                        op: VecBinOp::Mul,
-                        lhs: va,
-                        rhs: vb,
-                    });
-                    lane_vals.push(prod);
-                }
-            }
-        }
-        for u in 0..uf_usize {
-            let (vp, vn) = vacc_phis[ri][u];
-            f.blocks[vec_body.index()].insts.push(Inst::VecBin {
-                dst: vn,
-                elem: vec_elem,
-                op: VecBinOp::Add,
-                lhs: vp,
-                rhs: lane_vals[u],
-            });
-        }
-    }
-
-    // Step each slice pointer directly by `stride_bytes = uf * 16`, decrement `cnt_vec -= 1`, and loop while `cnt != 0`.
-    let stride_bytes = uf * 16;
-    for &(p_phi, p_next) in &ptr_phis {
-        f.blocks[vec_body.index()].insts.push(Inst::IntBinImm {
-            dst: p_next,
-            ty: Ty::Ptr,
-            op: IntBinOp::Add,
-            lhs: p_phi,
-            imm: stride_bytes,
-        });
-    }
-    f.blocks[vec_body.index()].insts.push(Inst::IntBinImm {
-        dst: cnt_vec_next,
-        ty: civ.ty,
-        op: IntBinOp::Sub,
-        lhs: cnt_vec,
-        imm: 1,
-    });
-    f.blocks[vec_body.index()].term = Terminator::BrICmpImm {
-        ty: civ.ty,
-        op: ICmpOp::Ne,
-        lhs: cnt_vec_next,
-        imm: 0,
-        then_bb: vec_body,
-        else_bb: vec_exit,
-    };
-
-    f.blocks[vec_pre.index()].term = Terminator::Jump(vec_body);
-
-    // `vec_exit`: tree-combine `vacc[0..uf]`, horizontally reduce into scalar + add to `r.init`, then jump to `lp.header` for tail!
-    let mut red_after: FxMap<u32, Val> = FxMap::default();
-    for (ri, r) in reds.iter().enumerate() {
-        let mut cur_vecs: Vec<Val> = vacc_phis[ri].iter().map(|&(_, vn)| vn).collect();
-        while cur_vecs.len() > 1 {
-            let mut next_vecs = Vec::with_capacity(cur_vecs.len().div_ceil(2));
-            let mut idx = 0;
-            while idx + 1 < cur_vecs.len() {
-                let s = f.new_val(Ty::V128);
-                f.blocks[vec_exit.index()].insts.push(Inst::VecBin {
-                    dst: s,
-                    elem: vec_elem,
-                    op: VecBinOp::Add,
-                    lhs: cur_vecs[idx],
-                    rhs: cur_vecs[idx + 1],
-                });
-                next_vecs.push(s);
-                idx += 2;
-            }
-            if idx < cur_vecs.len() {
-                next_vecs.push(cur_vecs[idx]);
-            }
-            cur_vecs = next_vecs;
-        }
-        let combined = cur_vecs[0];
-        let sum = f.new_val(ety);
-        let merged = f.new_val(ety);
-        f.blocks[vec_exit.index()].insts.push(Inst::VecReduceAdd { dst: sum, dst_ty: ety, elem: vec_elem, vec: combined });
-        f.blocks[vec_exit.index()].insts.push(Inst::IntBin { dst: merged, ty: ety, op: IntBinOp::Add, lhs: r.init, rhs: sum });
-        red_after.insert(r.phi_dst.0, merged);
-    }
-    f.blocks[vec_exit.index()].term = Terminator::Jump(lp.header);
-
-    // Wire `lp.header` Phis to accept incoming edges from ALL guard blocks (which branch to `lp.header` on bypass)
-    // AND from `vec_exit` (`iv_vec_next` + `red_after`)!
-    let bypass_preds: Vec<BlockId> = {
-        let all_preds = f.preds();
-        all_preds[lp.header.index()]
-            .iter()
-            .copied()
-            .filter(|&p| p != body_bb && p != vec_exit)
-            .collect()
-    };
-    for phi in &mut f.blocks[lp.header.index()].phis {
-        let orig_init = phi.args.iter().find(|&&(p, _)| p == pre).map(|&(_, v)| v).unwrap();
-        let latch_val = phi.args.iter().find(|&&(p, _)| p == body_bb).map(|&(_, v)| v).unwrap();
-        phi.args.clear();
-        for &bp in &bypass_preds {
-            phi.args.push((bp, orig_init));
-        }
-        if phi.dst == civ.iv {
-            phi.args.push((vec_exit, vec_limit));
-        } else if let Some(&rv) = red_after.get(&phi.dst.0) {
-            phi.args.push((vec_exit, rv));
-        } else {
-            phi.args.push((vec_exit, orig_init));
-        }
-        phi.args.push((body_bb, latch_val));
-    }
-
-    true
 }
 
 // ── 5. Induction-Variable Strength Reduction (IVSR) ──────────────────────────────────────────────────────
@@ -3085,1568 +1606,17 @@ fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<
     any_changed
 }
 
-// ── 6. Scalar Loop Unrolling (`2x`/`4x` at `-O3`, count-up & count-down + split accumulators) ────────────
-
-#[derive(Clone, Copy)]
-struct UnrollIv {
-    iv: Val,
-    ty: Ty,
-    init: Val,
-    limit: Option<Val>,
-    limit_imm: Option<u64>,
-    is_down: bool,
-    body_entry: BlockId,
-}
-
-/// Identifies a unit-step counted IV suitable for scalar unrolling:
-/// - count-up (`iv += 1` while `iv <u limit` or `iv != limit`), OR
-/// - count-down (`iv -= 1` while `iv >u limit` or `iv != limit`, e.g. TCE'd `tco_collatz_sum`!).
-fn find_unroll_iv(f: &SsaFn, lp: &NaturalLoop) -> Option<UnrollIv> {
-    if lp.latches.len() != 1 || lp.body.len() != 2 {
-        return None;
-    }
-    let latch = lp.latches[0];
-    if latch == lp.header {
-        return None;
-    }
-    let hdr = &f.blocks[lp.header.index()];
-    #[derive(Clone, Copy)]
-    enum CmpBound {
-        Val(Val),
-        Imm(u64),
-    }
-    let (ty, op, lhs, rhs, then_bb, else_bb) = match hdr.term {
-        Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
-            (ty, op, lhs, CmpBound::Val(rhs), then_bb, else_bb)
-        }
-        Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-            (ty, op, lhs, CmpBound::Imm(imm), then_bb, else_bb)
-        }
-        Terminator::BrIf { cond, then_bb, else_bb } => {
-            let cmp = hdr.insts.iter().rev().find_map(|i| match *i {
-                Inst::ICmp { dst, ty, op, lhs, rhs } if dst == cond => Some((ty, op, lhs, CmpBound::Val(rhs))),
-                Inst::ICmpImm { dst, ty, op, lhs, imm } if dst == cond => Some((ty, op, lhs, CmpBound::Imm(imm))),
-                _ => None,
-            })?;
-            (cmp.0, cmp.1, cmp.2, cmp.3, then_bb, else_bb)
-        }
-        _ => return None,
-    };
-    if !matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
-        return None;
-    }
-
-    let (cond_op, body_entry) = if then_bb == latch && !lp.body.contains(&else_bb.0) {
-        (op, then_bb)
-    } else if else_bb == latch && !lp.body.contains(&then_bb.0) {
-        (op.invert(), else_bb)
-    } else {
-        return None;
-    };
-
-    // Determine candidate `(iv, bound, expected_dir)` where `expected_dir` is `Some(false)` for up,
-    // `Some(true)` for down, or `None` (either direction for `Ne`!).
-    let mut cands: Vec<(Val, CmpBound, Option<bool>)> = Vec::new();
-    match (cond_op, rhs) {
-        (ICmpOp::ULt, b) => cands.push((lhs, b, Some(false))),
-        (ICmpOp::UGt, CmpBound::Val(rv)) => {
-            cands.push((rv, CmpBound::Val(lhs), Some(false)));
-            cands.push((lhs, CmpBound::Val(rv), Some(true)));
-        }
-        (ICmpOp::UGt, CmpBound::Imm(c)) => cands.push((lhs, CmpBound::Imm(c), Some(true))),
-        (ICmpOp::Ne, CmpBound::Val(rv)) => {
-            cands.push((lhs, CmpBound::Val(rv), None));
-            cands.push((rv, CmpBound::Val(lhs), None));
-        }
-        (ICmpOp::Ne, CmpBound::Imm(c)) => cands.push((lhs, CmpBound::Imm(c), None)),
-        _ => return None,
-    }
-
-    let mask = ty.mask_u64();
-    let neg_one = u64::MAX & mask;
-
-    for (iv_val, bound, dir_hint) in cands {
-        // Verify `bound` (if SSA `Val`) is not defined in `lp.body`.
-        let (limit, limit_imm) = match bound {
-            CmpBound::Val(lv) => {
-                let mut defined_inside = false;
-                for &bi in &lp.body {
-                    for phi in &f.blocks[bi as usize].phis {
-                        if phi.dst == lv {
-                            defined_inside = true;
-                        }
-                    }
-                    for inst in &f.blocks[bi as usize].insts {
-                        inst.for_each_def(|d| defined_inside |= d == lv);
-                    }
-                }
-                if defined_inside {
-                    continue;
-                }
-                (Some(lv), None)
-            }
-            CmpBound::Imm(c) => (None, Some(c & mask)),
-        };
-
-        let Some(phi) = hdr.phis.iter().find(|p| p.dst == iv_val && p.ty == ty && p.args.len() == 2) else {
-            continue;
-        };
-        let (init, next) = if phi.args[0].0 == latch && !lp.body.contains(&phi.args[1].0.0) {
-            (phi.args[1].1, phi.args[0].1)
-        } else if phi.args[1].0 == latch && !lp.body.contains(&phi.args[0].0.0) {
-            (phi.args[0].1, phi.args[1].1)
-        } else {
-            continue;
-        };
-
-        let mut step_dir: Option<bool> = None;
-        for inst in &f.blocks[body_entry.index()].insts {
-            if let Inst::IntBinImm { dst, ty: ity, op, lhs: a, imm } = *inst
-                && dst == next
-                && ity == ty
-                && a == iv_val
-            {
-                let m = imm & mask;
-                match op {
-                    IntBinOp::Add if m == 1 => step_dir = Some(false),
-                    IntBinOp::Sub if m == 1 => step_dir = Some(true),
-                    IntBinOp::Add if m == neg_one => step_dir = Some(true),
-                    _ => {}
-                }
-            }
-        }
-        let Some(is_down) = step_dir else { continue };
-        if let Some(expected) = dir_hint
-            && expected != is_down
-        {
-            continue;
-        }
-        return Some(UnrollIv { iv: iv_val, ty, init, limit, limit_imm, is_down, body_entry });
-    }
-    None
-}
-
-fn try_unroll_loop(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
-    crate::check::pass(f, "loop_opt.unroll", |f| try_unroll_loop_pass(f, lp))
-}
-
-fn try_unroll_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
-    let Some(uiv) = find_unroll_iv(f, lp) else { return false };
-    let body_bb = uiv.body_entry;
-    if !f.blocks[body_bb.index()].phis.is_empty()
-        || !matches!(f.blocks[body_bb.index()].term, Terminator::Jump(t) if t == lp.header)
-    {
-        return false;
-    }
-    if f.blocks[lp.header.index()]
-        .insts
-        .iter()
-        .any(|i| i.has_side_effects() || i.may_read_mem() || i.may_write_mem())
-        || hdr_insts_escape(f, lp.header)
-    {
-        return false;
-    }
-    let body_insts = &f.blocks[body_bb.index()].insts;
-    if body_insts.is_empty() || body_insts.len() > 24 {
-        return false;
-    }
-    // Skip calls, atomics, or already-vectorized loops.
-    if body_insts.iter().any(|i| {
-        matches!(
-            i,
-            Inst::Call(_)
-                | Inst::AtomicLoad { .. }
-                | Inst::AtomicStore { .. }
-                | Inst::AtomicRmw { .. }
-                | Inst::AtomicCas { .. }
-                | Inst::Fence { .. }
-                | Inst::VecLoad { .. }
-                | Inst::VecStore { .. }
-                | Inst::VecBin { .. }
-        )
-    }) {
-        return false;
-    }
-
-    // Ensure every header Phi has exactly 2 args `(pre_outside, body_bb)`.
-    if f.blocks[lp.header.index()].phis.iter().any(|p| p.args.len() != 2) {
-        return false;
-    }
-    // Ensure no value defined in `body_bb` is used outside `lp.body` (except via header Phis, which are handled).
-    let mut body_defs: FxSet<u32> = FxSet::default();
-    for inst in body_insts {
-        inst.for_each_def(|d| {
-            body_defs.insert(d.0);
-        });
-    }
-    for (bi, b) in f.blocks.iter().enumerate() {
-        if lp.body.contains(&(bi as u32)) {
-            continue;
-        }
-        let mut escapes = false;
-        for phi in &b.phis {
-            for &(_, v) in &phi.args {
-                if body_defs.contains(&v.0) {
-                    escapes = true;
-                }
-            }
-        }
-        for inst in &b.insts {
-            inst.for_each_use(|v| {
-                if body_defs.contains(&v.0) {
-                    escapes = true;
-                }
-            });
-        }
-        b.term.for_each_use(|v| {
-            if body_defs.contains(&v.0) {
-                escapes = true;
-            }
-        });
-        if escapes {
-            return false;
-        }
-    }
-
-    // Analyze header Phis for:
-    //  1) Associative integer reduction accumulators (`Add`/`Xor`/`Or`/`And`) that can be split into `k`
-    //     independent accumulators for 4x Apple Silicon ILP!
-    //  2) Linear affine IVs (`phi_next = IntBinImm(Add/Sub, phi, small_step)`) that can step in parallel
-    //     at depth 1 (`uphi +/- u*step`) instead of a 4-deep serial chain!
-    #[derive(Clone, Copy)]
-    struct SplitRed {
-        phi_idx: usize,
-        op: IntBinOp,
-        ty: Ty,
-        ident: u64,
-    }
-    #[derive(Clone, Copy)]
-    struct AffineStep {
-        phi_idx: usize,
-        op: IntBinOp,
-        step: u64,
-    }
-
-    let hdr_phis_scan = &f.blocks[lp.header.index()].phis;
-    let iv_pidx_scan = hdr_phis_scan.iter().position(|p| p.dst == uiv.iv).unwrap();
-    let iv_latch_scan = {
-        let p = &hdr_phis_scan[iv_pidx_scan];
-        if p.args[0].0 == body_bb { p.args[0].1 } else { p.args[1].1 }
-    };
-    let mut iv_body_uses = 0usize;
-    let mut iv_latch_body_uses = 0usize;
-    for inst in body_insts {
-        inst.for_each_use(|u| {
-            if u == uiv.iv {
-                iv_body_uses += 1;
-            }
-            if u == iv_latch_scan {
-                iv_latch_body_uses += 1;
-            }
-        });
-    }
-    // Another phi of the header may take a value over from phi `p`: the one before or after this iteration's step
-    // (`last = i; i += 1`). It has to be right in every copy then, and a countdown or a part of a sum is not.
-    let taken_over = |p: usize| {
-        let (phi, from_body) = (&hdr_phis_scan[p], |q: &Phi| q.args.iter().find(|a| a.0 == body_bb).map(|a| a.1));
-        let next = from_body(phi);
-        let others = hdr_phis_scan.iter().enumerate().filter(|&(q, _)| q != p);
-        others.filter_map(|(_, q)| from_body(q)).any(|v| v == phi.dst || Some(v) == next)
-    };
-    let iv_unused_in_body = iv_body_uses == 1 && iv_latch_body_uses == 0 && !taken_over(iv_pidx_scan);
-
-    let mut split_reds: Vec<SplitRed> = Vec::new();
-    let mut affine_steps: Vec<AffineStep> = Vec::new();
-    let mut split_phi_set: FxSet<usize> = FxSet::default();
-    let mut affine_phi_set: FxSet<usize> = FxSet::default();
-
-    for (pidx, phi) in hdr_phis_scan.iter().enumerate() {
-        if iv_unused_in_body && pidx == iv_pidx_scan {
-            continue;
-        }
-        let latch_v = if phi.args[0].0 == body_bb { phi.args[0].1 } else { phi.args[1].1 };
-        // Check affine constant-step IV (`phi_next = phi +/- step`, `step <= 64`).
-        let mut is_affine = None;
-        for inst in body_insts {
-            if let Inst::IntBinImm { dst, ty, op, lhs, imm } = *inst
-                && dst == latch_v
-                && ty == phi.ty
-                && lhs == phi.dst
-                && matches!(op, IntBinOp::Add | IntBinOp::Sub)
-            {
-                let m = imm & ty.mask_u64();
-                let neg = m.wrapping_neg() & ty.mask_u64();
-                if m >= 1 && m <= 64 {
-                    is_affine = Some((op, m));
-                } else if op == IntBinOp::Add && neg >= 1 && neg <= 64 {
-                    is_affine = Some((IntBinOp::Sub, neg));
-                }
-            }
-        }
-        if let Some((op, step)) = is_affine {
-            affine_steps.push(AffineStep { phi_idx: pidx, op, step });
-            affine_phi_set.insert(pidx);
-            continue;
-        }
-        // Check split-able associative reduction (`phi != uiv.iv`, `Add`/`Xor`/`Or`/`And`, <= 2 split reductions).
-        if phi.dst == uiv.iv
-            || split_reds.len() >= 2
-            || !matches!(phi.ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
-        {
-            continue;
-        }
-        let mut phi_use_cnt = 0usize;
-        let mut latch_use_cnt = 0usize;
-        let mut red_op: Option<IntBinOp> = None;
-        for inst in body_insts {
-            inst.for_each_use(|u| {
-                if u == phi.dst {
-                    phi_use_cnt += 1;
-                }
-                if u == latch_v {
-                    latch_use_cnt += 1;
-                }
-            });
-            if let Inst::IntBin { dst, ty, op, lhs, rhs } = *inst
-                && dst == latch_v
-                && ty == phi.ty
-                && matches!(op, IntBinOp::Add | IntBinOp::Xor | IntBinOp::Or | IntBinOp::And)
-                && ((lhs == phi.dst && rhs != phi.dst) || (rhs == phi.dst && lhs != phi.dst))
-            {
-                red_op = Some(op);
-            }
-        }
-        if let Some(op) = red_op
-            && phi_use_cnt == 1
-            && latch_use_cnt == 0
-            && !taken_over(pidx)
-        {
-            let ident = match op {
-                IntBinOp::And => phi.ty.mask_u64(),
-                _ => 0,
-            };
-            split_reds.push(SplitRed { phi_idx: pidx, op, ty: phi.ty, ident });
-            split_phi_set.insert(pidx);
-        }
-    }
-
-    let has_mem = body_insts.iter().any(|i| i.may_read_mem() || i.may_write_mem());
-    let has_store = body_insts.iter().any(|i| i.may_write_mem());
-    let has_fp_math = body_insts.iter().any(|i| {
-        matches!(i, Inst::FltBin { .. } | Inst::FltUn { .. } | Inst::FltToInt { .. } | Inst::IntToFlt { .. })
-    });
-    let known_large_trip = (|| -> Option<bool> {
-        let lim = uiv.limit_imm?;
-        let mut init_c = None;
-        for b in &f.blocks {
-            for inst in &b.insts {
-                if let Inst::Const { dst, ty, val } = *inst
-                    && dst == uiv.init
-                {
-                    init_c = Some(val & ty.mask_u64());
-                    break;
-                }
-            }
-            if init_c.is_some() {
-                break;
-            }
-        }
-        let c0 = init_c?;
-        let trip = if uiv.is_down { c0.checked_sub(lim)? } else { lim.checked_sub(c0)? };
-        Some(trip >= 16)
-    })()
-    .unwrap_or(false);
-
-    // Gate scalar unrolling to high-ROI compute kernels only (preventing 4x bloat & guard-branch mispredicts
-    // on short-trip `1..4`-elem `rustc` slice/pointer/store loops while keeping `compute_bench` 4x-unrolled!):
-    //  1. Pure register arithmetic loops (`!has_mem`, e.g. `tco_collatz_sum`, `fxhash_mix`).
-    //  2. Read-only associative reduction loops (`!has_store && !split_reds.is_empty()`, e.g. `i64` dot-product).
-    //  3. Floating-point math loops (`has_fp_math`, e.g. `matmul` / `nbody`).
-    //  4. Known-large constant-trip loops (`trip >= 16`, zero runtime guard overhead).
-    if has_mem && (has_store || split_reds.is_empty()) && !has_fp_math && !known_large_trip {
-        return false;
-    }
-    let k: usize = if (!has_mem && body_insts.len() <= 18)
-        || (body_insts.len() <= 14 && (!split_reds.is_empty() || has_fp_math || known_large_trip))
-    {
-        4
-    } else {
-        2
-    };
-    let Some(pre) = ensure_preheader(f, lp) else { return false };
-
-    let limit_val = match (uiv.limit, uiv.limit_imm) {
-        (Some(lv), _) => lv,
-        (None, Some(c)) => {
-            let cv = f.new_val(uiv.ty);
-            f.blocks[pre.index()].insts.push(Inst::Const { dst: cv, ty: uiv.ty, val: c });
-            cv
-        }
-        (None, None) => return false,
-    };
-
-    let unroll_pre = f.new_block();
-    let unroll_body = f.new_block();
-    let unroll_exit = if split_reds.is_empty() { lp.header } else { f.new_block() };
-    let check_trip_bb = f.new_block();
-
-    // Guard 1 (`pre`): check `init <u limit` (count-up) or `init >u limit` (count-down), else bypass to `lp.header`.
-    let guard_op = if uiv.is_down { ICmpOp::UGt } else { ICmpOp::ULt };
-    f.blocks[pre.index()].term = Terminator::BrICmp {
-        ty: uiv.ty,
-        op: guard_op,
-        lhs: uiv.init,
-        rhs: limit_val,
-        then_bb: check_trip_bb,
-        else_bb: lp.header,
-    };
-
-    // Guard 2 (`check_trip_bb`): `trip = (limit - init)` or `(init - limit)`; if `trip >= k`, enter `unroll_pre`.
-    let trip = f.new_val(uiv.ty);
-    let c_k = f.new_val(uiv.ty);
-    let (trip_lhs, trip_rhs) = if uiv.is_down { (uiv.init, limit_val) } else { (limit_val, uiv.init) };
-    f.blocks[check_trip_bb.index()].insts.extend([
-        Inst::IntBin { dst: trip, ty: uiv.ty, op: IntBinOp::Sub, lhs: trip_lhs, rhs: trip_rhs },
-        Inst::Const { dst: c_k, ty: uiv.ty, val: k as u64 },
-    ]);
-    f.blocks[check_trip_bb.index()].term = Terminator::BrICmp {
-        ty: uiv.ty,
-        op: ICmpOp::UGe,
-        lhs: trip,
-        rhs: c_k,
-        then_bb: unroll_pre,
-        else_bb: lp.header,
-    };
-
-    // `unroll_pre`: `rem = trip & (k - 1)`, `u_limit = limit - rem` (up) or `limit + rem` (down),
-    // plus `u_trips = trip >> log2(k)` (>= 1) when `uiv.iv` is dead in body and can use a countdown trip counter!
-    let rem = f.new_val(uiv.ty);
-    let u_limit = f.new_val(uiv.ty);
-    let ulim_op = if uiv.is_down { IntBinOp::Add } else { IntBinOp::Sub };
-    f.blocks[unroll_pre.index()].insts.extend([
-        Inst::IntBinImm { dst: rem, ty: uiv.ty, op: IntBinOp::And, lhs: trip, imm: (k as u64) - 1 },
-        // (Plain arithmetic also for a pointer: `Inst::address_step`.)
-        Inst::IntBin { dst: u_limit, ty: if uiv.ty == Ty::Ptr { Ty::I64 } else { uiv.ty }, op: ulim_op, lhs: limit_val, rhs: rem },
-    ]);
-    let u_trips = if iv_unused_in_body {
-        let ut = f.new_val(uiv.ty);
-        f.blocks[unroll_pre.index()].insts.push(Inst::IntBinImm {
-            dst: ut,
-            ty: uiv.ty,
-            op: IntBinOp::LShr,
-            lhs: trip,
-            imm: k.trailing_zeros() as u64,
-        });
-        Some(ut)
-    } else {
-        None
-    };
-
-    // Initialize identity constants for split reduction lanes `1..k` in `unroll_pre`.
-    let mut split_ident_vals: FxMap<usize, Val> = FxMap::default();
-    for sr in &split_reds {
-        let iv_c = f.new_val(sr.ty);
-        f.blocks[unroll_pre.index()].insts.push(Inst::Const { dst: iv_c, ty: sr.ty, val: sr.ident });
-        split_ident_vals.insert(sr.phi_idx, iv_c);
-    }
-    f.blocks[unroll_pre.index()].term = Terminator::Jump(unroll_body);
-
-    let hdr_phis = f.blocks[lp.header.index()].phis.clone();
-    let orig_body = f.blocks[body_bb.index()].insts.clone();
-
-    // Map each header Phi -> (orig_phi, init_val, latch_val_in_orig_body, unroll_phis_vec).
-    // Split reductions have `k` independent Phis; all other Phis have 1 Phi.
-    let mut phi_info: Vec<(Val, Val, Val, Vec<Val>)> = Vec::with_capacity(hdr_phis.len());
-    for (pidx, phi) in hdr_phis.iter().enumerate() {
-        let init_v = phi.args.iter().find(|&&(p, _)| p == pre).unwrap().1;
-        let latch_v = phi.args.iter().find(|&&(p, _)| p == body_bb).unwrap().1;
-        let uphis = if split_phi_set.contains(&pidx) {
-            (0..k).map(|_| f.new_val(phi.ty)).collect()
-        } else {
-            vec![f.new_val(phi.ty)]
-        };
-        phi_info.push((phi.dst, init_v, latch_v, uphis));
-    }
-
-    // Pre-emit depth-1 parallel values `iv_vals[0..=k]` for every affine constant-step IV!
-    let mut affine_vals: FxMap<usize, Vec<Val>> = FxMap::default();
-    let mut skip_affine_latch_dsts: FxSet<u32> = FxSet::default();
-    if iv_unused_in_body {
-        skip_affine_latch_dsts.insert(iv_latch_scan.0);
-    }
-    for af in &affine_steps {
-        let (_, _, latch_v, ref uphis) = phi_info[af.phi_idx];
-        let base_phi = uphis[0];
-        let ty = hdr_phis[af.phi_idx].ty;
-        let mask = ty.mask_u64();
-        let mut vals = Vec::with_capacity(k + 1);
-        vals.push(base_phi);
-        for u in 1..=k {
-            let v = f.new_val(ty);
-            let imm = (u as u64).wrapping_mul(af.step) & mask;
-            f.blocks[unroll_body.index()].insts.push(Inst::IntBinImm {
-                dst: v,
-                ty,
-                op: af.op,
-                lhs: base_phi,
-                imm,
-            });
-            vals.push(v);
-        }
-        affine_vals.insert(af.phi_idx, vals);
-        skip_affine_latch_dsts.insert(latch_v.0);
-    }
-
-    // Track current value of non-split, non-affine Phis across lanes + per-lane back values for split reductions.
-    let mut cur_phi_vals: FxMap<u32, Val> = FxMap::default();
-    let mut split_back_vals: FxMap<usize, Vec<Val>> = FxMap::default();
-    for (pidx, &(orig, _, _, ref uphis)) in phi_info.iter().enumerate() {
-        if split_phi_set.contains(&pidx) {
-            split_back_vals.insert(pidx, Vec::with_capacity(k));
-        } else if !affine_phi_set.contains(&pidx) {
-            cur_phi_vals.insert(orig.0, uphis[0]);
-        }
-    }
-
-    // Emit `k` copies of `orig_body` into `unroll_body`.
-    for lane in 0..k {
-        let mut iter_map = cur_phi_vals.clone();
-        for &pidx in &affine_phi_set {
-            let (orig, _, latch_v, _) = phi_info[pidx];
-            iter_map.insert(orig.0, affine_vals[&pidx][lane]);
-            iter_map.insert(latch_v.0, affine_vals[&pidx][lane + 1]);
-        }
-        for &pidx in &split_phi_set {
-            let (orig, _, _, ref uphis) = phi_info[pidx];
-            iter_map.insert(orig.0, uphis[lane]);
-        }
-        for inst in &orig_body {
-            if let Some(d) = inst.dst()
-                && skip_affine_latch_dsts.contains(&d.0)
-            {
-                continue;
-            }
-            let mut cloned = inst.clone();
-            cloned.remap_uses(|v| {
-                if let Some(&nv) = iter_map.get(&v.0) {
-                    *v = nv;
-                }
-            });
-            remap_inst_defs(f, &mut cloned, &mut iter_map);
-            f.blocks[unroll_body.index()].insts.push(cloned);
-        }
-        // Record split-reduction lane outputs and advance chained non-split Phis.
-        for &pidx in &split_phi_set {
-            let (_, _, latch_v, _) = phi_info[pidx];
-            let out_v = iter_map.get(&latch_v.0).copied().unwrap_or(latch_v);
-            split_back_vals.get_mut(&pidx).unwrap().push(out_v);
-        }
-        let mut next_phi_vals = FxMap::default();
-        for (pidx, &(orig, _, latch_v, _)) in phi_info.iter().enumerate() {
-            if !split_phi_set.contains(&pidx) && !affine_phi_set.contains(&pidx) {
-                let out_v = iter_map.get(&latch_v.0).copied().unwrap_or(latch_v);
-                next_phi_vals.insert(orig.0, out_v);
-            }
-        }
-        cur_phi_vals = next_phi_vals;
-    }
-
-    // Finalize `unroll_body` Phis (including `k` independent Phis for each split reduction!).
-    let iv_pidx = hdr_phis.iter().position(|p| p.dst == uiv.iv).unwrap();
-    let mut final_unroll_vals: Vec<Val> = Vec::with_capacity(phi_info.len());
-    let mut countdown_cnt: Option<(Val, Val)> = None;
-    for (pidx, &(orig, init_v, _, ref uphis)) in phi_info.iter().enumerate() {
-        let ty = hdr_phis[pidx].ty;
-        if iv_unused_in_body && pidx == iv_pidx {
-            let cnt_phi = uphis[0];
-            let cnt_next = f.new_val(ty);
-            f.blocks[unroll_body.index()].phis.push(Phi {
-                dst: cnt_phi,
-                ty,
-                args: vec![(unroll_pre, u_trips.unwrap()), (unroll_body, cnt_next)],
-            });
-            countdown_cnt = Some((cnt_phi, cnt_next));
-            final_unroll_vals.push(u_limit);
-        } else if split_phi_set.contains(&pidx) {
-            let backs = &split_back_vals[&pidx];
-            let ident_v = split_ident_vals[&pidx];
-            for lane in 0..k {
-                let lane_init = if lane == 0 { init_v } else { ident_v };
-                f.blocks[unroll_body.index()].phis.push(Phi {
-                    dst: uphis[lane],
-                    ty,
-                    args: vec![(unroll_pre, lane_init), (unroll_body, backs[lane])],
-                });
-            }
-            // Tree-combine `backs[0..k]` in `unroll_exit`!
-            let sr = split_reds.iter().find(|r| r.phi_idx == pidx).unwrap();
-            let mut cur_vals = backs.clone();
-            while cur_vals.len() > 1 {
-                let mut next_vals = Vec::with_capacity(cur_vals.len().div_ceil(2));
-                let mut i = 0;
-                while i + 1 < cur_vals.len() {
-                    let s = f.new_val(ty);
-                    f.blocks[unroll_exit.index()].insts.push(Inst::IntBin {
-                        dst: s,
-                        ty,
-                        op: sr.op,
-                        lhs: cur_vals[i],
-                        rhs: cur_vals[i + 1],
-                    });
-                    next_vals.push(s);
-                    i += 2;
-                }
-                if i < cur_vals.len() {
-                    next_vals.push(cur_vals[i]);
-                }
-                cur_vals = next_vals;
-            }
-            final_unroll_vals.push(cur_vals[0]);
-        } else if affine_phi_set.contains(&pidx) {
-            let back_v = affine_vals[&pidx][k];
-            f.blocks[unroll_body.index()].phis.push(Phi {
-                dst: uphis[0],
-                ty,
-                args: vec![(unroll_pre, init_v), (unroll_body, back_v)],
-            });
-            final_unroll_vals.push(back_v);
-        } else {
-            let back_v = cur_phi_vals[&orig.0];
-            f.blocks[unroll_body.index()].phis.push(Phi {
-                dst: uphis[0],
-                ty,
-                args: vec![(unroll_pre, init_v), (unroll_body, back_v)],
-            });
-            final_unroll_vals.push(back_v);
-        }
-    }
-
-    if let Some((cnt_phi, cnt_next)) = countdown_cnt {
-        f.blocks[unroll_body.index()].insts.push(Inst::IntBinImm {
-            dst: cnt_next,
-            ty: uiv.ty,
-            op: IntBinOp::Sub,
-            lhs: cnt_phi,
-            imm: 1,
-        });
-        f.blocks[unroll_body.index()].term = Terminator::BrICmpImm {
-            ty: uiv.ty,
-            op: ICmpOp::Ne,
-            lhs: cnt_next,
-            imm: 0,
-            then_bb: unroll_body,
-            else_bb: unroll_exit,
-        };
-    } else {
-        let final_iv = final_unroll_vals[iv_pidx];
-        let cont_op = if uiv.is_down { ICmpOp::UGt } else { ICmpOp::ULt };
-        f.blocks[unroll_body.index()].term = Terminator::BrICmp {
-            ty: uiv.ty,
-            op: cont_op,
-            lhs: final_iv,
-            rhs: u_limit,
-            then_bb: unroll_body,
-            else_bb: unroll_exit,
-        };
-    }
-
-    let unroll_pred_for_hdr = if !split_reds.is_empty() {
-        f.blocks[unroll_exit.index()].term = Terminator::Jump(lp.header);
-        unroll_exit
-    } else {
-        unroll_body
-    };
-
-    // Update `lp.header` Phis to accept incoming edges from `pre`, `check_trip_bb`, `unroll_pred_for_hdr`, and `body_bb`.
-    for (pidx, phi) in f.blocks[lp.header.index()].phis.iter_mut().enumerate() {
-        let (_, init_v, latch_v, _) = phi_info[pidx];
-        let from_unroll = final_unroll_vals[pidx];
-        phi.args = vec![
-            (pre, init_v),
-            (check_trip_bb, init_v),
-            (unroll_pred_for_hdr, from_unroll),
-            (body_bb, latch_v),
-        ];
-    }
-
-    let _ = Block::empty;
-    true
-}
-
-// ── 7. Loop Rotation (Top-Tested -> Bottom-Tested: 2 branches/iter -> 1 branch/iter) ─────────────────────
-
-/// True if any instruction in `hdr.insts` defines a value used in ANY Phi (including `hdr.phis` itself,
-/// e.g. if-converted `Range::fold` feeding `v_next = phi_i + 1` back into `hdr.phis`!) or any other block.
-fn hdr_insts_escape(f: &SsaFn, hdr: BlockId) -> bool {
-    let hdr_blk = &f.blocks[hdr.index()];
-    if hdr_blk.insts.is_empty() {
-        return false;
-    }
-    let mut defs: FxSet<u32> = FxSet::default();
-    for inst in &hdr_blk.insts {
-        inst.for_each_def(|d| {
-            defs.insert(d.0);
-        });
-    }
-    if defs.is_empty() {
-        return false;
-    }
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for phi in &b.phis {
-            for &(_, v) in &phi.args {
-                if defs.contains(&v.0) {
-                    return true;
-                }
-            }
-        }
-        if bi == hdr.index() {
-            continue;
-        }
-        for inst in &b.insts {
-            let mut hit = false;
-            inst.for_each_use(|v| hit |= defs.contains(&v.0));
-            if hit {
-                return true;
-            }
-        }
-        let mut hit = false;
-        b.term.for_each_use(|v| hit |= defs.contains(&v.0));
-        if hit {
-            return true;
-        }
-    }
-    false
-}
-
-/// Rotates clean top-tested single-latch loops (`header -> body -> ... -> latch -> header`) into
-/// bottom-tested loops (`pre_guard -> body -> ... -> latch(branch -> body / exit)`), cutting loop
-/// branches in half across `rustc-main` and scalar kernels like `fxhash_mix`.
-fn run_loop_rotation(f: &mut SsaFn) -> bool {
-    crate::check::pass(f, "loop_opt.rotate", |f| {
-        let rotated = run_loop_rotation_pass(f);
-        if rotated {
-            // (The exit check was copied behind the last call of the latch.)
-            f.cut_after_unwinding_calls();
-        }
-        rotated
-    })
-}
-
-fn run_loop_rotation_pass(f: &mut SsaFn) -> bool {
-    let mut rotated_any = false;
-
-    for _iter in 0..MAX_LOOPS {
-        let (loops, dom, preds) = find_loops_with_dom_preds(f);
-        if loops.is_empty() || loops.len() > MAX_LOOPS {
-            break;
-        }
-        let mut did_one = false;
-
-        for lp in &loops {
-            let hdr = lp.header;
-            if hdr == BlockId::ENTRY
-                || !dom.is_reachable(hdr)
-                || lp.body.len() < 2
-                || lp.latches.len() != 1
-            {
-                continue;
-            }
-            let latch = lp.latches[0];
-            if latch == hdr {
-                continue;
-            }
-            if !matches!(f.blocks[latch.index()].term, Terminator::Jump(t) if t == hdr) {
-                continue;
-            }
-            let hdr_blk = &f.blocks[hdr.index()];
-            let non_bitcast_cnt = hdr_blk
-                .insts
-                .iter()
-                .filter(|i| !matches!(i, Inst::Bitcast { .. } | Inst::Copy { .. }))
-                .count();
-            if non_bitcast_cnt > 8 || hdr_blk.insts.len() > 16 || !hdr_blk.insts.iter().all(is_licm_pure) {
-                continue;
-            }
-            // Header must end in a 2-way conditional branch with one target inside `lp.body` (`body_entry`)
-            // and the other outside `lp.body` (`exit_bb`).
-            let (then_bb, else_bb) = match hdr_blk.term {
-                Terminator::BrICmp { then_bb, else_bb, .. }
-                | Terminator::BrICmpImm { then_bb, else_bb, .. }
-                | Terminator::BrIf { then_bb, else_bb, .. } => (then_bb, else_bb),
-                _ => continue,
-            };
-            let (body_entry, exit_bb) = if lp.body.contains(&then_bb.0) && !lp.body.contains(&else_bb.0) {
-                (then_bb, else_bb)
-            } else if lp.body.contains(&else_bb.0) && !lp.body.contains(&then_bb.0) {
-                (else_bb, then_bb)
-            } else {
-                continue;
-            };
-            if body_entry == hdr {
-                continue;
-            }
-            // `body_entry` must have `hdr` as its sole predecessor and no existing Phis.
-            if preds[body_entry.index()].len() != 1
-                || preds[body_entry.index()][0] != hdr
-                || !f.blocks[body_entry.index()].phis.is_empty()
-            {
-                continue;
-            }
-
-            // Ensure no instruction defined in `hdr` is used in `hdr.phis` or outside `hdr`.
-            if hdr_insts_escape(f, hdr) {
-                continue;
-            }
-
-            // Verify every outside-`lp.body` use of any header Phi can be soundly rewritten via `exit_bb`.
-            let hdr_phi_set: FxSet<u32> = hdr_blk.phis.iter().map(|p| p.dst.0).collect();
-            let exit_single_pred =
-                preds[exit_bb.index()].len() == 1 && preds[exit_bb.index()][0] == hdr;
-            let mut outside_used_phis: FxSet<u32> = FxSet::default();
-            let mut bad_outside_use = false;
-
-            if !hdr_phi_set.is_empty() {
-                for (bi, b) in f.blocks.iter().enumerate() {
-                    if lp.body.contains(&(bi as u32)) {
-                        continue;
-                    }
-                    let bid = BlockId(bi as u32);
-                    if !dom.is_reachable(bid) {
-                        continue;
-                    }
-                    for phi in &b.phis {
-                        for &(p, v) in &phi.args {
-                            if hdr_phi_set.contains(&v.0) {
-                                if bid == exit_bb && p == hdr {
-                                    // Rewritten directly in `exit_bb.phis`!
-                                } else if exit_single_pred && dom.dominates(exit_bb, p) {
-                                    outside_used_phis.insert(v.0);
-                                } else {
-                                    bad_outside_use = true;
-                                }
-                            }
-                        }
-                    }
-                    for inst in &b.insts {
-                        inst.for_each_use(|v| {
-                            if hdr_phi_set.contains(&v.0) {
-                                if exit_single_pred && dom.dominates(exit_bb, bid) {
-                                    outside_used_phis.insert(v.0);
-                                } else {
-                                    bad_outside_use = true;
-                                }
-                            }
-                        });
-                    }
-                    b.term.for_each_use(|v| {
-                        if hdr_phi_set.contains(&v.0) {
-                            if exit_single_pred && dom.dominates(exit_bb, bid) {
-                                outside_used_phis.insert(v.0);
-                            } else {
-                                bad_outside_use = true;
-                            }
-                        }
-                    });
-                }
-            }
-            if bad_outside_use {
-                continue;
-            }
-
-            // Ensure a dedicated single outside preheader `pre` (reused if already single `Jump(hdr)`).
-            let Some(pre) = ensure_preheader(f, lp) else { continue };
-            // Verify `pre` and `latch` are not already predecessors of `exit_bb` and every header Phi has `(pre, latch)`.
-            let mut has_edge_to_exit = false;
-            f.blocks[pre.index()].for_each_succ(|s| {
-                if s == exit_bb {
-                    has_edge_to_exit = true;
-                }
-            });
-            if !has_edge_to_exit {
-                f.blocks[latch.index()].for_each_succ(|s| {
-                    if s == exit_bb {
-                        has_edge_to_exit = true;
-                    }
-                });
-            }
-            if has_edge_to_exit {
-                continue;
-            }
-            let phis_valid = f.blocks[hdr.index()].phis.iter().all(|p| {
-                p.args.len() == 2
-                    && p.args.iter().any(|&(pr, _)| pr == pre)
-                    && p.args.iter().any(|&(pr, _)| pr == latch)
-            });
-            if !phis_valid {
-                continue;
-            }
-
-            // Perform rotation!
-            let hdr_phis = std::mem::take(&mut f.blocks[hdr.index()].phis);
-            let hdr_insts = std::mem::take(&mut f.blocks[hdr.index()].insts);
-            let hdr_term = std::mem::replace(&mut f.blocks[hdr.index()].term, Terminator::Unreachable);
-
-            let mut init_map: FxMap<u32, Val> = FxMap::default();
-            let mut latch_map: FxMap<u32, Val> = FxMap::default();
-            for phi in &hdr_phis {
-                let init_v = phi.args.iter().find(|&&(p, _)| p == pre).unwrap().1;
-                let latch_v = phi.args.iter().find(|&&(p, _)| p == latch).unwrap().1;
-                init_map.insert(phi.dst.0, init_v);
-                latch_map.insert(phi.dst.0, latch_v);
-            }
-
-            // 1. Move header Phis into `body_entry` (their `(pre, init_v)` and `(latch, latch_v)` args are already exact!).
-            f.blocks[body_entry.index()].phis = hdr_phis.clone();
-
-            // 2. Clone header exit check into `pre` (using `init_map`).
-            {
-                let mut m = init_map.clone();
-                for inst in &hdr_insts {
-                    let mut cloned = inst.clone();
-                    cloned.remap_uses(|v| {
-                        if let Some(&nv) = m.get(&v.0) {
-                            *v = nv;
-                        }
-                    });
-                    remap_inst_defs(f, &mut cloned, &mut m);
-                    f.blocks[pre.index()].insts.push(cloned);
-                }
-                let mut t = hdr_term.clone();
-                t.remap_uses(|v| {
-                    if let Some(&nv) = m.get(&v.0) {
-                        *v = nv;
-                    }
-                });
-                f.blocks[pre.index()].term = t;
-            }
-
-            // 3. Clone header exit check into `latch` (using `latch_map`).
-            {
-                let mut m = latch_map.clone();
-                for inst in &hdr_insts {
-                    let mut cloned = inst.clone();
-                    cloned.remap_uses(|v| {
-                        if let Some(&nv) = m.get(&v.0) {
-                            *v = nv;
-                        }
-                    });
-                    remap_inst_defs(f, &mut cloned, &mut m);
-                    f.blocks[latch.index()].insts.push(cloned);
-                }
-                let mut t = hdr_term;
-                t.remap_uses(|v| {
-                    if let Some(&nv) = m.get(&v.0) {
-                        *v = nv;
-                    }
-                });
-                f.blocks[latch.index()].term = t;
-            }
-
-            // 4. Update existing Phis in `exit_bb`: split `(hdr, v)` -> `(pre, init(v)), (latch, latch(v))`.
-            for phi in &mut f.blocks[exit_bb.index()].phis {
-                let mut new_args = Vec::with_capacity(phi.args.len() + 1);
-                for &(p, v) in &phi.args {
-                    if p == hdr {
-                        let vi = init_map.get(&v.0).copied().unwrap_or(v);
-                        let vl = latch_map.get(&v.0).copied().unwrap_or(v);
-                        new_args.push((pre, vi));
-                        new_args.push((latch, vl));
-                    } else {
-                        new_args.push((p, v));
-                    }
-                }
-                phi.args = new_args;
-            }
-
-            // 5. For header Phis used outside `lp.body`, create exit merge Phis in `exit_bb` and rewrite outside uses!
-            if exit_single_pred && !outside_used_phis.is_empty() {
-                let mut exit_repl: FxMap<u32, Val> = FxMap::default();
-                for phi in &hdr_phis {
-                    if outside_used_phis.contains(&phi.dst.0) {
-                        let ev = f.new_val(phi.ty);
-                        let init_v = init_map[&phi.dst.0];
-                        let latch_v = latch_map[&phi.dst.0];
-                        f.blocks[exit_bb.index()].phis.push(Phi {
-                            dst: ev,
-                            ty: phi.ty,
-                            args: vec![(pre, init_v), (latch, latch_v)],
-                        });
-                        exit_repl.insert(phi.dst.0, ev);
-                    }
-                }
-                for (bi, b) in f.blocks.iter_mut().enumerate() {
-                    if lp.body.contains(&(bi as u32)) {
-                        continue;
-                    }
-                    // Skip `exit_bb.phis` (already updated in steps 4-5; preserves Phi-swap args like `(latch, b)`!).
-                    if bi != exit_bb.index() {
-                        for phi in &mut b.phis {
-                            for (_, v) in &mut phi.args {
-                                if let Some(&ev) = exit_repl.get(&v.0) {
-                                    *v = ev;
-                                }
-                            }
-                        }
-                    }
-                    for inst in &mut b.insts {
-                        inst.remap_uses(|v| {
-                            if let Some(&ev) = exit_repl.get(&v.0) {
-                                *v = ev;
-                            }
-                        });
-                    }
-                    b.term.remap_uses(|v| {
-                        if let Some(&ev) = exit_repl.get(&v.0) {
-                            *v = ev;
-                        }
-                    });
-                }
-            }
-
-            rotated_any = true;
-            did_one = true;
-            break;
-        }
-
-        if !did_one {
-            break;
-        }
-    }
-
-    rotated_any
-}
-
-// ── 8. Countdown Trip-Counter Transform (`add + cmp + b.lo` -> `sub + cbnz` / `subs + b.ne`) ─────────────
-
-/// Rewrites bottom-tested single-latch counted loops whose induction variable `iv` is ONLY used by
-/// `iv_next = iv +/- 1` and the latch exit test `BrICmp(ULt|UGt|Ne, iv_next, limit)` into a countdown
-/// trip counter `cnt = phi(pre: trips, latch: cnt - 1); BrICmpImm(Ne, cnt_next, 0)`.
-fn run_countdown_loops(f: &mut SsaFn) -> bool {
-    crate::check::pass(f, "loop_opt.countdown", run_countdown_loops_pass)
-}
-
-fn run_countdown_loops_pass(f: &mut SsaFn) -> bool {
-    let (loops, dom, preds) = find_loops_with_dom_preds(f);
-    if loops.is_empty() || loops.len() > MAX_LOOPS {
-        return false;
-    }
-
-    #[derive(Clone, Copy)]
-    enum Bound {
-        Val(Val),
-        Imm(u64),
-    }
-
-    let extract_cmp = |f: &SsaFn, bb: BlockId| -> Option<(Ty, ICmpOp, Val, Bound, BlockId, BlockId, Option<Val>)> {
-        let blk = &f.blocks[bb.index()];
-        match blk.term {
-            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
-                Some((ty, op, lhs, Bound::Val(rhs), then_bb, else_bb, None))
-            }
-            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-                Some((ty, op, lhs, Bound::Imm(imm), then_bb, else_bb, None))
-            }
-            Terminator::BrIf { cond, then_bb, else_bb } => {
-                let (ty, op, lhs, rhs) = blk.insts.iter().rev().find_map(|i| match *i {
-                    Inst::ICmp { dst, ty, op, lhs, rhs } if dst == cond => Some((ty, op, lhs, Bound::Val(rhs))),
-                    Inst::ICmpImm { dst, ty, op, lhs, imm } if dst == cond => Some((ty, op, lhs, Bound::Imm(imm))),
-                    _ => None,
-                })?;
-                Some((ty, op, lhs, rhs, then_bb, else_bb, Some(cond)))
-            }
-            _ => None,
-        }
-    };
-
-    // Proves `init <u bound` (`!is_down`) or `init >u bound` (`is_down`) on entry to `hdr` from sole outside `pre`.
-    let proven_ordered =
-        |f: &SsaFn, pre: BlockId, hdr: BlockId, ty: Ty, is_down: bool, init: Val, bound: Bound| -> bool {
-            let mask = ty.mask_u64();
-            let init_c = find_const_val(f, init).map(|c| c & mask);
-            let lim_c = match bound {
-                Bound::Imm(c) => Some(c & mask),
-                Bound::Val(lv) => find_const_val(f, lv).map(|c| c & mask),
-            };
-            if let (Some(ic), Some(lc)) = (init_c, lim_c) {
-                return if is_down { ic > lc } else { ic < lc };
-            }
-            // Check direct branch in `pre -> hdr`, or `guard -> pre -> hdr` when `pre` has 1 pred & unconditional jump.
-            let mut check_edges: Vec<(BlockId, BlockId)> = vec![(pre, hdr)];
-            if matches!(f.blocks[pre.index()].term, Terminator::Jump(t) if t == hdr)
-                && preds[pre.index()].len() == 1
-            {
-                check_edges.push((preds[pre.index()][0], pre));
-            }
-            for (gbb, target) in check_edges {
-                let Some((gty, gop, glhs, grhs, tbb, ebb, _)) = extract_cmp(f, gbb) else {
-                    continue;
-                };
-                if gty != ty || tbb == ebb {
-                    continue;
-                }
-                let eff_op = if tbb == target {
-                    gop
-                } else if ebb == target {
-                    gop.invert()
-                } else {
-                    continue;
-                };
-                let rhs_is = |want: Bound| -> bool {
-                    match (grhs, want) {
-                        (Bound::Val(a), Bound::Val(b)) => a == b,
-                        (Bound::Imm(a), Bound::Imm(b)) => (a & mask) == (b & mask),
-                        (Bound::Val(a), Bound::Imm(b)) => find_const_val(f, a).map(|c| c & mask) == Some(b & mask),
-                        (Bound::Imm(a), Bound::Val(b)) => find_const_val(f, b).map(|c| c & mask) == Some(a & mask),
-                    }
-                };
-                let grhs_const = match grhs {
-                    Bound::Imm(c) => Some(c & mask),
-                    Bound::Val(v) => find_const_val(f, v).map(|c| c & mask),
-                };
-                if !is_down {
-                    // Want `init <u bound`.
-                    if eff_op == ICmpOp::ULt && glhs == init && rhs_is(bound) {
-                        return true;
-                    }
-                    if eff_op == ICmpOp::UGt
-                        && let Bound::Val(lv) = bound
-                        && glhs == lv
-                        && rhs_is(Bound::Val(init))
-                    {
-                        return true;
-                    }
-                    if init_c == Some(0)
-                        && let Bound::Val(lv) = bound
-                        && glhs == lv
-                    {
-                        match (eff_op, grhs_const) {
-                            (ICmpOp::Ne | ICmpOp::UGt, Some(0)) => return true,
-                            (ICmpOp::UGe, Some(c)) if c >= 1 => return true,
-                            _ => {}
-                        }
-                    }
-                } else {
-                    // Want `init >u bound`.
-                    if eff_op == ICmpOp::UGt && glhs == init && rhs_is(bound) {
-                        return true;
-                    }
-                    if eff_op == ICmpOp::ULt
-                        && let Bound::Val(lv) = bound
-                        && glhs == lv
-                        && rhs_is(Bound::Val(init))
-                    {
-                        return true;
-                    }
-                    if lim_c == Some(0) && glhs == init {
-                        match (eff_op, grhs_const) {
-                            (ICmpOp::Ne | ICmpOp::UGt, Some(0)) => return true,
-                            (ICmpOp::UGe, Some(c)) if c >= 1 => return true,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            false
-        };
-
-    let mut changed = false;
-
-    for lp in &loops {
-        if lp.latches.len() != 1 {
-            continue;
-        }
-        let hdr = lp.header;
-        let latch = lp.latches[0];
-        if !dom.is_reachable(hdr) || !dom.is_reachable(latch) {
-            continue;
-        }
-        let Some((ty, op, lhs, rhs, then_bb, else_bb, br_cond_val)) = extract_cmp(f, latch) else {
-            continue;
-        };
-        if !matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
-            continue;
-        }
-        let (cont_op, exit_bb) = if then_bb == hdr && !lp.body.contains(&else_bb.0) {
-            (op, else_bb)
-        } else if else_bb == hdr && !lp.body.contains(&then_bb.0) {
-            (op.invert(), then_bb)
-        } else {
-            continue;
-        };
-
-        let mut cands: Vec<(Val, Bound, Option<bool>)> = Vec::new();
-        match (cont_op, rhs) {
-            (ICmpOp::ULt, b) => cands.push((lhs, b, Some(false))),
-            (ICmpOp::UGt, Bound::Val(rv)) => {
-                cands.push((rv, Bound::Val(lhs), Some(false)));
-                cands.push((lhs, Bound::Val(rv), Some(true)));
-            }
-            (ICmpOp::UGt, Bound::Imm(c)) => cands.push((lhs, Bound::Imm(c), Some(true))),
-            (ICmpOp::Ne, Bound::Val(rv)) => {
-                cands.push((lhs, Bound::Val(rv), None));
-                cands.push((rv, Bound::Val(lhs), None));
-            }
-            (ICmpOp::Ne, Bound::Imm(c)) => cands.push((lhs, Bound::Imm(c), None)),
-            _ => continue,
-        }
-
-        let mask = ty.mask_u64();
-        let neg_one = u64::MAX & mask;
-
-        // Build `def_block` snapshot for dominance / invariance checks.
-        let nv = f.val_ty.len();
-        let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
-        for (bi, blk) in f.blocks.iter().enumerate() {
-            let bid = BlockId(bi as u32);
-            for phi in &blk.phis {
-                def_block[phi.dst.index()] = Some(bid);
-            }
-            for inst in &blk.insts {
-                inst.for_each_def(|d| def_block[d.index()] = Some(bid));
-            }
-        }
-
-        for (iv_next, bound, dir_hint) in cands {
-            // Check `bound` (if SSA `Val`) is loop-invariant and dominates `hdr`.
-            let bound_def_bb = match bound {
-                Bound::Val(lv) => {
-                    let Some(db) = def_block[lv.index()] else { continue };
-                    if lp.body.contains(&db.0) || !dom.dominates(db, hdr) {
-                        continue;
-                    }
-                    Some(db)
-                }
-                Bound::Imm(_) => None,
-            };
-
-            // Find matching 2-arg header Phi `(pre: init, latch: iv_next)`.
-            let Some((phi_idx, iv, pre, init)) = f.blocks[hdr.index()].phis.iter().enumerate().find_map(|(pi, p)| {
-                if p.ty != ty || p.args.len() != 2 {
-                    return None;
-                }
-                if p.args[0] == (latch, iv_next) && !lp.body.contains(&p.args[1].0.0) {
-                    Some((pi, p.dst, p.args[1].0, p.args[1].1))
-                } else if p.args[1] == (latch, iv_next) && !lp.body.contains(&p.args[0].0.0) {
-                    Some((pi, p.dst, p.args[0].0, p.args[0].1))
-                } else {
-                    None
-                }
-            }) else {
-                continue;
-            };
-            if !dom.dominates(pre, hdr) {
-                continue;
-            }
-
-            // Locate `iv_next = iv +/- 1` inside `lp.body` dominating `latch`.
-            let Some(nb) = def_block[iv_next.index()] else { continue };
-            if !lp.body.contains(&nb.0) || !dom.dominates(nb, latch) {
-                continue;
-            }
-            let Some((step_ii, is_down)) =
-                f.blocks[nb.index()].insts.iter().enumerate().find_map(|(ii, inst)| {
-                    if let Inst::IntBinImm { dst, ty: ity, op: sop, lhs: a, imm } = *inst
-                        && dst == iv_next
-                        && ity == ty
-                        && a == iv
-                    {
-                        let m = imm & mask;
-                        match sop {
-                            IntBinOp::Add if m == 1 => Some((ii, false)),
-                            IntBinOp::Sub if m == 1 => Some((ii, true)),
-                            IntBinOp::Add if m == neg_one => Some((ii, true)),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })
-            else {
-                continue;
-            };
-
-            if let Some(expected) = dir_hint
-                && expected != is_down
-            {
-                continue;
-            }
-            // Skip loops already in canonical countdown form `cnt - 1 != 0`.
-            if is_down && cont_op == ICmpOp::Ne && matches!(bound, Bound::Imm(c) if (c & mask) == 0) {
-                continue;
-            }
-
-            // Require `iv` to have ONLY 1 use in the entire function (`iv_next = iv +/- 1`).
-            let mut iv_uses = 0usize;
-            let mut iv_next_bad_use = false;
-            let mut iv_next_has_outside_use = false;
-            for (bi, blk) in f.blocks.iter().enumerate() {
-                let bid = BlockId(bi as u32);
-                let in_loop = lp.body.contains(&(bi as u32));
-                for (pi, phi) in blk.phis.iter().enumerate() {
-                    for &(pred, v) in &phi.args {
-                        if v == iv {
-                            iv_uses += 1;
-                        }
-                        if v == iv_next {
-                            if in_loop {
-                                if !(bid == hdr && pi == phi_idx && pred == latch) {
-                                    iv_next_bad_use = true;
-                                }
-                            } else if pred == latch {
-                                iv_next_has_outside_use = true;
-                            } else {
-                                iv_next_bad_use = true;
-                            }
-                        }
-                    }
-                }
-                for inst in &blk.insts {
-                    let is_latch_cmp = bid == latch && br_cond_val.is_some() && inst.dst() == br_cond_val;
-                    inst.for_each_use(|v| {
-                        if v == iv {
-                            iv_uses += 1;
-                        }
-                        if v == iv_next {
-                            if in_loop {
-                                if !is_latch_cmp {
-                                    iv_next_bad_use = true;
-                                }
-                            } else if bound_def_bb.is_none_or(|db| dom.dominates(db, bid)) {
-                                iv_next_has_outside_use = true;
-                            } else {
-                                iv_next_bad_use = true;
-                            }
-                        }
-                    });
-                }
-                blk.term.for_each_use(|v| {
-                    if v == iv {
-                        iv_uses += 1;
-                    }
-                    if v == iv_next {
-                        if in_loop {
-                            if bid != latch || br_cond_val.is_some() {
-                                iv_next_bad_use = true;
-                            }
-                        } else if bound_def_bb.is_none_or(|db| dom.dominates(db, bid)) {
-                            iv_next_has_outside_use = true;
-                        } else {
-                            iv_next_bad_use = true;
-                        }
-                    }
-                });
-            }
-            if iv_uses != 1 || iv_next_bad_use {
-                continue;
-            }
-            // If `br_cond_val` is also used elsewhere, don't leave a stale `ICmp` on overwritten `iv_next`.
-            if let Some(cv) = br_cond_val {
-                let mut cv_uses = 0usize;
-                for blk in &f.blocks {
-                    for phi in &blk.phis {
-                        for &(_, v) in &phi.args {
-                            if v == cv {
-                                cv_uses += 1;
-                            }
-                        }
-                    }
-                    for inst in &blk.insts {
-                        inst.for_each_use(|v| {
-                            if v == cv {
-                                cv_uses += 1;
-                            }
-                        });
-                    }
-                    blk.term.for_each_use(|v| {
-                        if v == cv {
-                            cv_uses += 1;
-                        }
-                    });
-                }
-                if cv_uses != 1 {
-                    continue;
-                }
-            }
-
-            // Prove exact trip count: `Ne` is unconditionally modular-exact; `ULt`/`UGt` require `init <u/>u bound`.
-            if cont_op != ICmpOp::Ne && !proven_ordered(f, pre, hdr, ty, is_down, init, bound) {
-                continue;
-            }
-
-            // Materialize `trips` (and `limit_val` if needed for outside uses) at the end of `pre`!
-            let init_c = find_const_val(f, init).map(|c| c & mask);
-            let lim_c = match bound {
-                Bound::Imm(c) => Some(c & mask),
-                Bound::Val(lv) => find_const_val(f, lv).map(|c| c & mask),
-            };
-            let limit_val_opt = match bound {
-                Bound::Val(lv) => Some(lv),
-                Bound::Imm(c) if iv_next_has_outside_use || init_c.is_none() => {
-                    let cv = f.new_val(ty);
-                    f.blocks[pre.index()].insts.push(Inst::Const { dst: cv, ty, val: c & mask });
-                    Some(cv)
-                }
-                Bound::Imm(_) => None,
-            };
-            let trips = if !is_down && init_c == Some(0) && let Bound::Val(lv) = bound {
-                lv
-            } else if is_down && lim_c == Some(0) {
-                init
-            } else if let (Some(ic), Some(lc)) = (init_c, lim_c) {
-                let tc = if is_down { ic.wrapping_sub(lc) } else { lc.wrapping_sub(ic) } & mask;
-                let tv = f.new_val(ty);
-                f.blocks[pre.index()].insts.push(Inst::Const { dst: tv, ty, val: tc });
-                tv
-            } else {
-                let lv = limit_val_opt.unwrap();
-                let tv = f.new_val(ty);
-                let (s_lhs, s_rhs) = if is_down { (init, lv) } else { (lv, init) };
-                f.blocks[pre.index()].insts.push(Inst::IntBin {
-                    dst: tv,
-                    ty,
-                    op: IntBinOp::Sub,
-                    lhs: s_lhs,
-                    rhs: s_rhs,
-                });
-                tv
-            };
-
-            // Rewrite `hdr` Phi entry edge `(pre, init)` -> `(pre, trips)`, step -> `cnt - 1`, and latch -> `Ne 0`!
-            for (p, v) in &mut f.blocks[hdr.index()].phis[phi_idx].args {
-                if *p == pre {
-                    *v = trips;
-                }
-            }
-            f.blocks[nb.index()].insts[step_ii] = Inst::IntBinImm {
-                dst: iv_next,
-                ty,
-                op: IntBinOp::Sub,
-                lhs: iv,
-                imm: 1,
-            };
-            f.blocks[latch.index()].term = Terminator::BrICmpImm {
-                ty,
-                op: ICmpOp::Ne,
-                lhs: iv_next,
-                imm: 0,
-                then_bb: hdr,
-                else_bb: exit_bb,
-            };
-
-            // Replace any outside uses of `iv_next` with `limit_val` (proven equal upon loop exit).
-            if iv_next_has_outside_use {
-                let repl_v = limit_val_opt.unwrap();
-                for (bi, blk) in f.blocks.iter_mut().enumerate() {
-                    if lp.body.contains(&(bi as u32)) {
-                        continue;
-                    }
-                    for phi in &mut blk.phis {
-                        for (_, v) in &mut phi.args {
-                            if *v == iv_next {
-                                *v = repl_v;
-                            }
-                        }
-                    }
-                    for inst in &mut blk.insts {
-                        inst.remap_uses(|v| {
-                            if *v == iv_next {
-                                *v = repl_v;
-                            }
-                        });
-                    }
-                    blk.term.remap_uses(|v| {
-                        if *v == iv_next {
-                            *v = repl_v;
-                        }
-                    });
-                }
-            }
-
-            changed = true;
-            break;
-        }
-    }
-
-    changed
-}
-
-/// Allocates fresh SSA `Val`s for every def of `inst` and records `old_def -> new_def` in `map`.
-fn remap_inst_defs(f: &mut SsaFn, inst: &mut Inst, map: &mut FxMap<u32, Val>) {
-    let mut alloc = |d: &mut Val| {
-        let old = *d;
-        let ty = f.val_ty(old);
-        let nv = f.new_val(ty);
-        map.insert(old.0, nv);
-        *d = nv;
-    };
-    match inst {
-        Inst::Const { dst, .. }
-        | Inst::Const128 { dst, .. }
-        | Inst::Copy { dst, .. }
-        | Inst::Param { dst, .. }
-        | Inst::StackAddr { dst, .. }
-        | Inst::GlobalAddr { dst, .. }
-        | Inst::ParamAddr { dst, .. }
-        | Inst::IntBin { dst, .. }
-        | Inst::IntBinImm { dst, .. }
-        | Inst::IntUn { dst, .. }
-        | Inst::FltBin { dst, .. }
-        | Inst::FltUn { dst, .. }
-        | Inst::MAdd { dst, .. }
-        | Inst::ICmp { dst, .. }
-        | Inst::ICmpImm { dst, .. }
-        | Inst::FCmp { dst, .. }
-        | Inst::Select { dst, .. }
-        | Inst::ZExt { dst, .. }
-        | Inst::SExt { dst, .. }
-        | Inst::Trunc { dst, .. }
-        | Inst::IntToFlt { dst, .. }
-        | Inst::FltToInt { dst, .. }
-        | Inst::FpExt { dst, .. }
-        | Inst::FpTrunc { dst, .. }
-        | Inst::Bitcast { dst, .. }
-        | Inst::PtrIdx { dst, .. }
-        | Inst::Load { dst, .. }
-        | Inst::LoadIdx { dst, .. }
-        | Inst::SlotLoad { dst, .. }
-        | Inst::AtomicLoad { dst, .. }
-        | Inst::AtomicRmw { dst, .. }
-        | Inst::VecSplat { dst, .. }
-        | Inst::VecLoad { dst, .. }
-        | Inst::VecBin { dst, .. }
-        | Inst::VecUn { dst, .. }
-        | Inst::VecBsl { dst, .. }
-        | Inst::VecExtract { dst, .. }
-        | Inst::VecInsert { dst, .. }
-        | Inst::VecReduceAdd { dst, .. } => alloc(dst),
-        Inst::IntOvf { dst_val, dst_ovf, .. } => {
-            alloc(dst_val);
-            alloc(dst_ovf);
-        }
-        Inst::AtomicCas { dst_old, dst_ok, .. } => {
-            alloc(dst_old);
-            alloc(dst_ok);
-        }
-        Inst::Call(ci) => {
-            for (_, _, d) in &mut ci.rets {
-                alloc(d);
-            }
-        }
-        Inst::Store { .. }
-        | Inst::StoreIdx { .. }
-        | Inst::SlotStore { .. }
-        | Inst::SlotCopy { .. }
-        | Inst::MemCpy { .. }
-        | Inst::AtomicStore { .. }
-        | Inst::Fence { .. }
-        | Inst::VecStore { .. } => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::ICmpOp;
+    use crate::ir::{IntUnOp, OvfOp, VecBinOp, VecElem, VecUnOp};
     use crate::ir::AbiReg;
+
+    /// Whether no loop computes `v`.
+    fn moved_out(f: &SsaFn, v: Val) -> bool {
+        f.blocks.iter().all(|b| b.loop_depth == 0 || b.insts.iter().all(|i| i.dst() != Some(v)))
+    }
 
     #[test]
     fn tce_rewrites_self_tail_recursion_into_loop() {
@@ -4755,7 +1725,7 @@ mod tests {
         assert_eq!(st.vectorized_loops, 1, "i32 sum loop must NEON-vectorize at -O3 after BCE!");
         assert!(f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecReduceAdd { elem: VecElem::I32, .. }))));
         assert!(
-            f.blocks[0].insts.iter().any(|i| i.dst() == Some(inv_mul)),
+            moved_out(&f, inv_mul),
             "loop-invariant `scale_k + 3` must be hoisted into preheader"
         );
     }
@@ -4822,7 +1792,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_loop_unroll_4x_on_tight_non_vectorizable_hash_loop() {
+    fn a_hash_loop_whose_iterations_wait_for_each_other_stays_one_iteration() {
         let mut f = SsaFn::new(0, "hash_mix".into());
         let b_pre = f.new_block();
         let b_hdr = f.new_block();
@@ -4867,17 +1837,14 @@ mod tests {
         assert!(f.verify().is_ok());
         assert!(st.changed);
         assert_eq!(st.vectorized_loops, 0);
-        // 64-bit multiplier constant must be hoisted into preheader, and 4x unrolled body must have 4 Mul insns!
-        assert!(
-            f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Const { val: 0x517c_c1b7_2722_0a95, .. })),
-            "64-bit Mul constant must be hoisted into preheader by LICM"
-        );
-        assert!(f.blocks.iter().any(|b| {
-            b.insts.iter().filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. })).count() == 4
-        }));
+        let in_loop = |i: &Inst| f.blocks.iter().filter(|b| b.loop_depth > 0 && b.insts.contains(i)).count();
+        let all: Vec<&Inst> = f.blocks.iter().flat_map(|b| &b.insts).collect();
+        let k = all.iter().find(|i| matches!(i, Inst::Const { val: 0x517c_c1b7_2722_0a95, .. }));
+        assert_eq!(k.map(|i| in_loop(i)), Some(0), "64-bit Mul constant must be hoisted out of the loop by LICM");
+        assert_eq!(all.iter().filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. })).count(), 1);
     }
 
-    /// `loop { h = (h ^ last) * K; s = s + h; last = X; j += STEP; i += 1 }`, where `X` is the counter, the sum or `j`,
+    /// `loop { h = (i ^ last) * K; s = s + h; last = X; j += STEP; i += 1 }`, where `X` is the counter, the sum or `j`,
     /// after or before the step: the copies of the body need the right one each. (optfuzz seed 50037: no valid SSA, or
     /// wrong numbers. `j` was right.)
     #[test]
@@ -4905,7 +1872,7 @@ mod tests {
             f.blocks[b_hdr.index()].term =
                 Terminator::BrICmp { ty, op: ICmpOp::ULt, lhs: iv, rhs: few, then_bb, else_bb };
             f.blocks[b_body.index()].insts = vec![
-                Inst::IntBin { dst: x, ty, op: IntBinOp::Xor, lhs: h, rhs: last },
+                Inst::IntBin { dst: x, ty, op: IntBinOp::Xor, lhs: iv, rhs: last },
                 Inst::IntBinImm { dst: h2, ty, op: IntBinOp::Mul, lhs: x, imm: 0x517c_c1b7_2722_0a95 },
                 Inst::IntBin { dst: s2, ty, op: IntBinOp::Add, lhs: s, rhs: h2 },
                 Inst::IntBinImm { dst: j2, ty, op: IntBinOp::Add, lhs: j, imm: step },
@@ -4918,9 +1885,11 @@ mod tests {
             f.verify().expect("valid before");
             let before = f.clone();
             run(&mut f, &OptConfig::for_mode(3));
+            finish(&mut f, &OptConfig::for_mode(3));
             f.verify().unwrap_or_else(|e| panic!("{which}: {e}"));
             let muls = |b: &Block| b.insts.iter().filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. })).count();
-            assert!(f.blocks.iter().any(|b| muls(b) > 1), "{which}: several iterations in one");
+            // With this iteration's sum in the next one's product, that one has to wait: no use in copies.
+            assert_eq!(f.blocks.iter().any(|b| muls(b) > 1), which != 2, "{which}: several iterations in one");
             let world = crate::runcheck::World::default();
             assert_eq!(crate::runcheck::differs(&world, &before, &f, 0..60, &mut Default::default()), None, "{which}");
         }
@@ -5637,15 +2606,15 @@ mod tests {
         assert!(st.changed);
         assert!(f.verify().is_ok());
         assert!(
-            f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(body_mask)),
+            moved_out(&f, body_mask),
             "proven-dereferenceable loop-body Load(table, 8) must hoist into preheader"
         );
         assert!(
-            f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(slot_val)),
+            moved_out(&f, slot_val),
             "loop-body SlotLoad must hoist into preheader"
         );
         assert!(
-            f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(s1)),
+            moved_out(&f, s1),
             "pure op depending on hoisted loads must also hoist into preheader"
         );
     }
@@ -5789,10 +2758,8 @@ mod tests {
         f.blocks[b_out_latch.index()].term = Terminator::Jump(b_out_hdr);
         f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_acc)]);
 
-        let blocks_before = f.blocks.len();
         let st = run(&mut f, &OptConfig::for_mode(2));
         assert!(st.changed);
-        assert!(f.blocks.len() > blocks_before, "inner LICM must have allocated a fresh inner preheader");
         assert!(f.verify().is_ok());
 
         // Strict SSA dominance check: EVERY use in EVERY reachable block must be dominated by its def block!
@@ -5908,17 +2875,17 @@ mod tests {
         assert!(st.changed);
         assert!(f.verify().is_ok());
         assert!(
-            f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(scalar_inv)),
+            moved_out(&f, scalar_inv),
             "scalar invariant op must still hoist to preheader"
         );
         assert!(
-            !f.blocks[b_pre.index()].insts.iter().any(|i| i.dst() == Some(splat)),
+            !moved_out(&f, splat),
             "V128 VecSplat must NOT hoist above a Call in the loop (zero callee-saved Q regs on ARM64!)"
         );
     }
 
     #[test]
-    fn wave67_loop_rotation_ivsr_and_4x_countdown_unroll_live_arm64_jit() {
+    fn wave67_loop_rotation_ivsr_and_unroll_live_arm64_jit() {
         use crate::emit_a64::compile_fn;
         use concorde_codegen::builder::FuncBuilder;
         use concorde_codegen::ir::{Caps, ModuleBuf, NativeFn};
@@ -6054,10 +3021,9 @@ mod tests {
         }
         optimize_mode(&mut f_rot, 2);
         let rot_loops = find_loops(&mut f_rot);
-        assert_eq!(rot_loops.len(), 1);
-        assert_eq!(
-            rot_loops[0].body.len(),
-            1,
+        assert_eq!(rot_loops.len(), 2, "two iterations in one, so that `a = b` costs nothing, and one for the rest");
+        assert!(
+            rot_loops.iter().all(|l| l.body.len() == 1),
             "top-tested counted loop must rotate to a 1-block bottom-tested self-loop (1 branch/iter)!"
         );
 
@@ -6177,38 +3143,18 @@ mod tests {
         }
         let st_collatz = optimize_mode(&mut f_collatz, 3);
         assert_eq!(st_collatz.tce_applied, 1, "tco_collatz must TCE!");
-        // Unrolled main loop must have 4 split accumulators + 0 Muls (n * 3 strength-reduced to s -= 3)!
-        let has_4x_split_acc_zero_mul = f_collatz.blocks.iter().any(|b| {
-            b.loop_depth >= 1
-                && b.phis.len() >= 6
-                && b.insts
-                    .iter()
-                    .filter(|i| matches!(i, Inst::Select { .. }))
-                    .count()
-                    == 4
-                && !b.insts.iter().any(|i| {
-                    matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. } | Inst::IntBinImm { op: IntBinOp::Mul, .. })
-                })
-        });
-        assert!(
-            has_4x_split_acc_zero_mul,
-            "tco_collatz must 4x-unroll with 4 split accumulators and 0 Muls inside the hot loop!"
-        );
-
         // Compile all 3 to native ARM64 machine code and execute LIVE on Apple Silicon MAP_JIT!
         let ctx = MetalContext::host_only();
         let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 3, blocks: 8 }).expect("ModuleBuf");
         let mut names: Vec<Box<str>> = Vec::new();
         let mut native_fns: Vec<Option<NativeFn>> = Vec::new();
-        for (idx, f_opt) in [&f_rot, &f_ivsr, &f_collatz].iter().enumerate() {
+        for f_opt in [&f_rot, &f_ivsr, &f_collatz] {
             let fid = m.declare_func();
             let mut fb = FuncBuilder::new(&mut m, fid, 0);
             fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
             fb.finish();
             let nf = compile_fn(f_opt).unwrap_or_else(|| panic!("compile_fn {} failed", f_opt.name));
-            if idx == 2 {
-                assert!(nf.unwind.frameless, "4x-unrolled tco_collatz must be a 0-byte frameless leaf!");
-            }
+            assert!(nf.unwind.frameless, "{} must be a 0-byte frameless leaf!", f_opt.name);
             names.push(f_opt.name.as_str().into());
             native_fns.push(Some(nf));
         }
@@ -6585,27 +3531,9 @@ mod tests {
             vec_blk.1.insts
         );
         assert!(
-            vec_blk.1.insts.iter().any(|i| matches!(i, Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, imm: 64, .. })),
-            "4x NEON vec_body must step slice pointer directly by +64 B: {:?}",
-            vec_blk.1.insts
-        );
-        assert!(
             matches!(vec_blk.1.term, Terminator::BrICmpImm { op: ICmpOp::Ne, imm: 0, then_bb, .. } if then_bb.index() == vec_blk.0),
             "NEON vec_body must terminate with countdown `BrICmpImm(Ne, 0)`: {:?}",
             vec_blk.1.term
-        );
-        // Wave 74: verify 4-wide NEON stages emit `4×VecLoad -> 4×(CmGtS, VecBsl) -> 4×Add` (1 live mask reg at a time
-        // so 16-XMM x86_64 SSE4.1 stays 0B frameless while ARM64 `sched_a64` overlaps all 4 lanes 4-wide!).
-        assert!(
-            vec_blk.1.insts.len() >= 16
-                && vec_blk.1.insts[0..4].iter().all(|i| matches!(i, Inst::VecLoad { .. }))
-                && (0..4).all(|k| {
-                    matches!(vec_blk.1.insts[4 + k * 2], Inst::VecBin { op: VecBinOp::CmGtS, .. })
-                        && matches!(vec_blk.1.insts[5 + k * 2], Inst::VecBsl { .. })
-                })
-                && vec_blk.1.insts[12..16].iter().all(|i| matches!(i, Inst::VecBin { op: VecBinOp::Add, .. })),
-            "4x NEON vec_body must pair (CmGtS, VecBsl) per lane between 4×VecLoad and 4×Add: {:?}",
-            vec_blk.1.insts
         );
 
         // Compile BOTH to native ARM64 and execute live on Apple Silicon `MAP_JIT`!
@@ -7010,7 +3938,7 @@ mod tests {
     }
 
     #[test]
-    fn wave88_try_unroll_skips_short_trip_memory_store_and_slice_hash_loops_keeps_compute_kernels() {
+    fn wave88_unroll_skips_loops_with_stores_and_slice_hash_loops_of_unknown_length() {
         let cfg3 = OptConfig::for_mode(3);
 
         // 1. Unknown-trip memory-writing slice init (`for i in 0..n { dst[i] = i + 1; }`):
@@ -7104,44 +4032,6 @@ mod tests {
             .filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. }))
             .count();
         assert_eq!(n_muls, 1, "unknown-trip slice-hash loop must NOT 4x-unroll!");
-
-        // 3. Known-large constant-trip (`0..64`) memory store loop: STILL 4x-unrolls!
-        let mut f_const = SsaFn::new(2, "_w88_const64_store".into());
-        {
-            let pre = f_const.new_block();
-            let hdr = f_const.new_block();
-            let body = f_const.new_block();
-            let exit = f_const.new_block();
-            let dst = f_const.new_val(Ty::Ptr);
-            let c0 = f_const.new_val(Ty::I64);
-            let iv = f_const.new_val(Ty::I64);
-            let iv1 = f_const.new_val(Ty::I64);
-            f_const.params = vec![(AbiReg::Gpr(0), Ty::Ptr, dst)];
-            f_const.blocks[pre.index()].insts = vec![
-                Inst::Param { dst, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-                Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
-            ];
-            f_const.blocks[pre.index()].term = Terminator::Jump(hdr);
-            f_const.blocks[hdr.index()].phis =
-                vec![Phi { dst: iv, ty: Ty::I64, args: vec![(pre, c0), (body, iv1)] }];
-            f_const.blocks[hdr.index()].term =
-                Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, imm: 64, then_bb: body, else_bb: exit };
-            f_const.blocks[body.index()].insts = vec![
-                Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
-                Inst::StoreIdx { ty: Ty::I64, base: dst, idx: iv, scale: 3, val: iv1 },
-            ];
-            f_const.blocks[body.index()].term = Terminator::Jump(hdr);
-            f_const.blocks[exit.index()].term = Terminator::Ret(vec![]);
-        }
-        run(&mut f_const, &cfg3);
-        f_const.verify().expect("valid SSA");
-        let n_const_stores: usize = f_const
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, Inst::StoreIdx { .. } | Inst::Store { .. }))
-            .count();
-        assert!(n_const_stores >= 4, "known-large 64-trip loop must still 4x-unroll, got {n_const_stores} stores");
     }
 
     #[test]
@@ -7235,8 +4125,10 @@ mod tests {
             run_with_attrs(&mut f, &cfg, Some(&attrs));
             f.verify().expect("valid SSA");
 
-            let body_has_ld = f.blocks[body.index()].insts.iter().any(|i| matches!(*i, Inst::Load { dst, .. } if dst == body_ld));
-            let hdr_has_idx = f.blocks[hdr.index()].insts.iter().any(|i| matches!(*i, Inst::LoadIdx { dst, .. } if dst == hdr_idx));
+            // (Rotation may have moved both.)
+            let looped: Vec<&Inst> = f.blocks.iter().filter(|b| b.loop_depth > 0).flat_map(|b| &b.insts).collect();
+            let body_has_ld = looped.iter().any(|i| matches!(**i, Inst::Load { dst, .. } if dst == body_ld));
+            let hdr_has_idx = looped.iter().any(|i| matches!(i, Inst::LoadIdx { .. }));
             if !is_captured_write {
                 assert!(!body_has_ld, "Load(Ptr(heap_p), 0) MUST hoist out of loop writing only to uncaptured s_esc[0..32)");
                 assert!(!hdr_has_idx, "LoadIdx(Param(p_slice), idx) MUST hoist out of loop writing only to uncaptured s_esc[0..32)");

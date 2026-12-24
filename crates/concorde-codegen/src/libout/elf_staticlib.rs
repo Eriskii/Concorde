@@ -90,12 +90,16 @@ struct Code {
 }
 
 impl Code {
-    fn func_byte(&self, fid: u32) -> u64 {
-        self.func_off.get(fid as usize).copied().filter(|&o| o != u32::MAX).unwrap_or(0) as u64
+    fn func_byte(&self, fid: u32) -> Option<u64> {
+        self.func_off.get(fid as usize).filter(|&&o| o != u32::MAX).map(|&o| o as u64)
     }
 
-    fn has_func(&self, fid: u32) -> bool {
-        self.func_off.get(fid as usize).is_some_and(|&o| o != u32::MAX)
+    /// Where the function `fid` is, for a relocation that points at it.
+    fn target(&self, m: &ModuleBuf, fid: u32) -> Result<i64, CompileError> {
+        self.func_byte(fid).map(|o| o as i64).ok_or_else(|| {
+            let name = m.names.get(fid as usize).filter(|n| !n.is_empty()).map_or("without a name", |n| n);
+            CompileError::Other(format!("static library: a relocation points at function {fid} ({name}), which was left out"))
+        })
     }
 }
 
@@ -323,7 +327,6 @@ pub(super) fn compile_elf_staticlib_inner(
     };
     let mut code_buf = std::mem::take(&mut code.bytes);
     let lsda = std::mem::take(&mut code.lsda);
-    let func_byte = |fid: u32| code.func_byte(fid);
 
     let (live_data_relocs, live_tdata_relocs) = collect_live_relocs(m, fr);
     let has_tdata = !m.tdata.is_empty() || m.tlvs.iter().any(|t| !t.zero);
@@ -416,10 +419,13 @@ pub(super) fn compile_elf_staticlib_inner(
 
     let mut exported_names: Vec<String> = Vec::new();
     for (name, f) in &m.exports {
-        if !name.is_empty() && !name.contains('\0') && code.has_func(*f) {
+        if let Some(value) = code.func_byte(*f)
+            && !name.is_empty()
+            && !name.contains('\0')
+        {
             let noff = add_str(name);
             exported_names.push(name.clone());
-            syms.push(ElfSym { name: noff, info: (1 << 4) | 2, shndx: SH_TEXT, value: func_byte(*f), size: 0 });
+            syms.push(ElfSym { name: noff, info: (1 << 4) | 2, shndx: SH_TEXT, value, size: 0 });
         }
     }
     for (name, off) in &m.data_exports {
@@ -447,7 +453,7 @@ pub(super) fn compile_elf_staticlib_inner(
     for &(at, r) in &code.refs {
         let (sym, add) = match r {
             Ref::Got(import) => (get_imp_sym(import, &mut syms), 0),
-            Ref::Func(f) => (SYM_TEXT, func_byte(f) as i64),
+            Ref::Func(f) => (SYM_TEXT, code.target(m, f)?),
             Ref::Data(o) => (SYM_DATA, o as i64),
             Ref::Rodata(o) => (SYM_RODATA, o as i64),
             Ref::Tls(t) => match sym_tlvs.get(t as usize) {
@@ -480,20 +486,20 @@ pub(super) fn compile_elf_staticlib_inner(
     }
 
     let abs64_type: u32 = if is_x86 { 1 } else { 257 }; // R_X86_64_64 | R_AARCH64_ABS64
-    let collect_elf_ptr_relocs = |relocs: &[Reloc]| -> Vec<(u64, u32, u32, i64)> {
+    let collect_elf_ptr_relocs = |relocs: &[Reloc]| -> Result<Vec<(u64, u32, u32, i64)>, CompileError> {
         let mut out = Vec::with_capacity(relocs.len());
         for r in relocs {
             let (s, add) = match r.target {
-                RelocTarget::Func(f) => (SYM_TEXT, func_byte(f.0) as i64 + r.addend as i64),
+                RelocTarget::Func(f) => (SYM_TEXT, code.target(m, f.0)? + r.addend as i64),
                 RelocTarget::Rodata(o) => (SYM_RODATA, o as i64 + r.addend as i64),
                 RelocTarget::Data(o) => (SYM_DATA, o as i64 + r.addend as i64),
             };
             out.push((r.at as u64, s, abs64_type, add));
         }
-        out
+        Ok(out)
     };
-    let rela_data = collect_elf_ptr_relocs(&live_data_relocs);
-    let rela_tdata = if has_rela_tdata { collect_elf_ptr_relocs(&live_tdata_relocs) } else { Vec::new() };
+    let rela_data = collect_elf_ptr_relocs(&live_data_relocs)?;
+    let rela_tdata = if has_rela_tdata { collect_elf_ptr_relocs(&live_tdata_relocs)? } else { Vec::new() };
     let mut tdata_buf = vec![0u8; tdata_size as usize];
     if has_tdata {
         tdata_buf[..m.tdata.len()].copy_from_slice(&m.tdata);
@@ -514,7 +520,7 @@ pub(super) fn compile_elf_staticlib_inner(
         eh_frame_buf.resize(eh_size, 0);
         eh_frame_buf[..cie_bytes.len()].copy_from_slice(&cie_bytes);
         if let Some((pers_fid, _)) = m.personality {
-            rela_eh.push((pers_field_off as u64, SYM_TEXT, prel32_type, func_byte(pers_fid.0) as i64));
+            rela_eh.push((pers_field_off as u64, SYM_TEXT, prel32_type, code.target(m, pers_fid.0)?));
         }
         for (idx, &(fn_off, fn_len, ref cfi, lsda_off)) in code.eh.iter().enumerate() {
             let fde_off = fde_offs[idx] as usize;

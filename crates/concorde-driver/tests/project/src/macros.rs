@@ -68,7 +68,11 @@ pub fn all() {
     println!("{} {} {:?}", concat!("a", 1, 2.5, true), stringify!(a  +  b), option_env!("NOT_SET_ANYWHERE"));
     println!("{} {}", include_str!("text.txt").trim(), include_bytes!("text.txt").len());
     println!("{} {}", matches!(3, 1..=5 if SYSTEM.len() == 4), cfg!(target_pointer_width = "64"));
-    println!("{}", if cfg!(target_arch = "aarch64") { std::arch::is_aarch64_feature_detected!("neon") } else { true });
+    // (Each macro exists for its own processor only: anywhere else it is an error, also behind `if cfg!(..)`.)
+    #[cfg(target_arch = "aarch64")]
+    println!("{}", std::arch::is_aarch64_feature_detected!("neon"));
+    #[cfg(target_arch = "x86_64")]
+    println!("{}", std::arch::is_x86_feature_detected!("sse2"));
 
     let mut s = format!("{:03}", 7);
     write!(s, "-{}", 8).unwrap();

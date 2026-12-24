@@ -14,7 +14,7 @@ use concorde_codegen::ir::{
     FN_HINT_COLD, FN_HINT_INLINE, FN_HINT_INLINE_ALWAYS, FN_HINT_INLINE_NEVER, ModuleBuf, RelocTarget,
 };
 use concorde_codegen::opcodes::{OP_CALL, OP_FUNCADDR, OP_PROLOGUE, OP_TAILCALL};
-use concorde_cpu::{FxMap, shared_pool};
+use concorde_cpu::{FxMap, FxSet, shared_pool};
 
 use crate::OptConfig;
 use crate::ir::{
@@ -3377,6 +3377,7 @@ fn inline_normal_call(
             }
         }
     }
+    clone_nonnull(caller, cal, &mut val_map, &mut conv_insts);
     caller.blocks[call_bb.index()].insts.extend(conv_insts);
     caller.blocks[call_bb.index()].term = Terminator::Jump(blk_map[BlockId::ENTRY.index()]);
 
@@ -3680,6 +3681,7 @@ fn inline_tail_call(caller: &mut SsaFn, call_bb: BlockId, cal: &SsaFn) -> bool {
             }
         }
     }
+    clone_nonnull(caller, cal, &mut val_map, &mut conv_insts);
     caller.blocks[call_bb.index()].insts.extend(conv_insts);
     caller.blocks[call_bb.index()].term = Terminator::Jump(blk_map[BlockId::ENTRY.index()]);
 
@@ -3743,6 +3745,27 @@ fn fix_phis_after_split(caller: &mut SsaFn, call_bb: BlockId, cont_bb: BlockId) 
                 }
             }
         }
+    }
+}
+
+/// Takes over what `cal.nonnull` says about the values of the inlined body. A parameter that is never 0 says it about the
+/// argument, from the call on: a `Copy` there stands for it.
+fn clone_nonnull(caller: &mut SsaFn, cal: &SsaFn, val_map: &mut [Val], at_call: &mut Vec<Inst>) {
+    for &v in &cal.nonnull {
+        let mut new = val_map[v.index()];
+        if !new.is_valid() {
+            continue;
+        }
+        if let Some(&(_, ty, _)) = cal.params.iter().find(|p| p.2 == v) {
+            if caller.nonnull.contains(&new) {
+                continue;
+            }
+            let src = new;
+            new = caller.new_val(ty);
+            at_call.push(Inst::Copy { dst: new, ty, src });
+            val_map[v.index()] = new;
+        }
+        caller.nonnull.push(new);
     }
 }
 
@@ -3864,12 +3887,23 @@ fn clone_term(term: &Terminator, val_map: &[Val], blk_map: &[BlockId]) -> Termin
 }
 
 /// Lightweight O(N) post-inline `Inst::Copy` propagation so higher-level callers see folded constants & smaller cost.
+/// A copy that says its value is never 0 (`clone_nonnull`) stays, unless that is plain anyway.
 fn quick_copy_prop(f: &mut SsaFn) {
     let mut repl: FxMap<u32, Val> = FxMap::default();
+    let marked: FxSet<u32> = f.nonnull.iter().map(|v| v.0).collect();
+    let mut sure = marked.clone();
+    for b in f.blocks.iter().filter(|_| !marked.is_empty()) {
+        for inst in &b.insts {
+            if let Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } = *inst {
+                sure.insert(dst.0);
+            }
+        }
+    }
     for b in &f.blocks {
         for inst in &b.insts {
             if let Inst::Copy { dst, src, .. } = *inst
                 && dst != src
+                && (!marked.contains(&dst.0) || sure.contains(&src.0))
                 && f.val_ty(dst) == f.val_ty(src)
             {
                 let mut root = src;

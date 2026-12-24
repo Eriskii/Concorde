@@ -31,6 +31,10 @@ function (C signature `main(argc, argv) -> int`; dyld calls it through `LC_MAIN`
 shift of `PtrIdx`. Block ids, function ids and import ids are global `u32`s the frontend allocates (a scan over
 per-function counts gives them in parallel).
 
+From `-O1` on, `FLAG_NONNULL` on a `Load`, `Param` or `RetVal` of 8 bytes says that the word is not 0 because of its Rust
+type (`concorde-lower/src/nonnull.rs`; `ModuleBuf::has_nonnull`: some op may have it). Only `concorde-opt` reads it; it
+is removed again before a stencil is chosen (`clear_nonnull`), which would read the bit as part of a register number.
+
 A function is `Prologue`, ops, and terminators. A block is a run of ops that ends in `Br`, `Ret*` or `Trap`;
 `Jmp*` ops are conditional exits *inside* a block and must be followed (eventually, in the same block) by a
 terminator that handles the fall-through. A block is entered only at its first op, which `block_first_op` names.

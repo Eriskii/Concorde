@@ -360,11 +360,18 @@ impl Fx<'_, '_, '_> {
         if !nonnull {
             return Err(format!("box pointer field of type {}", self.cx.show(ty)));
         }
+        let from = self.b.m.n_ops;
         let ptr = if self.cx.is_unsized(inner) {
             let (d, m) = self.load_fat(p);
+            if matches!(p.b, Base::Ptr(_)) {
+                self.note_ptr(from, d);
+            }
             Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }
         } else {
             let d = self.ld(p, TY_PTR);
+            if matches!(p.b, Base::Ptr(_)) {
+                self.note_ptr(from, d);
+            }
             Pl { b: Base::Ptr(d), off: 0, meta: None }
         };
         Ok((ptr, inner))

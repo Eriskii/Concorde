@@ -11,6 +11,8 @@
 //! - `CONCORDE_OPT_STEPS=n`: only the first `n` passes run on the last function `CONCORDE_OPT_FN` names. A function's
 //!   passes always run in the same order, so a binary search over the end of the range, then over `n`, finds the pass
 //!   that breaks a program; `CONCORDE_OPT_TRACE=1` prints the number and the name of each pass on that function.
+//! - `CONCORDE_OPT_NONNULL=trap`: the words lowering marked as never 0 (`SsaFn::nonnull`) are checked when the program
+//!   runs; one that is 0 is a wrong mark and ends it with a load from address 8. `=off`: the marks are ignored.
 //! - `CONCORDE_OPT_DUMP=1`: with these functions, the IR after every pass that changed it.
 //!
 //! `optfuzz --file F.rs` (crates/concorde-bench) does the searches.
@@ -75,6 +77,16 @@ fn switches() -> &'static Switches {
         let count = (0..n).map(|_| AtomicU32::new(0)).collect();
         let said = (0..if run.is_some() { MAX_FNS } else { 0 }).map(|_| AtomicBool::new(false)).collect();
         Switches { any, verify, run, trace, dump, fns, steps, count, broken: AtomicUsize::new(0), said }
+    })
+}
+
+/// 1: `CONCORDE_OPT_NONNULL=trap`, 2: `=off`, 0 otherwise.
+pub(crate) fn nonnull_switch() -> u8 {
+    static S: OnceLock<u8> = OnceLock::new();
+    *S.get_or_init(|| match std::env::var("CONCORDE_OPT_NONNULL").as_deref() {
+        Ok("trap") => 1,
+        Ok("off") => 2,
+        _ => 0,
     })
 }
 

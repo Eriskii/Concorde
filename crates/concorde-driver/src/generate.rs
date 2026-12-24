@@ -441,6 +441,9 @@ pub(crate) fn codegen(
                 };
                 Some((mode, st, ms(t_opt)))
             } else {
+                if m.has_nonnull {
+                    m.clear_nonnull(0..m.n_ops);
+                }
                 None
             };
             // Legacy IR-level superoptimizer (ONLY when native SSA superopt did not run, e.g. `-O0 --superopt`,

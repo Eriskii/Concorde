@@ -49,6 +49,8 @@ pub mod lift;
 pub mod loop_opt;
 pub mod mem2reg;
 pub mod mem_opt;
+#[cfg(test)]
+mod nonnull_tests;
 pub mod peep_a64;
 pub mod regalloc;
 pub mod runcheck;
@@ -685,6 +687,12 @@ where
         });
     }
 
+    if m.has_nonnull {
+        // These functions go to the stencils as they came, which know nothing of the marks.
+        for (_, &(lo, hi)) in native.iter().zip(&fn_ranges).filter(|(f, _)| f.is_none()) {
+            m.clear_nonnull(lo as usize..hi as usize);
+        }
+    }
     if stats.native_fns > 0 {
         m.native_fns = native;
         // Clear any pre-opt `strip_plan` (whose `native_live` was computed when `m.native_fns` was empty) so

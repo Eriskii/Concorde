@@ -455,6 +455,7 @@ fn merge_inner<T: Send>(
             }
         }
     }
+    out.has_nonnull |= shards.iter().any(|sh| sh.m.has_nonnull);
     if shards.iter().any(|sh| !sh.m.fn_hints.is_empty()) {
         if out.fn_hints.len() < n_funcs {
             out.fn_hints.resize(n_funcs, 0);

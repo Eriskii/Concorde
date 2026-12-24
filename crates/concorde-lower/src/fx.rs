@@ -299,6 +299,8 @@ pub struct Fx<'c, 'a, 'm> {
     pub sc_dest: Option<(u32, Slot, u8)>,
     pub sret_dst: Option<(u32, Pl)>,
     pub sc_call_dst: Option<(u32, Slot)>,
+    /// Optimizing: words that cannot be 0 are marked (`nonnull.rs`).
+    pub nonnull: bool,
     /// Named-local tail NRVO target `(pat_node, dst_place)` armed by `block_expr` for a single simple `let`.
     pub nrvo_local: Option<(u32, Pl)>,
     pub built_args: Vec<Pl>,
@@ -331,7 +333,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     ) -> Self {
         let out_args = out_args_for(cx.target.arch == concorde_load::Arch::X86_64);
         let mut b = FuncBuilder::new(m, fid, out_args);
-        if !cx.ceval.mode && cx.opt_policy().mid_opt.any() {
+        let nonnull = !cx.ceval.mode && cx.opt_policy().mid_opt.any();
+        if nonnull {
             b.enable_frame_objs();
         }
         let fr_top = out_args + cx.small_reserve;
@@ -433,6 +436,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             sc_dest: None,
             sret_dst: None,
             sc_call_dst: None,
+            nonnull,
             nrvo_local: None,
             built_args: sc.built_args,
             inline_scratch: sc.inline_scratch,

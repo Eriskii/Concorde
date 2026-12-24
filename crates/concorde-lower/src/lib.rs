@@ -51,6 +51,7 @@ pub mod merge;
 pub mod merge_data;
 pub(crate) mod moves;
 pub(crate) mod nodes;
+pub(crate) mod nonnull;
 pub(crate) mod offset_of;
 pub mod opt;
 pub(crate) mod panic;

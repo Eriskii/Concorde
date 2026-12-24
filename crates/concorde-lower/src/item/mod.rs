@@ -365,14 +365,20 @@ impl Fx<'_, '_, '_> {
         let irtys: &[u8] = if ir_vec.is_empty() { &ir_arr[..ir_len] } else { &ir_vec };
         let abis: &[Abi] = if n <= abi_arr.len() { &abi_arr[..n] } else { &abi_vec };
         let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
+        let from = self.b.m.n_ops;
         let slots = crate::abi::emit_params_for(&mut self.b, is_x86, irtys);
         let mut si = 0;
         if rabi == Abi::Ind {
+            self.note_ptr(from, slots[0]);
             self.sret = Some(slots[0]);
             si = 1;
         }
         let mut out = Vec::with_capacity(n);
-        for &a in abis {
+        for (&a, &t) in abis.iter().zip(tys) {
+            if self.nonnull && a != Abi::Zst {
+                let tl = self.tl(t)?;
+                self.note_param(from, slots[si], a, &tl);
+            }
             let pl = match a {
                 Abi::Zst => self.obj(0, 1),
                 Abi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },

@@ -302,6 +302,8 @@ pub struct ModuleBuf {
     /// Per-function Rust attribute hints (`FN_HINT_INLINE*` / `FN_HINT_COLD`), indexed by `FuncId.0`.
     /// Empty on `-O0` / `--fast` (`0` bytes / `0` ns overhead).
     pub fn_hints: Vec<u8>,
+    /// Whether some op may carry `FLAG_NONNULL`. `false` on `-O0` / `--fast`.
+    pub has_nonnull: bool,
 }
 
 /// The functions whose ops fill `ops[lo..hi]` (one after the other, each from its `Prologue`), measured by the frontend
@@ -393,7 +395,29 @@ impl ModuleBuf {
             func_frame_objs: Vec::new(),
             record_frame_objs: false,
             fn_hints: Vec::new(),
+            has_nonnull: false,
         })
+    }
+
+    /// Notes that the 8 bytes a load, a parameter or a result put into slot `d` are not 0 (`FLAG_NONNULL`): looks at the
+    /// ops from `from` on.
+    pub fn mark_nonnull(&mut self, from: usize, d: u32) {
+        let end = self.n_ops;
+        for op in &mut self.ops.as_mut_slice()[from..end] {
+            if op.d == d && matches!(op.code, OP_LOAD | OP_PARAM | OP_RETVAL) && matches!(op.ty, TY_PTR | TY_I64) {
+                op.flags |= FLAG_NONNULL;
+                self.has_nonnull = true;
+            }
+        }
+    }
+
+    /// Removes the marks of `mark_nonnull` from the ops in `range`: codegen reads the bit in its own way.
+    pub fn clear_nonnull(&mut self, range: std::ops::Range<usize>) {
+        for op in &mut self.ops.as_mut_slice()[range] {
+            if matches!(op.code, OP_LOAD | OP_PARAM | OP_RETVAL) && unpack_cb(op.flags) == 0 {
+                op.flags &= !FLAG_NONNULL;
+            }
+        }
     }
 
     /// Records Rust attribute hint bits (`FN_HINT_*`) for `fid` (zero allocation when `hints == 0`).

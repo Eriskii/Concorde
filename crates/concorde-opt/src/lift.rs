@@ -197,6 +197,63 @@ fn tsz(ty: u8) -> u32 {
     if (ty as usize) < N_TY { 1u32 << TY_LOG2[ty as usize] } else { 8 }
 }
 
+/// `CONCORDE_OPT_NONNULL=trap`: a value in `f.nonnull` that is 0 stops the program (a load from address 8), instead of
+/// telling the passes something false.
+fn trap_null(f: &mut SsaFn) {
+    let marked: FxSet<Val> = std::mem::take(&mut f.nonnull).into_iter().collect();
+    let mut behind: Vec<(BlockId, Val)> = Vec::new();
+    for bi in 0..f.blocks.len() {
+        let insts = std::mem::take(&mut f.blocks[bi].insts);
+        let mut out = Vec::with_capacity(insts.len());
+        let mut params: Vec<Val> = behind.extract_if(.., |b| b.0.index() == bi).map(|b| b.1).collect();
+        let check = |f: &mut SsaFn, out: &mut Vec<Inst>, v: Val| {
+            let ty = f.val_ty(v);
+            let slot = f.new_slot(8, 8, u32::MAX);
+            f.slots[slot.index()].escaped = true;
+            let [good, bad, at] = [Ty::Ptr; 3].map(|t| f.new_val(t));
+            let (null, dst) = (f.new_val(Ty::I8), f.new_val(Ty::I8));
+            out.push(Inst::StackAddr { dst: good, slot, off: 0 });
+            out.push(Inst::Const { dst: bad, ty: Ty::Ptr, val: 8 });
+            out.push(Inst::ICmpImm { dst: null, ty, op: ICmpOp::Eq, lhs: v, imm: 0 });
+            out.push(Inst::Select { dst: at, ty: Ty::Ptr, cond: null, tval: bad, fval: good });
+            out.push(Inst::AtomicLoad { dst, ty: Ty::I8, ord: AtomicOrd::Relaxed, ptr: at });
+        };
+        for inst in insts {
+            if !matches!(inst, Inst::Param { .. }) {
+                for v in params.drain(..) {
+                    check(f, &mut out, v);
+                }
+            }
+            let mut defs = Vec::new();
+            inst.for_each_def(|v| {
+                if marked.contains(&v) {
+                    defs.push(v);
+                }
+            });
+            let unwinds = matches!(&inst, Inst::Call(ci) if ci.lpad.is_some());
+            let is_param = matches!(inst, Inst::Param { .. });
+            out.push(inst);
+            if is_param {
+                params.extend(defs);
+            } else if unwinds {
+                // (Nothing but a jump follows such a call: to a block of its own.)
+                if let Terminator::Jump(next) = f.blocks[bi].term {
+                    behind.extend(defs.into_iter().map(|v| (next, v)));
+                }
+            } else {
+                for v in defs {
+                    check(f, &mut out, v);
+                }
+            }
+        }
+        for v in params {
+            check(f, &mut out, v);
+        }
+        f.blocks[bi].insts = out;
+    }
+    debug_assert!(behind.is_empty(), "the block behind a call comes after it");
+}
+
 /// Lifts `func_id` from a precomputed [`LiftView`] into typed SSA (`SsaFn`), or returns `None` to fall back
 /// seamlessly to stencil codegen.
 pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
@@ -1262,6 +1319,9 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     let ptr = emit_slot_load(&mut f, cur_bb, op.a, Ty::Ptr)?;
                     let dst = f.new_val(ty);
                     f.blocks[cur_bb].insts.push(Inst::Load { dst, ty, ptr, off: op.b as i32 });
+                    if op.flags & FLAG_NONNULL != 0 {
+                        f.nonnull.push(dst);
+                    }
                     emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
                 }
                 OP_STORE => {
@@ -1611,6 +1671,9 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                         let reg = AbiReg::Gpr(sub);
                         f.blocks[cur_bb].insts.push(Inst::Param { dst: v, ty, reg });
                         f.params.push((reg, ty, v));
+                        if op.flags & FLAG_NONNULL != 0 {
+                            f.nonnull.push(v);
+                        }
                         emit_slot_store(&mut f, cur_bb, op.d, ty, v)?;
                     }
                 }
@@ -1726,6 +1789,9 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                             } else {
                                 let v = f.new_val(rty);
                                 rets.push((AbiReg::Gpr(rsub), rty, v));
+                                if rop.flags & FLAG_NONNULL != 0 {
+                                    f.nonnull.push(v);
+                                }
                                 ret_stores.push((rop.d, rty, v));
                             }
                         } else {
@@ -1940,6 +2006,11 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
     }
 
     f.out_args = max_out_args.next_multiple_of(16);
+    match crate::check::nonnull_switch() {
+        0 => {}
+        1 => trap_null(&mut f),
+        _ => f.nonnull.clear(),
+    }
     Some(f)
 }
 

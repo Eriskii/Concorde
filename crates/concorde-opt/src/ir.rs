@@ -971,6 +971,10 @@ pub struct SsaFn {
     /// True when this function uses a hidden caller-owned `sret` return buffer (`FN_HINT_SRET`, passed in
     /// `AbiReg::Gpr(0)` as `Ty::Ptr`), guaranteed disjoint from all other arguments, globals, and local stack slots.
     pub has_sret: bool,
+    /// Values that are not 0 because of their Rust type (`FLAG_NONNULL`): parameters, results of calls, loads. True
+    /// wherever the definition has run, not before: a pass that moves a load to where it might not have run removes it
+    /// from here (`forget_nonnull`), and one that makes a copy of it need not add the copy.
+    pub nonnull: Vec<Val>,
 }
 
 impl SsaFn {
@@ -986,7 +990,13 @@ impl SsaFn {
             is_cold: false,
             is_exported: false,
             has_sret: false,
+            nonnull: Vec::new(),
         }
+    }
+
+    /// The definitions `moved` run earlier than they did, or on more paths.
+    pub fn forget_nonnull(&mut self, moved: impl Fn(Val) -> bool) {
+        self.nonnull.retain(|&v| !moved(v));
     }
 
     #[inline]

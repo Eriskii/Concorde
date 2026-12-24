@@ -198,11 +198,19 @@ impl Fx<'_, '_, '_> {
         if kind == VALUE {
             Ok(Some((field, pt)))
         } else if self.cx.is_unsized(pt) {
+            let from = self.b.m.n_ops;
             let (d, m) = self.load_fat(field);
+            if matches!(field.b, Base::Ptr(_)) {
+                self.note_ptr(from, d);
+            }
             Ok(Some((Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }, pt)))
         } else {
             let _ = field_ty;
+            let from = self.b.m.n_ops;
             let p = self.ld(field, TY_PTR);
+            if matches!(field.b, Base::Ptr(_)) {
+                self.note_ptr(from, p);
+            }
             Ok(Some((Pl::ptr(p), pt)))
         }
     }

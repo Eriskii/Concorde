@@ -1175,6 +1175,11 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                     keep
                 });
             }
+            if !f.nonnull.is_empty() {
+                let mut moved = FxSet::default();
+                hoisted_insts.iter().for_each(|i| i.for_each_def(|v| _ = moved.insert(v)));
+                f.forget_nonnull(|v| moved.contains(&v));
+            }
             f.blocks[pre.index()].insts.extend(hoisted_insts);
             if !load_remap.is_empty() {
                 for b in &mut f.blocks {

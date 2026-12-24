@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, Place};
 
 use crate::bound;
-use crate::gpu_eval::{self, Found, GpuScore, GpuStokeHit, GpuStokeParams, GpuSuperCand, GpuSuperVecs};
+use crate::gpu_eval::{self, Found, GpuScore, GpuStokeHit, GpuStokeParams, GpuSuperVecs};
 
 const SOURCES: &[(&str, &str)] = &[
     ("prelude", "#include <metal_stdlib>\nusing namespace metal;\n"),
@@ -46,10 +46,6 @@ const REVIEWED: bool = true;
 
 /// Another process had the GPU until it was too late for the batch.
 pub const OUT_OF_TIME: &str = "no time left to wait for the GPU";
-
-/// The bytes of the programs a batch of mutations tries on more vectors ([`Slot::check`]), and of their scores.
-const CHECKED: usize = Found::MOST * size_of::<GpuSuperCand>();
-const CHECKED_OUT: usize = Found::MOST * size_of::<GpuScore>();
 
 /// The process's waits for the GPU: its threads that wait now and since when, all the waiting so far, and the batches given
 /// up because it was too late for them.
@@ -230,20 +226,23 @@ impl Slot {
 
     /// What comes after a command buffer that ended with `r`: the next threads of its batch, the mutations that have to be
     /// tried on more vectors, or the batch's end.
-    fn go_on(&mut self, r: Result<(), String>) {
+    fn go_on(&mut self, ctx: &MetalContext, r: Result<(), String>) {
         if r.is_ok() && self.left > 0 {
             view_mut::<GpuStokeParams>(&mut self.params, 1)[0].base += self.threads as u32;
-            self.fill();
-        } else if r.is_err() || !self.check() {
-            self.state = State::Done(r);
+            return self.fill();
+        }
+        match r.and_then(|()| self.check(ctx)) {
+            Ok(true) => (),
+            Ok(false) => self.state = State::Done(Ok(())),
+            Err(e) => self.state = State::Done(Err(e)),
         }
     }
 
     /// Makes the slot a batch of the scoring kernel, with programs its mutations found right on the first vectors and the
     /// other vectors. `false` if there are none to be tried (any more).
-    fn check(&mut self) -> bool {
+    fn check(&mut self, ctx: &MetalContext) -> Result<bool, String> {
         let Some(found) = &mut self.found else {
-            return false;
+            return Ok(false);
         };
         if self.kernel == Kernel::Mutate {
             let room = view::<GpuStokeParams>(&self.params, 1)[0].room;
@@ -253,22 +252,32 @@ impl Slot {
         }
         let cands = found.next();
         if cands.is_empty() {
-            return false;
+            return Ok(false);
         }
         let need = || cands.iter().map(|c| bound::super_steps(c, &found.others).1);
         (self.kernel, self.left) = (Kernel::Score, cands.len());
         (self.cap, self.most_pool) = (need().max().unwrap_or(0), need().sum());
+        grow(ctx, &mut self.input, size_of_val(&cands[..]))?;
+        grow(ctx, &mut self.out, cands.len() * size_of::<GpuScore>())?;
         view_mut(&mut self.input, cands.len()).copy_from_slice(&cands);
         view_mut(&mut self.vecs, 1)[0] = found.others;
         view_mut(&mut self.params, 1)[0] = Run { n: cands.len() as u32, max_matches: 0, cap: self.cap, pad: 0 };
         self.fill();
-        true
+        Ok(true)
     }
 
     /// The hits of a batch of mutations with [`Job::check`].
     pub fn hits(&self) -> Vec<GpuStokeHit> {
         self.found.as_ref().map_or(vec![], Found::hits)
     }
+}
+
+/// A new buffer if this one has fewer than `bytes`.
+fn grow(ctx: &MetalContext, buf: &mut GpuBuffer<u64>, bytes: usize) -> Result<(), String> {
+    if buf.byte_len() < bytes {
+        *buf = ctx.alloc_buffer(bytes.div_ceil(8).next_power_of_two())?;
+    }
+    Ok(())
 }
 
 enum State {
@@ -428,12 +437,8 @@ impl Session {
             None => return Ok(None),
         };
         let s = &mut self.slots[slot];
-        let input = if job.check.is_some() { job.input.len().max(CHECKED) } else { job.input.len() };
-        for (buf, bytes) in [(&mut s.input, input), (&mut s.out, job.out.max(CHECKED_OUT))] {
-            if buf.byte_len() < bytes {
-                *buf = self.ctx.alloc_buffer(bytes.div_ceil(8).next_power_of_two())?;
-            }
-        }
+        grow(&self.ctx, &mut s.input, job.input.len())?;
+        grow(&self.ctx, &mut s.out, job.out)?;
         for (buf, bytes) in [(&mut s.input, job.input), (&mut s.vecs, job.vecs), (&mut s.params, job.params)] {
             view_mut::<u8>(buf, bytes.len()).copy_from_slice(bytes);
         }
@@ -517,7 +522,7 @@ impl Session {
             let most = &mut self.most[s.kernel as usize];
             *most = gpu_eval::twin(s.kernel, s).max(*most);
             let r = self.account(i, 0.0);
-            return self.slots[i].go_on(r);
+            return self.slots[i].go_on(&self.ctx, r);
         };
         let commit = || {
             if let Some(why) = &self.stop {
@@ -549,7 +554,7 @@ impl Session {
                 let end = p.wait();
                 drop(beside);
                 let r = end.and_then(|ms| self.account(i, ms));
-                self.slots[i].go_on(r);
+                self.slots[i].go_on(&self.ctx, r);
             }
             other => self.slots[i].state = other,
         }

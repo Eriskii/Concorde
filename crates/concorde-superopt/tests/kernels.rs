@@ -479,9 +479,9 @@ fn mutations_in_parts() {
 #[test]
 fn right_on_the_first_vectors_only() {
     let (mut g, mut twin) = (gpu(), Session::twin());
-    let (mut again, mut wrong) = (0, 0);
-    for seed in 0..6 {
-        let mut m = mutations(seed, 3, 2048, 64, 6);
+    let (mut again, mut wrong, mut most) = (0, 0, 0);
+    for (seed, numbers) in [(0, 2048), (1, 2048), (2, 2048), (3, 2048), (3, 49_152)] {
+        let mut m = mutations(seed, 3, numbers, 64, 6);
         // (In the first vectors every input is 0 or 1: many programs agree with the goal there.)
         let goal = m.0[2];
         for i in 0..N_FIRST_VECS {
@@ -491,15 +491,17 @@ fn right_on_the_first_vectors_only() {
         let first = stoke_mutate_score_cpu(&m.0, &first_vecs(&m.1), &m.2);
         let hits = stoke_mutate_score_cpu(&m.0, &m.1, &m.2);
         for s in std::iter::once(&mut twin).chain(&mut g) {
-            let before = s.used[Kernel::Score as usize].buffers;
+            let before = s.used[Kernel::Score as usize];
             assert_eq!(checked(s, &m), hits, "seed {seed}");
-            again += (s.used[Kernel::Score as usize].buffers - before > 1) as usize;
+            let now = s.used[Kernel::Score as usize];
+            again += (now.buffers - before.buffers > 1) as usize;
+            most = most.max(now.threads - before.threads);
         }
         let right = |h: &[GpuStokeHit]| h.iter().filter(|h| h.vec_mismatches == 0).count();
         wrong += (right(&first) > right(&hits)) as usize;
         println!("seed {seed}: {} right on the first vectors, {} on all", right(&first), right(&hits));
     }
-    assert!(again > 0 && wrong > 0);
+    assert!(again > 0 && wrong > 0 && most > Found::MOST as u64, "{most}");
 }
 
 /// More batches than slots, from several threads.

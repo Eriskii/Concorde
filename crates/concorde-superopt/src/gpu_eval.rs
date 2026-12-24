@@ -1395,14 +1395,17 @@ pub struct Found {
     /// their order, and those that are tried now.
     right: [std::collections::VecDeque<(usize, u32)>; 2],
     now: Vec<(usize, GpuStokeHit)>,
+    /// Whether some were tried already.
+    later: bool,
 }
 
-/// More programs than there is room for are tried at once, so that a few wrong ones do not cost another command buffer.
+/// More programs than there is room for are tried first, so that a few wrong ones do not cost another command buffer.
 const SPARE: usize = 32;
 
 impl Found {
-    /// The most programs tried at once.
-    pub const MOST: usize = MAX_GPU_STOKE_ZERO_HITS + 2 * SPARE;
+    /// The most programs tried at once. If the first ones, not many more than there is room for, leave room, most are
+    /// wrong: the vectors that showed the search its mistakes come after the first 16.
+    pub const MOST: usize = 16_384;
 
     pub fn new(seeds: &[GpuSuperCand], vecs: &GpuSuperVecs, p: &GpuStokeParams) -> Self {
         let n = (vecs.n_vecs as usize).min(N_FAST_VECS);
@@ -1411,7 +1414,7 @@ impl Found {
         others.inputs.copy_within(first..n, 0);
         others.expected.copy_within(first..n, 0);
         let (tiers, right) = Default::default();
-        Found { seeds: seeds.to_vec(), p: *p, others, tiers, right, now: vec![] }
+        Found { seeds: seeds.to_vec(), p: *p, others, tiers, right, now: vec![], later: false }
     }
 
     /// Takes the kernel's output, a word for each trial.
@@ -1446,12 +1449,14 @@ impl Found {
     pub fn next(&mut self) -> Vec<GpuSuperCand> {
         for kind in 0..2 {
             let room = tier_room(kind) - self.tiers[kind].len();
-            let n = if room > 0 { (room + SPARE).min(self.right[kind].len()) } else { 0 };
+            let most = if self.later { Self::MOST - self.now.len() } else { room + SPARE };
+            let n = if room > 0 { most.min(self.right[kind].len()) } else { 0 };
             for (at, w) in self.right[kind].drain(..n).collect::<Vec<_>>() {
                 let hit = self.again(at, w);
                 self.now.extend(hit.map(|hit| (kind, hit)));
             }
         }
+        self.later = true;
         if self.others.n_vecs == 0 {
             // (There were no more than 16.)
             self.tried(&vec![GpuScore::default(); self.now.len()]);

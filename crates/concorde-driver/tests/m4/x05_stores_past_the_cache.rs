@@ -1,5 +1,6 @@
 // The functions of `std::arch` for x86-64 that std writes with `asm!` and that need no instruction of their own: the
-// streaming stores and loads, and `_bittest` and its like. Each is compared with a plain calculation of the same.
+// streaming stores and loads, and `_bittest` and its like. Each is compared with a plain calculation of the same. And
+// `cpuid`, whose answer must not be left-over memory.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
@@ -111,7 +112,27 @@ mod x86 {
         }
     }
 
+    #[inline(never)]
+    fn fill_the_stack(x: u64) -> u64 {
+        black_box([x; 2000])[7]
+    }
+
+    /// `cpuid` says nothing at all, or what a processor says; never what was in memory.
+    fn cpuid() {
+        for x in [0, 1, 7, 0x1337, u64::MAX] {
+            fill_the_stack(black_box(x));
+            let a = __cpuid(0);
+            fill_the_stack(black_box(!x));
+            let b = __cpuid_count(0, 0);
+            assert_eq!(a, b, "cpuid(0)");
+            assert!(a.eax < 0x100, "the highest leaf is {:#x}", a.eax);
+            assert_eq!(a.eax == 0, a.ebx == 0 && a.ecx == 0 && a.edx == 0, "{a:x?}");
+            assert_eq!(__get_cpuid_max(0).0, a.eax);
+        }
+    }
+
     pub fn run() {
+        cpuid();
         let mut seed = 7;
         stores(&mut seed);
         bits(&mut seed);

@@ -44,16 +44,32 @@ impl Fx<'_, '_, '_> {
 
     /// The value of std's x86-64 function `def` if std writes it with `asm!` and plain code does the same (its parameters
     /// are at `pls`, of the types `pts`): the streaming stores and loads, which are aligned stores and loads that leave
-    /// the cache alone, and `_bittest` and its like. (The expander drops the `asm!` itself.)
+    /// the cache alone, `_bittest` and its like, and `cpuid`, which knows of nothing. The others are an error. (The
+    /// expander drops the `asm!` itself.)
     pub(crate) fn x86_asm_function(&mut self, def: u32, pls: &[Pl], pts: &[u32], ret: u32) -> R<Option<V>> {
         if self.cx.target.arch != concorde_load::Arch::X86_64 {
             return Ok(None);
         }
         let name = self.cx.name_str(def);
-        let [first, second @ ..] = pls else { return Ok(None) };
         if !name.starts_with('_') || !self.cx.path_str(def).starts_with("core::core_arch::x86") {
             return Ok(None);
         }
+        match name {
+            // No leaves and so no features: programs take the ways that need none. (Without a body the result would be
+            // whatever was in memory.)
+            "__cpuid_count" => {
+                let (out, rtl) = self.vec_out(ret)?;
+                self.zero(out, rtl.size);
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
+            "__readeflags" | "__writeeflags" | "_mm_mask_load_sh" | "_mm_maskz_load_sh" | "_mm_mask_store_sh"
+            | "_mm_mask_load_ss" | "_mm_maskz_load_ss" | "_mm_mask_load_sd" | "_mm_maskz_load_sd"
+            | "_mm_mask_store_ss" | "_mm_mask_store_sd" => {
+                return Err(format!("the x86-64 `asm!` of `{name}` is not supported yet"));
+            }
+            _ => {}
+        }
+        let [first, second @ ..] = pls else { return Ok(None) };
         if let Some(rest) = name.strip_prefix("_bittest") {
             let (rest, ty, bits) = match rest.strip_suffix("64") {
                 Some(rest) => (rest, TY_I64, 64),
@@ -79,8 +95,11 @@ impl Fx<'_, '_, '_> {
             | "_mm_stream_si64"
             | "_mm256_stream_ps"
             | "_mm256_stream_pd"
-            | "_mm256_stream_si256" => self.tl(pts[1])?.size,
-            "_mm_stream_load_si128" | "_mm256_stream_load_si256" => {
+            | "_mm256_stream_si256"
+            | "_mm512_stream_ps"
+            | "_mm512_stream_pd"
+            | "_mm512_stream_si512" => self.tl(pts[1])?.size,
+            "_mm_stream_load_si128" | "_mm256_stream_load_si256" | "_mm512_stream_load_si512" => {
                 let p = self.ld(*first, TY_PTR);
                 let (out, rtl) = self.vec_out(ret)?;
                 self.copy(out, Pl { b: Base::Ptr(p), off: 0, meta: None }, rtl.size);

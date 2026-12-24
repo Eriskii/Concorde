@@ -412,6 +412,8 @@ pub fn random_case(r: &mut Rng) -> Case {
     let tys = [Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::I64, Ty::I64, Ty::Ptr, Ty::I64];
     let params: Vec<Val> = tys.iter().map(|&t| b.f.new_val(t)).collect();
     b.f.params = params.iter().enumerate().map(|(i, &v)| (AbiReg::Gpr(i as u8), tys[i], v)).collect();
+    let defs = b.f.params.iter().map(|&(reg, ty, dst)| Inst::Param { dst, ty, reg });
+    b.f.blocks[0].insts = defs.collect();
     let (n, m, res, x) = (params[4], params[5], params[6], params[7]);
     let main = r.pick(&[Ty::I8, Ty::I8, Ty::I16, Ty::I32, Ty::I32, Ty::I64, Ty::F32, Ty::F64]);
     let arrays: Vec<Array> = (0..1 + r.below(4))

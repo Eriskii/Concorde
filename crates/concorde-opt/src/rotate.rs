@@ -11,8 +11,10 @@
 //! second and third test of `a.iter().zip(b)`, or the test of an iterator's niche.
 
 use crate::clone::{Cloned, clone_blocks, definitions, redirect, repair};
-use crate::ir::{BlockId, DomTree, Inst, SsaFn, Terminator};
+use crate::ir::{Block, BlockId, DomTree, Inst, IntBinOp, Phi, SsaFn, Terminator, Val};
 use crate::loops::{LoopForest, NONE};
+use crate::sccp::fold_int_bin;
+use crate::scev::Defs;
 
 /// Instructions copied per loop, and tests.
 const MAX_INSTS: usize = 16;
@@ -20,8 +22,13 @@ const MAX_BLOCKS: usize = 4;
 /// Loops rotated per call.
 const MAX_LOOPS: usize = 128;
 
-/// Rotates every loop it pays for. Returns how many; the loops of `f` are new then.
+/// Rotates every loop it pays for, and gives each counter one phi. Returns how many loops and counters that were; the
+/// loops of `f` are new then.
 pub fn run(f: &mut SsaFn) -> usize {
+    rotate_all(f) + one_phi_per_counter(f)
+}
+
+fn rotate_all(f: &mut SsaFn) -> usize {
     let (dom, preds) = DomTree::compute_with_preds(f);
     let mut forest = LoopForest::build(f, &dom, &preds);
     // The tests of each loop do not overlap, and rotating one loop leaves the other loops' tests what they are.
@@ -35,6 +42,74 @@ pub fn run(f: &mut SsaFn) -> usize {
         repair(f, &definitions(&clones));
     }
     clones.len()
+}
+
+/// A header that steps the counter before it tests, as `Iterator::next` does, leaves two phis when it is rotated: the
+/// next value, and this one, which is the next one of the iteration before. The other way round it is one counter:
+///
+///     i = phi(0, next); next = phi(0 + 1, next + 1)        i = phi(0, next); next = i + 1
+fn one_phi_per_counter(f: &mut SsaFn) -> usize {
+    let mut defs = Defs::new(f);
+    let two = |f: &SsaFn, defs: &Defs, b: &Block| {
+        b.phis.len() >= 2 && b.phis.iter().any(|p| b.phis.iter().any(|q| has(f, defs, p, q.dst)))
+    };
+    let mut found = 0;
+    for b in 0..f.blocks.len() {
+        while two(f, &defs, &f.blocks[b])
+            && let Some((n, step)) = counter(f, &defs, b)
+        {
+            f.blocks[b].phis.remove(n);
+            f.blocks[b].insts.insert(0, step);
+            defs = Defs::new(f);
+            found += 1;
+        }
+    }
+    found
+}
+
+/// A phi of block `b` that is another one plus a constant on every way in, and the instruction to compute it with.
+fn counter(f: &SsaFn, defs: &Defs, b: usize) -> Option<(usize, Inst)> {
+    let phis = &f.blocks[b].phis;
+    phis.iter().enumerate().find_map(|(n, next)| {
+        let (ty, op, imm) = next.args.iter().find_map(|a| match defs.inst(f, a.1) {
+            Some(&Inst::IntBinImm { ty, op: op @ (IntBinOp::Add | IntBinOp::Sub), imm, .. }) => Some((ty, op, imm)),
+            _ => None,
+        })?;
+        let steps = |x: Val, y: Val| match defs.inst(f, y) {
+            Some(&Inst::IntBinImm { ty: t, op: o, lhs, imm: k, .. }) => {
+                (t, o, k) == (ty, op, imm) && only(f, defs, lhs) == only(f, defs, x)
+            }
+            _ => {
+                let to = defs.konst(f, x).and_then(|x| fold_int_bin(ty, op, x, imm));
+                to.is_some() && to == defs.konst(f, y)
+            }
+        };
+        let this = phis.iter().find(|p| {
+            let same = p.dst != next.dst && p.ty == next.ty && ty.bits() == p.ty.bits();
+            same && has(f, defs, p, next.dst)
+                && next.args.iter().all(|&(from, y)| arg(p, from).is_some_and(|x| steps(x, y)))
+        })?;
+        Some((n, Inst::IntBinImm { dst: next.dst, ty, op, lhs: this.dst, imm }))
+    })
+}
+
+fn has(f: &SsaFn, defs: &Defs, p: &Phi, v: Val) -> bool {
+    p.args.iter().any(|a| only(f, defs, a.1) == v)
+}
+
+/// What a phi is that is the same on every way in; other values are themselves.
+fn only(f: &SsaFn, defs: &Defs, mut v: Val) -> Val {
+    for _ in 0..4 {
+        match defs.phi(f, v).map(|p| &p.args[..]) {
+            Some([(_, first), rest @ ..]) if *first != v && rest.iter().all(|a| a.1 == *first) => v = *first,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn arg(p: &Phi, from: BlockId) -> Option<Val> {
+    p.args.iter().find(|a| a.0 == from).map(|a| a.1)
 }
 
 /// The blocks to copy: none if the loop is to stay as it is.
@@ -130,7 +205,33 @@ fn rotate(f: &mut SsaFn, forest: &mut LoopForest, l: usize, tests: &[BlockId]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testgen;
+    use crate::ir::ICmpOp;
+    use crate::testgen::{self, Build};
+
+    /// `loop { next = i + 1; if i == n { break }; sum += i; i = next }`: after rotation one phi for `i`, one for `sum`.
+    #[test]
+    fn a_counter_stepped_before_the_test_keeps_one_phi() {
+        let (mut b, ps) = Build::new(1, 4);
+        let zero = b.konst(0);
+        b.jump(1);
+        b.to(1);
+        let (i, sum) = (b.phi(&[(0, zero)]), b.phi(&[(0, zero)]));
+        let next = b.imm(IntBinOp::Add, i, 1);
+        b.br(ICmpOp::Ne, i, ps[0], 2, 3);
+        b.to(2);
+        let more = b.bin(IntBinOp::Add, sum, i);
+        b.jump(1);
+        b.arg(i, 2, next);
+        b.arg(sum, 2, more);
+        b.to(3);
+        b.ret(&[sum]);
+        let mut f = b.f.clone();
+        assert_eq!(run(&mut f), 2);
+        f.verify().unwrap();
+        testgen::same(&b.f, &f, 0).unwrap();
+        crate::sccp::run(&mut f);
+        assert!(f.blocks.iter().all(|b| b.phis.len() <= 2), "{}", crate::dump::text(&f));
+    }
 
     #[test]
     fn random_functions_do_the_same() {

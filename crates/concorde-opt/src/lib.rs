@@ -71,6 +71,7 @@ pub mod sched_a64;
 pub mod sink;
 pub mod sroa;
 mod verify;
+pub mod unroll;
 pub mod vectorize;
 pub mod x64;
 

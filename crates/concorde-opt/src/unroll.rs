@@ -1,0 +1,777 @@
+//! Loop unrolling.
+//!
+//! [`full`] replaces an innermost loop that runs a known, small number of times by that many copies of its body, if most
+//! of what the copies compute is known then: `for i in 0..4`, a loop over `[T; N]`, the rounds of a cipher.
+//!
+//! [`partial`] puts a few iterations into one, with one test for all of them. That pays where the loop costs more than
+//! what it does, and where it passes values from one variable to the next (`h = g; g = f; f = e; ..`): the copies pass
+//! names instead. If the number of iterations is known, one copy keeps the test. If not,
+//!
+//!     groups = iterations / 4;  if groups != 0 { do { 4 iterations } while --groups != 0 }  the loop as it was
+//!
+//! Every other way out of the loop stays in every copy: panics and effects keep their order.
+
+use crate::clone::{Cloned, clone_blocks, definitions, edge_removed, redirect, repair};
+use crate::ir::{Block, BlockId, DomTree, FltBinOp, ICmpOp, Inst, IntBinOp, Phi, SsaFn, Terminator, Ty, Val};
+use crate::loops::{LoopForest, NONE};
+use crate::sccp::{fold_icmp, fold_int_bin, fold_int_un};
+use crate::scev::{Count, Defs, Scev, emit_count};
+
+/// Loops unrolled per call, and blocks and instructions of one.
+const MAX_LOOPS: usize = 32;
+const MAX_BLOCKS: usize = 24;
+const MAX_INSTS: usize = 256;
+/// Iterations of a loop that is unrolled fully, and steps taken to find out what is left of it.
+const MAX_RUNS: u64 = 128;
+const MAX_STEPS: usize = 8192;
+
+/// How large the copies of one loop may become together, and those of one call.
+fn limits(opt_mode: u8) -> (usize, usize) {
+    if opt_mode >= 3 { (300, 3000) } else { (150, 1000) }
+}
+
+/// What an instruction adds to the size of a function, roughly.
+fn weight(i: &Inst) -> usize {
+    match i {
+        Inst::Const { .. } | Inst::Copy { .. } | Inst::Bitcast { .. } | Inst::Trunc { .. } | Inst::Param { .. } => 0,
+        Inst::Call(ci) => 6 + ci.args.len(),
+        Inst::MemCpy { .. } | Inst::SlotCopy { .. } => 4,
+        _ => 1,
+    }
+}
+
+fn term_weight(t: &Terminator) -> usize {
+    match t {
+        Terminator::BrIf { .. } => 1,
+        Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. } => 2,
+        Terminator::Switch { .. } => 5,
+        _ => 0,
+    }
+}
+
+fn unwinds(b: &Block) -> bool {
+    matches!(b.insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some())
+}
+
+// ── What is left of an iteration ─────────────────────────────────────────────────────────────────────────
+
+/// A value that is known up to an unknown base: `base + c`, or `c` alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Known {
+    base: Option<Val>,
+    c: u64,
+}
+
+fn konst(c: u64) -> Option<Known> {
+    Some(Known { base: None, c })
+}
+
+/// Runs a loop with what is known of its values.
+struct Trial<'a> {
+    f: &'a SsaFn,
+    defs: &'a Defs,
+    /// What is known of the loop's values, valid where `seen` has the iteration's number (from 1). It is 0 for values
+    /// from outside the loop.
+    known: Vec<Option<Known>>,
+    seen: Vec<u32>,
+    tick: u32,
+}
+
+impl Trial<'_> {
+    fn get(&self, v: Val) -> Option<Known> {
+        if self.seen[v.index()] == self.tick {
+            return self.known[v.index()];
+        }
+        if self.seen[v.index()] != 0 {
+            return None;
+        }
+        self.defs.konst(self.f, v).map_or(Some(Known { base: Some(v), c: 0 }), konst)
+    }
+
+    fn set(&mut self, v: Val, k: Option<Known>) {
+        self.known[v.index()] = k;
+        self.seen[v.index()] = if k.is_some() { self.tick } else { u32::MAX };
+    }
+
+    fn num(&self, v: Val) -> Option<u64> {
+        self.get(v).filter(|k| k.base.is_none()).map(|k| k.c)
+    }
+
+    fn compare(&self, ty: Ty, op: ICmpOp, a: Option<Known>, b: Option<Known>) -> Option<bool> {
+        let (a, b) = (a?, b?);
+        if a.base.is_none() && b.base.is_none() {
+            return fold_icmp(ty, op, a.c & ty.mask_u64(), b.c & ty.mask_u64()).map(|x| x == 1);
+        }
+        let same = a.base == b.base && ty.bits() == 64;
+        match op {
+            ICmpOp::Eq if same => Some(a.c == b.c),
+            ICmpOp::Ne if same => Some(a.c != b.c),
+            _ => None,
+        }
+    }
+
+    fn eval(&self, i: &Inst) -> Option<Known> {
+        let bin = |ty: Ty, op, a: Option<Known>, b: Option<Known>| {
+            let (a, b) = (a?, b?);
+            match (a.base, b.base, op) {
+                (None, None, _) => konst(fold_int_bin(ty, op, a.c & ty.mask_u64(), b.c & ty.mask_u64())?),
+                (_, None, IntBinOp::Add) if ty.bits() == 64 => Some(Known { base: a.base, c: a.c.wrapping_add(b.c) }),
+                (None, _, IntBinOp::Add) if ty.bits() == 64 => Some(Known { base: b.base, c: a.c.wrapping_add(b.c) }),
+                (_, None, IntBinOp::Sub) if ty.bits() == 64 => Some(Known { base: a.base, c: a.c.wrapping_sub(b.c) }),
+                _ => None,
+            }
+        };
+        match *i {
+            Inst::Const { ty, val, .. } if ty.is_scalar_gpr() && ty != Ty::I128 => konst(val & ty.mask_u64()),
+            Inst::Copy { ty, src, .. } if ty.is_scalar_gpr() => self.get(src),
+            Inst::Bitcast { dst_ty, src, .. } if dst_ty.is_scalar_gpr() && self.f.val_ty(src).is_scalar_gpr() => {
+                self.get(src)
+            }
+            Inst::IntBin { ty, op, lhs, rhs, .. } if ty != Ty::I128 => bin(ty, op, self.get(lhs), self.get(rhs)),
+            Inst::IntBinImm { ty, op, lhs, imm, .. } if ty != Ty::I128 => bin(ty, op, self.get(lhs), konst(imm)),
+            Inst::IntUn { ty, op, src, .. } if ty != Ty::I128 => konst(fold_int_un(ty, op, self.num(src)?)?),
+            Inst::ICmp { ty, op, lhs, rhs, .. } if ty != Ty::I128 => {
+                self.compare(ty, op, self.get(lhs), self.get(rhs)).and_then(|b| konst(b as u64))
+            }
+            Inst::ICmpImm { ty, op, lhs, imm, .. } if ty != Ty::I128 => {
+                self.compare(ty, op, self.get(lhs), konst(imm)).and_then(|b| konst(b as u64))
+            }
+            Inst::Select { cond, tval, fval, .. } => self.get(if self.num(cond)? & 1 == 1 { tval } else { fval }),
+            Inst::ZExt { dst_ty, src_ty, src, .. } if dst_ty != Ty::I128 => konst(self.num(src)? & src_ty.mask_u64()),
+            Inst::Trunc { dst_ty, src, .. } if dst_ty != Ty::I128 => konst(self.num(src)? & dst_ty.mask_u64()),
+            Inst::SExt { dst_ty, src_ty, src, .. } if dst_ty != Ty::I128 => {
+                let s = 64 - src_ty.bits();
+                konst((((self.num(src)? << s) as i64 >> s) as u64) & dst_ty.mask_u64())
+            }
+            Inst::PtrIdx { base, idx, scale, .. } => {
+                let (b, i) = (self.get(base)?, self.num(idx)?);
+                Some(Known { base: b.base, c: b.c.wrapping_add(i.wrapping_shl(scale as u32)) })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// How many instructions `runs` iterations of loop `l` are when their copies are simplified, and how many they execute
+/// now; `None` if they are more than `max` or it takes too long to find out.
+fn trial(f: &SsaFn, defs: &Defs, forest: &LoopForest, l: usize, runs: u64, max: usize) -> Option<(usize, usize)> {
+    let lp = &forest.loops[l];
+    let mut t = Trial { f, defs, known: vec![None; f.val_ty.len()], seen: vec![0; f.val_ty.len()], tick: 1 };
+    for &b in &lp.blocks {
+        let block = &f.blocks[b.index()];
+        block.phis.iter().for_each(|p| t.seen[p.dst.index()] = u32::MAX);
+        block.insts.iter().for_each(|i| i.for_each_def(|v| t.seen[v.index()] = u32::MAX));
+    }
+    let (mut left, mut now, mut steps) = (0, 0, 0);
+    // The edges taken in this iteration, those back to the header at the end.
+    let mut taken: Vec<(BlockId, BlockId)> = Vec::new();
+    for run in 0..runs {
+        let h = &f.blocks[lp.header.index()];
+        let next: Vec<Option<Known>> = h
+            .phis
+            .iter()
+            .map(|p| {
+                let mut from = p.args.iter().filter(|a| match run {
+                    0 => !forest.contains(l, a.0),
+                    _ => taken.contains(&(a.0, lp.header)),
+                });
+                let first = t.get(from.next()?.1);
+                if from.all(|a| t.get(a.1) == first) { first } else { None }
+            })
+            .collect();
+        t.tick += 1;
+        h.phis.iter().zip(next).for_each(|(p, k)| t.set(p.dst, k));
+        taken.clear();
+        for &b in &lp.blocks {
+            let block = &f.blocks[b.index()];
+            if b != lp.header {
+                if !taken.iter().any(|e| e.1 == b) {
+                    continue;
+                }
+                for p in &block.phis {
+                    let mut from = p.args.iter().filter(|a| taken.contains(&(a.0, b)));
+                    let first = from.next().and_then(|a| t.get(a.1));
+                    let k = if from.all(|a| t.get(a.1) == first) { first } else { None };
+                    t.set(p.dst, k);
+                }
+            }
+            for i in &block.insts {
+                let k = t.eval(i);
+                if let Some(v) = i.dst() {
+                    t.set(v, k);
+                }
+                now += weight(i);
+                left += if k.is_none() { weight(i) } else { 0 };
+            }
+            steps += block.insts.len() + 1;
+            now += term_weight(&block.term);
+            let way = match block.term {
+                Terminator::BrIf { cond, then_bb, else_bb } => {
+                    t.num(cond).map(|c| if c & 1 == 1 { then_bb } else { else_bb })
+                }
+                Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
+                    t.compare(ty, op, t.get(lhs), t.get(rhs)).map(|c| if c { then_bb } else { else_bb })
+                }
+                Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
+                    t.compare(ty, op, t.get(lhs), konst(imm)).map(|c| if c { then_bb } else { else_bb })
+                }
+                _ => None,
+            };
+            match way {
+                Some(s) => taken.push((b, s)),
+                None => {
+                    left += term_weight(&block.term);
+                    block.for_each_succ(|s| taken.push((b, s)));
+                }
+            }
+        }
+        if left > max || steps > MAX_STEPS {
+            return None;
+        }
+    }
+    Some((left, now))
+}
+
+// ── Which loops ──────────────────────────────────────────────────────────────────────────────────────────
+
+struct Analysis {
+    dom: DomTree,
+    forest: LoopForest,
+    defs: Defs,
+}
+
+impl Analysis {
+    fn of(f: &SsaFn) -> Option<Analysis> {
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        let forest = LoopForest::build(f, &dom, &preds);
+        if forest.is_empty() {
+            return None;
+        }
+        Some(Analysis { dom, forest, defs: Defs::new(f) })
+    }
+
+    /// The instructions of innermost loop `l`, if it may be copied at all.
+    fn size(&self, f: &SsaFn, l: usize) -> Option<usize> {
+        let lp = &self.forest.loops[l];
+        if !lp.innermost || lp.blocks.len() > MAX_BLOCKS || lp.header == BlockId::ENTRY {
+            return None;
+        }
+        let blocks = || lp.blocks.iter().map(|b| &f.blocks[b.index()]);
+        let cold = f.blocks[lp.header.index()].is_cold;
+        (!cold && blocks().map(|b| b.insts.len()).sum::<usize>() <= MAX_INSTS)
+            .then(|| blocks().map(|b| b.insts.iter().map(weight).sum::<usize>() + term_weight(&b.term)).sum())
+    }
+
+    /// The exit test that ends loop `l` at the latest: the one with the smallest known count, or the last one.
+    fn count(&self, f: &SsaFn, l: usize) -> Option<Count> {
+        let mut counts = Scev::new(f, &self.dom, &self.forest, &self.defs, l).exits();
+        let known = (0..counts.len()).filter(|&i| counts[i].konst.is_some()).min_by_key(|&i| counts[i].konst);
+        match known {
+            Some(i) => Some(counts.swap_remove(i)),
+            None => counts.pop(),
+        }
+    }
+
+    fn plan(&self, l: usize, count: Count) -> Plan {
+        let lp = &self.forest.loops[l];
+        let outer = |b: &BlockId| self.forest.of_block[b.index()] == NONE;
+        debug_assert!(!lp.blocks.iter().any(outer));
+        Plan { header: lp.header, blocks: lp.blocks.clone(), latches: lp.latches.clone(), count }
+    }
+}
+
+/// A loop that is to be unrolled.
+struct Plan {
+    header: BlockId,
+    blocks: Vec<BlockId>,
+    latches: Vec<BlockId>,
+    count: Count,
+}
+
+/// Unrolls loops completely. Returns how many; run `sccp` then.
+pub fn full(f: &mut SsaFn, opt_mode: u8) -> usize {
+    let Some(a) = Analysis::of(f) else { return 0 };
+    let (max, mut room) = limits(opt_mode);
+    let mut plans: Vec<(Plan, usize)> = Vec::new();
+    for l in 0..a.forest.loops.len() {
+        if plans.len() == MAX_LOOPS || a.size(f, l).is_none() {
+            continue;
+        }
+        let Some(count) = a.count(f, l) else { continue };
+        let Some(runs) = count.konst.and_then(|n| n.checked_add(1)).filter(|&n| n <= MAX_RUNS) else { continue };
+        // Around calls a loop costs nothing.
+        let max = if calls(f, &a.forest.loops[l].blocks) { max / 3 } else { max };
+        // What disappears is worth up to four times the size.
+        let Some((left, now)) = trial(f, &a.defs, &a.forest, l, runs, (4 * max).min(room)) else { continue };
+        if left * left > max * now {
+            continue;
+        }
+        room -= left;
+        plans.push((a.plan(l, count), runs as usize));
+    }
+    let mut clones: Vec<Cloned> = Vec::new();
+    for (p, runs) in &plans {
+        clones.extend(repeat(f, p, *runs, true));
+    }
+    if !plans.is_empty() {
+        repair(f, &definitions(&clones));
+    }
+    plans.len()
+}
+
+/// Puts several iterations into one where that pays. `done` are header phis of loops to leave alone, and gets those of
+/// the loops made here. Returns how many; run `sccp` then.
+pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
+    let Some(a) = Analysis::of(f) else { return 0 };
+    let (max, mut room) = limits(opt_mode);
+    let mut plans: Vec<(Plan, usize)> = Vec::new();
+    for l in 0..a.forest.loops.len() {
+        let lp = &a.forest.loops[l];
+        let phis = &f.blocks[lp.header.index()].phis;
+        if plans.len() == MAX_LOOPS || phis.iter().any(|p| done.contains(&p.dst)) {
+            continue;
+        }
+        let Some(size) = a.size(f, l) else { continue };
+        let times = worth(f, &a, l, size);
+        if times < 2 || size * times > max.min(room) {
+            continue;
+        }
+        let Some(count) = a.count(f, l) else { continue };
+        let p = a.plan(l, count);
+        let few = count.konst.is_some_and(|n| n < 2 * times as u64);
+        if few || (count.konst.is_none() && !p.can_group(f)) {
+            continue;
+        }
+        room -= size * times;
+        plans.push((p, times));
+    }
+    let mut clones: Vec<Cloned> = Vec::new();
+    for (p, times) in &plans {
+        if p.count.konst.is_some() {
+            clones.extend(repeat(f, p, *times, false));
+        } else {
+            let (cs, counter) = group(f, p, *times);
+            clones.extend(cs);
+            done.push(counter);
+        }
+        done.extend(f.blocks[p.header.index()].phis.iter().map(|p| p.dst));
+    }
+    if !plans.is_empty() {
+        repair(f, &definitions(&clones));
+    }
+    plans.len()
+}
+
+fn calls(f: &SsaFn, blocks: &[BlockId]) -> bool {
+    blocks.iter().any(|b| f.blocks[b.index()].insts.iter().any(|i| matches!(i, Inst::Call(_))))
+}
+
+/// How many iterations of loop `l` are best put into one; 1 if it is fine as it is.
+fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize) -> usize {
+    let lp = &a.forest.loops[l];
+    let phis = &f.blocks[lp.header.index()].phis;
+    if calls(f, &lp.blocks) {
+        return 1;
+    }
+    // Values handed on: `h = g; g = f` is a chain of two.
+    let next = |v: Val| {
+        let p = phis.iter().find(|p| p.dst == v)?;
+        let mut from = p.args.iter().filter(|x| lp.latches.contains(&x.0)).map(|x| x.1);
+        let first = from.next()?;
+        from.all(|x| x == first).then_some(first)
+    };
+    let mut longest = 0;
+    for p in phis {
+        let (mut v, mut n) = (p.dst, 0);
+        while let Some(w) = next(v)
+            && n < 8
+            && w != v
+            && phis.iter().any(|q| q.dst == w)
+        {
+            (v, n) = (w, n + 1);
+        }
+        longest = longest.max(n);
+    }
+    if longest > 0 {
+        return (longest + 1usize).next_power_of_two().min(8);
+    }
+    // A processor runs one taken branch per cycle, and 4 to 8 instructions. More than that much in the body, or a
+    // result every iteration waits for, and the loop's own instructions cost nothing.
+    if size > 14 {
+        1
+    } else if waits(f, a, l) > 1 {
+        1
+    } else {
+        4
+    }
+}
+
+/// The number of cycles an iteration has to wait for results of the one before it.
+fn waits(f: &SsaFn, a: &Analysis, l: usize) -> u32 {
+    let lp = &a.forest.loops[l];
+    let mut worst = 0;
+    for p in &f.blocks[lp.header.index()].phis {
+        // The longest way from `p` to each value of this iteration; 0 where there is none.
+        let mut late: Vec<(Val, u32)> = vec![(p.dst, 1)];
+        let at = |late: &[(Val, u32)], v: Val| late.iter().find(|x| x.0 == v).map_or(0, |x| x.1);
+        for &b in &lp.blocks {
+            let block = &f.blocks[b.index()];
+            if b != lp.header {
+                for q in &block.phis {
+                    let t = q.args.iter().map(|x| at(&late, x.1)).max().unwrap_or(0);
+                    if t > 0 {
+                        late.push((q.dst, t));
+                    }
+                }
+            }
+            for i in &block.insts {
+                let mut t = 0;
+                i.for_each_use(|v| t = t.max(at(&late, v)));
+                if t > 0
+                    && let Some(v) = i.dst()
+                {
+                    late.push((v, t + latency(i)));
+                }
+            }
+        }
+        let back = p.args.iter().filter(|x| lp.latches.contains(&x.0)).map(|x| at(&late, x.1)).max();
+        worst = worst.max(back.unwrap_or(0).saturating_sub(1));
+    }
+    worst
+}
+
+fn latency(i: &Inst) -> u32 {
+    match i {
+        Inst::Const { .. } | Inst::Copy { .. } | Inst::Bitcast { .. } | Inst::Trunc { .. } => 0,
+        Inst::IntBin { op: IntBinOp::Mul, .. } | Inst::IntBinImm { op: IntBinOp::Mul, .. } | Inst::MAdd { .. } => 3,
+        Inst::IntBin { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, .. } => 8,
+        Inst::FltBin { op: FltBinOp::FDiv, .. } => 10,
+        Inst::FltBin { .. } | Inst::FltUn { .. } | Inst::Load { .. } | Inst::LoadIdx { .. } => 3,
+        _ => 1,
+    }
+}
+
+// ── How ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+impl Plan {
+    /// The exit test is what leads back to the header.
+    fn bottom_tested(&self) -> bool {
+        self.count.stay == self.header
+    }
+
+    /// Whether [`group`] knows how to.
+    fn can_group(&self, f: &SsaFn) -> bool {
+        let pad = |b: &Block| matches!(b.insts.last(), Some(Inst::Call(ci)) if ci.lpad == Some(self.header));
+        let phis = &f.blocks[self.header.index()].phis;
+        self.latches.len() == 1
+            && (!self.bottom_tested() || self.latches[0] == self.count.block)
+            && !unwinds(&f.blocks[self.latches[0].index()])
+            && phis.first().is_some_and(|p| !p.args.iter().any(|a| pad(&f.blocks[a.0.index()])))
+    }
+}
+
+/// Makes the test in `b` go to `on` always.
+fn resolve(f: &mut SsaFn, b: BlockId, on: BlockId) {
+    let mut other = on;
+    f.blocks[b.index()].term.for_each_succ(|s| other = if s == on { other } else { s });
+    f.blocks[b.index()].term = Terminator::Jump(on);
+    edge_removed(f, b, other);
+}
+
+/// The successor of `b` that is not `exit`.
+fn stay(f: &SsaFn, b: BlockId, exit: BlockId) -> BlockId {
+    let mut on = exit;
+    f.blocks[b.index()].term.for_each_succ(|s| on = if s == exit { on } else { s });
+    on
+}
+
+/// Puts `times` iterations of a loop with a known count into one. The test that ends it says "go on" in all of them but
+/// one. `whole`: they are all iterations, and the loop goes.
+fn repeat(f: &mut SsaFn, p: &Plan, times: usize, whole: bool) -> Vec<Cloned> {
+    let clones: Vec<Cloned> = (1..times).map(|_| clone_blocks(f, &p.blocks)).collect();
+    let version = |i: usize, b: BlockId| if i == 0 { b } else { clones[i - 1].block(b) };
+    for i in 0..times {
+        // (Iteration `times` is the first one again.)
+        let (old, new) = (version(i, p.header), version((i + 1) % times, p.header));
+        for &l in &p.latches {
+            if old != new {
+                redirect(f, version(i, l), old, new);
+            }
+        }
+    }
+    let last = p.count.konst.map_or(0, |n| (n % times as u64) as usize);
+    for i in 0..times {
+        let b = version(i, p.count.block);
+        if i != last {
+            let on = stay(f, b, p.count.exit);
+            resolve(f, b, on);
+        } else if whole {
+            resolve(f, b, p.count.exit);
+        }
+    }
+    if whole {
+        for b in (0..times).flat_map(|i| p.blocks.iter().map(move |&b| (i, b))) {
+            let b = &mut f.blocks[version(b.0, b.1).index()];
+            b.loop_depth = b.loop_depth.saturating_sub(1);
+        }
+    }
+    clones
+}
+
+/// Puts `times` (a power of two) iterations into one, in a loop of its own before `p`, which does the rest. Returns the
+/// copies and the counter of the new loop.
+fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
+    let h = p.header;
+    let before = entry(f, p);
+    let clones: Vec<Cloned> = (0..times).map(|_| clone_blocks(f, &p.blocks)).collect();
+    let head = |i: usize| clones[i].block(h);
+    for i in 0..times {
+        if i + 1 < times {
+            p.latches.iter().for_each(|&l| _ = redirect(f, clones[i].block(l), head(i), head(i + 1)));
+        }
+        if i + 1 < times || !p.bottom_tested() {
+            let b = clones[i].block(p.count.block);
+            let on = stay(f, b, p.count.exit);
+            resolve(f, b, on);
+        }
+    }
+
+    // How many groups there are. A loop with the test at the end runs once more than the test says "go on". (If that
+    // is 2^64, this is 0, and the loop does it all.)
+    let mut out = Vec::new();
+    let mut n = emit_count(f, &mut out, &p.count);
+    let ty = f.val_ty(n);
+    if p.bottom_tested() {
+        let lhs = n;
+        n = f.new_val(ty);
+        out.push(Inst::IntBinImm { dst: n, ty, op: IntBinOp::Add, lhs, imm: 1 });
+    }
+    let groups = f.new_val(ty);
+    let imm = times.trailing_zeros() as u64;
+    out.push(Inst::IntBinImm { dst: groups, ty, op: IntBinOp::LShr, lhs: n, imm });
+    f.blocks[before.index()].insts.extend(out);
+    let ne = |lhs: Val, then_bb: BlockId, else_bb: BlockId| Terminator::BrICmpImm {
+        ty,
+        op: ICmpOp::Ne,
+        lhs,
+        imm: 0,
+        then_bb,
+        else_bb,
+    };
+    f.blocks[before.index()].term = ne(groups, head(0), h);
+
+    // The end of the last copy: back while there are groups, else on in the loop after it.
+    let depth = f.blocks[h.index()].loop_depth;
+    let (counter, less) = (f.new_val(ty), f.new_val(ty));
+    let last = clones[times - 1].block(p.latches[0]);
+    let after = f.new_block();
+    f.blocks[after.index()].loop_depth = depth;
+    let dec = Inst::IntBinImm { dst: less, ty, op: IntBinOp::Sub, lhs: counter, imm: 1 };
+    let from = if p.bottom_tested() {
+        // While there are groups the test need not be asked. Where it goes, its phi arguments follow.
+        f.blocks[last.index()].insts.push(dec);
+        let test = std::mem::replace(&mut f.blocks[last.index()].term, ne(less, head(0), after));
+        f.blocks[after.index()].term = test;
+        for a in f.blocks[p.count.exit.index()].phis.iter_mut().flat_map(|p| &mut p.args) {
+            a.0 = if a.0 == last { after } else { a.0 };
+        }
+        last
+    } else {
+        f.blocks[last.index()].term.remap_succs(|s| *s = if *s == head(times - 1) { after } else { *s });
+        f.blocks[after.index()].insts.push(dec);
+        f.blocks[after.index()].term = ne(less, head(0), h);
+        after
+    };
+    f.blocks[after.index()].term.remap_succs(|s| *s = if *s == head(times - 1) { h } else { *s });
+    for i in 0..f.blocks[h.index()].phis.len() {
+        let args = &mut f.blocks[head(times - 1).index()].phis[i].args;
+        let at = args.iter().position(|a| a.0 == last);
+        let v = at.map(|at| args.remove(at).1);
+        let start = f.blocks[h.index()].phis[i].args.iter().find(|a| a.0 == before).map(|a| a.1);
+        if let (Some(v), Some(start)) = (v, start) {
+            f.blocks[h.index()].phis[i].args.push((after, v));
+            f.blocks[head(0).index()].phis[i].args.extend([(before, start), (from, v)]);
+        }
+    }
+    f.blocks[head(0).index()].phis.push(Phi { dst: counter, ty, args: vec![(before, groups), (from, less)] });
+    (clones, counter)
+}
+
+/// The block all ways into the loop lead through, which ends in a jump to it: a new one if there is none.
+fn entry(f: &mut SsaFn, p: &Plan) -> BlockId {
+    let h = p.header;
+    let outside: Vec<BlockId> =
+        f.blocks[h.index()].phis[0].args.iter().map(|a| a.0).filter(|b| !p.latches.contains(b)).collect();
+    if let [b] = outside[..]
+        && matches!(f.blocks[b.index()].term, Terminator::Jump(_))
+        && !unwinds(&f.blocks[b.index()])
+    {
+        return b;
+    }
+    let new = f.new_block();
+    f.blocks[new.index()].term = Terminator::Jump(h);
+    f.blocks[new.index()].loop_depth = f.blocks[h.index()].loop_depth.saturating_sub(1);
+    for b in &outside {
+        f.blocks[b.index()].term.remap_succs(|s| *s = if *s == h { new } else { *s });
+    }
+    for i in 0..f.blocks[h.index()].phis.len() {
+        let p = &mut f.blocks[h.index()].phis[i];
+        let ty = p.ty;
+        let args: Vec<(BlockId, Val)> = p.args.iter().copied().filter(|a| outside.contains(&a.0)).collect();
+        p.args.retain(|a| !outside.contains(&a.0));
+        let v = if let [(_, v)] = args[..] {
+            v
+        } else {
+            let dst = f.new_val(ty);
+            f.blocks[new.index()].phis.push(Phi { dst, ty, args });
+            dst
+        };
+        f.blocks[h.index()].phis[i].args.push((new, v));
+    }
+    new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testgen::{self, Build, Rng};
+
+    /// A counted loop that hands values on, with a store per iteration and sometimes another way out.
+    fn counted(seed: u64) -> SsaFn {
+        let r = &mut Rng(seed);
+        let (mut b, ps) = Build::new(3, 7);
+        let k: Vec<Val> = (0..3).map(|_| b.konst(r.next() % 40)).collect();
+        let (start, limit) = match r.below(4) {
+            0 => (k[0], k[1]),
+            1 => (ps[0], ps[1]),
+            2 => (k[0], ps[1]),
+            _ => (ps[0], k[1]),
+        };
+        let (head, body, side, latch, exit, out) = (1, 2, 3, 4, 5, 6);
+        let top = r.one_in(2);
+        let first = if top { head } else { body };
+        b.jump(first);
+        b.to(first);
+        let i = b.phi(&[(0, start)]);
+        let vars: Vec<Val> = (0..5).map(|n| b.phi(&[(0, if n < 3 { ps[n] } else { k[n - 3] })])).collect();
+        let step = r.pick(&[1, 1, 1, 2, 3, 5, 8]);
+        let down = r.one_in(3);
+        let up = [ICmpOp::ULt, ICmpOp::ULt, ICmpOp::Ne, ICmpOp::Ne, ICmpOp::ULe, ICmpOp::SLt];
+        let op = r.pick(if down { &[ICmpOp::UGt, ICmpOp::Ne, ICmpOp::UGe, ICmpOp::SGt] } else { &up });
+        if top {
+            b.br(op, i, limit, body, exit);
+        }
+        b.to(body);
+        let (p, q) = (r.pick(&vars), r.pick(&vars));
+        let new = b.bin(r.pick(&[IntBinOp::Add, IntBinOp::Xor, IntBinOp::Mul]), p, q);
+        let kind = crate::ir::GlobalKind::Data(1);
+        let base = b.def(Ty::Ptr, |dst| Inst::GlobalAddr { dst, kind });
+        let ptr = b.def(Ty::Ptr, |dst| Inst::PtrIdx { dst, base, idx: i, scale: 3 });
+        b.f.blocks[body as usize].insts.push(Inst::Store { ty: Ty::I64, ptr, off: 0, val: p });
+        let next = if r.one_in(3) {
+            // Another way out, or a way round.
+            b.br_imm(ICmpOp::Eq, new, r.next() % 30, side, latch);
+            b.to(side);
+            let v = b.imm(IntBinOp::Add, new, 7);
+            let round = r.one_in(2);
+            b.jump(if round { latch } else { out });
+            b.to(latch);
+            if round { b.phi(&[(body, new), (side, v)]) } else { new }
+        } else {
+            b.jump(latch);
+            b.to(latch);
+            new
+        };
+        let j = b.imm(if down { IntBinOp::Sub } else { IntBinOp::Add }, i, step);
+        if top {
+            b.jump(head)
+        } else {
+            b.br(op, j, limit, body, exit)
+        }
+        b.arg(i, latch, j);
+        for n in 0..5 {
+            // Handed on, computed, or as it was.
+            let v = match r.below(8) {
+                0 => next,
+                1 => vars[n],
+                _ if n == 0 => next,
+                _ => vars[n - 1],
+            };
+            b.arg(vars[n], latch, v);
+        }
+        b.to(exit);
+        b.ret(&vars);
+        b.to(out);
+        b.ret(&[i, new]);
+        let mut f = b.f;
+        crate::sccp::compact_unreachable_blocks(&mut f);
+        f
+    }
+
+    fn check(before: &SsaFn, f: &SsaFn, seed: u64) {
+        let texts = || format!("{}\n{}", crate::dump::text(before), crate::dump::text(f));
+        f.verify().unwrap_or_else(|e| panic!("{e}\n{}", texts()));
+        testgen::same(before, f, seed).unwrap_or_else(|e| panic!("{e}\n{}", texts()));
+    }
+
+    #[test]
+    fn random_functions_do_the_same() {
+        let (mut whole, mut some) = (0, 0);
+        for seed in 0..20_000 {
+            let mut f = if seed % 2 == 0 { testgen::function(seed) } else { counted(seed) };
+            if seed % 3 == 0 {
+                crate::sccp::run(&mut f);
+                crate::gvn::run(&mut f, 1);
+                crate::rotate::run(&mut f);
+            }
+            let before = f.clone();
+            if seed % 4 < 2 {
+                whole += full(&mut f, 3);
+                check(&before, &f, seed);
+            }
+            some += partial(&mut f, 3, &mut Vec::new());
+            check(&before, &f, seed);
+            crate::sccp::run(&mut f);
+            check(&before, &f, seed);
+        }
+        assert!(whole > 1000 && some > 1000, "{whole} {some}");
+    }
+
+    /// `for i in 0..n { a[i] = i }`, tested at the bottom.
+    fn fill(n: Option<u64>) -> SsaFn {
+        let (mut b, ps) = Build::new(1, 3);
+        let limit = n.map_or(ps[0], |n| b.konst(n));
+        let zero = b.konst(0);
+        b.jump(1);
+        b.to(1);
+        let i = b.phi(&[(0, zero)]);
+        let base = b.def(Ty::Ptr, |dst| Inst::GlobalAddr { dst, kind: crate::ir::GlobalKind::Data(1) });
+        let ptr = b.def(Ty::Ptr, |dst| Inst::PtrIdx { dst, base, idx: i, scale: 3 });
+        b.f.blocks[1].insts.push(Inst::Store { ty: Ty::I64, ptr, off: 0, val: i });
+        let j = b.imm(IntBinOp::Add, i, 1);
+        b.arg(i, 1, j);
+        b.br(ICmpOp::ULt, j, limit, 1, 2);
+        b.to(2);
+        b.ret(&[j]);
+        b.f
+    }
+
+    fn loops(f: &SsaFn) -> usize {
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        LoopForest::build(f, &dom, &preds).loops.len()
+    }
+
+    #[test]
+    fn small_counts_unroll_fully_and_large_ones_partly() {
+        let mut f = fill(Some(8));
+        assert_eq!((full(&mut f, 2), loops(&f)), (1, 0));
+        let mut f = fill(Some(1000));
+        assert_eq!(full(&mut f, 3), 0);
+        let mut done = Vec::new();
+        assert_eq!((partial(&mut f, 3, &mut done), loops(&f)), (1, 1));
+        assert_eq!(partial(&mut f, 3, &mut done), 0, "once is enough");
+        let mut f = fill(None);
+        assert_eq!((partial(&mut f, 3, &mut done), loops(&f)), (1, 2));
+        assert_eq!(partial(&mut f, 3, &mut done), 0, "once is enough");
+    }
+}

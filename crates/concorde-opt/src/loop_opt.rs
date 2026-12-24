@@ -703,9 +703,7 @@ fn is_licm_pure(inst: &Inst) -> bool {
         | Inst::PtrIdx { .. }
         | Inst::VecSplat { .. } => true,
         Inst::IntBin { op, .. } => !matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem),
-        Inst::IntBinImm { op, imm, .. } => {
-            !matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem) || imm != 0
-        }
+        Inst::IntBinImm { ty, op, imm, .. } => !op.may_trap_by(ty, imm),
         _ => false,
     }
 }

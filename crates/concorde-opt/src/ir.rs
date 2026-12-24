@@ -185,6 +185,19 @@ pub enum IntBinOp {
     Ror,
 }
 
+impl IntBinOp {
+    /// Whether `x op imm` can stop the program for some `x`: a division by 0, and a signed one by -1, because x86-64 traps
+    /// on `MIN / -1` too. Such an instruction runs only where the program runs it.
+    pub fn may_trap_by(self, ty: Ty, imm: u64) -> bool {
+        let imm = imm & ty.mask_u64();
+        match self {
+            IntBinOp::UDiv | IntBinOp::URem => imm == 0,
+            IntBinOp::SDiv | IntBinOp::SRem => imm == 0 || imm == ty.mask_u64(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntUnOp {
     Neg,

@@ -368,11 +368,7 @@ fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8],
                         bits &= !FnAttrs::PURE;
                     }
                 }
-                Inst::IntBinImm { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, imm, .. } => {
-                    if imm == 0 {
-                        bits &= !FnAttrs::PURE;
-                    }
-                }
+                Inst::IntBinImm { ty, op, imm, .. } if op.may_trap_by(ty, imm) => bits &= !FnAttrs::PURE,
                 // Frame-local stack slot ops NEVER touch caller-visible memory!
                 Inst::SlotLoad { .. } | Inst::SlotStore { .. } | Inst::SlotCopy { .. } => {}
                 // Caller-visible memory reads (immutable rodata reads preserve `NO_MEM | PURE`!).

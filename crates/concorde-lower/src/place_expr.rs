@@ -2,7 +2,7 @@
 
 use crate::R;
 use crate::expr::{St, V};
-use crate::fx::{Base, Fx, Pl};
+use crate::fx::{Base, Fx, Pl, Under};
 use concorde_check::ast::k;
 use concorde_check::capture_place::{PK, VALUE};
 use concorde_codegen::ir::Slot;
@@ -198,11 +198,19 @@ impl Fx<'_, '_, '_> {
         if kind == VALUE {
             Ok(Some((field, pt)))
         } else if self.cx.is_unsized(pt) {
+            let from = self.b.m.n_ops;
             let (d, m) = self.load_fat(field);
+            if matches!(field.b, Base::Ptr(_)) {
+                self.note_ptr(from, d);
+            }
             Ok(Some((Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }, pt)))
         } else {
             let _ = field_ty;
+            let from = self.b.m.n_ops;
             let p = self.ld(field, TY_PTR);
+            if matches!(field.b, Base::Ptr(_)) {
+                self.note_ptr(from, p);
+            }
             Ok(Some((Pl::ptr(p), pt)))
         }
     }
@@ -253,7 +261,7 @@ impl Fx<'_, '_, '_> {
     /// `let-else/let-else-drop-order.rs`).
     fn base_place(&mut self, base: u32) -> R<(Pl, u32)> {
         let ext = self.extending;
-        self.extending = ext && self.place_ext;
+        self.extending = ext && self.place_ext != Under::Value;
         let r = self.adjusted(base).and_then(|st| self.into_place(st));
         self.extending = ext;
         r
@@ -292,6 +300,7 @@ impl Fx<'_, '_, '_> {
             let pb = self.panic_block("panic_bounds_check", &[idx, len]);
             self.b.jmp_cmp(OP_JMP_ULE, TY_I64, len, idx, pb);
             let tl = self.tl(et)?;
+            let bp = if self.place_ext == Under::Raw { self.raw_base(bp) } else { bp };
             let base = self.addr(bp);
             let p = self.scaled_ptr(base, idx, tl.size);
             return Ok((Pl::ptr(p), et));
@@ -302,6 +311,7 @@ impl Fx<'_, '_, '_> {
         let want_mut = self.is_mut_context(n);
         let t = self.tb.body.tok[kids[1] as usize];
         self.site_tok = (t > 0 && t != concorde_check::ast::NONE).then(|| t - 1);
+        let bp = if self.place_ext == Under::Raw { self.raw_base(bp) } else { bp };
         let r = self.index_call(bp, bt, iv, it, et, want_mut);
         self.site_tok = None;
         Ok((r?, et))
@@ -341,6 +351,20 @@ impl Fx<'_, '_, '_> {
         })
     }
 
+    /// `base + idx * size` for any `idx`, wrapping around: `arith_offset`. The optimizer takes `OP_PTRIDX` for a step
+    /// inside of an object, which never ends at null, so this is plain arithmetic for it.
+    pub fn wrapping_ptr(&mut self, base: Slot, idx: Slot, size: u32) -> Slot {
+        if !self.nonnull {
+            return self.scaled_ptr(base, idx, size);
+        }
+        let d = self.tmp(TY_PTR);
+        let by = self.konst(TY_I64, size as u64);
+        let off = self.b.bin_new(OP_MUL, TY_I64, idx, by);
+        self.b.bin(OP_ADD, TY_I64, d, base, off);
+        d
+    }
+
+    /// The address of element `idx` behind `base`, which is in the same object as `base` or at its end.
     pub fn scaled_ptr(&mut self, base: Slot, idx: Slot, size: u32) -> Slot {
         let d = self.tmp(TY_PTR);
         if size.is_power_of_two() && size <= 16 {
@@ -348,7 +372,8 @@ impl Fx<'_, '_, '_> {
         } else {
             let sz = self.konst(TY_I64, size as u64);
             let off = self.b.bin_new(OP_MUL, TY_I64, idx, sz);
-            self.b.bin(OP_ADD, TY_I64, d, base, off);
+            let ty = self.step_ty();
+            self.b.bin(OP_ADD, ty, d, base, off);
         }
         d
     }

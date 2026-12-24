@@ -7,7 +7,7 @@ use crate::expr::V;
 use crate::fx::{Base, Fx, Pl};
 use crate::inst::Key;
 use concorde_check::ast::k;
-use concorde_codegen::ir::{FuncId, ModuleBuf};
+use concorde_codegen::ir::{FuncId, ModuleBuf, Slot};
 use concorde_codegen::opcodes::*;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
@@ -365,14 +365,20 @@ impl Fx<'_, '_, '_> {
         let irtys: &[u8] = if ir_vec.is_empty() { &ir_arr[..ir_len] } else { &ir_vec };
         let abis: &[Abi] = if n <= abi_arr.len() { &abi_arr[..n] } else { &abi_vec };
         let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
+        let from = self.b.m.n_ops;
         let slots = crate::abi::emit_params_for(&mut self.b, is_x86, irtys);
         let mut si = 0;
         if rabi == Abi::Ind {
+            self.note_ptr(from, slots[0]);
             self.sret = Some(slots[0]);
             si = 1;
         }
         let mut out = Vec::with_capacity(n);
-        for &a in abis {
+        for (&a, &t) in abis.iter().zip(tys) {
+            if self.nonnull && a != Abi::Zst {
+                let tl = self.tl(t)?;
+                self.note_param(from, slots[si], a, &tl);
+            }
             let pl = match a {
                 Abi::Zst => self.obj(0, 1),
                 Abi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
@@ -733,6 +739,14 @@ pub(crate) fn is_init_link_section(s: &str) -> bool {
         || s.starts_with(".ctors.")
 }
 
+/// When the functions in the constructor section `s` run, as a linker for ELF sorts them: those with a number first
+/// (`.init_array.00100`; `.ctors` counts down), then the rest.
+fn init_priority(s: &str) -> u32 {
+    let number = |p: &str| s.strip_prefix(p).and_then(|n| n.parse::<u32>().ok());
+    let ctors = number(".ctors.").map(|n| 65535u32.saturating_sub(n));
+    if s.starts_with(".preinit_array") { 0 } else { number(".init_array.").or(ctors).unwrap_or(65536) }
+}
+
 /// Whether a `#[link_section = ".."]` names a Mach-O or ELF section whose statics must stay rooted against
 /// dead-stripping (dyld/ELF constructors, destructors, `.note.*`, Objective-C metadata from `objc2`, or `no_dead_strip`).
 pub(crate) fn is_rooted_link_section(s: &str) -> bool {
@@ -749,9 +763,9 @@ pub(crate) fn is_rooted_link_section(s: &str) -> bool {
 
 impl Cx<'_> {
     /// The `#[used]` statics of the program in constructor sections (`__DATA,__mod_init_func`, `.init_array*`, etc.),
-    /// in def order.
+    /// by priority (`init_priority`), then in def order.
     pub fn init_func_statics(&self) -> Vec<u32> {
-        (0..self.w.defs.len() as u32)
+        let mut v: Vec<u32> = (0..self.w.defs.len() as u32)
             .filter(|&d| {
                 self.w.kind(d) == dk::STATIC
                     && self.in_user_crates(d)
@@ -760,7 +774,15 @@ impl Cx<'_> {
                     && self.item_attr(d, "used")
                     && self.attr_str(d, "link_section").is_some_and(|s| is_init_link_section(&s))
             })
-            .collect()
+            .collect();
+        v.sort_by_cached_key(|&d| init_priority(&self.attr_str(d, "link_section").unwrap_or_default()));
+        v
+    }
+
+    /// std's own constructor in a library for glibc: it takes the arguments of the program that loads the library, for
+    /// `std::env::args`. (In a program `lang_start` has them.)
+    pub(crate) fn args_constructor(&self) -> Option<u32> {
+        self.f.def("std::sys::args::unix::imp::ARGV_INIT_ARRAY")
     }
 
     /// Pre-scanned user/lib statics that must stay rooted in the base data image (outside `ModuleBuf::data_items`, so
@@ -778,8 +800,8 @@ impl Cx<'_> {
 }
 
 impl Fx<'_, '_, '_> {
-    /// Calls every function pointer in `init_statics` (`#[used]` `__DATA,__mod_init_func` constructors), in def order.
-    fn emit_init_func_statics(&mut self, init_statics: &[u32]) -> R<()> {
+    /// Calls every function pointer in `init_statics` (`#[used]` `__DATA,__mod_init_func` constructors) with `args`.
+    fn emit_init_func_statics(&mut self, init_statics: &[u32], args: &[(u8, Slot)]) -> R<()> {
         if init_statics.is_empty() {
             return Ok(());
         }
@@ -794,7 +816,7 @@ impl Fx<'_, '_, '_> {
             self.b.global_addr(p, false, off);
             for i in 0..n {
                 self.b.load(TY_PTR, f, p, 8 * i);
-                self.b.call_ind(f, &[], None);
+                self.b.call_ind(f, args, None);
             }
         }
         Ok(())
@@ -814,7 +836,7 @@ impl Fx<'_, '_, '_> {
         // `#[used]` statics in `__DATA,__mod_init_func` (constructors, the `ctor` crate's way: dyld calls each function
         // pointer in the section before the program's `main`): called first, in def order.
         let init_statics = fx.cx.init_func_statics();
-        fx.emit_init_func_statics(&init_statics)?;
+        fx.emit_init_func_statics(&init_statics, &[])?;
         let mf = fx.cx.func_id(fx.b.m, Key::item(main, vec![]));
         let fp = fx.tmp(TY_PTR);
         fx.b.func_addr(fp, mf);
@@ -853,7 +875,7 @@ impl Fx<'_, '_, '_> {
         let mut fx = Fx::new(cx, m, fid, tb, vec![]);
         let ps = fx.b.params(&[TY_I64, TY_I64]);
         fx.begin_body();
-        fx.emit_init_func_statics(init_statics)?;
+        fx.emit_init_func_statics(init_statics, &[])?;
         let r = fx.b.call(main, &[(TY_I64, ps[0]), (TY_I64, ps[1])], Some(TY_I64)).unwrap();
         fx.b.ret_val(TY_I64, r);
         fx.b.block();
@@ -873,32 +895,65 @@ impl Fx<'_, '_, '_> {
         let mut fx = Fx::new(cx, m, fid, tb, vec![]);
         let ps = fx.b.params(&[TY_I64, TY_I64]);
         fx.begin_body();
-        let p = fx.tmp(TY_PTR);
-        for &(f, off, t) in inits {
-            let tl = fx.tl(t)?;
-            let dst = Pl { b: Base::Ptr(p), off: 0, meta: None };
-            if Abi::of(&tl) == Abi::Ind {
-                fx.b.global_addr(p, false, off);
-                fx.sret_dst = Some((t, dst));
-                let _ = fx.emit_call(crate::call::Target::Direct(f), &[], t)?;
-                fx.sret_dst = None;
-            } else {
-                let v = fx.emit_call(crate::call::Target::Direct(f), &[], t)?;
-                fx.b.global_addr(p, false, off);
-                fx.store_v(dst, v, &tl);
-            }
-        }
+        fx.emit_static_inits(inits)?;
         let r = fx.b.call(main, &[(TY_I64, ps[0]), (TY_I64, ps[1])], Some(TY_I64)).unwrap();
         fx.b.ret_val(TY_I64, r);
         fx.b.block();
         fx.finish()?;
         Ok(())
     }
+
+    /// Runs the initializers of statics (`inits` of `build_entry`).
+    fn emit_static_inits(&mut self, inits: &[(FuncId, u32, u32)]) -> R<()> {
+        let p = self.tmp(TY_PTR);
+        for &(f, off, t) in inits {
+            let tl = self.tl(t)?;
+            let dst = Pl { b: Base::Ptr(p), off: 0, meta: None };
+            if Abi::of(&tl) == Abi::Ind {
+                self.b.global_addr(p, false, off);
+                self.sret_dst = Some((t, dst));
+                let _ = self.emit_call(crate::call::Target::Direct(f), &[], t)?;
+                self.sret_dst = None;
+            } else {
+                let v = self.emit_call(crate::call::Target::Direct(f), &[], t)?;
+                self.b.global_addr(p, false, off);
+                self.store_v(dst, v, &tl);
+            }
+        }
+        Ok(())
+    }
+
+    /// What a library does when it is loaded (`ModuleBuf::init_array`): the initializers of its statics (`inits`), then
+    /// its constructors, which get what the loader gives (argc, argv, envp and, on macOS, apple and the program's vars).
+    pub fn build_library_init(
+        cx: &mut Cx<'_>,
+        m: &mut ModuleBuf,
+        fid: FuncId,
+        inits: &[(FuncId, u32, u32)],
+        ctors: &[u32],
+    ) -> R<()> {
+        let tb = std::sync::Arc::new(concorde_check::typed::TypedBody::default());
+        let mut fx = Fx::new(cx, m, fid, tb, vec![]);
+        let args = fx.b.params(&[TY_I64; 5]).into_iter().map(|p| (TY_I64, p)).collect::<Vec<_>>();
+        fx.begin_body();
+        fx.emit_static_inits(inits)?;
+        fx.emit_init_func_statics(ctors, &args)?;
+        fx.b.ret();
+        fx.b.block();
+        fx.finish()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_init_link_section, is_rooted_link_section};
+    use super::{init_priority, is_init_link_section, is_rooted_link_section};
+
+    #[test]
+    fn constructors_with_a_number_run_first() {
+        let mut s = ["__DATA,__mod_init_func", ".init_array", ".init_array.200", ".ctors.65435", ".init_array.00099"];
+        s.sort_by_key(|s| init_priority(s));
+        assert_eq!(s, [".init_array.00099", ".ctors.65435", ".init_array.200", "__DATA,__mod_init_func", ".init_array"]);
+    }
 
     #[test]
     fn rooted_link_sections_cover_macho_and_elf_init_and_metadata() {

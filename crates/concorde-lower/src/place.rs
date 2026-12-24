@@ -129,6 +129,21 @@ impl Fx<'_, '_, '_> {
         self.b.konst_new(ty, v)
     }
 
+    /// `pl`, whose address goes into a raw pointer: `&raw mut local.field` may step back to the whole of `local`. The
+    /// optimizer takes a frame address for the start of all it leads to, so such an address is a step from the start of
+    /// the object. (References may not leave their field.)
+    pub fn raw_base(&mut self, pl: Pl) -> Pl {
+        if pl.off == 0
+            || matches!(pl.b, Base::Ptr(_))
+            || self.cx.ceval.mode
+            || !self.cx.opt_policy().mid_opt.any()
+        {
+            return pl;
+        }
+        let whole = self.addr(Pl { off: 0, ..pl });
+        Pl { b: Base::Ptr(whole), ..pl }
+    }
+
     /// Pointer to the place. The address of a coroutine object escapes: a borrow (`addr_as` for one whose use is
     /// known).
     pub fn addr(&mut self, p: Pl) -> Slot {
@@ -159,8 +174,8 @@ impl Fx<'_, '_, '_> {
             }
             Base::Ptr(s) if p.off == 0 => s,
             Base::Ptr(s) => {
-                let d = self.tmp(TY_PTR);
-                self.b.imm(OP_ADDI, TY_I64, d, s, p.off);
+                let (d, ty) = (self.tmp(TY_PTR), self.step_ty());
+                self.b.imm(OP_ADDI, ty, d, s, p.off);
                 d
             }
         }
@@ -360,11 +375,18 @@ impl Fx<'_, '_, '_> {
         if !nonnull {
             return Err(format!("box pointer field of type {}", self.cx.show(ty)));
         }
+        let from = self.b.m.n_ops;
         let ptr = if self.cx.is_unsized(inner) {
             let (d, m) = self.load_fat(p);
+            if matches!(p.b, Base::Ptr(_)) {
+                self.note_ptr(from, d);
+            }
             Pl { b: Base::Ptr(d), off: 0, meta: Some(m) }
         } else {
             let d = self.ld(p, TY_PTR);
+            if matches!(p.b, Base::Ptr(_)) {
+                self.note_ptr(from, d);
+            }
             Pl { b: Base::Ptr(d), off: 0, meta: None }
         };
         Ok((ptr, inner))

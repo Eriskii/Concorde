@@ -672,7 +672,7 @@ impl Fx<'_, '_, '_> {
         );
         let saved_edition = std::mem::replace(&mut self.edition, edition);
         (self.extending, self.place_ext, self.term_block, self.super_ext, self.hold_temps, self.promote_base) =
-            (false, false, false, false, false, false);
+            (false, crate::fx::Under::Value, false, false, false, false);
 
         let scope_depth = self.scopes.len();
         let marks = (self.temps.len(), self.arg_ents.len());

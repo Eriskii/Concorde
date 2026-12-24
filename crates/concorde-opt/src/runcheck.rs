@@ -909,6 +909,7 @@ impl Run<'_, '_> {
         let f = self.f;
         // (A value nobody has computed is undefined, not 0: that is what a use its definition does not reach gets.)
         let mut vals = vec![V::undef(128); f.val_ty.len()];
+        let any_nonnull = !f.nonnull.is_empty();
         let (mut at, mut from) = (BlockId::ENTRY, BlockId::INVALID);
         let mut moves = vec![];
         'blocks: loop {
@@ -932,7 +933,18 @@ impl Run<'_, '_> {
             for inst in &b.insts {
                 self.m.burn(1)?;
                 match self.step(inst, &mut vals)? {
-                    Then::Go => {}
+                    Then::Go if !any_nonnull => {}
+                    Then::Go => {
+                        let mut zero = None;
+                        inst.for_each_def(|v| {
+                            if f.nonnull.contains(v) && vals[v.index()].v == 0 {
+                                zero = Some(v);
+                            }
+                        });
+                        if let Some(v) = zero {
+                            return ub(format!("v{} is 0, which its Rust type does not allow", v.0));
+                        }
+                    }
                     Then::To(pad) => {
                         (from, at) = (at, pad);
                         continue 'blocks;
@@ -1079,6 +1091,7 @@ impl Run<'_, '_> {
     }
 
     fn step(&mut self, inst: &Inst, vals: &mut [V]) -> Res<Then> {
+        let from = inst.address_step().map(|s| vals[s.1.index()].v);
         let get = |v: Val| vals[v.index()];
         let (dst, v) = match *inst {
             Inst::Const { dst, ty, val } => (dst, imm_of(ty, val)),
@@ -1386,7 +1399,9 @@ impl Run<'_, '_> {
                 (dst, sum.cut(dst_ty.bits()))
             }
         };
-        vals[dst.index()] = v;
+        // No object ends at address 0: a step that does has no value (`Inst::address_step`).
+        let nowhere = from.is_some_and(|p| p != 0) && v.u == 0 && v.v == 0;
+        vals[dst.index()] = if nowhere { V::undef(64) } else { v };
         Ok(Then::Go)
     }
 

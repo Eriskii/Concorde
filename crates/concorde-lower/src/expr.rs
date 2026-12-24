@@ -89,7 +89,10 @@ impl Fx<'_, '_, '_> {
         if tl.size == 0 && !(p.meta.is_some() && tl.l.is_unsized()) {
             V::Zst
         } else if let Some(ty) = tl.sc {
-            V::Sc(self.ld(p, ty), ty)
+            let from = self.b.m.n_ops;
+            let s = self.ld(p, ty);
+            self.note_loaded(from, p, s, tl);
+            V::Sc(s, ty)
         } else {
             V::Mem(p)
         }
@@ -146,7 +149,12 @@ impl Fx<'_, '_, '_> {
         if self.cx.is_fat(t) {
             match v {
                 V::Mem(p) => {
+                    let from = self.b.m.n_ops;
                     let (d, m) = self.load_fat(p);
+                    if self.nonnull {
+                        let tl = self.tl(t)?;
+                        self.note_loaded(from, p, d, &tl);
+                    }
                     Ok((d, Some(m)))
                 }
                 V::Sc(s, TY_I128) => {
@@ -290,7 +298,10 @@ impl Fx<'_, '_, '_> {
                     && dt == ty
                 {
                     self.sc_dest = None;
-                    return Ok((V::Sc(self.ld_into(p, ty, s), ty), t));
+                    let from = self.b.m.n_ops;
+                    self.ld_into(p, ty, s);
+                    self.note_loaded(from, p, s, &tl);
+                    return Ok((V::Sc(s, ty), t));
                 }
                 Ok((self.load_v(p, &tl), t))
             }
@@ -569,7 +580,7 @@ impl Fx<'_, '_, '_> {
     /// of a method call or a call's argument inside them is an ordinary temporary (`let v = (D(1).len(), ..)` dropped
     /// `D(1)` at the end of the scope instead of the statement).
     pub fn expr_raw(&mut self, n: u32) -> R<V> {
-        let pe = std::mem::replace(&mut self.place_ext, false);
+        let pe = std::mem::replace(&mut self.place_ext, crate::fx::Under::Value);
         let r = if !self.extending || self.extending_expr(n)? {
             self.expr_kind(n)
         } else {

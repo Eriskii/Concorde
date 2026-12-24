@@ -156,9 +156,44 @@ pub fn select_device() -> Result<Device, String> {
     if simulate_headless_vm() {
         return Err("No Apple Metal GPU device available (CONCORDE_SIMULATE_HEADLESS_VM=1)".to_string());
     }
+    if let Some(d) = ask_again(best_listed, in_virtual_machine) {
+        return Ok(d);
+    }
+    if !in_virtual_machine() {
+        eprintln!("concorde: note: macOS lists no GPU, and has not for {} ms", WAITS_MS.iter().sum::<u64>());
+    }
+    Err("No Apple Metal GPU device available".to_string())
+}
+
+/// Every Mac has a GPU, but on a busy one Metal has been seen to list none for a moment. Whoever took that for a machine
+/// without one would do the whole build on the CPU.
+const WAITS_MS: [u64; 6] = [10, 20, 40, 80, 160, 320];
+
+/// What `list` gives, asked again after each of `WAITS_MS` as long as that is nothing, unless there may really be none.
+fn ask_again<T>(mut list: impl FnMut() -> Option<T>, may_have_none: impl Fn() -> bool) -> Option<T> {
+    let first = list();
+    if first.is_some() || may_have_none() {
+        return first;
+    }
+    WAITS_MS.iter().find_map(|&ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        list()
+    })
+}
+
+fn in_virtual_machine() -> bool {
+    let (mut v, mut len) = (0i32, size_of::<i32>());
+    // SAFETY: writes at most `len` bytes to `v`.
+    let r = unsafe {
+        libc::sysctlbyname(c"kern.hv_vmm_present".as_ptr(), (&raw mut v).cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    r == 0 && v != 0
+}
+
+fn best_listed() -> Option<Device> {
     let all = MTLCopyAllDevices();
     if all.count() == 1 {
-        return Ok(all.objectAtIndex(0));
+        return Some(all.objectAtIndex(0));
     }
     let mut best: Option<(u32, Device)> = None;
     for i in 0..all.count() {
@@ -168,8 +203,28 @@ pub fn select_device() -> Result<Device, String> {
             best = Some((s, d));
         }
     }
-    match best {
-        Some((_, d)) => Ok(d),
-        None => MTLCreateSystemDefaultDevice().ok_or_else(|| "No Apple Metal GPU device available".to_string()),
+    best.map(|(_, d)| d).or_else(|| MTLCreateSystemDefaultDevice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mac_that_lists_no_gpu_for_a_moment_is_asked_again() {
+        let asked = std::cell::Cell::new(0);
+        let list = |from: usize| {
+            let asked = &asked;
+            asked.set(0);
+            move || {
+                asked.set(asked.get() + 1);
+                (asked.get() > from).then_some("gpu")
+            }
+        };
+        assert_eq!((ask_again(list(0), || unreachable!()), asked.get()), (Some("gpu"), 1));
+        assert_eq!((ask_again(list(2), || false), asked.get()), (Some("gpu"), 3));
+        assert_eq!((ask_again(list(99), || false), asked.get()), (None, 1 + WAITS_MS.len()));
+        // A virtual machine may have none: no waiting there.
+        assert_eq!((ask_again(list(2), || true), asked.get()), (None, 1));
     }
 }

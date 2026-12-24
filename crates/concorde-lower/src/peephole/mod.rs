@@ -627,6 +627,13 @@ pub(crate) fn optimize_and_prune_reachable_ex(
     if nf == 0 || (!do_prune_lsda && !do_peephole) {
         return;
     }
+    if skip_stencil_regalloc {
+        // (An `OP_PTRIDX` by a constant becomes an `OP_ADDI` of type `TY_PTR`.)
+        m.has_nonnull = true;
+    } else if m.has_nonnull {
+        m.clear_nonnull(0..n_ops);
+        m.has_nonnull = false;
+    }
 
     let may_unwind: Vec<bool> =
         if do_prune_lsda && plan.live.iter().zip(&plan.pads).any(|(&l, &p)| l && p) {

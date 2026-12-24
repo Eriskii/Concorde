@@ -212,7 +212,8 @@ impl Fx<'_, '_, '_> {
                 let base = self.addr(pl);
                 let o = self.konst(TY_I64, off as u64);
                 let o = self.align_up(o, a);
-                let p = self.b.bin_new(OP_ADD, TY_I64, base, o);
+                let ty = self.step_ty();
+                let p = self.b.bin_new(OP_ADD, ty, base, o);
                 return Ok(Pl { b: crate::fx::Base::Ptr(p), off: 0, meta: Some(m) });
             }
             if self.cx.is_unsized(tys[fi]) {

@@ -1,5 +1,7 @@
+//@ linux-lib: libz.so.1
 // A native library besides libSystem: `#[link(name = "z")]` is `/usr/lib/libz.dylib` (here from the shared cache), which
-// the executable loads (`LC_LOAD_DYLIB`) and its imports bind to (ordinal 2). Foreign fns the program defines itself
+// the executable loads (`LC_LOAD_DYLIB`) and its imports bind to (ordinal 2). On Linux it is the `libz.so` of a `-L`
+// folder, which the executable asks for by the name in it (`libz.so.1`). Foreign fns the program defines itself
 // (`#[no_mangle]`, `#[export_name]`) are called directly, as the linker binds them.
 use std::ffi::{CStr, c_char, c_uint, c_ulong};
 

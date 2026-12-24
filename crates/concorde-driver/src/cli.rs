@@ -361,7 +361,8 @@ fn parse_lib_search(args: &[String]) -> (Vec<String>, Vec<String>) {
     (lib_dirs, framework_dirs)
 }
 
-/// Parses `-l [KIND[:MODIFIERS]=]NAME[:SUFFIX]` into `(libs, frameworks)` (ignoring `link-arg` and `raw-dylib`).
+/// Parses `-l [KIND[:MODIFIERS]=]NAME[:SUFFIX]` into `(libs, frameworks)` (ignoring `link-arg` and `raw-dylib`). Of the
+/// kinds of library only `static=NAME` is kept.
 fn parse_link_libs(args: &[String]) -> (Vec<String>, Vec<String>) {
     let (mut libs, mut frameworks) = (vec![], vec![]);
     for val in flag_values(args, "-l") {
@@ -370,7 +371,11 @@ fn parse_link_libs(args: &[String]) -> (Vec<String>, Vec<String>) {
             continue;
         }
         let name = rest.split(':').next().unwrap_or(rest).to_string();
-        if kind == "framework" { frameworks.push(name); } else { libs.push(name); }
+        match kind {
+            "framework" => frameworks.push(name),
+            "static" => libs.push(format!("static={name}")),
+            _ => libs.push(name),
+        }
     }
     (libs, frameworks)
 }
@@ -1342,7 +1347,7 @@ mod tests {
             "-F", "/Library/Frameworks", "-F", "unsafe_code",
         ]);
         let (libs, frameworks) = parse_link_libs(&a);
-        assert_eq!(libs, vec!["objc", "z", "foo", "system_blocks"]);
+        assert_eq!(libs, vec!["objc", "z", "static=foo", "system_blocks"]);
         assert_eq!(frameworks, vec!["AppKit", "Metal", "QuartzCore"]);
         let (lib_dirs, fw_dirs) = parse_lib_search(&a);
         assert_eq!(lib_dirs, vec!["/tmp/lib", "/usr/lib/system"]);

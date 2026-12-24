@@ -31,6 +31,16 @@ function (C signature `main(argc, argv) -> int`; dyld calls it through `LC_MAIN`
 shift of `PtrIdx`. Block ids, function ids and import ids are global `u32`s the frontend allocates (a scan over
 per-function counts gives them in parallel).
 
+From `-O1` on, `FLAG_NONNULL` on a `Load`, `Param` or `RetVal` of 8 bytes says that the word is not 0 because of its Rust
+type (`concorde-lower/src/nonnull.rs`; `ModuleBuf::has_nonnull`: some op may have it). Only `concorde-opt` reads it; it
+is removed again before a stencil is chosen (`clear_nonnull`), which would read the bit as part of a register number.
+
+Also from `-O1` on, the type of an addition to a pointer says where it may lead. An `Add` or `AddI` of type `Ptr` (its
+`b` is an `I64` distance) and a `PtrIdx` stay inside of the object, or get to its end: a field, an element, `ptr::add`.
+No object ends at address 0, so their result is not null if the pointer is not. An `Add` of type `I64` is plain
+arithmetic that may wrap around: `wrapping_add`. No pass may make the first of the second (`Inst::address_step` in
+`concorde-opt` is the one place with this rule). There are no stencils of type `Ptr`: `clear_nonnull` makes them `I64`.
+
 A function is `Prologue`, ops, and terminators. A block is a run of ops that ends in `Br`, `Ret*` or `Trap`;
 `Jmp*` ops are conditional exits *inside* a block and must be followed (eventually, in the same block) by a
 terminator that handles the fall-through. A block is entered only at its first op, which `block_first_op` names.
@@ -136,7 +146,7 @@ through chained fixups (`LC_DYLD_CHAINED_FIXUPS`), the GOT lives in `__DATA_CONS
 | `FuncAddr` | PTR | s | F | - | `d = &function` |
 | `Load` | any | s | s(ptr) | byte off | `d = *(ty*)(a + b)`; `b` multiple of access size < 4096 * size |
 | `Store` | any | s(ptr) | s | byte off | `*(ty*)(d + b) = a` |
-| `PtrIdx` | I64 | s | s(ptr) | s(idx) | `d = a + (b << sub)`, `sub` 0..4 |
+| `PtrIdx` | I64 | s | s(ptr) | s(idx) | `d = a + (b << sub)`, `sub` 0..4; for `concorde-opt` a step inside of the object `a` points into, or to its end (Rust's `ptr::add`): not 0 if `a` is not. Wrapping arithmetic is `Mul` and `Add` from `-O1` on |
 | `Add Sub Mul And Or Xor` | I8..I128 | s | s | s | wrapping; I128 included |
 | `Shl LShr AShr` | I8..I64 | s | s | s | shift amount must be < bit width (frontend inserts the Rust overflow check) |
 | `UDiv SDiv URem SRem` | I8..I64 | s | s | s | divisor must be non-zero (frontend checks and panics); I128 via `__udivti3` & co through `CallExt` |

@@ -8,7 +8,7 @@ use std::process::Command;
 
 use common::{assert_has_all, assert_has_none, build_dso_unwind_module, inspect_elf, llvm_tool, run_tool};
 use concorde_codegen::builder::FuncBuilder;
-use concorde_codegen::elf::{ElfConfig, compile_bytes};
+use concorde_codegen::elf::{ElfArch, ElfConfig, compile_bytes};
 use concorde_codegen::ir::{Caps, LPAD_CATCH, ModuleBuf, RelocTarget};
 use concorde_codegen::opcodes::*;
 use concorde_gpu::MetalContext;
@@ -334,7 +334,7 @@ fn elf64_static_archive_link_aarch64_and_x86_64_and_static_pie() {
         }
         m.entry_func = main_fn.0;
         m.names = vec!["main".into()];
-        m.static_archives.push(ar_path.clone());
+        m.link_files.push(ar_path.clone());
 
         // 1. Dynamic PIE with `.a` statically linked in: `c_outer` must NOT appear in `.dynsym`!
         let (dyn_bytes, _) = compile_bytes(&mut m, cfg_dyn).expect("compile ELF64 with .a");
@@ -385,13 +385,90 @@ fn elf64_static_archive_link_aarch64_and_x86_64_and_static_pie() {
             b.finish();
         }
         app_m.entry_func = app_main.0;
-        app_m.static_archives.push(lib_ar_path);
+        app_m.link_files.push(lib_ar_path);
         let (rt_bytes, _) = compile_bytes(&mut app_m, cfg_spie).expect("round-trip static-PIE link");
         let (ro_rt, _) = inspect_elf(&rt_bytes, &format!("rt_{tag}"), &[]);
         assert_has_none(&ro_rt, &["PT_INTERP", "concorde_lib_add"], "round-trip static-PIE");
 
         let _ = std::fs::remove_dir_all(ar_path.parent().unwrap());
     }
+}
+
+/// Shared libraries among `link_files`: the program asks for one if it uses something of it, before the system's.
+#[test]
+fn elf64_shared_libraries_are_needed_where_used() {
+    use concorde_codegen::libout::compile_elf_cdylib_collect;
+    let ctx = MetalContext::empty().expect("MetalContext");
+    let dir = std::env::temp_dir().join(format!("concorde_elf_needed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (lib_cfg, cfg, bare, tag) in [
+        (ElfConfig::AARCH64_LINUX_CDYLIB, ElfConfig::AARCH64_LINUX_GNU, ElfConfig::AARCH64_NONE, "a64"),
+        (ElfConfig::X86_64_LINUX_CDYLIB, ElfConfig::X86_64_LINUX_GNU, ElfConfig { arch: ElfArch::X86_64, ..ElfConfig::AARCH64_NONE }, "x86"),
+    ] {
+        let dir = dir.join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One function without arguments that returns what `import` does, or a number.
+        let module = |export: Option<&str>, import: Option<&str>| {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+            let f = m.declare_func();
+            let imp = import.map(|n| m.import(n));
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let _ = b.block();
+            let v = match imp {
+                Some(imp) => b.call_ext(imp, &[], Some(TY_I64)).unwrap(),
+                None => b.konst_new(TY_I64, 7),
+            };
+            b.ret_val(TY_I64, v);
+            b.finish();
+            m.entry_func = if export.is_some() { u32::MAX } else { f.0 };
+            if let Some(name) = export {
+                m.add_export(name, f);
+            }
+            m
+        };
+        let mut files = vec![];
+        for (file, export) in [("libused.so", "from_used"), ("libidle.so", "from_idle"), ("libuser.so", "from_user")] {
+            // (The last one uses the first: an undefined symbol there is not a definition.)
+            let mut m = module(Some(export), (file == "libuser.so").then_some("from_used"));
+            let path = dir.join(file);
+            compile_elf_cdylib_collect(&mut m, lib_cfg, path.to_str().unwrap(), None).expect("a library");
+            files.push(path);
+        }
+        let mut m = module(None, Some("from_used"));
+        m.link_files = vec![files[1].clone(), files[2].clone(), files[0].clone()];
+        m.dylibs = vec!["libresolv.so.2".into()];
+        let (exe, _) = compile_bytes(&mut m, cfg).expect("a program");
+        let (ro, _) = inspect_elf(&exe, &format!("needed_{tag}"), &[]);
+        let needed: Vec<&str> =
+            ro.lines().filter_map(|l| l.split_once("Shared library: [")?.1.split(']').next()).collect();
+        assert_eq!(needed, ["libused.so", "libresolv.so.2", "libc.so.6", "libm.so.6", "libgcc_s.so.1"]);
+
+        // A name that nothing defines: in our code (unless it is weak), and in C code.
+        let undefined =
+            |m: &mut ModuleBuf| compile_bytes(m, cfg).map(drop).map_err(|e| e.contains("undefined symbols: "));
+        let mut lone = module(None, Some("from_used"));
+        lone.link_files = files[1..].to_vec();
+        assert_eq!(undefined(&mut lone), Err(true));
+        lone.weak_imports.push("from_used".into());
+        assert_eq!(undefined(&mut lone), Ok(()));
+        for (weak, want) in [("", Err(true)), ("__attribute__((weak))", Ok(()))] {
+            let (src, obj) = (dir.join("undefined.c"), dir.join("undefined.o"));
+            let code = format!("long gone(void) {weak}; long in_c(void) {{ return gone ? gone() : 7; }}");
+            std::fs::write(&src, code).unwrap();
+            let triple = if tag == "a64" { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
+            let mut cc = Command::new("/usr/bin/clang");
+            cc.args(["-target", triple, "-O2", "-w", "-fPIC", "-c"]).arg(&src).arg("-o").arg(&obj);
+            assert!(cc.status().expect("run clang").success());
+            let mut m = module(None, Some("in_c"));
+            m.link_files = vec![obj];
+            assert_eq!(undefined(&mut m), want, "{tag}: `gone` {weak}");
+        }
+
+        let other = if tag == "a64" { ElfConfig::X86_64_LINUX_GNU } else { ElfConfig::AARCH64_LINUX_GNU };
+        assert!(compile_bytes(&mut m, other).is_err(), "a library for another processor");
+        assert!(compile_bytes(&mut m, bare).unwrap_err().contains("no shared libraries"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn build_ffi_lib_module(ctx: &MetalContext, macho: bool) -> ModuleBuf {

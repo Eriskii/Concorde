@@ -28,6 +28,17 @@ pub struct Pl {
     pub meta: Option<Slot>,
 }
 
+/// What the place being lowered is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Under {
+    /// It is read or written.
+    Value,
+    /// It is the operand of a `&`.
+    Ref,
+    /// It is the operand of a `&raw` ([`Fx::raw_base`]).
+    Raw,
+}
+
 /// Active inlined callee frame (`inline.rs`): redirects early `return` to `ret_dst` + `exit_blk`.
 #[derive(Clone, Copy, Debug)]
 pub struct InlineFrame {
@@ -226,7 +237,7 @@ pub struct Fx<'c, 'a, 'm> {
     pub lflag: FxMap<u32, Slot>,
     pub temps: Vec<DropEnt>,
     pub extending: bool,
-    pub place_ext: bool,
+    pub place_ext: Under,
     pub extend_to: usize,
     pub ext_at: Option<(usize, usize)>,
     pub reg_temp_flag: Slot,
@@ -299,6 +310,8 @@ pub struct Fx<'c, 'a, 'm> {
     pub sc_dest: Option<(u32, Slot, u8)>,
     pub sret_dst: Option<(u32, Pl)>,
     pub sc_call_dst: Option<(u32, Slot)>,
+    /// Optimizing: words that cannot be 0 are marked (`nonnull.rs`).
+    pub nonnull: bool,
     /// Named-local tail NRVO target `(pat_node, dst_place)` armed by `block_expr` for a single simple `let`.
     pub nrvo_local: Option<(u32, Pl)>,
     pub built_args: Vec<Pl>,
@@ -331,7 +344,8 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     ) -> Self {
         let out_args = out_args_for(cx.target.arch == concorde_load::Arch::X86_64);
         let mut b = FuncBuilder::new(m, fid, out_args);
-        if !cx.ceval.mode && cx.opt_policy().mid_opt.any() {
+        let nonnull = !cx.ceval.mode && cx.opt_policy().mid_opt.any();
+        if nonnull {
             b.enable_frame_objs();
         }
         let fr_top = out_args + cx.small_reserve;
@@ -363,7 +377,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             lflag: sc.lflag,
             temps: sc.temps,
             extending: false,
-            place_ext: false,
+            place_ext: Under::Value,
             extend_to: 0,
             ext_at: None,
             reg_temp_flag: 0,
@@ -433,6 +447,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             sc_dest: None,
             sret_dst: None,
             sc_call_dst: None,
+            nonnull,
             nrvo_local: None,
             built_args: sc.built_args,
             inline_scratch: sc.inline_scratch,

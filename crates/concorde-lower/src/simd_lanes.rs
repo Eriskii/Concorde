@@ -324,7 +324,7 @@ impl Fx<'_, '_, '_> {
                 let sz = self.tl(pointee)?.size;
                 for i in 0..n as u32 {
                     let (p, k) = (self.ld(ins[0].at(8 * i), TY_PTR), self.ld(ins[1].at(8 * i), TY_I64));
-                    let q = self.scaled_ptr(p, k, sz);
+                    let q = self.wrapping_ptr(p, k, sz);
                     self.st(out.at(8 * i), TY_PTR, q);
                 }
             }

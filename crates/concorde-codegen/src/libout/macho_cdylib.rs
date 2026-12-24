@@ -16,7 +16,7 @@ use crate::strip::Funcs;
 use crate::unwind::{ENC_LSDA, ENC_PERSONALITY1};
 
 use super::{
-    Buf, DualCodePlan, LiveFn, MachoDataPlan, align_up, build_lsda_table, build_macho_unwind_info, collect_live_fns,
+    Buf, DualCodePlan, LiveFn, MachoDataPlan, S_MOD_INIT_FUNC_POINTERS, align_up, build_lsda_table, build_macho_unwind_info, collect_live_fns,
     compact_unwind_encoding, compact_unwind_entries, ensure_macho_sym, macho_unwind_info_len, plan_macho_data,
     push_section, push_segment, push_uleb, uleb_len, write_or_return,
 };
@@ -448,7 +448,10 @@ pub(super) fn compile_macho_cdylib_inner(
     let got_bytes = m.imports.len() as u64 * 8;
     let n_tsect = 1 + u32::from(ro_present) + u32::from(has_unwind) + u32::from(has_lsda);
     let n_gsect = u32::from(got_bytes > 0);
-    let n_dsect = u32::from(!m.data.is_empty())
+    // (The constructors' pointers are the end of the data.)
+    let data_len = m.init_array.map_or(m.data.len() as u64, u64::from);
+    let n_dsect = u32::from(data_len > 0)
+        + u32::from(m.init_array.is_some())
         + u32::from(dplan.tvars_size > 0)
         + u32::from(dplan.tdata_size > 0)
         + u32::from(dplan.tbss_size > 0);
@@ -606,8 +609,12 @@ pub(super) fn compile_macho_cdylib_inner(
         push_section(&mut hdr, "__got", "__DATA_CONST", got_off, got_bytes, got_off as u32, 3, 6);
     }
     push_segment(&mut hdr, "__DATA", data_off, data_seg_size, data_off, data_file_size, 3, n_dsect, 0);
-    if !m.data.is_empty() {
-        push_section(&mut hdr, "__data", "__DATA", data_off, m.data.len() as u64, data_off as u32, 4, 0);
+    if data_len > 0 {
+        push_section(&mut hdr, "__data", "__DATA", data_off, data_len, data_off as u32, 4, 0);
+    }
+    if m.init_array.is_some() {
+        let (at, len) = (data_off + data_len, m.data.len() as u64 - data_len);
+        push_section(&mut hdr, "__mod_init_func", "__DATA", at, len, at as u32, 3, S_MOD_INIT_FUNC_POINTERS);
     }
     if dplan.tvars_size > 0 {
         push_section(&mut hdr, "__thread_vars", "__DATA", data_off + dplan.tvars_off as u64, dplan.tvars_size as u64, (data_off + dplan.tvars_off as u64) as u32, 4, 0x13);

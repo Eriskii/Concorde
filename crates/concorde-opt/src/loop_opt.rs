@@ -710,9 +710,7 @@ fn is_licm_pure(inst: &Inst) -> bool {
         | Inst::PtrIdx { .. }
         | Inst::VecSplat { .. } => true,
         Inst::IntBin { op, .. } => !matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem),
-        Inst::IntBinImm { op, imm, .. } => {
-            !matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem) || imm != 0
-        }
+        Inst::IntBinImm { ty, op, imm, .. } => !op.may_trap_by(ty, imm),
         _ => false,
     }
 }
@@ -1175,7 +1173,9 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                     keep
                 });
             }
+            let from = f.blocks[pre.index()].insts.len();
             f.blocks[pre.index()].insts.extend(hoisted_insts);
+            f.forget_nonnull(pre, from);
             if !load_remap.is_empty() {
                 for b in &mut f.blocks {
                     for phi in &mut b.phis {
@@ -2811,7 +2811,8 @@ fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<
         };
 
         for phi in &f.blocks[hdr.index()].phis {
-            if !matches!(phi.ty, Ty::I32 | Ty::I64 | Ty::Ptr) || phi.args.len() < 2 {
+            // (Nobody multiplies an address, and its multiples are none: `Inst::address_step`.)
+            if !matches!(phi.ty, Ty::I32 | Ty::I64) || phi.args.len() < 2 {
                 continue;
             }
             // Must have exactly one latch incoming edge and at least one outside incoming edge.
@@ -3524,7 +3525,8 @@ fn try_unroll_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
     let ulim_op = if uiv.is_down { IntBinOp::Add } else { IntBinOp::Sub };
     f.blocks[unroll_pre.index()].insts.extend([
         Inst::IntBinImm { dst: rem, ty: uiv.ty, op: IntBinOp::And, lhs: trip, imm: (k as u64) - 1 },
-        Inst::IntBin { dst: u_limit, ty: uiv.ty, op: ulim_op, lhs: limit_val, rhs: rem },
+        // (Plain arithmetic also for a pointer: `Inst::address_step`.)
+        Inst::IntBin { dst: u_limit, ty: if uiv.ty == Ty::Ptr { Ty::I64 } else { uiv.ty }, op: ulim_op, lhs: limit_val, rhs: rem },
     ]);
     let u_trips = if iv_unused_in_body {
         let ut = f.new_val(uiv.ty);

@@ -130,8 +130,8 @@ impl Fx<'_, '_, '_> {
                         let payload_ptr = if off == 0 {
                             p
                         } else {
-                            let d = self.tmp(TY_PTR);
-                            self.b.imm(OP_ADDI, TY_I64, d, p, off);
+                            let (d, ty) = (self.tmp(TY_PTR), self.step_ty());
+                            self.b.imm(OP_ADDI, ty, d, p, off);
                             d
                         };
                         return Ok(Some(V::Sc(self.mask_ptr_by_bit64(payload_ptr, vi), TY_PTR)));

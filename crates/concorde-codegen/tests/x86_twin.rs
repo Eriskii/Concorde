@@ -1803,6 +1803,7 @@ fn x86_direct_reg_exhaustive_and_size_check() {
 
     // 2. x86_64 GPU == CPU BIT-FOR-BIT!
     let cfg = ElfConfig { dead_strip: false, ..ElfConfig::X86_64_LINUX_GNU };
+    m.imports[imp_write.0 as usize] = "write".into();
     let (cpu_elf, tm_cpu) = compile_bytes(&mut m, cfg).expect("x86 CPU ELF");
     let (gpu_elf, _) = compile_bytes_gpu(&mut m, cfg, Some(&mut ctx)).expect("x86 GPU ELF");
     assert_eq!(gpu_elf, cpu_elf, "GPU != CPU on exhaustive direct-reg test!");
@@ -2101,9 +2102,11 @@ fn x86_randir_120_programs_match_gpu_and_native_arm64() {
 
     // 2. x86_64 GPU == CPU BIT-FOR-BIT on both Linux ELF64 and Darwin Mach-O!
     let cfg = ElfConfig { dead_strip: false, ..ElfConfig::X86_64_LINUX_GNU };
+    m.imports[imp_write.0 as usize] = "write".into();
     let (cpu_elf, tm_elf) = compile_bytes(&mut m, cfg).expect("randir x86 CPU ELF");
     let (gpu_elf, _) = compile_bytes_gpu(&mut m, cfg, Some(&mut ctx)).expect("randir x86 GPU ELF");
     assert_eq!(gpu_elf, cpu_elf, "GPU != CPU on 120-program randir ELF!");
+    m.imports[imp_write.0 as usize] = "_write".into();
 
     let (cpu_macho, _) = compile_macho_bytes(&m, "randir120", false, false, None).expect("randir x86 CPU Mach-O");
     let (gpu_macho, _) =
@@ -2209,7 +2212,7 @@ long c_outer(long a, long idx) {
     }
     m.entry_func = f_main.0;
     m.add_export("concorde_cb", f_cb);
-    m.static_archives.push(ar);
+    m.link_files.push(ar);
 
     let cfg = ElfConfig { static_pie: true, ..ElfConfig::X86_64_LINUX_MUSL };
     let (cpu_elf, _) = compile_bytes(&mut m, cfg).expect("x86 static-PIE CPU");

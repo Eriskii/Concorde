@@ -18,9 +18,9 @@
 
 use crate::ir::{AtomicRmwOp, FltBinOp, GlobalKind, SlotId, VecBinOp};
 use crate::x64::mir::{
-    ALLOC_XMMS, CALLEE_SAVED_GPRS, R10, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP,
-    SCRATCH_GPR, SCRATCH_XMM, X64AluOp, X64CallTarget, X64CopyMove, X64Func, X64Inst, X64Mem, X64MemSize, X64Reg,
-    X64RegClass, X64UnaryOp, callee_saved_bit,
+    ALLOC_XMMS, CALLEE_SAVED_GPRS, CALLER_SAVED_GPR_MASK, CALLER_SAVED_XMM_MASK, R10, R12, R13, R14, R15, R8, R9, RAX,
+    RBP, RBX, RCX, RDI, RDX, RSI, RSP, SCRATCH_GPR, SCRATCH_XMM, X64AluOp, X64CallTarget, X64CopyMove, X64Func,
+    X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64UnaryOp, callee_saved_bit,
 };
 
 /// Allocatable caller-saved GPRs (`r10, r9, r8` scratch/high-arg first, `rsi, rdi, rax` hottest ABI arg/ret regs
@@ -83,6 +83,7 @@ struct Interval {
     range_off: u32,
     range_len: u32,
     weight: f64,
+    /// No caller-saved register survives the calls it lives across.
     crosses_call: bool,
     used_in_hot: bool,
     is_remat: bool,
@@ -876,6 +877,13 @@ fn sink_backedge_phi_defs(mf: &mut X64Func, n_vregs: usize, n_words: usize, live
     }
 }
 
+/// Whether no register of `class` that a call may overwrite survives all the calls with these clobber masks together:
+/// a value that lives across them needs a callee-saved register (vector registers have none: a stack slot).
+fn none_survives(class: X64RegClass, clobbered: u16) -> bool {
+    let regs: &[u8] = if class == X64RegClass::Gpr { CALLER_GPRS } else { &ALLOC_XMMS };
+    regs.iter().all(|&r| clobbered & 1 << r != 0)
+}
+
 /// Pre-regalloc exact SSA `ParCopy` Phi coalescing: eliminates loop-carried `Phi` back-edge copies (both GPR and XMM)
 /// even when linear-scan `[start, end]` spans would falsely overlap across trampoline blocks!
 fn coalesce_parcopies(mf: &mut X64Func, n_vregs: usize, n_words: usize, live_in: &mut [u64], live_out: &mut [u64]) -> bool {
@@ -884,8 +892,8 @@ fn coalesce_parcopies(mf: &mut X64Func, n_vregs: usize, n_words: usize, live_in:
         return false;
     }
 
-    let mut xmm_crosses_call = vec![false; n_vregs];
-    let mut gpr_crosses_call = vec![false; n_vregs];
+    // What the calls each vreg lives across overwrite, in its class.
+    let mut call_clob = vec![0u16; n_vregs];
     let mut def_cnt = vec![0u32; n_vregs];
     let mut use_cnt = vec![0u32; n_vregs];
     let mut is_zero_def = vec![false; n_vregs];
@@ -961,10 +969,10 @@ fn coalesce_parcopies(mf: &mut X64Func, n_vregs: usize, n_words: usize, live_in:
                             m &= m - 1;
                             let v = (w << 6) + tz;
                             if v < n_vregs {
-                                match mf.vreg_class[v] {
-                                    X64RegClass::Xmm => xmm_crosses_call[v] = true,
-                                    X64RegClass::Gpr => gpr_crosses_call[v] = true,
-                                }
+                                call_clob[v] |= match mf.vreg_class[v] {
+                                    X64RegClass::Xmm => inst.clobber_xmm_mask(),
+                                    X64RegClass::Gpr => inst.clobber_gpr_mask(),
+                                };
                             }
                         }
                     }
@@ -1013,13 +1021,17 @@ fn coalesce_parcopies(mf: &mut X64Func, n_vregs: usize, n_words: usize, live_in:
         }
         let ha = mf.vreg_hint[a as usize];
         let hb = mf.vreg_hint[b as usize];
-        let is_gpr = mf.vreg_class[a as usize] == X64RegClass::Gpr;
-        let eff_ha = if is_gpr && gpr_crosses_call[a as usize] && callee_saved_bit(ha).is_none() { u8::MAX } else { ha };
-        let eff_hb = if is_gpr && gpr_crosses_call[b as usize] && callee_saved_bit(hb).is_none() { u8::MAX } else { hb };
+        // A hint to a register that the calls it lives across overwrite is no use.
+        let hint = |h: u8, clob: u16| if h < 16 && clob & 1 << h != 0 { u8::MAX } else { h };
+        let (clob_a, clob_b) = (call_clob[a as usize], call_clob[b as usize]);
+        let (eff_ha, eff_hb) = (hint(ha, clob_a), hint(hb, clob_b));
         if depth == 0 && eff_ha != u8::MAX && eff_hb != u8::MAX && eff_ha != eff_hb {
             continue;
         }
-        if mf.vreg_class[a as usize] == X64RegClass::Xmm && xmm_crosses_call[a as usize] != xmm_crosses_call[b as usize]
+        // One that has to live on the stack does not take the other with it.
+        let spilled = |clob| none_survives(X64RegClass::Xmm, clob);
+        if mf.vreg_class[a as usize] == X64RegClass::Xmm
+            && spilled(clob_a | clob_b) != (spilled(clob_a) && spilled(clob_b))
         {
             continue;
         }
@@ -1030,7 +1042,7 @@ fn coalesce_parcopies(mf: &mut X64Func, n_vregs: usize, n_words: usize, live_in:
         def_cnt[a as usize] = def_cnt[a as usize].saturating_add(def_cnt[b as usize]);
         use_cnt[a as usize] = use_cnt[a as usize].saturating_add(use_cnt[b as usize]);
         is_zero_def[a as usize] &= is_zero_def[b as usize];
-        gpr_crosses_call[a as usize] |= gpr_crosses_call[b as usize];
+        call_clob[a as usize] |= clob_b;
         if eff_ha == u8::MAX && eff_hb != u8::MAX {
             mf.vreg_hint[a as usize] = eff_hb;
         } else if eff_ha == u8::MAX {
@@ -1259,7 +1271,8 @@ pub fn allocate(mf: &mut X64Func) -> bool {
     let mut iv_start = vec![u32::MAX; n_vregs];
     let mut iv_end = vec![0u32; n_vregs];
     let mut iv_weight = vec![0.0f64; n_vregs];
-    let mut crosses_call = vec![false; n_vregs];
+    // What the calls each vreg lives across overwrite, in its class.
+    let mut call_clob = vec![0u16; n_vregs];
     let mut used_in_hot = vec![false; n_vregs];
     let mut max_use_loop_depth = vec![0u16; n_vregs];
     let mut forbidden_gpr = vec![0u16; n_vregs];
@@ -1401,6 +1414,11 @@ pub fn allocate(mf: &mut X64Func) -> bool {
                             lp_in &= lp_in - 1;
                             let v = (w << 6) + tz;
                             if v < n_vregs {
+                                // The unwinder restores the callee-saved registers and no others.
+                                call_clob[v] |= match mf.vreg_class[v] {
+                                    X64RegClass::Gpr => CALLER_SAVED_GPR_MASK,
+                                    X64RegClass::Xmm => CALLER_SAVED_XMM_MASK,
+                                };
                                 if cur_end[v] == u32::MAX {
                                     cur_end[v] = pos + 1;
                                     active_in_blk.push(v as u32);
@@ -1453,10 +1471,13 @@ pub fn allocate(mf: &mut X64Func) -> bool {
                     }
                 }
             } else {
-                // Exact CFG-aware `crosses_call`: every vreg still live BEFORE `Call`'s defs crosses this call!
+                // Every vreg still live before the call's results are defined lives across it.
                 for &v in &active_in_blk {
                     if cur_end[v as usize] != u32::MAX {
-                        crosses_call[v as usize] = true;
+                        call_clob[v as usize] |= match mf.vreg_class[v as usize] {
+                            X64RegClass::Gpr => inst.clobber_gpr_mask(),
+                            X64RegClass::Xmm => inst.clobber_xmm_mask(),
+                        };
                     }
                 }
             }
@@ -1634,13 +1655,12 @@ pub fn allocate(mf: &mut X64Func) -> bool {
     // Clear dead caller-saved ABI hints on call-crossing intervals, then propagate ONLY surviving usable hints
     // across `Mov`/`ParCopy`/2-address tied edges (so call-crossing params in `rbx/r12..r15` coalesce cleanly!).
     for v in 0..n_vregs {
-        if crosses_call[v] {
-            let h = mf.vreg_hint[v];
-            if h != u8::MAX && (mf.vreg_class[v] != X64RegClass::Gpr || callee_saved_bit(h).is_none()) {
-                mf.vreg_hint[v] = u8::MAX;
-            }
+        let h = mf.vreg_hint[v];
+        if h < 16 && call_clob[v] & 1 << h != 0 {
+            mf.vreg_hint[v] = u8::MAX;
         }
     }
+    let crosses_call: Vec<bool> = (0..n_vregs).map(|v| none_survives(mf.vreg_class[v], call_clob[v])).collect();
     for _ in 0..3 {
         for blk in &mf.blocks {
             for inst in &blk.insts {
@@ -1742,7 +1762,7 @@ pub fn allocate(mf: &mut X64Func) -> bool {
             // callee-saved GPR (`push`/`pop` stack ops); small constants reuse free caller/already-dirty regs only!
             in_loop: max_use_loop_depth[v] >= 1 && is_movabs_remat && (mf.has_calls || mf.uses_fp),
             hint: mf.vreg_hint[v],
-            forbidden_mask: if mf.vreg_class[v] == X64RegClass::Gpr { forbidden_gpr[v] } else { 0 },
+            forbidden_mask: call_clob[v] | if mf.vreg_class[v] == X64RegClass::Gpr { forbidden_gpr[v] } else { 0 },
         };
         if iv.class == X64RegClass::Gpr {
             gpr_ivs.push(iv);
@@ -2811,7 +2831,7 @@ fn mem_reg_mask(mem: &X64Mem) -> u16 {
 }
 
 fn rewrite_inst(
-    inst: X64Inst,
+    mut inst: X64Inst,
     alloc: &[Option<Loc>],
     classes: &[X64RegClass],
     emer: &mut EmerState,
@@ -3132,13 +3152,13 @@ fn rewrite_inst(
         }
 
         // ---- Calls & Control Flow ----
-        X64Inst::Call { target, arg_gpr_mask, arg_xmm_mask, ret_gpr_mask, ret_xmm_mask, lpad, lpad_catch } => {
-            let target = match target {
-                X64CallTarget::Indirect(v) => X64CallTarget::Indirect(cx.r(v)),
-                other => other,
-            };
-            X64Inst::Call { target, arg_gpr_mask, arg_xmm_mask, ret_gpr_mask, ret_xmm_mask, lpad, lpad_catch }
+        X64Inst::Call { target: X64CallTarget::Indirect(v), .. } => {
+            let p = cx.r(v);
+            let X64Inst::Call { target, .. } = &mut inst else { unreachable!() };
+            *target = X64CallTarget::Indirect(p);
+            inst
         }
+        X64Inst::Call { .. } => inst,
         X64Inst::TailCall { target, arg_gpr_mask, arg_xmm_mask } => {
             // Epilogue restores callee-saved GPRs (`RBX, R12..R15, RBP`) BEFORE `jmp target`!
             // If `target` is indirect in a callee-saved reg, spilled, or in `arg_gpr_mask`, move into `SCRATCH_GPR` (`R11`)!
@@ -3296,6 +3316,8 @@ mod tests {
                     arg_xmm_mask: 0,
                     ret_gpr_mask: 1 << RAX,
                     ret_xmm_mask: 1 << 0,
+                    clobber_gpr: CALLER_SAVED_GPR_MASK,
+                    clobber_xmm: CALLER_SAVED_XMM_MASK,
                     lpad: None,
                     lpad_catch: false,
                 },
@@ -3489,6 +3511,8 @@ mod tests {
                         arg_xmm_mask: 0,
                         ret_gpr_mask: 1 << RAX,
                         ret_xmm_mask: 0,
+                        clobber_gpr: CALLER_SAVED_GPR_MASK,
+                        clobber_xmm: CALLER_SAVED_XMM_MASK,
                         lpad: None,
                         lpad_catch: false,
                     },
@@ -3572,6 +3596,8 @@ mod tests {
                     arg_xmm_mask: 0,
                     ret_gpr_mask: 1 << RAX,
                     ret_xmm_mask: 0,
+                    clobber_gpr: CALLER_SAVED_GPR_MASK,
+                    clobber_xmm: CALLER_SAVED_XMM_MASK,
                     lpad: None,
                     lpad_catch: false,
                 },

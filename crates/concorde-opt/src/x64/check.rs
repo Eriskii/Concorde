@@ -39,7 +39,7 @@ fn elem_class(e: VecElem) -> X64RegClass {
 }
 
 /// The registers `inst` reads and those it writes. A register it leaves with no useful value is in neither.
-fn reads_writes(inst: &X64Inst) -> (u32, u32) {
+pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
     use X64RegClass::{Gpr, Xmm};
     let (g, x) = (|r| bit(r, Gpr), |r| bit(r, Xmm));
     let mem = |m: &X64Mem| {
@@ -101,7 +101,7 @@ fn reads_writes(inst: &X64Inst) -> (u32, u32) {
 }
 
 /// The registers `inst` destroys.
-fn clobbers(inst: &X64Inst) -> u32 {
+pub(super) fn clobbers(inst: &X64Inst) -> u32 {
     let mut m = inst.clobber_gpr_mask() as u32 | (inst.clobber_xmm_mask() as u32) << 16;
     if let X64Inst::MulHi { .. } | X64Inst::DivMod { .. } | X64Inst::AtomicCas { .. } | X64Inst::AtomicRmw { .. } = inst
     {

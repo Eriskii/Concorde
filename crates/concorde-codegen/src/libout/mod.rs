@@ -100,6 +100,9 @@ pub(crate) fn push_segment(
     b.u32(flags);
 }
 
+/// The type of a section with pointers to functions that dyld calls when it loads the image.
+pub(super) const S_MOD_INIT_FUNC_POINTERS: u32 = 9;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_section_rel(
     b: &mut Buf,

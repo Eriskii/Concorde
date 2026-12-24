@@ -520,7 +520,7 @@ pub(super) fn optimize_ops_inner(
 
     // --- Pass B: Intra-BB copy propagation + `OP_CONST` -> immediate arithmetic, pow2 strength reduction & const-branch folding ---
     let pass_b_changed = (has_copy || pa.has_const || pa.has_addi)
-        && pass_b_copy_const_fold(sc, ops, max_off, &mut has_copy);
+        && pass_b_copy_const_fold(sc, ops, max_off, &mut has_copy, if skip_stencil_regalloc { TY_PTR } else { TY_I64 });
 
     // --- Pass C: Exact read/write counts + backward pure-scalar DCE + destination copy coalescing ---
     if fused_ovf || pass_b_changed {

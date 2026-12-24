@@ -24,6 +24,15 @@ pub struct Op {
     pub b: u32,
 }
 
+impl Op {
+    /// An addition that stays inside of an object (`IR.md`), which only `concorde-opt` tells from a plain one: the same
+    /// op as the plain one, for which there is a stencil.
+    #[inline]
+    pub fn step_as_plain(&self) -> Option<Op> {
+        (matches!(self.code, OP_ADD | OP_ADDI) && self.ty == TY_PTR).then_some(Op { ty: TY_I64, ..*self })
+    }
+}
+
 /// What a pointer-sized static (a rebase fixup in `__DATA`) points at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelocTarget {
@@ -261,9 +270,12 @@ pub struct ModuleBuf {
     /// Exported data symbols (`(name, data_off)`) for `#[no_mangle]`/`#[export_name]` statics in `m.data`.
     /// Empty on normal `bin` builds (zero overhead).
     pub data_exports: Vec<(String, u32)>,
-    /// Static native archive/object paths (`.a` / `.o`) linked in-memory on ELF64 targets (`-l static=...`).
-    /// Empty on normal builds (zero overhead).
-    pub static_archives: Vec<std::path::PathBuf>,
+    /// In a library that has something to do when it is loaded: from this offset to its end, `data` holds pointers to
+    /// functions for the loader to call, in order. (A program does such things in its entry function.)
+    pub init_array: Option<u32>,
+    /// The files of native libraries an ELF image is linked with, in order: an archive or object (`.a`, `.o`) is linked
+    /// in, a shared library (`.so`) becomes a `DT_NEEDED` entry if it defines something the image imports.
+    pub link_files: Vec<std::path::PathBuf>,
     /// What the executable keeps (`Funcs::reachable`), worked out ahead by the frontend (lowering does, to name only
     /// those functions): a dead-stripping back end takes it instead of working it out again. Whatever changes the ops
     /// after that must drop it.
@@ -286,6 +298,10 @@ pub struct ModuleBuf {
     /// Optional per-function native ARM64 machine code indexed by `FuncId.0`, populated by `concorde-opt` under
     /// `-O1..-O4`/`-Os`/`-Oz`. Empty on `-O0`/`--fast` (`0` overhead). Any `None` slot falls back seamlessly to
     /// `concorde-codegen`'s stencil emitter.
+    ///
+    /// Callers rely on which registers an optimized function overwrites (`concorde-opt`'s `ipra`). Once the optimizer
+    /// has filled this in, a single function may only be replaced by something that never returns; for anything else
+    /// compile its callers again, or drop all of them ([`ModuleBuf::replace_native_by_trap`]).
     pub native_fns: Vec<Option<NativeFn>>,
     /// Optional BOLT-style hot/cold `__TEXT.__text` placement order (slice of `FuncId.0`s). Empty on `-O0`/`--fast`.
     pub func_order: Vec<u32>,
@@ -302,6 +318,8 @@ pub struct ModuleBuf {
     /// Per-function Rust attribute hints (`FN_HINT_INLINE*` / `FN_HINT_COLD`), indexed by `FuncId.0`.
     /// Empty on `-O0` / `--fast` (`0` bytes / `0` ns overhead).
     pub fn_hints: Vec<u8>,
+    /// Whether some op may carry `FLAG_NONNULL`. `false` on `-O0` / `--fast`.
+    pub has_nonnull: bool,
 }
 
 /// The functions whose ops fill `ops[lo..hi]` (one after the other, each from its `Prologue`), measured by the frontend
@@ -380,7 +398,8 @@ impl ModuleBuf {
             names: Vec::new(),
             exports: Vec::new(),
             data_exports: Vec::new(),
-            static_archives: Vec::new(),
+            init_array: None,
+            link_files: Vec::new(),
             strip_plan: None,
             vtable_method_relocs: Vec::new(),
             virt_called: Vec::new(),
@@ -393,7 +412,33 @@ impl ModuleBuf {
             func_frame_objs: Vec::new(),
             record_frame_objs: false,
             fn_hints: Vec::new(),
+            has_nonnull: false,
         })
+    }
+
+    /// Notes that the 8 bytes a load, a parameter or a result put into slot `d` are not 0 (`FLAG_NONNULL`): looks at the
+    /// ops from `from` on.
+    pub fn mark_nonnull(&mut self, from: usize, d: u32) {
+        let end = self.n_ops;
+        for op in &mut self.ops.as_mut_slice()[from..end] {
+            if op.d == d && matches!(op.code, OP_LOAD | OP_PARAM | OP_RETVAL) && matches!(op.ty, TY_PTR | TY_I64) {
+                op.flags |= FLAG_NONNULL;
+                self.has_nonnull = true;
+            }
+        }
+    }
+
+    /// Removes what only `concorde-opt` reads from the ops in `range`: the marks of `mark_nonnull` (codegen reads the bit
+    /// in its own way), and the type `TY_PTR` of additions, for which there are no stencils.
+    pub fn clear_nonnull(&mut self, range: std::ops::Range<usize>) {
+        for op in &mut self.ops.as_mut_slice()[range] {
+            if let Some(plain) = op.step_as_plain() {
+                *op = plain;
+            }
+            if matches!(op.code, OP_LOAD | OP_PARAM | OP_RETVAL) && unpack_cb(op.flags) == 0 {
+                op.flags &= !FLAG_NONNULL;
+            }
+        }
     }
 
     /// Records Rust attribute hint bits (`FN_HINT_*`) for `fid` (zero allocation when `hints == 0`).
@@ -427,6 +472,19 @@ impl ModuleBuf {
         let start = self.frame_objs.len() as u32;
         self.frame_objs.extend_from_slice(objs);
         self.func_frame_objs[fi] = (start, objs.len() as u32, orig_frame);
+    }
+
+    /// Drops the optimized code of `f`, whose ops are now `ops`. They must trap: `f`'s callers rely on what its
+    /// optimized code overwrites, which no other code keeps to (see `native_fns`).
+    pub fn replace_native_by_trap(&mut self, f: usize, ops: std::ops::Range<usize>) {
+        if self.native_fns.get(f).is_none_or(Option::is_none) {
+            return;
+        }
+        debug_assert!(
+            !ops.is_empty() && self.ops()[ops].iter().all(|op| op.code == OP_TRAP),
+            "optimized function {f} replaced by code that may return: its callers rely on what it overwrote"
+        );
+        self.native_fns[f] = None;
     }
 
     /// Returns `true` if any function in this module carries pre-compiled native ARM64 code (`concorde-opt`).

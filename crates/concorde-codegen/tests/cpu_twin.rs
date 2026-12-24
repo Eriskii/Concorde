@@ -579,12 +579,18 @@ fn export_trie_and_dylib_callback() {
         "#include <stdint.h>\n\
          extern int64_t rust_cb(int64_t a, int64_t b);\n\
          extern int64_t rust_cb_extra(int64_t x);\n\
-         int64_t call_back(int64_t a, int64_t b) { return rust_cb(a, b) + rust_cb_extra(a); }\n",
+         extern int64_t rust_number;\n\
+         int64_t call_back(int64_t a, int64_t b) {\n\
+             return rust_cb(a, b) + rust_cb_extra(a) + rust_number++;\n\
+         }\n",
     );
     let t = Twin::new();
     let mut m = ModuleBuf::new(&t.ctx, Caps { ops: 2048, funcs: 32, blocks: 32 }).unwrap();
     m.dylibs.push(dylib);
     m.import_lib.insert("_call_back".into(), 2);
+    // (Not at the start of the data, and further in than there are ops.)
+    m.add_data(&[0xEE; 5000], 8);
+    let number = m.add_data(&1000u64.to_le_bytes(), 8);
     let (call_back, write, msg) = (m.import("_call_back"), m.import("_write"), m.add_rodata(b"ok\n", 1));
     let dead_lead: Vec<_> = (0..8).map(|_| m.declare_func()).collect();
     let (cb, cb_extra, other_exp, main) = (m.declare_func(), m.declare_func(), m.declare_func(), m.declare_func());
@@ -619,10 +625,16 @@ fn export_trie_and_dylib_callback() {
         let trap = b.new_block();
         let (a, bv) = (b.konst_new(TY_I64, 10), b.konst_new(TY_I64, 7));
         let got = b.call_ext(call_back, &[(TY_I64, a), (TY_I64, bv)], Some(TY_I64)).unwrap();
-        eq_const(&mut b, TY_I64, got, 42, trap);
+        eq_const(&mut b, TY_I64, got, 1042, trap);
+        // The library changed the static.
+        let (p, now) = (b.slot(TY_PTR), b.slot(TY_I64));
+        b.global_addr(p, false, number);
+        b.load(TY_I64, now, p, 0);
+        eq_const(&mut b, TY_I64, now, 1001, trap);
         write_ret(b, write, msg, 3, 0, Some(trap));
     }
     emit_dead_pad(&mut m, &dead_tail, 0x3333_4444);
+    m.add_data_export("_rust_number", number);
     m.add_export("_rust_cb", cb);
     m.add_export("_rust_cb_extra", cb_extra);
     m.add_export("_other_exp", other_exp);
@@ -635,7 +647,7 @@ fn export_trie_and_dylib_callback() {
     let info = Command::new("/usr/bin/dyld_info").args(["-exports", &cp]).output().unwrap();
     assert!(info.status.success(), "dyld_info failed: {}", String::from_utf8_lossy(&info.stderr));
     let txt = String::from_utf8_lossy(&info.stdout);
-    for sym in ["_rust_cb", "_rust_cb_extra", "_other_exp"] {
+    for sym in ["_rust_cb", "_rust_cb_extra", "_other_exp", "_rust_number"] {
         assert!(txt.contains(sym), "dyld_info missing {sym}:\n{txt}");
     }
 }

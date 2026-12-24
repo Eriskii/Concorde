@@ -201,7 +201,7 @@ fn build_tls_module(ctx: &MetalContext) -> ModuleBuf {
     let tlv_init1 = m.add_tlv(Some(&0xAABB_CCDD_EEFF_0011u64.to_le_bytes()), 8, 8); // off 8 in .tdata
     let tlv_zero_live = m.add_tlv(None, 8, 8); // off 0 in .tbss -> 16 in TLS block
     let tlv_zero_dead = m.add_tlv(None, 8, 8); // off 8 in .tbss -> 24 in TLS block (dead!)
-    let ext_sink = m.import("concorde_ext_sink");
+    let ext_sink = m.import("getenv");
 
     let f_read = m.declare_func();
     let f_dead = m.declare_func();

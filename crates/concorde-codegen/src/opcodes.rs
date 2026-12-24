@@ -123,6 +123,12 @@ pub const FLAG_FD_HI: u16 = 0x8000;
 /// Use `has_dead_d(flags)` so `FLAG_FD_HI` (`fd_lo != 0 && bit 15 == 1`) is never misread as `FLAG_DEAD_D`.
 pub const FLAG_DEAD_D: u16 = 0x8000;
 
+/// On `OP_LOAD`, `OP_PARAM` and `OP_RETVAL` of 8 bytes, only between lowering and `concorde-opt` at `-O1` and up: the
+/// Rust type of the value says it is not 0 (a reference, a `Box`, a `NonNull`), so if the op runs, `op.d` is not 0.
+/// These ops have no `S_B`, so the bit is free: `unpack_cb` is 0 while bits 6..9 are. `ModuleBuf::clear_nonnull`
+/// removes the marks before a stencil is chosen.
+pub const FLAG_NONNULL: u16 = FLAG_CB_HI;
+
 #[inline]
 pub const fn pack_ca(k: u16) -> u16 {
     ((k & 7) << FLAG_CA_SHIFT) | ((k & 8) << 10)

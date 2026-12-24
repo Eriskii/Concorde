@@ -39,7 +39,7 @@ pub enum Conv {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Node {
-    /// A scalar from outside the loop.
+    /// A scalar from outside the loop, its low bits if it is wider than the lanes.
     Splat {
         elem: VecElem,
         val: Val,
@@ -117,6 +117,8 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     /// Whether an [`Node::Acc`] is anywhere below the node.
     acc: Vec<bool>,
+    /// [`Graph::umax`] of each node.
+    max: Vec<u64>,
     ids: FxMap<Node, Id>,
 }
 
@@ -137,7 +139,7 @@ impl Default for Graph {
 
 impl Graph {
     pub fn new() -> Graph {
-        Graph { nodes: Vec::new(), acc: Vec::new(), ids: FxMap::default() }
+        Graph { nodes: Vec::new(), acc: Vec::new(), max: Vec::new(), ids: FxMap::default() }
     }
 
     #[inline]
@@ -180,6 +182,8 @@ impl Graph {
         let id = self.nodes.len() as Id;
         self.nodes.push(n);
         self.acc.push(acc);
+        let max = self.bound(id);
+        self.max.push(max);
         self.ids.insert(n, id);
         id
     }
@@ -446,6 +450,15 @@ impl Graph {
                     return self.from_mask_tri((a, b, signed), r);
                 }
             }
+            if let Some((from, op2, x, y)) = self.both_narrow(a, b) {
+                // Zero-extended values are not negative; a sign extension keeps the unsigned order as well.
+                let op = match op {
+                    Cmp::Gt if op2 == Conv::ZExt => Cmp::GtU,
+                    Cmp::Ge if op2 == Conv::ZExt => Cmp::GeU,
+                    op => op,
+                };
+                return self.cmp(from, op, x, y);
+            }
             // `x >u 0` is `x != 0`, `0 >=u x` is `x == 0`.
             match (op, self.as_konst(a), self.as_konst(b)) {
                 (Cmp::GtU, _, Some(0)) => {
@@ -460,6 +473,25 @@ impl Graph {
         }
         let (a, b) = if op == Cmp::Eq { (a.min(b), a.max(b)) } else { (a, b) };
         self.add(Node::Cmp { elem, op, a, b })
+    }
+
+    /// Both values are the same extension of values of a narrower type (a constant may be written as one).
+    fn both_narrow(&mut self, a: Id, b: Id) -> Option<(VecElem, Conv, Id, Id)> {
+        let ext = |s: &Self, n| match s.at(n) {
+            Node::Conv { from, op: op @ (Conv::ZExt | Conv::SExt), a, .. } => Some((from, op, a)),
+            _ => None,
+        };
+        let (from, op, _) = ext(self, a).or_else(|| ext(self, b))?;
+        let wide = self.elem(a)?;
+        let mut one = |s: &mut Self, n| match (ext(s, n), s.as_konst(n)) {
+            (Some((f, o, x)), _) if (f, o) == (from, op) => Some(x),
+            (None, Some(k)) => {
+                let back = if op == Conv::SExt { sext(from, k) as u64 } else { k & lane_mask(from) };
+                (back & lane_mask(wide) == k).then(|| s.konst(from, k))
+            }
+            _ => None,
+        };
+        Some((from, op, one(self, a)?, one(self, b)?))
     }
 
     // ── Values ──
@@ -529,6 +561,9 @@ impl Graph {
             let m = self.or(on, off);
             return self.from_mask(elem, m);
         }
+        if let Some(r) = self.abs_of_choice(elem, mask, t, f) {
+            return r;
+        }
         // The same extension on both sides: choose first, extend once.
         if let Some(r) = self.select_narrow(elem, mask, t, f) {
             return r;
@@ -546,22 +581,35 @@ impl Graph {
     }
 
     fn select_narrow(&mut self, elem: VecElem, mask: Id, t: Id, f: Id) -> Option<Id> {
-        let ext = |s: &Self, n| match s.at(n) {
-            Node::Conv { from, op: op @ (Conv::ZExt | Conv::SExt), a, .. } => Some((from, op, a)),
-            _ => None,
-        };
-        let (from, op) = ext(self, t).or_else(|| ext(self, f)).map(|e| (e.0, e.1))?;
-        let arm = |s: &mut Self, n| match (ext(s, n), s.as_konst(n)) {
-            (Some((e, o, a)), _) if (e, o) == (from, op) => Some(a),
-            (None, Some(k)) => {
-                let low = s.konst(from, k);
-                (s.conv(from, elem, op, low) == n).then_some(low)
-            }
-            _ => None,
-        };
-        let (t, f) = (arm(self, t)?, arm(self, f)?);
+        let (from, op, t, f) = self.both_narrow(t, f)?;
         let n = self.select(from, mask, t, f);
         Some(self.conv(from, elem, op, n))
+    }
+
+    /// `x < 0 ? -x : x` and `a > b ? a - b : b - a` of integers.
+    fn abs_of_choice(&mut self, elem: VecElem, mask: Id, t: Id, f: Id) -> Option<Id> {
+        let Node::Cmp { elem: e, op, a, b } = self.at(mask) else { return None };
+        if e.is_float() || e != elem || op == Cmp::Eq {
+            return None;
+        }
+        let signed = matches!(op, Cmp::Gt | Cmp::Ge);
+        let is = |s: &Self, n: Id, op, x, y| s.at(n) == Node::Bin { elem, op, a: x, b: y };
+        if is(self, t, VecBinOp::Sub, a, b) && is(self, f, VecBinOp::Sub, b, a) {
+            return Some(self.bin(elem, if signed { VecBinOp::AbsDiffS } else { VecBinOp::AbsDiffU }, a, b));
+        }
+        let neg = |x| Node::Un { elem, op: VecUnOp::Neg, a: x };
+        // For 0 itself both arms agree, so 0 may be on either side; `x > -1` is `x >= 0`.
+        let below = |s: &Self, x: Id| {
+            a == x && (s.as_konst(b) == Some(0) || op == Cmp::Gt && s.as_konst(b) == Some(lane_mask(e)))
+        };
+        let x = if self.at(t) == neg(f) && self.as_konst(a) == Some(0) && b == f {
+            f
+        } else if self.at(f) == neg(t) && below(self, t) {
+            t
+        } else {
+            return None;
+        };
+        signed.then(|| self.un(elem, VecUnOp::Abs, x))
     }
 
     pub fn un(&mut self, elem: VecElem, op: VecUnOp, a: Id) -> Id {
@@ -571,8 +619,28 @@ impl Graph {
         match (op, self.at(a)) {
             (VecUnOp::Neg | VecUnOp::Not, Node::Un { op: o, a: x, .. }) if o == op => x,
             (VecUnOp::ShlImm(0) | VecUnOp::UShrImm(0) | VecUnOp::SShrImm(0), _) => a,
+            // The sign bit of a zero-extended value is clear.
+            (VecUnOp::SShrImm(k), Node::Conv { op: Conv::ZExt, .. }) => self.un(elem, VecUnOp::UShrImm(k), a),
+            (VecUnOp::UShrImm(k), Node::Conv { op: o @ Conv::ZExt, from, a: x, .. })
+            | (VecUnOp::SShrImm(k), Node::Conv { op: o @ Conv::SExt, from, a: x, .. })
+                if (k as u32) < from.bits() =>
+            {
+                let n = self.un(from, op, x);
+                self.conv(from, elem, o, n)
+            }
+            // |a - b| of extended values fits in the narrow type as an unsigned number.
+            (VecUnOp::Abs, Node::Bin { op: VecBinOp::Sub, a: x, b: y, .. }) if self.narrow_operands(x, y).is_some() => {
+                let (from, o, x, y) = self.both_narrow(x, y).expect("just seen");
+                let d = if o == Conv::SExt { VecBinOp::AbsDiffS } else { VecBinOp::AbsDiffU };
+                let n = self.bin(from, d, x, y);
+                self.conv(from, elem, Conv::ZExt, n)
+            }
             _ => self.add(Node::Un { elem, op, a }),
         }
+    }
+
+    fn narrow_operands(&mut self, a: Id, b: Id) -> Option<()> {
+        self.both_narrow(a, b).map(|_| ())
     }
 
     /// `g` applied to a value that is one of at most three constants.
@@ -689,6 +757,9 @@ impl Graph {
             };
             return Some(self.from_mask(elem, m));
         }
+        if let Some(r) = self.bin_narrow(elem, op, a, b) {
+            return Some(r);
+        }
         // A product of numbers extended twice fits in the type between: (u8 as u32) * (u8 as u32) is a u16.
         if op == B::Mul
             && let (Node::Conv { from: h, op: o, a: x, .. }, Node::Conv { op: q, a: y, .. }) = (self.at(a), self.at(b))
@@ -723,6 +794,73 @@ impl Graph {
         None
     }
 
+    /// The operation on narrower values, extended afterwards, where that gives the same.
+    fn bin_narrow(&mut self, elem: VecElem, op: VecBinOp, a: Id, b: Id) -> Option<Id> {
+        use VecBinOp as B;
+        if !matches!(op, B::Add | B::Mul | B::And | B::Or | B::Xor | B::MinS | B::MaxS | B::MinU | B::MaxU | B::Sub) {
+            return None;
+        }
+        let (from, ext, x, y) = self.both_narrow(a, b)?;
+        let zero = ext == Conv::ZExt;
+        let fits = |r: Option<u64>| r.is_some_and(|r| r <= lane_mask(from));
+        let op = match op {
+            B::And | B::Or | B::Xor | B::MinU | B::MaxU => op,
+            B::MinS if zero => B::MinU,
+            B::MaxS if zero => B::MaxU,
+            B::MinS | B::MaxS => op,
+            B::Add if zero && fits(self.umax(x).checked_add(self.umax(y))) => op,
+            B::Mul if zero && fits(self.umax(x).checked_mul(self.umax(y))) => op,
+            _ => return None,
+        };
+        let n = self.bin(from, op, x, y);
+        Some(self.conv(from, elem, ext, n))
+    }
+
+    /// The low half of `n` as an operation on `to` lanes, if every value it starts from is an extension or a constant.
+    fn low(&mut self, n: Id, to: VecElem, depth: u32) -> Option<Id> {
+        use VecBinOp as B;
+        use VecUnOp as U;
+        let from = self.elem(n)?;
+        let depth = depth.checked_sub(1)?;
+        Some(match self.at(n) {
+            Node::Const { bits, .. } => self.konst(to, bits),
+            Node::Iv { iv, .. } => self.add(Node::Iv { elem: to, iv }),
+            Node::Splat { val, .. } => self.add(Node::Splat { elem: to, val }),
+            Node::Conv { op: Conv::ZExt | Conv::SExt, a, .. } => a,
+            Node::Bin { op: op @ (B::Add | B::Sub | B::Mul | B::And | B::Or | B::Xor), a, b, .. } => {
+                let (a, b) = (self.low(a, to, depth)?, self.low(b, to, depth)?);
+                self.bin(to, op, a, b)
+            }
+            Node::Bin { op: op @ (B::MinU | B::MaxU), a, b, .. } if self.umax(a).max(self.umax(b)) <= lane_mask(to) => {
+                let (a, b) = (self.low(a, to, depth)?, self.low(b, to, depth)?);
+                self.bin(to, op, a, b)
+            }
+            Node::Un { op: op @ (U::Neg | U::Not), a, .. } => {
+                let a = self.low(a, to, depth)?;
+                self.un(to, op, a)
+            }
+            Node::Un { op: U::ShlImm(k), a, .. } => {
+                if k as u32 >= to.bits() {
+                    return Some(self.konst(to, 0));
+                }
+                let a = self.low(a, to, depth)?;
+                self.un(to, U::ShlImm(k), a)
+            }
+            Node::Un { op: U::UShrImm(k), a, .. } if self.umax(a) <= lane_mask(to) => {
+                if k as u32 >= to.bits() {
+                    return Some(self.konst(to, 0));
+                }
+                let a = self.low(a, to, depth)?;
+                self.un(to, U::UShrImm(k), a)
+            }
+            Node::Select { mask, t, f, .. } if !from.is_float() => {
+                let (t, f) = (self.low(t, to, depth)?, self.low(f, to, depth)?);
+                self.select(to, mask, t, f)
+            }
+            _ => return None,
+        })
+    }
+
     /// A conversion by one step.
     pub fn conv(&mut self, from: VecElem, to: VecElem, op: Conv, a: Id) -> Id {
         let fold = |x: u64| match op {
@@ -740,31 +878,10 @@ impl Graph {
             (Conv::Bits, _) if from == to => a,
             // A recurrence is one modulo any smaller power of two as well.
             (Conv::Trunc, Node::Iv { iv, .. }) => self.add(Node::Iv { elem: to, iv }),
-            // The low half of a lane-wise operation that has no carries from above.
-            (Conv::Trunc, Node::Bin { op: o, a: x, b: y, .. })
-                if matches!(
-                    o,
-                    VecBinOp::Add | VecBinOp::Sub | VecBinOp::Mul | VecBinOp::And | VecBinOp::Or | VecBinOp::Xor
-                ) && self.cheap_low(x, to)
-                    && self.cheap_low(y, to) =>
-            {
-                let (x, y) = (self.conv(from, to, op, x), self.conv(from, to, op, y));
-                self.bin(to, o, x, y)
-            }
-            (Conv::Trunc, Node::Select { mask, t, f, .. }) if self.cheap_low(t, to) && self.cheap_low(f, to) => {
-                let (t, f) = (self.conv(from, to, op, t), self.conv(from, to, op, f));
-                self.select(to, mask, t, f)
-            }
+            (Conv::Trunc, _) => self.low(a, to, 8).unwrap_or_else(|| self.add(Node::Conv { from, to, op, a })),
+            // Zero-extended once, the sign bit is clear.
+            (Conv::SExt, Node::Conv { op: Conv::ZExt, .. }) => self.conv(from, to, Conv::ZExt, a),
             _ => self.add(Node::Conv { from, to, op, a }),
-        }
-    }
-
-    /// Whether the low half of `n` costs nothing: a constant or an extension.
-    fn cheap_low(&self, n: Id, to: VecElem) -> bool {
-        match self.at(n) {
-            Node::Const { .. } => true,
-            Node::Conv { from, op: Conv::ZExt | Conv::SExt, .. } => from == to,
-            _ => false,
         }
     }
 
@@ -792,18 +909,26 @@ impl Graph {
 
     /// An upper bound of `n`'s lanes as unsigned numbers.
     pub fn umax(&self, n: Id) -> u64 {
+        self.max[n as usize]
+    }
+
+    fn bound(&self, n: Id) -> u64 {
+        use VecBinOp as B;
         let all = self.elem(n).map_or(1, lane_mask);
+        let within = |x: Option<u64>| x.filter(|&x| x <= all).unwrap_or(all);
+        let max = |n: Id| self.umax(n);
         match self.at(n) {
             Node::Const { bits, .. } => bits,
             Node::Tri { vals, .. } => vals.into_iter().max().unwrap(),
-            Node::Select { t, f, .. } => self.umax(t).max(self.umax(f)),
-            Node::Conv { op: Conv::ZExt, a, .. } => self.umax(a),
-            Node::Bin { op: VecBinOp::And | VecBinOp::MinU, a, b, .. } => self.umax(a).min(self.umax(b)),
-            Node::Bin { op: VecBinOp::Add, a, b, .. } => match self.umax(a).checked_add(self.umax(b)) {
-                Some(s) if s <= all => s,
-                _ => all,
-            },
-            Node::Un { op: VecUnOp::UShrImm(k), a, .. } => self.umax(a) >> k,
+            Node::Select { t, f, .. } => max(t).max(max(f)),
+            Node::Conv { op: Conv::ZExt, a, .. } => max(a),
+            Node::Conv { op: Conv::Trunc, a, .. } => within(Some(max(a))),
+            Node::Bin { op: B::And | B::MinU, a, b, .. } => max(a).min(max(b)),
+            Node::Bin { op: B::MaxU, a, b, .. } => max(a).max(max(b)),
+            Node::Bin { op: B::Add, a, b, .. } => within(max(a).checked_add(max(b))),
+            Node::Bin { op: B::Mul, a, b, .. } => within(max(a).checked_mul(max(b))),
+            Node::Un { op: VecUnOp::ShlImm(k), a, .. } => within(max(a).checked_mul(1 << k)),
+            Node::Un { op: VecUnOp::UShrImm(k), a, .. } => max(a) >> k,
             Node::Un { op: VecUnOp::Popcnt, .. } => 8,
             _ => all,
         }
@@ -844,6 +969,8 @@ fn fold_bin(e: VecElem, op: VecBinOp, x: u64, y: u64) -> Option<u64> {
         B::Shl => x << k,
         B::LShr => x >> k,
         B::AShr => (sx >> k) as u64,
+        B::AbsDiffU => x.abs_diff(y),
+        B::AbsDiffS => sx.abs_diff(sy),
         _ => return None,
     })
 }
@@ -925,25 +1052,30 @@ mod tests {
         assert!(matches!(g.at(r), Node::Select { .. }));
     }
 
-    /// Every simplification against plain evaluation, on random graphs over byte lanes.
+    /// Every simplification against plain evaluation, on random graphs over lanes of 8, 16 and 32 bits.
     #[test]
     fn simplified_graphs_compute_the_same() {
         const N: usize = 8;
-        const E: VecElem = VecElem::I8;
+        const TYPES: [VecElem; 3] = [VecElem::I8, VecElem::I16, VecElem::I32];
         const CMPS: [Cmp; 5] = [Cmp::Eq, Cmp::Gt, Cmp::Ge, Cmp::GtU, Cmp::GeU];
-        const BINS: [VecBinOp; 10] = [
-            VecBinOp::Add,
-            VecBinOp::Sub,
-            VecBinOp::And,
-            VecBinOp::Or,
-            VecBinOp::Xor,
-            VecBinOp::Mul,
-            VecBinOp::MinS,
-            VecBinOp::MaxU,
-            VecBinOp::LShr,
-            VecBinOp::Shl,
+        use VecBinOp as B;
+        const BINS: [B; 15] = [
+            B::Add,
+            B::Sub,
+            B::And,
+            B::Or,
+            B::Xor,
+            B::Mul,
+            B::MinS,
+            B::MaxS,
+            B::MinU,
+            B::MaxU,
+            B::LShr,
+            B::Shl,
+            B::AShr,
+            B::Sub,
+            B::Add,
         ];
-        let ins: [[u64; N]; 2] = [[0, 1, 0x80, 0xFF, 7, 0x7F, 3, 0x81], [1, 1, 0x7F, 0, 9, 0x80, 2, 0x81]];
         let mut r = 0x1234_5678_9ABC_DEF1u64;
         let mut rnd = move |n: usize| {
             r ^= r << 13;
@@ -951,47 +1083,89 @@ mod tests {
             r ^= r << 17;
             (r % n as u64) as usize
         };
-        for _ in 0..5000 {
+        for _ in 0..20_000 {
             let mut g = Graph::new();
+            let edge = [0, 1, 0x80, 0xFF, 0x7F, 0x8000, 0xFFFF, 0x7FFF, 0x8000_0000, 0xFFFF_FFFF, 3, 0xFF80];
+            let ins: [[u64; N]; 3] = std::array::from_fn(|_| std::array::from_fn(|_| edge[rnd(12)] + rnd(2) as u64));
             // Values and masks with what they must be on each input.
-            let mut vals: Vec<(Id, [u64; N])> = vec![(leaf(&mut g, E, 0), ins[0]), (leaf(&mut g, E, 1), ins[1])];
-            for k in [0u64, 1, 0xFF, 2] {
-                vals.push((g.konst(E, k), [k; N]));
+            let mut vals: Vec<(Id, VecElem, [u64; N])> = Vec::new();
+            for (i, x) in ins.iter().enumerate() {
+                let e = if i == 0 { VecElem::I8 } else { TYPES[rnd(3)] };
+                vals.push((leaf(&mut g, e, i as u32), e, x.map(|x| x & lane_mask(e))));
             }
             let mut masks: Vec<(Id, [bool; N])> = vec![(g.mask_const(true), [true; N])];
-            for _ in 0..16 {
-                let (x, y) = (vals[rnd(vals.len())], vals[rnd(vals.len())]);
+            for _ in 0..14 {
+                let x = vals[rnd(vals.len())];
+                let e = x.1;
+                // Another value of the type, often a constant.
+                let same: Vec<_> = vals.iter().filter(|v| v.1 == e).copied().collect();
+                let y = if rnd(3) == 0 {
+                    let k = [0, 1, 2, 5, 8, 0xFF, u64::MAX, 100, 0x7F, 0x80][rnd(10)] & lane_mask(e);
+                    (g.konst(e, k), e, [k; N])
+                } else {
+                    same[rnd(same.len())]
+                };
                 let (m, w) = (masks[rnd(masks.len())], masks[rnd(masks.len())]);
-                match rnd(7) {
-                    0 | 1 => {
+                match rnd(12) {
+                    0..=2 => {
                         let op = CMPS[rnd(5)];
-                        masks.push((g.cmp(E, op, x.0, y.0), std::array::from_fn(|i| holds(op, x.1[i], y.1[i]))));
+                        masks.push((g.cmp(e, op, x.0, y.0), std::array::from_fn(|i| holds(e, op, x.2[i], y.2[i]))));
                     }
-                    2 | 3 => {
+                    3 | 4 => {
                         let op = BINS[rnd(BINS.len())];
-                        let v = std::array::from_fn(|i| fold_bin(E, op, x.1[i], y.1[i]).unwrap() & 0xFF);
-                        vals.push((g.bin(E, op, x.0, y.0), v));
-                    }
-                    4 => {
-                        let v = std::array::from_fn(|i| if m.1[i] { x.1[i] } else { y.1[i] });
-                        vals.push((g.select(E, m.0, x.0, y.0), v));
+                        let v = std::array::from_fn(|i| fold_bin(e, op, x.2[i], y.2[i]).unwrap() & lane_mask(e));
+                        vals.push((g.bin(e, op, x.0, y.0), e, v));
                     }
                     5 => {
+                        let v = std::array::from_fn(|i| if m.1[i] { x.2[i] } else { y.2[i] });
+                        vals.push((g.select(e, m.0, x.0, y.0), e, v));
+                    }
+                    6 => {
                         masks.push((g.and(m.0, w.0), std::array::from_fn(|i| m.1[i] && w.1[i])));
                         masks.push((g.or(m.0, w.0), std::array::from_fn(|i| m.1[i] || w.1[i])));
                     }
-                    _ => {
+                    7 => {
                         masks.push((g.not(m.0), m.1.map(|b| !b)));
-                        vals.push((g.from_mask(E, m.0), m.1.map(|b| b as u64)));
-                        let wide = g.resize(x.0, VecElem::I32, true);
-                        vals.push((g.resize(wide, E, false), x.1));
+                        vals.push((g.from_mask(e, m.0), e, m.1.map(|b| b as u64)));
+                    }
+                    8 => {
+                        // |x|, |x - y| as `abs_diff` and as a difference of wider numbers.
+                        let zero = g.konst(e, 0);
+                        let (n, c) = (g.un(e, VecUnOp::Neg, x.0), g.cmp(e, Cmp::Gt, zero, x.0));
+                        vals.push((
+                            g.select(e, c, n, x.0),
+                            e,
+                            x.2.map(|x| fold_un(e, VecUnOp::Abs, x).unwrap() & lane_mask(e)),
+                        ));
+                        let signed = rnd(2) == 0;
+                        let (op, d) = if signed { (Cmp::Ge, B::AbsDiffS) } else { (Cmp::GtU, B::AbsDiffU) };
+                        let want = std::array::from_fn(|i| fold_bin(e, d, x.2[i], y.2[i]).unwrap() & lane_mask(e));
+                        let (c, p, q) =
+                            (g.cmp(e, op, x.0, y.0), g.bin(e, B::Sub, x.0, y.0), g.bin(e, B::Sub, y.0, x.0));
+                        vals.push((g.select(e, c, p, q), e, want));
+                        if let Some(w) = e.widen().filter(|w| w.bits() <= 32) {
+                            let (a, b) = (g.resize(x.0, w, signed), g.resize(y.0, w, signed));
+                            let d = g.bin(w, B::Sub, a, b);
+                            vals.push((g.un(w, VecUnOp::Abs, d), w, want));
+                        }
+                    }
+                    9 => {
+                        let k = rnd(e.bits() as usize) as u8;
+                        let op = [VecUnOp::ShlImm(k), VecUnOp::UShrImm(k), VecUnOp::SShrImm(k), VecUnOp::Not][rnd(4)];
+                        vals.push((g.un(e, op, x.0), e, x.2.map(|x| fold_un(e, op, x).unwrap() & lane_mask(e))));
+                    }
+                    _ => {
+                        let (to, signed) = (TYPES[rnd(3)], rnd(2) == 0);
+                        let v = x.2.map(|x| if signed { sext(e, x) as u64 } else { x } & lane_mask(to));
+                        vals.push((g.resize(x.0, to, signed), to, v));
                     }
                 }
             }
             for i in 0..N {
-                let ev = Eval { g: &g, ins: [ins[0][i], ins[1][i]] };
-                for (id, want) in &vals {
-                    assert_eq!(ev.val(*id) & 0xFF, want[i], "node {id} of {:?}", g.nodes);
+                let ev = Eval { g: &g, ins: ins.map(|x| x[i]) };
+                for (id, e, want) in &vals {
+                    assert_eq!(g.elem(*id), Some(*e), "node {id} of {:?}", g.nodes);
+                    assert_eq!(ev.val(*id), want[i], "node {id} of {:?}", g.nodes);
                     assert!(ev.val(*id) <= g.umax(*id), "bound of node {id} of {:?}", g.nodes);
                 }
                 for (id, want) in &masks {
@@ -1001,8 +1175,27 @@ mod tests {
         }
     }
 
-    fn holds(op: Cmp, x: u64, y: u64) -> bool {
-        let (sx, sy) = (x as i8, y as i8);
+    #[test]
+    fn arithmetic_on_extended_values_is_done_narrow() {
+        // (r * 77 + g * 150 + b * 29) >> 8 of bytes, in `u32`: sixteen bits are enough, and the result is a byte.
+        let mut g = Graph::new();
+        let (e, h, w) = (VecElem::I8, VecElem::I16, VecElem::I32);
+        let mut sum = g.konst(w, 0);
+        for (i, k) in [77, 150, 29].into_iter().enumerate() {
+            let c = leaf(&mut g, e, i as u32);
+            let (c, k) = (g.resize(c, w, false), g.konst(w, k));
+            let p = g.bin(w, VecBinOp::Mul, c, k);
+            sum = g.bin(w, VecBinOp::Add, sum, p);
+        }
+        let s = g.un(w, VecUnOp::UShrImm(8), sum);
+        let r = g.resize(s, e, false);
+        let Node::Conv { from, to, op: Conv::Trunc, a } = g.at(r) else { panic!("{:?}", g.at(r)) };
+        assert_eq!((from, to), (h, e));
+        assert!(matches!(g.at(a), Node::Un { elem, op: VecUnOp::UShrImm(8), .. } if elem == h));
+    }
+
+    fn holds(e: VecElem, op: Cmp, x: u64, y: u64) -> bool {
+        let (sx, sy) = (sext(e, x), sext(e, y));
         match op {
             Cmp::Eq => x == y,
             Cmp::Gt => sx > sy,
@@ -1014,14 +1207,14 @@ mod tests {
 
     struct Eval<'a> {
         g: &'a Graph,
-        ins: [u64; 2],
+        ins: [u64; 3],
     }
 
     impl Eval<'_> {
         fn val(&self, n: Id) -> u64 {
             let m = |e| lane_mask(e);
             match self.g.at(n) {
-                Node::Splat { val, .. } => self.ins[val.index()],
+                Node::Splat { elem, val } => self.ins[val.index()] & m(elem),
                 Node::Const { bits, .. } => bits,
                 Node::Un { elem, op, a } => fold_un(elem, op, self.val(a)).unwrap() & m(elem),
                 Node::Bin { elem, op, a, b } => fold_bin(elem, op, self.val(a), self.val(b)).unwrap() & m(elem),
@@ -1029,8 +1222,9 @@ mod tests {
                 Node::Conv { from, to, op: Conv::SExt, a } => sext(from, self.val(a)) as u64 & m(to),
                 Node::Conv { to, a, .. } => self.val(a) & m(to),
                 Node::Tri { a, b, signed, vals, .. } => {
+                    let e = self.g.elem(a).unwrap();
                     let (x, y) = (self.val(a), self.val(b));
-                    let o = if signed { (x as i8).cmp(&(y as i8)) } else { x.cmp(&y) };
+                    let o = if signed { sext(e, x).cmp(&sext(e, y)) } else { x.cmp(&y) };
                     vals[(o as i8 + 1) as usize]
                 }
                 n => panic!("{n:?}"),
@@ -1044,7 +1238,7 @@ mod tests {
                 Node::Not(a) => !self.mask(a),
                 Node::And(a, b) => self.mask(a) && self.mask(b),
                 Node::Or(a, b) => self.mask(a) || self.mask(b),
-                Node::Cmp { elem: VecElem::I8, op, a, b } => holds(op, self.val(a), self.val(b)),
+                Node::Cmp { elem, op, a, b } => holds(elem, op, self.val(a), self.val(b)),
                 n => panic!("{n:?}"),
             }
         }

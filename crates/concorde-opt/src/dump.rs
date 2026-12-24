@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use crate::ir::{CallTarget, Inst, SsaFn, Terminator};
 
-fn wanted() -> Option<&'static str> {
+pub fn wanted() -> Option<&'static str> {
     static WANT: OnceLock<Option<String>> = OnceLock::new();
     WANT.get_or_init(|| std::env::var("CONCORDE_OPT_DUMP").ok().filter(|s| !s.is_empty() && s != "1")).as_deref()
 }

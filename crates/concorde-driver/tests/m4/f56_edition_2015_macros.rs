@@ -49,7 +49,7 @@ fn main() {
     println!("{}", payload(catch_unwind(|| { panic!("{}",); })));
     let s = String::from("owned");
     println!("{}", payload(catch_unwind(move || { assert!(false, s); })));
-    println!("{} {} {}", cfg!(unix,), cfg!(target_os = "macos",), cfg!(all(unix, not(windows)),));
+    println!("{} {} {}", cfg!(unix,), cfg!(target_pointer_width = "64",), cfg!(all(unix, not(windows)),));
     include!("f56_include/stmts.in");
     include!("f56_include/stmts.in",);
     let v = include!("f56_include/value.in");

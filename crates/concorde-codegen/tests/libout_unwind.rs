@@ -303,7 +303,8 @@ fn run_macho_cdylib_live_test(dir: &Path, arch: &str, dylib_path: &Path) {
         "expected __unwind_info with personality in {arch} cdylib:\n{dump_s}"
     );
     assert_has_lsda_descriptor(&dump_s, &format!("{arch} cdylib"));
-    let expect_saved_enc = if arch == "x86_64" { "0x010408d1" } else { "0x04000003" };
+    // rbx, r12, r13 and r14 pushed below rbp: the encoding lists them from the lowest address up (r14 first).
+    let expect_saved_enc = if arch == "x86_64" { "0x0104029c" } else { "0x04000003" };
     assert!(
         dump_s.contains(expect_saved_enc),
         "expected callee-saved encoding {expect_saved_enc} for mid_frame in {arch} cdylib:\n{dump_s}"
@@ -328,8 +329,11 @@ int main(int argc, char **argv) {
     fn_t ok_fn = (fn_t)dlsym(h, "ffi_no_panic");
     if (!catch_fn || !ok_fn) { fprintf(stderr, "dlsym failed\n"); return 11; }
     int64_t a = ok_fn(35);
+    // Alive across the calls, so in callee-saved registers: the unwinder has to restore each to its own place.
+    int64_t k1 = a * 3, k2 = a * 5, k3 = a * 7, k4 = a * 11, k5 = a * 13;
     int64_t b = catch_fn(42);
     int64_t c = catch_fn(99);
+    if (k1 != 126 || k2 != 210 || k3 != 294 || k4 != 462 || k5 != 546) return 13;
     printf("ok=%lld c1=%lld c2=%lld\n", (long long)a, (long long)b, (long long)c);
     if (a != 42 || b != 1042 || c != 1099) return 12;
     dlclose(h);
@@ -339,7 +343,7 @@ int main(int argc, char **argv) {
     )
     .unwrap();
     let cc = Command::new("clang")
-        .args(["-arch", arch, c_src.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .args(["-O1", "-arch", arch, c_src.to_str().unwrap(), "-o", exe.to_str().unwrap()])
         .output()
         .expect("clang dlopen harness");
     assert!(cc.status.success(), "clang failed for {arch}: {}", String::from_utf8_lossy(&cc.stderr));
@@ -381,8 +385,10 @@ extern int64_t ffi_no_panic(int64_t x);
 
 int main(void) {
     int64_t a = ffi_no_panic(35);
+    int64_t k1 = a * 3, k2 = a * 5, k3 = a * 7, k4 = a * 11, k5 = a * 13;
     int64_t b = ffi_catch_unwind(42);
     int64_t c = ffi_catch_unwind(77);
+    if (k1 != 126 || k2 != 210 || k3 != 294 || k4 != 462 || k5 != 546) return 13;
     printf("ok=%lld c1=%lld c2=%lld\n", (long long)a, (long long)b, (long long)c);
     if (a != 42 || b != 1042 || c != 1077) return 12;
     return 0;
@@ -391,7 +397,7 @@ int main(void) {
     )
     .unwrap();
     let cc = Command::new("clang")
-        .args(["-arch", arch, c_src.to_str().unwrap(), ar_path.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .args(["-O1", "-arch", arch, c_src.to_str().unwrap(), ar_path.to_str().unwrap(), "-o", exe.to_str().unwrap()])
         .output()
         .expect("clang link staticlib");
     assert!(

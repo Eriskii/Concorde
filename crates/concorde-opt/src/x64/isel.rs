@@ -17,11 +17,12 @@ use crate::ir::{
     VecUnOp,
 };
 
+use super::X64Target;
 use super::mir::*;
 
 /// Selects `SsaFn` into x86_64 [`X64Func`]. Returns `None` cleanly on any unsupported ABI/construct so the
 /// driver falls back seamlessly to `concorde-codegen`'s x86_64 stencil emitter for that function.
-pub fn select_fn(f: &SsaFn) -> Option<X64Func> {
+pub fn select_fn(f: &SsaFn, target: &X64Target) -> Option<X64Func> {
     if f.blocks.is_empty() {
         return None;
     }
@@ -173,6 +174,7 @@ pub fn select_fn(f: &SsaFn) -> Option<X64Func> {
         entry_big_consts: FxMap::default(),
         hoisted_consts: Vec::new(),
         cur_bi: 0,
+        target: *target,
     };
 
     for bi in 0..n_blocks {
@@ -210,6 +212,7 @@ struct SelCx<'a> {
     entry_big_consts: FxMap<u64, X64Reg>,
     hoisted_consts: Vec<X64Inst>,
     cur_bi: usize,
+    target: X64Target,
 }
 
 impl<'a> SelCx<'a> {
@@ -1021,6 +1024,15 @@ impl<'a> SelCx<'a> {
         imm: u64,
     ) -> X64Cc {
         let masked = imm & ty.mask_u64();
+        if let Some(mem) = self.resolve_fused_load_mem(bi, lhs) {
+            // `fusible_mem_load` folds loads of these types only.
+            let size = if ty.is_64() { X64MemSize::U64 } else { X64MemSize::U32 };
+            if let Some(imm) = fit_i32(masked, ty.is_64()) {
+                out.push(X64Inst::CmpMemImm { size, mem, imm });
+                return X64Cc::from_icmp(op);
+            }
+            out.push(X64Inst::Load { dst: self.vreg(lhs), size, mem });
+        }
         if masked == 0 && matches!(op, ICmpOp::Eq | ICmpOp::Ne) {
             if let Some((db, di)) = self.def_loc[lhs.index()]
                 && db == bi
@@ -1130,7 +1142,27 @@ impl<'a> SelCx<'a> {
             }
             Inst::GlobalAddr { dst, kind } => {
                 if let GlobalKind::Tls(tlv) = kind {
-                    out.push(X64Inst::TlsAddr { dst: self.vreg(dst), tlv });
+                    let d = self.vreg(dst);
+                    if self.target.macos || self.target.lib {
+                        self.mf.has_calls = true;
+                        self.mf.set_hint(d, RAX);
+                        out.push(X64Inst::Call {
+                            target: if self.target.macos {
+                                X64CallTarget::Tlv(tlv)
+                            } else {
+                                X64CallTarget::TlsDesc(tlv)
+                            },
+                            arg_gpr_mask: 0,
+                            arg_xmm_mask: 0,
+                            ret_gpr_mask: 1 << RAX,
+                            ret_xmm_mask: 0,
+                            lpad: None,
+                            lpad_catch: false,
+                        });
+                        out.push(X64Inst::Mov { dst: d, src: X64Reg::phys(RAX), class: X64RegClass::Gpr });
+                    } else {
+                        out.push(X64Inst::TlsAddr { dst: d, tlv });
+                    }
                 } else {
                     out.push(X64Inst::GlobalAddr { dst: self.vreg(dst), kind });
                 }
@@ -3144,7 +3176,7 @@ mod tests {
         f.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, b1_res)]);
         f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sel)]);
 
-        let mf = select_fn(&f).expect("x64 isel must succeed");
+        let mf = select_fn(&f, &X64Target::MACOS).expect("x64 isel must succeed");
         let b0_insts = &mf.blocks[0].insts;
         // Verify SysV entry params map to `RDI, RSI, RDX`.
         assert!(matches!(
@@ -3217,7 +3249,7 @@ mod tests {
         ];
         f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
 
-        let mf = select_fn(&f).expect("x64 isel must succeed");
+        let mf = select_fn(&f, &X64Target::MACOS).expect("x64 isel must succeed");
         assert!(
             mf.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::JmpTable { targets, .. } if targets.len() == 6)),
             "6 dense cases must emit JmpTable"
@@ -3263,7 +3295,7 @@ mod tests {
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
 
-        let mf = select_fn(&f).expect("x64 isel");
+        let mf = select_fn(&f, &X64Target::MACOS).expect("x64 isel");
         let ins = &mf.blocks[0].insts;
         assert!(
             !ins.iter().any(|i| matches!(i, X64Inst::Extend { .. })),

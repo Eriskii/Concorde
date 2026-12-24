@@ -86,8 +86,17 @@ pub enum OptTarget {
     Arm64Macos,
     /// Generic ARM64 Linux (`aarch64-unknown-linux-{gnu,musl}` / bare-metal ELF, 4 KiB stack probe, `tpidr_el0` TLS).
     Arm64Linux,
-    /// x86_64 Linux (`x86_64-unknown-linux-{gnu,musl}`, SysV AMD64 ELF, SSE2/SSE4.1, Variant-II `fs:` TLS).
+    /// x86_64 Linux (`x86_64-unknown-linux-{gnu,musl}`, SysV AMD64 ELF, SSE2, Variant-II `fs:` TLS).
     X86_64Linux,
+    /// `x86_64-apple-darwin` (SysV AMD64, Mach-O, SSE4.1, Darwin TLV).
+    X86_64Macos,
+}
+
+impl OptTarget {
+    #[inline]
+    pub fn is_x86_64(self) -> bool {
+        matches!(self, OptTarget::X86_64Linux | OptTarget::X86_64Macos)
+    }
 }
 
 /// Optimization pipeline configuration derived from CLI `-O` mode.
@@ -105,6 +114,11 @@ pub struct OptConfig {
     pub hot_cold_layout: bool,
     /// Print per-stage timing and optimization statistics to stderr (`CONCORDE_OPT_STATS=1`).
     pub stats: bool,
+    /// CPU features x86_64 code may use (the baseline of `target` unless the driver says more).
+    pub x64_features: x64::X64Features,
+    /// The code goes into an ELF library (`.so`, `.a`): thread-locals through descriptors, since where they are is
+    /// known only when the library is loaded or linked.
+    pub elf_lib: bool,
 }
 
 impl OptConfig {
@@ -121,6 +135,8 @@ impl OptConfig {
             fat_lto_inline: opt_mode >= 1,
             hot_cold_layout: opt_mode >= 1,
             stats,
+            x64_features: x64::X64Target::baseline(target).map(|t| t.features).unwrap_or_default(),
+            elf_lib: false,
         }
     }
 }
@@ -657,9 +673,13 @@ where
                 emit_a64::compile_fn_for_target_with_opts(f, emit_a64::A64Target::Macos, run_peep, run_sched)
             }
             OptTarget::Arm64Linux => {
-                emit_a64::compile_fn_for_target_with_opts(f, emit_a64::A64Target::Linux, run_peep, run_sched)
+                let t = if cfg.elf_lib { emit_a64::A64Target::LinuxLib } else { emit_a64::A64Target::Linux };
+                emit_a64::compile_fn_for_target_with_opts(f, t, run_peep, run_sched)
             }
-            OptTarget::X86_64Linux => x64::compile_fn(f),
+            OptTarget::X86_64Linux | OptTarget::X86_64Macos => {
+                let macos = target == OptTarget::X86_64Macos;
+                x64::compile_fn(f, &x64::X64Target { macos, lib: cfg.elf_lib && !macos, features: cfg.x64_features })
+            }
         };
         if let Some(nf) = compiled {
             native_cnt.fetch_add(1, Ordering::Relaxed);

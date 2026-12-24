@@ -99,7 +99,7 @@ fn is_vec_bin_supported(op: VecBinOp, elem: VecElem, target: OptTarget) -> bool 
     {
         return false;
     }
-    if target == OptTarget::X86_64Linux {
+    if target.is_x86_64() {
         if op == VecBinOp::Mul && elem == VecElem::I8 {
             return false;
         }
@@ -123,7 +123,7 @@ fn is_vec_un_supported(op: VecUnOp, elem: VecElem, target: OptTarget) -> bool {
             return false;
         }
     }
-    if target == OptTarget::X86_64Linux
+    if target.is_x86_64()
         && elem == VecElem::I8
         && matches!(op, VecUnOp::ShlImm(_) | VecUnOp::SShrImm(_) | VecUnOp::UShrImm(_))
     {
@@ -144,7 +144,10 @@ fn native_code_metric(f: &SsaFn, target: OptTarget) -> Option<usize> {
             concorde_opt::emit_a64::compile_fn_for_target(f, concorde_opt::emit_a64::A64Target::Linux)
                 .map(|nf| nf.words.len())
         }
-        OptTarget::X86_64Linux => concorde_opt::x64::compile_fn(f).map(|nf| nf.bytes.len()),
+        OptTarget::X86_64Linux | OptTarget::X86_64Macos => {
+            let t = concorde_opt::x64::X64Target::baseline(target)?;
+            concorde_opt::x64::compile_fn(f, &t).map(|nf| nf.bytes.len())
+        }
     }
 }
 
@@ -3010,7 +3013,7 @@ mod tests {
         let dst = SsaVal(1000);
 
         // 1. Narrow I8/I16 Ror, MulHU, MulHS, Clz, Rbit must be rejected on all targets.
-        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
+        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
             for &(ty, l, r) in &[(SsaTy::I8, a8, b8), (SsaTy::I16, a16, b16)] {
                 for op in [SsaBinOp::Ror, SsaBinOp::MulHU, SsaBinOp::MulHS] {
                     let n_reg = SsaNode::IntBin { dst, ty, op, lhs: SsaVal(l.0), rhs: SsaVal(r.0) };
@@ -3188,7 +3191,7 @@ mod tests {
 
     #[test]
     fn apply_patches_to_fn_keeps_zero_native_fallbacks_across_all_targets() {
-        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
+        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
             let mut f = SsaFn::new(0, "narrow_i8_fn".into());
             let x = f.new_val(Ty::I8);
             let y = f.new_val(Ty::I8);
@@ -3882,7 +3885,7 @@ mod tests {
                 func.blocks[0].insts.iter().any(|i| matches!(i, Inst::Select { .. })),
                 "collapsed block must contain Inst::Select"
             );
-            for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
+            for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
                 let cost = native_code_metric(func, target).expect("must compile cleanly on every target");
                 if target == cfg.target {
                     assert!(
@@ -3963,7 +3966,7 @@ mod tests {
         assert_eq!(applied, 1, "ptr-rooted stride patch with mixed Ptr+I64 live-ins must apply cleanly");
         f.verify().expect("patched ptr_stride fn valid");
         assert_eq!(f.val_ty[ptr.index()], Ty::Ptr, "original Ptr root type must be preserved");
-        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
+        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
             let cost = native_code_metric(&f, target).expect("must compile with 0 fallbacks on all 3 targets");
             if target == cfg.target {
                 assert!(cost <= orig_words, "native metric must improve/preserve ({cost} vs {orig_words})");
@@ -4061,7 +4064,7 @@ mod tests {
         assert_eq!(folded, 1, "expected 2-branch range check to collapse into 1 shifted unsigned range branch");
         f.verify().expect("folded range-check fn must remain SSA-valid");
         assert_eq!(f.blocks.len(), 3, "middle branch block must be eliminated by layout::order_blocks");
-        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
+        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
             let cost = native_code_metric(&f, target).expect("must compile cleanly on every target");
             if target == cfg.target {
                 assert!(cost < orig_words, "folded branch range check must strictly shrink ARM64 words ({cost} vs {orig_words})");
@@ -4136,7 +4139,7 @@ mod tests {
         let applied = apply_patches_to_fn(&mut f, &[&patch], &cfg, false);
         assert_eq!(applied, 1, "promoted I32 bool range-check patch must splice cleanly into Ty::I8 root");
         f.verify().expect("patched bool range-check fn valid");
-        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
+        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
             let cost = native_code_metric(&f, target).expect("must compile cleanly on all 3 targets");
             if target == cfg.target {
                 assert!(cost < orig_words, "collapsed range check must strictly shrink ARM64 words ({cost} vs {orig_words})");
@@ -4311,7 +4314,7 @@ mod tests {
         let p2 = fns2[0].as_ref().unwrap();
         p2.verify().expect("converted ptr_diamond valid");
         assert!(p2.blocks.iter().any(|b| b.insts.iter().any(|inst| matches!(inst, Inst::Select { ty: Ty::Ptr, .. }))));
-        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
+        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
             assert!(native_code_metric(p2, target).is_some(), "ptr_diamond must compile cleanly on {target:?}");
         }
     }
@@ -4382,7 +4385,7 @@ mod tests {
             "trailing ZExt/Trunc must be eliminated before BrIf: {:?}",
             patched.blocks[0].insts
         );
-        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
+        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
             assert!(native_code_metric(patched, target).is_some(), "swar_brif_icmp_root must compile on {target:?}");
         }
     }

@@ -152,6 +152,10 @@ RUSTC=/path/to/concorde cargo run
 | `-Oz` / `-C opt-level=z` | OFF | Stripped* | Size-capped passes + automatic local symbol-table stripping (`-24%` to `-41%` binary size). |
 | `-O4..250` / `-C opt-level=max` | OFF | Kept | Intense/search-budget tier (maps cleanly to `-O3` policy today; see [OUTPUT-OPTS.md](OUTPUT-OPTS.md)). |
 
+The optimizer (`concorde-opt`) runs from `-O1` up on every ARM64 and x86-64 target, for programs, `--test`, `cdylib` and
+Mach-O `staticlib` output. Two cases still get unoptimized machine code: ELF static libraries (`.a`), and functions of an
+ELF shared library (`.so`) that use thread-locals. Proc macros and build scripts skip the optimizer on purpose.
+
 \* Override symbol stripping in any mode with `-C strip=symbols` (force strip) or `-C strip=none` (keep symbols).
 
 Other supported `-C` options:
@@ -210,10 +214,10 @@ Every Concorde binary on Apple Silicon ships with **all 7 Concorde 1.0 target ba
 | `aarch64-apple-darwin` *(host)* | ARM64 | Mach-O 64 (ad-hoc signed) | `unwind` | Native Apple Silicon binary / `.dylib` / `.a` |
 | `x86_64-apple-darwin` | x86-64 | Mach-O 64 (ad-hoc signed) | `unwind` | Intel Mac / Rosetta 2 binary / `.dylib` / `.a` |
 | `aarch64-unknown-linux-gnu` | ARM64 | ELF64 (`ld-linux-aarch64.so.1`) | `unwind` | Linux ARM64 glibc binary / `.so` / `.a` |
-| `aarch64-unknown-linux-musl` | ARM64 | ELF64 (`ld-musl-aarch64.so.1`) | `unwind` | Linux ARM64 musl binary / `.so` / `.a` |
+| `aarch64-unknown-linux-musl` | ARM64 | ELF64 (`ld-musl-aarch64.so.1`) | aborts (see below) | Linux ARM64 musl binary / `.so` / `.a` |
 | `aarch64-unknown-none` | ARM64 | ELF64 (`ET_EXEC`, `no_std`) | `abort` | Bare-metal ARM64 ELF kernel / firmware |
 | `x86_64-unknown-linux-gnu` | x86-64 | ELF64 (`ld-linux-x86-64.so.2`) | `unwind` | Linux x86-64 glibc binary / `.so` / `.a` |
-| `x86_64-unknown-linux-musl` | x86-64 | ELF64 (`ld-musl-x86_64.so.1`) | `unwind` | Linux x86-64 musl binary / `.so` / `.a` |
+| `x86_64-unknown-linux-musl` | x86-64 | ELF64 (`ld-musl-x86_64.so.1`) | aborts (see below) | Linux x86-64 musl binary / `.so` / `.a` |
 
 List all targets at any time with:
 
@@ -228,7 +232,7 @@ concorde --print target-list
 concorde build main.rs --target x86_64-apple-darwin -o app-x86_64-macos
 ./app-x86_64-macos
 
-# Linux ARM64 & x86-64 (glibc or musl, with DWARF .eh_frame unwinding)
+# Linux ARM64 & x86-64 (glibc or musl)
 concorde build main.rs --target aarch64-unknown-linux-gnu -o app-linux-arm64
 concorde build main.rs --target x86_64-unknown-linux-gnu -o app-linux-x86_64
 concorde build main.rs --target x86_64-unknown-linux-musl -o app-linux-musl
@@ -241,6 +245,7 @@ concorde build kernel.rs --target aarch64-unknown-none -o kernel.elf
 
 - **`#![no_std]` / zero-import static Linux binaries**: Passing `-C target-feature=+crt-static` on a `#![no_std]` Linux target (or any binary with zero dynamic imports) emits a self-contained **zero-`PT_INTERP` static-PIE** ELF64 executable (and `--target aarch64-unknown-none` emits a static bare-metal `ET_EXEC` ELF with no `PT_INTERP`/`PT_DYNAMIC`).
 - **`std` `*-unknown-linux-musl` targets**: Because Concorde does not bundle a static `libc.a` archive in v1.0, `std` binaries built for `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl` emit dynamically linked ELF64 PIE executables referencing `/lib/ld-musl-aarch64.so.1` or `/lib/ld-musl-x86_64.so.1` (linking system `libc.so` on Alpine/musl systems).
+- **Panics on musl abort the program.** Concorde has no unwinder for musl yet. A panic prints its message, then the program stops with `fatal runtime error: failed to initiate panic, error 5, aborting`. `catch_unwind` does not catch it, a panicking thread takes the whole program with it, and no destructors run. The glibc and macOS targets unwind as usual.
 
 ```bash
 # #![no_std] zero-PT_INTERP static-PIE Linux binary

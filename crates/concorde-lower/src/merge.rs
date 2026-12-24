@@ -73,6 +73,7 @@ pub fn fork_into(mut n: ModuleBuf, m: &ModuleBuf) -> ModuleBuf {
     n.rodata = m.rodata.clone();
     n.data = m.data.clone();
     n.imports = m.imports.clone();
+    n.weak_imports = m.weak_imports.clone();
     n.relocs = m.relocs.clone();
     n.tlvs = m.tlvs.clone();
     n.tdata = m.tdata.clone();
@@ -334,6 +335,11 @@ fn merge_inner<T: Send>(
         }
     }
     let imports = crate::merge_data::imports(&mut out.imports, &base, shards);
+    if shards.iter().any(|sh| sh.m.weak_imports.len() > out.weak_imports.len()) {
+        out.weak_imports.extend(shards.iter().flat_map(|sh| sh.m.weak_imports.iter().cloned()));
+        out.weak_imports.sort_unstable();
+        out.weak_imports.dedup();
+    }
     // The imports are final: whether the system has them is asked now, beside the rest of the merge.
     let missing = import_check.map(|f| {
         let names = out.imports.clone();

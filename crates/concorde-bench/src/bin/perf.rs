@@ -9,13 +9,15 @@
 //! better than rustc). `--baseline` also compares with what an earlier run `--save`d. `--compile` times Concorde's
 //! builds instead (the best of 5 each, one after another). Exits 1 on a wrong checksum, a failed build or a crash.
 //!
-//! Targets whose programs run on this Mac: aarch64-apple-darwin, and x86_64-apple-darwin under Rosetta, where a time
-//! means something only relative to rustc's x86-64 build under Rosetta too.
+//! `--target` takes a triple or optcheck's name for it. arm64 is this Mac. x64 programs run under Rosetta, where a time
+//! means something only relative to rustc's x86-64 build under Rosetta too. linux-arm64 programs run in colima's VM,
+//! which has no cycle and instruction counters: the ratios are of times, so run it while the machine is quiet.
+//! linux-x64 programs run under qemu: the checksums count, the times are the emulator's.
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use concorde_bench::*;
 
@@ -39,7 +41,8 @@ fn kernels() -> PathBuf {
     root().join(arg("--kernels", "crates/concorde-bench/kernels"))
 }
 
-fn build_rustc(file: &str, target: &str, dir: &Path, path: &str) -> Result<PathBuf, String> {
+fn build_rustc(file: &str, t: &Target, dir: &Path, path: &str) -> Result<PathBuf, String> {
+    let target = &t.triple[..];
     let kernels = kernels();
     let (src, exe) = (kernels.join(format!("{file}.rs")), dir.join(format!("{file}.rustc")));
     let age = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -64,6 +67,17 @@ fn build_rustc(file: &str, target: &str, dir: &Path, path: &str) -> Result<PathB
     let mut c = Command::new("cargo");
     c.current_dir(&pkg).env("PATH", path).env("RUSTC_BOOTSTRAP", "1").env("CARGO_BUILD_JOBS", "6");
     c.env("CARGO_TARGET_DIR", pkg.join("target"));
+    if t.ssh.is_some() {
+        let l = libs::LinuxLinker::new(t, dir, path)?;
+        let flags = [
+            format!("-Clinker={}", l.lld.display()),
+            "-Clinker-flavor=ld.lld".into(),
+            format!("-Lnative={}", l.lib.display()),
+            format!("-Clink-arg={}", l.start.display()),
+            format!("-Clink-arg=--dynamic-linker={}", l.loader),
+        ];
+        c.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+    }
     c.args([
         "build",
         "--release",
@@ -128,12 +142,13 @@ fn main() {
         eprintln!("perf: the GPU watchdog's file is set: not running Concorde");
         exit(3);
     }
-    let target = arg("--target", HOST);
+    let t = Target::new(&arg("--target", HOST));
+    let target = &t.triple[..];
     let compile = has("--compile");
     let modes = arg("--modes", if compile { "O0,O2,O3" } else { "O2,O3" });
     let files = arg("--files", FILES);
     let concorde = arg("--concorde", &root().join("target/release/concorde").display().to_string());
-    let dir = root().join("target/perf").join(&target);
+    let dir = root().join("target/perf").join(target);
     std::fs::create_dir_all(&dir).expect("the output directory");
     let (modes, files): (Vec<&str>, Vec<&str>) = (modes.split(',').collect(), files.split(',').collect());
     if compile {
@@ -141,15 +156,21 @@ fn main() {
     }
     let path = tool_path();
     // (One cargo at a time off the host: the builds share a target directory.)
-    let refs = parallel(if target == HOST { 3 } else { 1 }, &files, |f| build_rustc(f, &target, &dir, &path));
+    let refs = parallel(if target == HOST { 3 } else { 1 }, &files, |f| build_rustc(f, &t, &dir, &path));
     let pairs: Vec<(&str, &str)> = files.iter().flat_map(|f| modes.iter().map(move |m| (*f, *m))).collect();
     let builds = parallel(4, &pairs, |(f, m)| {
         let exe = dir.join(format!("{f}.{m}"));
-        let (rc, _, err) = run(&mut concorde_cmd(&concorde, f, m, &target, &exe));
+        let (rc, _, err) = run(&mut concorde_cmd(&concorde, f, m, target, &exe));
         if rc == 0 { Ok(exe) } else { Err(tail(&err, 10)) }
     });
     let only = arg("--only", "");
-    let start = |exe: &Path| run(Command::new(exe).args((!only.is_empty()).then_some(&only)));
+    let args = if only.is_empty() { vec![] } else { vec![&only[..]] };
+    // (-1 over ssh: ssh itself did not start, which happens on this Mac.)
+    let start = |exe: &Path| {
+        let go = || run(&mut t.command(exe, &dir, &args, &[], Duration::from_secs(600)));
+        let first = go();
+        if first.0 == -1 && t.ssh.is_some() { go() } else { first }
+    };
     let base: Times = match arg("--baseline", "").as_str() {
         "" => Times::new(),
         f => times(&std::fs::read_to_string(f).expect("the baseline file")).into_iter().collect(),
@@ -157,11 +178,13 @@ fn main() {
     let (mut save, mut bad) = (String::new(), false);
     let mut all: Vec<(Vec<f64>, Vec<f64>)> = vec![(vec![], vec![]); modes.len()];
     let vs = if base.is_empty() { "" } else { "  vs base" };
+    // Without counters (programs that run in Linux) the ratios are of times, and there is no column of instructions.
+    let (unit, insn) = if t.ssh.is_none() { ("cyc", "   insn") } else { ("time", "") };
     println!(
         "{:<16}{:>10}{}",
         "kernel",
         "rustc ns",
-        modes.iter().map(|m| format!("{:>10}   insn{vs}", format!("{m} cyc"))).collect::<String>()
+        modes.iter().map(|m| format!("{:>10}{insn}{vs}", format!("{m} {unit}"))).collect::<String>()
     );
     for (fi, f) in files.iter().enumerate() {
         let (want, reference) = match &refs[fi] {
@@ -197,12 +220,15 @@ fn main() {
             let mut row = format!("{k:<16}{:>10.0}", r[0]);
             for (mi, m) in modes.iter().enumerate() {
                 let Some(&t) = got[mi].get(k) else {
-                    row += "         -      -";
+                    row += if insn.is_empty() { "         -" } else { "         -      -" };
                     continue;
                 };
                 let x = ratio(t, *r);
                 all[mi].0.push(x);
-                let _ = write!(row, "{x:>10.2}{:>7.2}", if r[2] > 0.0 { t[2] / r[2] } else { 0.0 });
+                let _ = write!(row, "{x:>10.2}");
+                if !insn.is_empty() {
+                    let _ = write!(row, "{:>7.2}", if r[2] > 0.0 { t[2] / r[2] } else { 0.0 });
+                }
                 let _ = writeln!(save, "T {m}/{k} {} {} {}", t[0], t[1], t[2]);
                 if let Some(&b) = base.get(&format!("{m}/{k}")) {
                     all[mi].1.push(ratio(t, b));

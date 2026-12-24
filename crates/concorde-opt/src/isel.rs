@@ -1859,9 +1859,12 @@ impl<'a> SelCx<'a> {
                     }
                     _ => {
                         let tmp = self.mf.new_vreg(RegClass::Gpr);
-                        out.push(MInst::MovImm { dst: tmp, is64, val: imm & ty.mask_u64() });
-                        let synth = Inst::IntBin { dst, ty, op, lhs, rhs: Val::INVALID };
-                        let _ = synth;
+                        // A narrow signed divisor is extended like the dividend: `i8 / -1` divides by -1, not by 255.
+                        let val = match op {
+                            IntBinOp::SDiv | IntBinOp::SRem if !is64 => crate::sccp::sext_i64(ty, imm) as u32 as u64,
+                            _ => imm & ty.mask_u64(),
+                        };
+                        out.push(MInst::MovImm { dst: tmp, is64, val });
                         // Emit binary with materialized immediate.
                         match op {
                             IntBinOp::Mul => out.push(MInst::Mul { dst: d, is64, lhs: a, rhs: tmp }),

@@ -466,7 +466,7 @@ fn decide(
             return Err("too few iterations to pay");
         }
     }
-    let arm = !matches!(target, OptTarget::X86_64Linux);
+    let arm = !target.is_x86_64();
     let mut uf = match c.ops {
         0..=6 => 4,
         7..=16 => 2,

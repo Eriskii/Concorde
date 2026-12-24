@@ -10,6 +10,21 @@
 
 use crate::ir::*;
 
+/// A slot whose address is taken is marked `escaped`: the memory passes trust the mark, and drop stores into a slot
+/// that has none. (Apart from [`check`]: only `CONCORDE_OPT_VERIFY` asks, tests build slots without marks.)
+pub(crate) fn escapes(f: &SsaFn) -> Result<(), String> {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for inst in &b.insts {
+            if let Inst::StackAddr { slot, .. } = *inst
+                && !f.slots[slot.index()].escaped
+            {
+                return Err(format!("bb{bi}: the address of slot {} is taken, but it is not marked `escaped`", slot.0));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Dominators of the blocks cut after every call with a landing pad: one node per piece.
 struct Flow {
     /// Per block: its first piece; the pieces of a block follow each other.
@@ -503,6 +518,18 @@ mod tests {
     fn broken(f: &SsaFn, by: &str) {
         let e = f.verify().expect_err("a broken function");
         assert!(e.contains(by), "{e}");
+    }
+
+    #[test]
+    fn a_taken_address_needs_the_mark() {
+        let mut f = SsaFn::new(0, "f".into());
+        let b = f.new_block();
+        let slot = f.new_slot(8, 8, 0);
+        let dst = f.new_val(Ty::Ptr);
+        f.blocks[b.index()].insts.push(Inst::StackAddr { dst, slot, off: 0 });
+        assert!(super::escapes(&f).is_err());
+        f.slots[slot.index()].escaped = true;
+        assert!(super::escapes(&f).is_ok());
     }
 
     /// `slot = 1; call; slot = 2; call`, both with a landing pad that returns the slot.

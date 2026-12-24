@@ -9,31 +9,37 @@
 //!    `sub r, 1; jne` macro-fusion, `[rsp]` store-to-load forwarding).
 //! 4. [`emit`]: baseline x86_64 + SSE2/SSE4.1 machine-code byte encoder + byte-offset relocations + DWARF `.eh_frame`.
 
+pub mod check;
 pub mod emit;
 pub mod isel;
 pub mod mir;
 pub mod peep;
 pub mod regalloc;
+pub mod target;
 
 use concorde_codegen::ir::{NativeCallSite, NativeFn, NativeReloc, NativeUnwind};
 
 use crate::ir::SsaFn;
 use crate::timing::scope;
 use mir::{X64CompiledFn, X64Reloc};
+pub use target::{X64Features, X64Target};
 
 /// Compiles one optimized `SsaFn` to raw [`X64CompiledFn`] bytes (`None` -> seamless fallback to stencils).
-pub fn compile_fn_raw(f: &SsaFn) -> Option<X64CompiledFn> {
+pub fn compile_fn_raw(f: &SsaFn, t: &X64Target) -> Option<X64CompiledFn> {
     let time = scope("x64.isel");
-    let mut mf = isel::select_fn(f)?;
+    let mut mf = isel::select_fn(f, t)?;
     drop(time);
+    check::after("isel", &f.name, &mf, false);
     let time = scope("x64.regalloc");
     if !regalloc::allocate(&mut mf) {
         return None;
     }
     drop(time);
+    check::after("regalloc", &f.name, &mf, true);
     let time = scope("x64.peep");
     peep::run(&mut mf);
     drop(time);
+    check::after("peep", &f.name, &mf, true);
     let _time = scope("x64.emit");
     emit::emit_fn(&mf)
 }
@@ -51,6 +57,7 @@ pub fn into_native_fn(c: X64CompiledFn) -> NativeFn {
             X64Reloc::Rel32JumpTable { off, jmptab } => NativeReloc::X64Rel32JumpTable { off, jmptab },
             X64Reloc::TlsLocalExec { off, tlv } => NativeReloc::X64TlsLocalExec { off, tlv },
             X64Reloc::TlsDescGot { off, tlv } => NativeReloc::X64TlsDescGot { off, tlv },
+            X64Reloc::TlvDesc { off, tlv } => NativeReloc::X64TlvDesc { off, tlv },
         })
         .collect();
     let call_sites = c
@@ -74,8 +81,8 @@ pub fn into_native_fn(c: X64CompiledFn) -> NativeFn {
 }
 
 /// Compiles one optimized `SsaFn` directly to a linker-ready x86_64 [`NativeFn`] (`None` -> stencil fallback).
-pub fn compile_fn(f: &SsaFn) -> Option<NativeFn> {
-    compile_fn_raw(f).map(into_native_fn)
+pub fn compile_fn(f: &SsaFn, t: &X64Target) -> Option<NativeFn> {
+    compile_fn_raw(f, t).map(into_native_fn)
 }
 
 #[cfg(test)]
@@ -289,7 +296,7 @@ mod tests {
     fn wave74_x64_compute_bench_kernels_compact_frameless_and_sse41() {
         let mut f_clamp = build_clamp_select_loop();
         optimize_o3(&mut f_clamp);
-        let mut mf_clamp = isel::select_fn(&f_clamp).expect("isel clamp");
+        let mut mf_clamp = isel::select_fn(&f_clamp, &X64Target::MACOS).expect("isel clamp");
         assert!(regalloc::allocate(&mut mf_clamp));
         peep::run(&mut mf_clamp);
         let c_clamp = emit::emit_fn(&mf_clamp).expect("emit clamp");
@@ -311,7 +318,7 @@ mod tests {
 
         let mut f_fx = build_fxhash_mix();
         optimize_o3(&mut f_fx);
-        let mut mf_fx = isel::select_fn(&f_fx).expect("isel fxhash");
+        let mut mf_fx = isel::select_fn(&f_fx, &X64Target::MACOS).expect("isel fxhash");
         assert!(regalloc::allocate(&mut mf_fx));
         peep::run(&mut mf_fx);
         let c_fx = emit::emit_fn(&mf_fx).expect("emit fxhash");
@@ -332,7 +339,7 @@ mod tests {
 
         let mut f_col = build_tco_collatz();
         optimize_o3(&mut f_col);
-        let mut mf_col = isel::select_fn(&f_col).expect("isel collatz");
+        let mut mf_col = isel::select_fn(&f_col, &X64Target::MACOS).expect("isel collatz");
         assert!(regalloc::allocate(&mut mf_col));
         peep::run(&mut mf_col);
         let c_col = emit::emit_fn(&mf_col).expect("emit collatz");
@@ -389,7 +396,7 @@ mod tests {
             Inst::Copy { dst: out_v, ty: Ty::I64, src: res },
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_v)]);
-        let mut mf = isel::select_fn(&f).expect("isel w75_idioms");
+        let mut mf = isel::select_fn(&f, &X64Target::MACOS).expect("isel w75_idioms");
         assert!(regalloc::allocate(&mut mf));
         peep::run(&mut mf);
         let insts = &mf.blocks[0].insts;
@@ -468,7 +475,7 @@ mod tests {
         f_real.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, h)]);
 
         optimize_o3(&mut f_real);
-        let mut mf_real = isel::select_fn(&f_real).expect("isel real_fxhash");
+        let mut mf_real = isel::select_fn(&f_real, &X64Target::MACOS).expect("isel real_fxhash");
         assert!(regalloc::allocate(&mut mf_real));
         peep::run(&mut mf_real);
         let c_real = emit::emit_fn(&mf_real).expect("emit real_fxhash");

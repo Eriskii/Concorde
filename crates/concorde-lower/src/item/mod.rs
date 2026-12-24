@@ -50,6 +50,18 @@ impl Cx<'_> {
         }
         Ok(o)
     }
+
+    /// The data offset of the pointer that the extern static `def` with a `#[linkage]` is (`Fx::linkage_static`). It has
+    /// no initializer, so it is not in `static_list`.
+    pub fn linkage_static_data(&mut self, m: &mut ModuleBuf, def: u32) -> u32 {
+        if let Some(&o) = self.statics.get(&def) {
+            return o;
+        }
+        let o = m.add_data(&[0u8; 8], 16);
+        self.log_item(o, 8, 16, crate::merge::ik::STATIC, def);
+        self.statics.insert(def, o);
+        o
+    }
 }
 
 /// The tag of a thread-local static's `Cx::statics` entry (the rest is its TLV index).

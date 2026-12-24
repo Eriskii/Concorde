@@ -2130,6 +2130,8 @@ impl<'a> Emitter<'a> {
                 };
                 self.emit_sse_rr(pfx, None, opc, d, eff_r);
             }
+            // Never created for x86-64: `vectorize::target::supports` does not offer them.
+            _ => return None,
         }
         Some(())
     }
@@ -2308,6 +2310,8 @@ impl<'a> Emitter<'a> {
                 }
                 _ => return None,
             },
+            // Never created for x86-64: `vectorize::target::supports` does not offer them.
+            _ => return None,
         }
         Some(())
     }

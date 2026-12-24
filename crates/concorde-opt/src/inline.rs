@@ -3810,7 +3810,13 @@ fn clone_inst(
         | Inst::VecBsl { dst, .. }
         | Inst::VecExtract { dst, .. }
         | Inst::VecInsert { dst, .. }
-        | Inst::VecReduceAdd { dst, .. } => *dst = map_val(*dst, val_map),
+        | Inst::VecReduceAdd { dst, .. }
+        | Inst::VecConst { dst, .. }
+        | Inst::VecReduce { dst, .. }
+        | Inst::VecAnyTrue { dst, .. }
+        | Inst::VecFirstTrue { dst, .. }
+        | Inst::VecExt { dst, .. }
+        | Inst::VecTbl { dst, .. } => *dst = map_val(*dst, val_map),
         Inst::IntOvf { dst_val, dst_ovf, .. } => {
             *dst_val = map_val(*dst_val, val_map);
             *dst_ovf = map_val(*dst_ovf, val_map);

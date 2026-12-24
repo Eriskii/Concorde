@@ -317,7 +317,8 @@ impl AtomicOrd {
     }
 }
 
-/// Element lane type for 128-bit NEON SIMD vector operations.
+/// Lane type of an operation on [`Ty::V128`] values. A `V128` value itself has no lane type: every vector instruction
+/// says how it reads its operands. Lane 0 is the lowest-addressed one in memory (the least significant bits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VecElem {
     I8,
@@ -350,13 +351,62 @@ impl VecElem {
             VecElem::F64 => Ty::F64,
         }
     }
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.scalar_ty().bits()
+    }
+
+    #[inline]
+    pub const fn is_float(self) -> bool {
+        matches!(self, VecElem::F32 | VecElem::F64)
+    }
+
+    /// The lane type of a scalar type (`Ptr` as `I64`); `None` for the 128-bit types.
+    #[inline]
+    pub const fn of(ty: Ty) -> Option<VecElem> {
+        Some(match ty {
+            Ty::I8 => VecElem::I8,
+            Ty::I16 => VecElem::I16,
+            Ty::I32 => VecElem::I32,
+            Ty::I64 | Ty::Ptr => VecElem::I64,
+            Ty::F32 => VecElem::F32,
+            Ty::F64 => VecElem::F64,
+            Ty::I128 | Ty::V128 => return None,
+        })
+    }
+
+    /// The integer lane type of the same width.
+    #[inline]
+    pub const fn to_int(self) -> VecElem {
+        match self {
+            VecElem::F32 => VecElem::I32,
+            VecElem::F64 => VecElem::I64,
+            e => e,
+        }
+    }
+
+    /// The integer lane type of twice the width (`None` for 64-bit lanes).
+    #[inline]
+    pub const fn widen(self) -> Option<VecElem> {
+        match self {
+            VecElem::I8 => Some(VecElem::I16),
+            VecElem::I16 => Some(VecElem::I32),
+            VecElem::I32 => Some(VecElem::I64),
+            _ => None,
+        }
+    }
 }
 
+/// Lane-wise operations on two vectors. Below, `n` is the number of lanes of `elem`, `a` and `b` are `lhs` and `rhs`.
+/// Integer arithmetic wraps. Which operation a target can lower at which `elem` is what `vectorize::target::supports`
+/// says; a pass must ask it before it creates one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VecBinOp {
     Add,
     Sub,
     Mul,
+    /// Bitwise; `elem` has no effect.
     And,
     Or,
     Xor,
@@ -364,26 +414,107 @@ pub enum VecBinOp {
     MaxS,
     MinU,
     MaxU,
+    /// Comparisons give a mask: every bit of a lane set when it holds, clear when not. With a floating-point `elem`
+    /// they are IEEE comparisons (false when either side is NaN), whatever the `S` in the name says.
     CmEq,
     CmGtS,
     CmLtS,
     CmGtU,
+    /// `a >= b`, signed or floating-point.
+    CmGeS,
+    /// `a >= b`, unsigned.
+    CmGeU,
     FAdd,
     FSub,
     FMul,
     FDiv,
+    /// The smaller lane; unspecified which operand is the result when either is NaN or both are zeros.
     FMin,
     FMax,
+    /// Pairwise sums, integer or floating-point: `[a0+a1, a2+a3, .., b0+b1, b2+b3, ..]`.
+    AddP,
+    /// Full products of the low halves: `dst` has `n/2` lanes of twice the width, lane `i` = `a[i] * b[i]` with both
+    /// sign-extended (`S`) or zero-extended (`U`). `elem` is the narrow type: `I8`, `I16` or `I32`.
+    MulWideLoS,
+    MulWideLoU,
+    /// Full products of the high halves: lane `i` = `a[n/2 + i] * b[n/2 + i]`.
+    MulWideHiS,
+    MulWideHiU,
+    /// Interleaves the low halves: `[a0, b0, a1, b1, ..]`.
+    ZipLo,
+    /// Interleaves the high halves: `[a(n/2), b(n/2), a(n/2+1), ..]`.
+    ZipHi,
+    /// Even lanes of both: `[a0, a2, .., b0, b2, ..]`. On integers of twice the width this is truncation of the lanes
+    /// of `a`, then those of `b`.
+    UnzipEven,
+    /// Odd lanes of both: `[a1, a3, .., b1, b3, ..]`.
+    UnzipOdd,
+    /// Shifts each lane of `a` by the same lane of `b`, taken modulo the lane's bits (as the scalar shifts do).
+    Shl,
+    LShr,
+    AShr,
+    /// `|a - b|` of unsigned / signed lanes, computed without overflow and then truncated to the lane.
+    AbsDiffU,
+    AbsDiffS,
+    /// `a + b` / `a - b` clamped to the lane type's range.
+    AddSatS,
+    AddSatU,
+    SubSatS,
+    SubSatU,
+    /// `F64` lanes of `a` then `b` rounded to `F32` (to nearest even): `[a0, a1, b0, b1]`. `elem` is `F64`.
+    FNarrow,
 }
 
+/// Lane-wise operations on one vector `a` with `n` lanes of `elem`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VecUnOp {
+    /// Integer (wrapping: `|MIN| = MIN`) or floating-point (clears the sign bit).
     Abs,
     Neg,
+    /// Bitwise; `elem` has no effect.
     Not,
     ShlImm(u8),
     SShrImm(u8),
     UShrImm(u8),
+    /// The low `n/2` lanes sign-extended (`S`) or zero-extended (`U`) to twice the width. `elem` is the narrow type.
+    ExtLoS,
+    ExtLoU,
+    /// The high `n/2` lanes, extended likewise.
+    ExtHiS,
+    ExtHiU,
+    /// The low / high two `F32` lanes as `F64`. `elem` is `F32`.
+    FExtLo,
+    FExtHi,
+    /// Number of set bits of each byte. `elem` is `I8`.
+    Popcnt,
+    /// Pairwise sums without overflow: `n/2` lanes of twice the width, lane `i` = `a[2i] + a[2i+1]`, both
+    /// sign-extended / zero-extended first. `elem` is the narrow type.
+    AddPairsWideS,
+    AddPairsWideU,
+    /// Square root of floating-point lanes, correctly rounded.
+    FSqrt,
+    /// All lanes in reverse order.
+    Reverse,
+    /// Leading zero bits of each lane (the lane's width for zero).
+    Clz,
+    /// Reverses the bytes of each lane (`I16`, `I32`, `I64`).
+    Bswap,
+    /// Integer lanes to floating-point lanes of the same width, to nearest even. `elem` is `I32` or `I64`.
+    IntToFltS,
+    IntToFltU,
+    /// Floating-point lanes to integers of the same width as Rust's `as` does it: toward zero, clamped to the integer
+    /// type's range, NaN to 0. `elem` is `F32` or `F64`.
+    FltToIntS,
+    FltToIntU,
+}
+
+/// What [`Inst::VecReduce`] computes from all lanes of a vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VecRedOp {
+    MinS,
+    MaxS,
+    MinU,
+    MaxU,
 }
 
 /// Global symbol address target for [`Inst::GlobalAddr`].
@@ -499,8 +630,12 @@ pub enum Inst {
     AtomicCas { dst_old: Val, dst_ok: Val, ty: Ty, ord: AtomicOrd, ptr: Val, expected: Val, desired: Val },
     Fence { ord: AtomicOrd },
 
-    // 128-bit ARM64 NEON SIMD instructions (produced by `loop_opt` auto-vectorization, lowered by `isel`).
+    // 128-bit SIMD instructions (produced by `vectorize`, lowered by both back ends). Every vector value is a `V128`.
+    /// Every lane = the scalar `src` (its low `elem` bits).
     VecSplat { dst: Val, elem: VecElem, src: Val },
+    /// The constant whose lanes 0 and 1 of `I64` are `lo` and `hi`.
+    VecConst { dst: Val, lo: u64, hi: u64 },
+    /// 16 bytes at `ptr + off`, with no alignment requirement.
     VecLoad { dst: Val, ptr: Val, off: i32 },
     VecStore { ptr: Val, off: i32, val: Val },
     VecBin { dst: Val, elem: VecElem, op: VecBinOp, lhs: Val, rhs: Val },
@@ -509,8 +644,21 @@ pub enum Inst {
     VecBsl { dst: Val, mask: Val, tval: Val, fval: Val },
     VecExtract { dst: Val, dst_ty: Ty, elem: VecElem, vec: Val, lane: u8 },
     VecInsert { dst: Val, elem: VecElem, vec: Val, lane: u8, val: Val },
-    /// Horizontal sum reduction across all lanes of `vec` into a scalar `dst_ty`.
+    /// Wrapping sum of all integer lanes of `vec` as a scalar of type `dst_ty` = `elem`'s type (floating-point lanes
+    /// are added pairwise, which is not the order of a scalar loop).
     VecReduceAdd { dst: Val, dst_ty: Ty, elem: VecElem, vec: Val },
+    /// The smallest or largest integer lane of `vec` as a scalar of `elem`'s type (`I8`, `I16` or `I32`).
+    VecReduce { dst: Val, elem: VecElem, op: VecRedOp, vec: Val },
+    /// `dst: I64` = 0 when no bit of `vec` is set, else some other value that depends on the target: only compare it
+    /// with 0.
+    VecAnyTrue { dst: Val, vec: Val },
+    /// `dst: I64` = index of the lowest lane of `elem` that is set in `mask`, or the number of lanes when none is.
+    /// Every lane of `mask` must be all ones or all zeros.
+    VecFirstTrue { dst: Val, elem: VecElem, mask: Val },
+    /// The 16 bytes that start at byte `amt` (0..=15) of the 32 bytes `lo` then `hi`.
+    VecExt { dst: Val, lo: Val, hi: Val, amt: u8 },
+    /// Byte lookup: byte `i` of `dst` = byte `idx[i]` of `table`, or 0 when `idx[i] >= 16`.
+    VecTbl { dst: Val, table: Val, idx: Val },
 }
 
 impl Inst {
@@ -556,7 +704,13 @@ impl Inst {
             | Inst::VecBsl { dst, .. }
             | Inst::VecExtract { dst, .. }
             | Inst::VecInsert { dst, .. }
-            | Inst::VecReduceAdd { dst, .. } => Some(dst),
+            | Inst::VecReduceAdd { dst, .. }
+            | Inst::VecConst { dst, .. }
+            | Inst::VecReduce { dst, .. }
+            | Inst::VecAnyTrue { dst, .. }
+            | Inst::VecFirstTrue { dst, .. }
+            | Inst::VecExt { dst, .. }
+            | Inst::VecTbl { dst, .. } => Some(dst),
             _ => None,
         }
     }
@@ -648,6 +802,7 @@ impl Inst {
         match self {
             Inst::Const { .. }
             | Inst::Const128 { .. }
+            | Inst::VecConst { .. }
             | Inst::Param { .. }
             | Inst::StackAddr { .. }
             | Inst::GlobalAddr { .. }
@@ -675,7 +830,10 @@ impl Inst {
             | Inst::VecLoad { ptr: src, .. }
             | Inst::VecUn { src, .. }
             | Inst::VecExtract { vec: src, .. }
-            | Inst::VecReduceAdd { vec: src, .. } => f(*src),
+            | Inst::VecReduceAdd { vec: src, .. }
+            | Inst::VecReduce { vec: src, .. }
+            | Inst::VecAnyTrue { vec: src, .. }
+            | Inst::VecFirstTrue { mask: src, .. } => f(*src),
             Inst::IntBin { lhs, rhs, .. }
             | Inst::FltBin { lhs, rhs, .. }
             | Inst::ICmp { lhs, rhs, .. }
@@ -689,7 +847,9 @@ impl Inst {
             | Inst::AtomicRmw { ptr: lhs, val: rhs, .. }
             | Inst::VecStore { ptr: lhs, val: rhs, .. }
             | Inst::VecBin { lhs, rhs, .. }
-            | Inst::VecInsert { vec: lhs, val: rhs, .. } => {
+            | Inst::VecInsert { vec: lhs, val: rhs, .. }
+            | Inst::VecExt { lo: lhs, hi: rhs, .. }
+            | Inst::VecTbl { table: lhs, idx: rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
             }
@@ -734,6 +894,7 @@ impl Inst {
         match self {
             Inst::Const { .. }
             | Inst::Const128 { .. }
+            | Inst::VecConst { .. }
             | Inst::Param { .. }
             | Inst::StackAddr { .. }
             | Inst::GlobalAddr { .. }
@@ -761,7 +922,10 @@ impl Inst {
             | Inst::VecLoad { ptr: src, .. }
             | Inst::VecUn { src, .. }
             | Inst::VecExtract { vec: src, .. }
-            | Inst::VecReduceAdd { vec: src, .. } => f(src),
+            | Inst::VecReduceAdd { vec: src, .. }
+            | Inst::VecReduce { vec: src, .. }
+            | Inst::VecAnyTrue { vec: src, .. }
+            | Inst::VecFirstTrue { mask: src, .. } => f(src),
             Inst::IntBin { lhs, rhs, .. }
             | Inst::FltBin { lhs, rhs, .. }
             | Inst::ICmp { lhs, rhs, .. }
@@ -775,7 +939,9 @@ impl Inst {
             | Inst::AtomicRmw { ptr: lhs, val: rhs, .. }
             | Inst::VecStore { ptr: lhs, val: rhs, .. }
             | Inst::VecBin { lhs, rhs, .. }
-            | Inst::VecInsert { vec: lhs, val: rhs, .. } => {
+            | Inst::VecInsert { vec: lhs, val: rhs, .. }
+            | Inst::VecExt { lo: lhs, hi: rhs, .. }
+            | Inst::VecTbl { table: lhs, idx: rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
@@ -1029,6 +1195,9 @@ pub struct SsaFn {
     /// True when this function uses a hidden caller-owned `sret` return buffer (`FN_HINT_SRET`, passed in
     /// `AbiReg::Gpr(0)` as `Ty::Ptr`), guaranteed disjoint from all other arguments, globals, and local stack slots.
     pub has_sret: bool,
+    /// Header phis of the loops the vectorizer is done with (its vector loops and their scalar remainder loops): the
+    /// vectorizer and the unroller leave a loop alone when its header has one of these.
+    pub vec_done: Vec<Val>,
 }
 
 impl SsaFn {
@@ -1044,6 +1213,7 @@ impl SsaFn {
             is_cold: false,
             is_exported: false,
             has_sret: false,
+            vec_done: Vec::new(),
         }
     }
 

@@ -359,6 +359,16 @@ pub enum MInst {
     VecExtract { dst: VReg, elem: VecElem, vec: VReg, lane: u8 },
     VecInsert { dst: VReg, elem: VecElem, vec: VReg, lane: u8, val: VReg },
     VecReduceAdd { dst: VReg, elem: VecElem, vec: VReg },
+    /// Any NEON instruction with registers in `Rd` and `Rn` only; `word` has those fields zero (`isel_vec`). `dst` may
+    /// be a scalar floating-point register (`umaxv`).
+    Neon1 { dst: VReg, src: VReg, word: u32 },
+    /// Any NEON instruction `word rd, rn, rm`.
+    Neon2 { dst: VReg, lhs: VReg, rhs: VReg, word: u32 },
+    /// Any NEON instruction that also reads `rd` (`mla`, `uadalp`, `sri`): `acc` is copied to `dst` first when they are
+    /// different registers. `rhs` is `VReg::INVALID` when the instruction has no `rm`.
+    NeonAcc { dst: VReg, acc: VReg, lhs: VReg, rhs: VReg, word: u32 },
+    /// `movi`/`mvni`/`fmov` of a vector immediate.
+    VecMovi { dst: VReg, word: u32 },
 
     // ---- Calls & Control Flow ----
     /// Function call. Live physical ABI arg regs (`x0..x8`/`d0..d7`) are already moved right before `Call` via
@@ -635,19 +645,19 @@ pub fn select_fn(f: &SsaFn) -> Option<MFunc> {
     Some(mf)
 }
 
-struct SelCx<'a> {
-    f: &'a SsaFn,
-    mf: &'a mut MFunc,
+pub(crate) struct SelCx<'a> {
+    pub(crate) f: &'a SsaFn,
+    pub(crate) mf: &'a mut MFunc,
     val_vreg: &'a [VReg],
     val_hi: &'a [VReg],
     use_cnt: &'a [u32],
-    def_loc: &'a [Option<(usize, usize)>],
-    fused: &'a mut [Vec<bool>],
+    pub(crate) def_loc: &'a [Option<(usize, usize)>],
+    pub(crate) fused: &'a mut [Vec<bool>],
 }
 
 impl<'a> SelCx<'a> {
     #[inline]
-    fn vreg(&self, v: Val) -> VReg {
+    pub(crate) fn vreg(&self, v: Val) -> VReg {
         self.val_vreg[v.index()]
     }
 
@@ -657,7 +667,7 @@ impl<'a> SelCx<'a> {
     }
 
     #[inline]
-    fn single_use_in_block(&self, v: Val, bi: usize) -> Option<usize> {
+    pub(crate) fn single_use_in_block(&self, v: Val, bi: usize) -> Option<usize> {
         if !v.is_valid() || self.use_cnt[v.index()] != 1 {
             return None;
         }
@@ -804,7 +814,7 @@ impl<'a> SelCx<'a> {
         }
     }
 
-    fn mark_fused(&mut self, bi: usize, idx: usize) {
+    pub(crate) fn mark_fused(&mut self, bi: usize, idx: usize) {
         self.fused[bi][idx] = true;
     }
 
@@ -1129,6 +1139,7 @@ impl<'a> SelCx<'a> {
                 Inst::VecLoad { ptr, off, .. } | Inst::VecStore { ptr, off, .. } => {
                     self.premark_mem_addr(bi, *ptr, *off, Ty::V128);
                 }
+                inst @ Inst::VecBin { .. } => self.premark_vec(bi, inst),
                 _ => {}
             }
         }
@@ -2460,55 +2471,26 @@ impl<'a> SelCx<'a> {
             }
             Inst::Fence { ord } => out.push(MInst::Fence { ord }),
 
-            // ---- 128-bit ARM64 NEON SIMD ----
-            Inst::VecSplat { dst, elem, src } => {
-                // Integer `dup vD.t, wzr/xzr` (`Rn = 31` is ZR) materializes all-zero NEON vectors in 1 insn with 0 GPRs!
-                let is_const_zero = !matches!(elem, VecElem::F32 | VecElem::F64)
-                    && self
-                        .def_loc
-                        .get(src.index())
-                        .copied()
-                        .flatten()
-                        .is_some_and(|(db, di)| matches!(self.f.blocks[db].insts[di], Inst::Const { val: 0, .. }));
-                let src_v = if is_const_zero { VReg::phys(31) } else { self.vreg(src) };
-                out.push(MInst::VecSplat { dst: self.vreg(dst), elem, src: src_v });
-            }
+            // ---- 128-bit ARM64 NEON SIMD (`isel_vec`) ----
             Inst::VecLoad { dst, ptr, off } => {
                 self.emit_mem_load(bi, self.vreg(dst), MemSize::V128, ptr, off, out);
             }
             Inst::VecStore { ptr, off, val } => {
                 self.emit_mem_store(bi, self.vreg(val), MemSize::V128, ptr, off, out);
             }
-            Inst::VecBin { dst, elem, op, lhs, rhs } => {
-                // Note: ARM64 NEON has no 2×i64 `mul v.2d` or 2×i64 `smin/smax/umin/umax`; bail cleanly for those
-                // (or `loop_opt` only emits native ARM64 NEON ops!).
-                if elem == VecElem::I64
-                    && matches!(op, VecBinOp::Mul | VecBinOp::MinS | VecBinOp::MaxS | VecBinOp::MinU | VecBinOp::MaxU)
-                {
-                    return None;
-                }
-                out.push(MInst::VecBin { dst: self.vreg(dst), elem, op, lhs: self.vreg(lhs), rhs: self.vreg(rhs) });
-            }
-            Inst::VecUn { dst, elem, op, src } => {
-                out.push(MInst::VecUn { dst: self.vreg(dst), elem, op, src: self.vreg(src) });
-            }
-            Inst::VecBsl { dst, mask, tval, fval } => {
-                out.push(MInst::VecBsl {
-                    dst: self.vreg(dst),
-                    mask: self.vreg(mask),
-                    tval: self.vreg(tval),
-                    fval: self.vreg(fval),
-                });
-            }
-            Inst::VecExtract { dst, dst_ty: _, elem, vec, lane } => {
-                out.push(MInst::VecExtract { dst: self.vreg(dst), elem, vec: self.vreg(vec), lane });
-            }
-            Inst::VecInsert { dst, elem, vec, lane, val } => {
-                out.push(MInst::VecInsert { dst: self.vreg(dst), elem, vec: self.vreg(vec), lane, val: self.vreg(val) });
-            }
-            Inst::VecReduceAdd { dst, dst_ty: _, elem, vec } => {
-                out.push(MInst::VecReduceAdd { dst: self.vreg(dst), elem, vec: self.vreg(vec) });
-            }
+            Inst::VecSplat { .. }
+            | Inst::VecConst { .. }
+            | Inst::VecBin { .. }
+            | Inst::VecUn { .. }
+            | Inst::VecBsl { .. }
+            | Inst::VecExtract { .. }
+            | Inst::VecInsert { .. }
+            | Inst::VecReduceAdd { .. }
+            | Inst::VecReduce { .. }
+            | Inst::VecAnyTrue { .. }
+            | Inst::VecFirstTrue { .. }
+            | Inst::VecExt { .. }
+            | Inst::VecTbl { .. } => self.select_vec(bi, inst, out)?,
         }
         Some(())
     }

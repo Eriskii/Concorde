@@ -519,6 +519,36 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
             lat = 2;
             pipe = Pipe::Vec;
         }
+        MInst::Neon1 { dst, src, .. } => {
+            use_fpr(src);
+            def_fpr(dst);
+            lat = 2;
+            pipe = Pipe::Vec;
+        }
+        MInst::Neon2 { dst, lhs, rhs, .. } => {
+            use_fpr(lhs);
+            use_fpr(rhs);
+            def_fpr(dst);
+            lat = 2;
+            pipe = Pipe::Vec;
+        }
+        MInst::NeonAcc { dst, acc, lhs, rhs, .. } => {
+            use_fpr(acc);
+            use_fpr(lhs);
+            if rhs != VReg::INVALID {
+                use_fpr(rhs);
+            }
+            def_fpr(dst);
+            if dst != acc {
+                fpr_def |= SCRATCH_FPR_MASK;
+            }
+            lat = 3;
+            pipe = Pipe::Vec;
+        }
+        MInst::VecMovi { dst, .. } => {
+            def_fpr(dst);
+            pipe = Pipe::Vec;
+        }
         MInst::VecBsl { dst, mask, tval, fval } => {
             use_fpr(mask);
             use_fpr(tval);

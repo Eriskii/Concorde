@@ -57,6 +57,7 @@ pub mod gvn;
 pub mod inline;
 pub mod ir;
 pub mod isel;
+pub mod isel_vec;
 pub mod layout;
 pub mod lift;
 pub mod loop_opt;
@@ -69,6 +70,7 @@ pub mod sched_a64;
 pub mod sink;
 pub mod sroa;
 mod verify;
+pub mod vectorize;
 pub mod x64;
 
 pub use ir::{Block, BlockId, DomTree, Inst, Phi, SlotId, SsaFn, StackSlot, Terminator, Ty, Val};

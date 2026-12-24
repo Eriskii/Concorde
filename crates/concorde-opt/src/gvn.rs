@@ -8270,34 +8270,29 @@ mod tests {
     /// (optfuzz seed 200026) Divisions by other constants may run early.
     #[test]
     fn a_division_by_minus_one_does_not_run_early() {
-        use crate::testgen::Build;
         for ty in [Ty::I32, Ty::I64] {
             let (min, all) = (1u64 << (ty.bits() - 1), ty.mask_u64());
             for (op, d) in [IntBinOp::SDiv, IntBinOp::SRem].into_iter().flat_map(|o| [(o, all), (o, u64::MAX), (o, 7)]) {
-                let (mut b, p) = Build::new(3, 3);
-                let x = b.def(ty, |dst| match ty {
-                    Ty::I64 => Inst::Copy { dst, ty, src: p[0] },
-                    _ => Inst::Trunc { dst, dst_ty: ty, src_ty: Ty::I64, src: p[0] },
-                });
-                b.f.blocks[0].term = Terminator::BrICmpImm {
-                    ty,
-                    op: ICmpOp::Eq,
-                    lhs: x,
-                    imm: min,
-                    then_bb: BlockId(2),
-                    else_bb: BlockId(1),
-                };
-                b.to(1);
-                let q = b.def(ty, |dst| Inst::IntBinImm { dst, ty, op, lhs: x, imm: d });
-                let q = b.def(Ty::I64, |dst| match ty {
-                    Ty::I64 => Inst::Copy { dst, ty, src: q },
-                    _ => Inst::ZExt { dst, dst_ty: Ty::I64, src_ty: ty, src: q },
-                });
-                b.jump(2);
-                b.to(2);
-                let out = b.phi(&[(0, p[1]), (1, q)]);
-                b.ret(&[out]);
-                let before = b.f;
+                // Block 0 tests for `MIN`, block 1 divides, block 2 returns the quotient or the second parameter.
+                let mut f = SsaFn::new(0, "test".into());
+                let [entry, divide, end] = [f.new_block(), f.new_block(), f.new_block()];
+                let [p, y, wide, out] = [(); 4].map(|_| f.new_val(Ty::I64));
+                let [x, q] = [(); 2].map(|_| f.new_val(ty));
+                let is_wide = ty == Ty::I64;
+                f.blocks[0].insts = vec![
+                    Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                    Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                    if is_wide { Inst::Copy { dst: x, ty, src: p } } else { Inst::Trunc { dst: x, dst_ty: ty, src_ty: Ty::I64, src: p } },
+                ];
+                f.blocks[0].term = Terminator::BrICmpImm { ty, op: ICmpOp::Eq, lhs: x, imm: min, then_bb: end, else_bb: divide };
+                f.blocks[1].insts = vec![
+                    Inst::IntBinImm { dst: q, ty, op, lhs: x, imm: d },
+                    if is_wide { Inst::Copy { dst: wide, ty, src: q } } else { Inst::ZExt { dst: wide, dst_ty: Ty::I64, src_ty: ty, src: q } },
+                ];
+                f.blocks[1].term = Terminator::Jump(end);
+                f.blocks[2].phis = vec![Phi { dst: out, ty: Ty::I64, args: vec![(entry, y), (divide, wide)] }];
+                f.blocks[2].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+                let before = f;
                 before.verify().unwrap();
                 let mut f = before.clone();
                 assert_eq!(if_convert_diamonds(&mut f), d == 7, "{ty:?} {op:?} {d}");
@@ -8305,7 +8300,7 @@ mod tests {
                 let mut f = before.clone();
                 run(&mut f, 3);
                 let divides = |i: &Inst| matches!(i, Inst::IntBinImm { op: IntBinOp::SDiv | IntBinOp::SRem, .. });
-                assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(divides), "{}", crate::dump::text(&f));
+                assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(divides), "{:?}", f.blocks);
                 let world = crate::runcheck::World::default();
                 assert_eq!(crate::runcheck::differs(&world, &before, &f, 0..60, &mut Default::default()), None);
             }

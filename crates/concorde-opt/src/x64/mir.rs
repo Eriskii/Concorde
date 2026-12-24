@@ -317,6 +317,8 @@ pub enum X64CallTarget {
     Direct(u32),
     Ext(u32),
     Indirect(X64Reg),
+    /// Darwin thread-local variable: `lea rdi, [rip + descriptor]; call [rdi]`, the variable's address in `rax`.
+    Tlv(u32),
 }
 
 /// One parallel copy `(dst, src, class)` emitted for Phi destruction, entry params, calls, or returns.
@@ -344,6 +346,8 @@ pub enum X64Reloc {
     TlsLocalExec { off: u32, tlv: u32 },
     /// Linux x86_64 ELF `.so` GNU2 TLSDESC GOT disp32 at `bytes[off..off+4]`.
     TlsDescGot { off: u32, tlv: u32 },
+    /// Darwin TLV descriptor `lea rdi, [rip + disp32]` at `bytes[off..off+4]`.
+    TlvDesc { off: u32, tlv: u32 },
 }
 
 /// Unwinding call-site entry inside an [`X64CompiledFn`] for DWARF `.gcc_except_table` LSDA.
@@ -429,6 +433,8 @@ pub enum X64Inst {
     CmpImm { is64: bool, lhs: X64Reg, imm: i32 },
     /// Memory-folded `cmp lhs, [mem]`.
     CmpMem { is64: bool, lhs: X64Reg, mem: X64Mem },
+    /// `cmp [mem], imm`, on 1, 2, 4 or 8 bytes (`size` is an unsigned one).
+    CmpMemImm { size: X64MemSize, mem: X64Mem, imm: i32 },
     Test { is64: bool, lhs: X64Reg, rhs: X64Reg },
     TestImm { is64: bool, lhs: X64Reg, imm: i32 },
     /// `setcc dst8; movzx dst32, dst8` (writes 0 or 1 to GPR `dst`).
@@ -615,6 +621,33 @@ impl X64Inst {
         }
     }
 
+    /// Whether the emitted form of this instruction overwrites `SCRATCH_GPR` / `SCRATCH_XMM`. None of its operands may
+    /// then be in that register, and what the register held is gone afterwards.
+    pub fn scratch_use(&self) -> (bool, bool) {
+        match *self {
+            X64Inst::MemCpy { .. }
+            | X64Inst::SlotCopy { .. }
+            | X64Inst::FltToInt { .. }
+            | X64Inst::FltUn { op: FltUnOp::FNeg, .. }
+            | X64Inst::VecUn { .. }
+            | X64Inst::VecReduceAdd { .. } => (true, true),
+            X64Inst::JmpTable { .. }
+            | X64Inst::TailCall { .. }
+            | X64Inst::AtomicStore { ord: AtomicOrd::AcqRel, .. }
+            | X64Inst::AtomicRmw { .. }
+            | X64Inst::IntOvf { .. }
+            | X64Inst::Unary { op: X64UnaryOp::BitRev | X64UnaryOp::Tzcnt, .. }
+            | X64Inst::SetFcc { op: FCmpOp::Eq | FCmpOp::Ne | FCmpOp::Lt | FCmpOp::Le, .. }
+            | X64Inst::IntToFlt { signed: false, .. } => (true, false),
+            X64Inst::DivMod { rhs, .. } => (rhs == X64Reg::phys(RDX), false),
+            X64Inst::VecBin { .. } | X64Inst::VecBsl { .. } => (false, true),
+            X64Inst::VecExtract { elem: VecElem::I64, lane, .. } => (false, lane & 1 != 0),
+            X64Inst::VecBlendv { dst, fval, tval } => (false, dst != fval && dst == tval),
+            X64Inst::VecInsert { dst, vec, val, .. } => (false, dst != vec && dst == val),
+            _ => (false, false),
+        }
+    }
+
     #[inline]
     pub fn is_terminator(&self) -> bool {
         matches!(
@@ -681,7 +714,7 @@ impl X64Inst {
                     f(m.src);
                 }
             }
-            X64Inst::Lea { mem, .. } | X64Inst::Load { mem, .. } => mem.for_each_use(f),
+            X64Inst::Lea { mem, .. } | X64Inst::Load { mem, .. } | X64Inst::CmpMemImm { mem, .. } => mem.for_each_use(f),
             X64Inst::Store { src, mem, .. } => {
                 f(*src);
                 mem.for_each_use(f);
@@ -817,7 +850,9 @@ impl X64Inst {
                     f(&mut m.src);
                 }
             }
-            X64Inst::Lea { mem, .. } | X64Inst::Load { mem, .. } => mem.for_each_use_mut(f),
+            X64Inst::Lea { mem, .. } | X64Inst::Load { mem, .. } | X64Inst::CmpMemImm { mem, .. } => {
+                mem.for_each_use_mut(f)
+            }
             X64Inst::Store { src, mem, .. } => {
                 f(src);
                 mem.for_each_use_mut(f);
@@ -882,6 +917,7 @@ impl X64Inst {
             | X64Inst::Cmp { .. }
             | X64Inst::CmpImm { .. }
             | X64Inst::CmpMem { .. }
+            | X64Inst::CmpMemImm { .. }
             | X64Inst::Test { .. }
             | X64Inst::TestImm { .. }
             | X64Inst::UComi { .. }
@@ -974,6 +1010,7 @@ impl X64Inst {
             | X64Inst::Cmp { .. }
             | X64Inst::CmpImm { .. }
             | X64Inst::CmpMem { .. }
+            | X64Inst::CmpMemImm { .. }
             | X64Inst::Test { .. }
             | X64Inst::TestImm { .. }
             | X64Inst::UComi { .. }

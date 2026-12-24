@@ -92,6 +92,9 @@ pub enum NativeReloc {
     X64TlsLocalExec { off: u32, tlv: u32 },
     /// Linux x86_64 ELF `.so` GNU2 TLSDESC GOT `disp32` at `bytes[off..off+4]`.
     X64TlsDescGot { off: u32, tlv: u32 },
+    /// Darwin x86_64 RIP-relative `lea rdi, [rip+disp32]` at `bytes[off..off+4]` targeting the TLV descriptor
+    /// `data_vm + tvars_rel + 24 * tlv`.
+    X64TlvDesc { off: u32, tlv: u32 },
 }
 
 /// Unwind metadata for a [`NativeFn`], directly encoding Apple ARM64 `__unwind_info` compact unwind and DWARF CFI.

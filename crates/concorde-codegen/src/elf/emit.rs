@@ -14,8 +14,8 @@ use crate::macho::check_ids_opt;
 use crate::macho_fixups::par_copy_bytes;
 use crate::native::{
     NativeTlsMode, aarch64_cfi_for_native, build_native_lsda_bytes, build_stencil_lsda_bytes,
-    build_x64_native_lsda_bytes, build_x64_stencil_lsda_bytes, emit_native_words_tls, emit_x64_native_bytes,
-    plan_native_layout, plan_x64_native_layout, stencil_op_range, x86_cfi_for_native,
+    emit_native_words_tls, emit_x64_native_bytes, plan_native_layout, plan_x64_native_layout, stencil_op_range,
+    x64_eh_tables,
 };
 use crate::strip::Funcs;
 use crate::unwind::{lsda_shape_eq, lsda_shape_hash, push_lsda_bounded};
@@ -225,53 +225,13 @@ pub(super) fn compile_inner(
             let pre = fs.starts.first().map_or(n_ops, |&s| (s as usize).min(n_ops));
             mark_imports(&ops[..pre], &mut live_imp);
         }
-        let mut lsda_dedup: FxMap<Vec<u8>, u32> = FxMap::default();
-        native_eh.reserve(nl.order.len());
-        for &fid in &nl.order {
-            let i = fid as usize;
-            let b_off = nl.fn_byte_off[i];
-            let b_len = nl.fn_byte_len[i];
-            if b_len == 0 {
-                continue;
-            }
-            let (cfi, lsda_opt) = if let Some(Some(nf)) = m.native_fns.get(i) {
-                mark_native_imports(&nf.relocs, &mut live_imp);
-                let lsda = (has_pers && !nf.call_sites.is_empty())
-                    .then(|| build_x64_native_lsda_bytes(b_len, &nf.call_sites));
-                (x86_cfi_for_native(nf.unwind), lsda)
-            } else if n_ops > 0
-                && let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fr, i)
-            {
-                mark_imports(&ops[s..e], &mut live_imp);
-                let lsda = if has_pers {
-                    build_x64_stencil_lsda_bytes(m, nl, s, e, b_off, b_len).map_err(CompileError::Other)?
-                } else {
-                    None
-                };
-                (x86_cfi_for_prologue(ops[s]).to_vec(), lsda)
-            } else {
-                continue;
-            };
-            let lsda_off = if let Some(bytes) = lsda_opt {
-                if m.compact_eh {
-                    if let Some(&existing) = lsda_dedup.get(&bytes) {
-                        existing
-                    } else {
-                        let pos = gcc_except_tab.len() as u32;
-                        gcc_except_tab.extend_from_slice(&bytes);
-                        lsda_dedup.insert(bytes, pos);
-                        pos
-                    }
-                } else {
-                    let pos = gcc_except_tab.len() as u32;
-                    gcc_except_tab.extend_from_slice(&bytes);
-                    pos
-                }
-            } else {
-                u32::MAX
-            };
-            native_eh.push((b_off as u64, b_len as u64, cfi, lsda_off, fid));
-        }
+        let (fns, table) = x64_eh_tables(m, nl, fr, |f| match f {
+            Ok(nf) => mark_native_imports(&nf.relocs, &mut live_imp),
+            Err(ops) => mark_imports(ops, &mut live_imp),
+        })
+        .map_err(CompileError::Other)?;
+        gcc_except_tab = table;
+        native_eh.extend(fns.into_iter().map(|f| (f.off, f.len, f.cfi, f.lsda_off, f.fid)));
     } else if let Some(fs) = fr {
         let pre = fs.starts.first().map_or(n_ops, |&s| (s as usize).min(n_ops));
         mark_imports(&ops[..pre], &mut live_imp);
@@ -938,8 +898,7 @@ pub(super) fn compile_inner(
         // SAFETY: `out_words` is uniquely owned and covers at least `file_size` bytes.
         let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
         let code_slice = &mut out_bytes[code_off as usize..code_off as usize + p.total_bytes as usize];
-        emit_x64_native_bytes(pool, m, fr, p, &layout, tls_tpoffs, tlsdesc_slot_of, code_slice)
-            .map_err(CompileError::Other)?;
+        emit_x64_native_bytes(pool, m, fr, p, &layout, tls_tpoffs, tlsdesc_slot_of, code_slice)?;
         entry_byte_off = p.entry_off as u64;
     } else if let Some(p) = &arm_plan {
         if fr.is_some() {

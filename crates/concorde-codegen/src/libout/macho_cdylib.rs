@@ -272,7 +272,7 @@ pub(super) fn compile_macho_cdylib_inner(
     let pool = shared_pool();
     let page: u64 = if is_x86 { 0x1000 } else { 0x4000 };
 
-    let use_native = !is_x86 && (m.has_native_fns() || !m.func_order.is_empty());
+    let use_native = m.has_native_fns() || !m.func_order.is_empty();
 
     let t = Instant::now();
     let owned_funcs = if use_native {
@@ -299,7 +299,14 @@ pub(super) fn compile_macho_cdylib_inner(
     let has_pers = m.personality.is_some();
 
     let t = Instant::now();
-    let (native_be, native_layout, stencil_code, code_bytes) = if use_native {
+    let x64_layout = if use_native && is_x86 {
+        Some(crate::native::plan_x64_native_layout(pool, m, dead_strip, fr).map_err(CompileError::Other)?)
+    } else {
+        None
+    };
+    let (native_be, native_layout, stencil_code, code_bytes) = if let Some(nl) = &x64_layout {
+        (None, None, None, nl.total_bytes as u64)
+    } else if use_native {
         let be = CpuBackend::new().dead_strip(dead_strip);
         let nl = crate::native::plan_native_layout(&be, m, dead_strip, fr).map_err(CompileError::Other)?;
         let cb = 4 * nl.total_words as u64;
@@ -312,7 +319,9 @@ pub(super) fn compile_macho_cdylib_inner(
     tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let func_byte = |fid: u32| -> u64 {
-        if let Some(nl) = native_layout.as_ref() {
+        if let Some(nl) = &x64_layout {
+            nl.reloc_func_off.get(fid as usize).copied().unwrap_or(0) as u64
+        } else if let Some(nl) = native_layout.as_ref() {
             let w = nl.fn_word_off.get(fid as usize).copied().unwrap_or(0);
             if w == u32::MAX { 0 } else { 4 * w as u64 }
         } else {
@@ -320,7 +329,9 @@ pub(super) fn compile_macho_cdylib_inner(
         }
     };
     let fn_is_live = |fid: u32| -> bool {
-        if let Some(nl) = native_layout.as_ref() {
+        if let Some(nl) = &x64_layout {
+            nl.live_ids.get(fid as usize).copied().unwrap_or(false)
+        } else if let Some(nl) = native_layout.as_ref() {
             nl.live_ids.get(fid as usize).copied().unwrap_or(false)
         } else if let Some(&first) = ffo.get(fid as usize) {
             is_func_live(fr, fid, first)
@@ -331,8 +342,30 @@ pub(super) fn compile_macho_cdylib_inner(
 
     // 2. Plan unwind tables (`__TEXT,__unwind_info` + `__TEXT,__gcc_except_tab`) and segments (`VM_BASE = 0`, NO `__PAGEZERO`!).
     let t_img = Instant::now();
+    // Of an optimized module, `LiveFn` holds code offsets (words on ARM64, bytes on x86_64) in place of op indices.
     let (live_fns, mut lsda, lsda_recs, unwind_ents): (Vec<LiveFn>, Vec<u8>, Vec<[u32; 4]>, Vec<(usize, u32)>) =
-        if let (Some(be), Some(nl)) = (native_be.as_ref(), native_layout.as_ref()) {
+        if let Some(nl) = &x64_layout {
+            let (fns, lsda) = crate::native::x64_eh_tables(m, nl, fr, |_| {}).map_err(CompileError::Other)?;
+            let mut lfs = Vec::with_capacity(fns.len());
+            let mut ents: Vec<(usize, u32)> = Vec::new();
+            for f in &fns {
+                let has_l = f.lsda_off != u32::MAX;
+                let enc = f.compact_unwind(ops);
+                if has_l || ents.last().is_none_or(|e| e.1 != enc) {
+                    ents.push((lfs.len(), enc));
+                }
+                let (start, end) = (f.off as u32, (f.off + f.len) as u32);
+                lfs.push(LiveFn {
+                    start_op: start,
+                    end_op: end,
+                    next_live_op: end,
+                    has_pads: has_l,
+                    prologue: Op::default(),
+                    lsda_off: f.lsda_off,
+                });
+            }
+            (lfs, lsda, Vec::new(), ents)
+        } else if let (Some(be), Some(nl)) = (native_be.as_ref(), native_layout.as_ref()) {
             let mut lfs = Vec::with_capacity(nl.order.len());
             let mut lsda_buf = Vec::new();
             let mut ents: Vec<(usize, u32)> = Vec::new();
@@ -513,7 +546,7 @@ pub(super) fn compile_macho_cdylib_inner(
     layout[LF_TEXT_WORDS as usize] = if let Some(nl) = native_layout.as_ref() {
         nl.total_words as u64
     } else {
-        stencil_code.as_ref().unwrap().arm.as_ref().map_or(0, |p| p.total_words as u64)
+        stencil_code.as_ref().and_then(|c| c.arm.as_ref()).map_or(0, |p| p.total_words as u64)
     };
     layout[LF_TEXT_VM as usize] = text_off;
     layout[LF_RODATA_VM as usize] = ro_off;
@@ -521,7 +554,11 @@ pub(super) fn compile_macho_cdylib_inner(
     layout[LF_DATA_VM as usize] = data_off;
     layout[LF_TVARS_REL as usize] = dplan.tvars_off as u64;
 
-    let (code_buf, kept_off, dead_rejects) = if let (Some(be), Some(nl)) = (native_be.as_ref(), native_layout.as_ref())
+    let (code_buf, kept_off, dead_rejects) = if let Some(nl) = &x64_layout {
+        let mut buf = vec![0u8; code_bytes as usize];
+        crate::native::emit_x64_native_bytes(pool, m, fr, nl, &layout, &[], &[], &mut buf)?;
+        (buf, Vec::new(), Vec::new())
+    } else if let (Some(be), Some(nl)) = (native_be.as_ref(), native_layout.as_ref())
     {
         let mut words = vec![0u32; nl.total_words as usize];
         crate::native::emit_native_words(be, m, fr, nl, &layout, None, &mut words).map_err(CompileError::Other)?;
@@ -654,7 +691,7 @@ pub(super) fn compile_macho_cdylib_inner(
     if has_unwind {
         let op_byte_fn = |i: u32| -> u64 {
             if use_native {
-                4 * i as u64
+                if is_x86 { i as u64 } else { 4 * i as u64 }
             } else {
                 stencil_code.as_ref().unwrap().op_byte_or_end(fr, &kept_off, m.n_ops, i)
             }

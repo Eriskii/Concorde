@@ -152,6 +152,10 @@ RUSTC=/path/to/concorde cargo run
 | `-Oz` / `-C opt-level=z` | OFF | Stripped* | Size-capped passes + automatic local symbol-table stripping (`-24%` to `-41%` binary size). |
 | `-O4..250` / `-C opt-level=max` | OFF | Kept | Intense/search-budget tier (maps cleanly to `-O3` policy today; see [OUTPUT-OPTS.md](OUTPUT-OPTS.md)). |
 
+The optimizer (`concorde-opt`) runs from `-O1` up on every ARM64 and x86-64 target, for programs, `--test`, `cdylib` and
+Mach-O `staticlib` output. Two cases still get unoptimized machine code: ELF static libraries (`.a`), and functions of an
+ELF shared library (`.so`) that use thread-locals. Proc macros and build scripts skip the optimizer on purpose.
+
 \* Override symbol stripping in any mode with `-C strip=symbols` (force strip) or `-C strip=none` (keep symbols).
 
 Other supported `-C` options:

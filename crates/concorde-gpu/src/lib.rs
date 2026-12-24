@@ -11,6 +11,7 @@ pub mod awake;
 pub mod boot;
 mod buffer;
 mod build;
+pub mod chip;
 pub mod compact;
 mod context;
 pub mod device;

@@ -2,7 +2,7 @@
 //! lazily initialized system service the device creation path touches. Started at process start next to the device
 //! thread, they save about 1.7 ms of a warm 8 ms device boot and about 6 ms of an idle machine's 13 ms.
 //!
-//! - `getpwuid(getuid())`: Open Directory initialization (0.3 ms).
+//! - `getpwuid(getuid())`: Open Directory initialization (0.3 ms); then the GPU's cores and clock (`chip.rs`, 0.3 ms).
 //! - `confstr(_CS_DARWIN_USER_CACHE_DIR)`: the per-user cache directory the shader cache lives in.
 //! - `CFPreferencesCopyAppValue("foo", "com.apple.iosurface")`: the preferences domain IOSurface reads (0.7 ms).
 //! - `dlopen` of the AGX driver bundle: loading it takes 0.7 ms and Metal loads it anyway. Its name comes from the
@@ -48,8 +48,9 @@ pub(super) fn start(then: impl FnOnce() + Send + 'static) {
         }
         then();
     });
-    spawn(|| unsafe {
-        libc::getpwuid(libc::getuid());
+    spawn(|| {
+        unsafe { libc::getpwuid(libc::getuid()) };
+        crate::chip::chip();
     });
     spawn(|| {
         let mut buf = [0 as c_char; 1024];

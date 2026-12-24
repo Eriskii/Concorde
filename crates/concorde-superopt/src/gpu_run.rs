@@ -172,7 +172,8 @@ pub struct Session {
 unsafe impl Send for Session {}
 
 impl Session {
-    /// On the GPU.
+    /// On the GPU. Returns when the process has the GPU lock and the kernels are loaded, which can take long on a busy
+    /// machine: a budget starts after it.
     pub fn new() -> Result<Self, String> {
         if gpu_eval::gpu_disabled_by_env() {
             return Err("CONCORDE_UNITS=no-gpu".to_string());
@@ -185,6 +186,7 @@ impl Session {
             return Err("no Metal GPU device".to_string());
         }
         ctx.add_libraries(&[SPEC])?;
+        concorde_gpu::take_lock();
         Ok(Self::with(ctx, false))
     }
 

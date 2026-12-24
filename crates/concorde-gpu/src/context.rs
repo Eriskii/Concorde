@@ -48,7 +48,9 @@ pub const MAX_IN_FLIGHT: usize = 2;
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// One of the `MAX_IN_FLIGHT` places. A batch committed with it (`CommandBatch::commit_queued`) has it until it was waited
-/// on or dropped.
+/// on or dropped, and a drop waits for the GPU too. The one exception: a batch dropped while its thread panics is not waited
+/// for, so its place is free while the GPU may still run it. Its turn (`flight::take_turn`) lasts until the GPU has ended it
+/// all the same: nothing but at most one more bounded batch of a search can be queued beside it.
 pub struct Place(());
 
 impl Place {

@@ -193,6 +193,9 @@ pub fn superopt_module(m: &mut ModuleBuf, cfg: SuperoptCfg) -> SuperoptStats {
     if n_dags <= 2 {
         // Small unique DAG count: run directly with Metal GPU evaluator if enabled.
         let mut eval = Evaluator::new(cfg.use_gpu);
+        // (The time until it has the GPU is not part of the budget.)
+        let start = Instant::now();
+        let deadline = if eval.has_gpu() { deadline + start.elapsed() } else { deadline };
         for (di, dag) in dags.iter().enumerate() {
             let now = Instant::now();
             if now >= deadline {

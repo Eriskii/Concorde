@@ -139,6 +139,12 @@ pub(crate) fn acquire_process_lock() {
     ensure_flock(&mut st);
 }
 
+/// Waits until this process has the GPU lock: to be called before a clock starts that is to count work on the GPU and not
+/// the wait for it. (Every context and every commit takes the lock too.)
+pub fn take_lock() {
+    acquire_process_lock();
+}
+
 /// Holds the GPU lock across `flight::register` until the command buffer is recorded in `FLIGHTS.live`.
 pub(crate) struct CommitGuard;
 

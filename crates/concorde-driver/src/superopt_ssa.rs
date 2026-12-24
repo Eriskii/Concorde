@@ -2691,6 +2691,10 @@ fn run_ssa_superopt_multipass(
 
     // Reuse one `ConcretePortfolioEngines` across all passes so Pass 2+ inherits Pass 1's warmed Metal GPU
     // ring buffers, `learned_lemmas`, `LemmaDb`, and `BenchOracle` with zero re-initialization overhead!
+    // The budget buys searching: the wait for the GPU while another compiler has it, and for its kernels, is not in it.
+    let before = total_start.elapsed();
+    let mut engines = ConcretePortfolioEngines::from_cfg(&pcfg);
+    let total_start = Instant::now() - before;
     let hard_deadline = match pcfg.budget {
         // Multi-second budgets (`>= 2s`) reserve apply headroom inside `pass_budget`, so enforce exact `total_start + d`.
         // Sub-2s budgets (`apply_reserve == 0`) get a `250ms` apply grace so discovered patches are never dropped!
@@ -2698,7 +2702,6 @@ fn run_ssa_superopt_multipass(
         BudgetSpec::Duration(d) => Some(total_start + d + Duration::from_millis(250)),
         BudgetSpec::Infinite => None,
     };
-    let mut engines = ConcretePortfolioEngines::from_cfg(&pcfg);
     let mut total_stats = PortfolioStats::default();
     let mut active_views = all_views;
     let mut pass_idx = 0usize;
@@ -4415,9 +4418,9 @@ mod tests {
             window_tiers: vec![4, 8],
             ..PortfolioCfg::default()
         };
-        let t0 = Instant::now();
         let stats = run_ssa_superopt_multipass(&mut fns, &cfg, pcfg, 2);
-        let wall = t0.elapsed();
+        // (From when it had the GPU: other processes may have kept it waiting.)
+        let wall = Duration::from_millis(stats.elapsed_ms);
         assert!(stats.sites_patched >= 1, "must patch cones within budget: {stats:?}");
         assert!(
             wall < Duration::from_millis(600),

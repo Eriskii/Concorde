@@ -145,7 +145,8 @@ struct Registry {
     recent: VecDeque<Arc<Flight>>,
 }
 
-static FLIGHTS: Mutex<Registry> = Mutex::new(Registry { live: Vec::new(), queued: 0, others: 0, waiting: 0, recent: VecDeque::new() });
+static FLIGHTS: Mutex<Registry> =
+    Mutex::new(Registry { live: Vec::new(), queued: 0, others: 0, waiting: 0, recent: VecDeque::new() });
 /// Signaled whenever a command buffer completes (`retire`) while threads are blocked in `wait_for_room`.
 static RETIRED: Condvar = Condvar::new();
 static WAITERS: AtomicUsize = AtomicUsize::new(0);
@@ -181,9 +182,9 @@ fn wait_for_room() {
 
 /// Waits until a command buffer of its kind may be in flight, and counts it from then until `retire`. The batches of
 /// `commit_notify` (a long search that keeps the GPU busy) and everything else the process commits take turns: they are
-/// never in flight together, whatever contexts and threads they come from. So a stage of the compiler that needs the GPU
-/// waits for `MAX_IN_FLIGHT` bounded batches at most (it goes before the next one), and a search never adds to the work a
-/// stage has there. Keep-awake leases take no turn: one thread that ends within microseconds of any other commit.
+/// never in flight together, whatever contexts and threads they come from. So a stage that needs the GPU waits for
+/// `MAX_IN_FLIGHT` bounded batches at most (it goes before the next one), and a search never adds to the work a stage has
+/// there. Keep-awake leases take no turn: one thread that ends within microseconds of any other commit.
 fn take_turn(queued: bool) {
     let mut r = lock(&FLIGHTS);
     let blocked = |r: &Registry| if queued { r.others > 0 || r.waiting > 0 } else { r.queued > 0 };

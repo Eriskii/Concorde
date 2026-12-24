@@ -388,7 +388,8 @@ fn only_a_step_inside_of_an_object_never_gets_to_null() {
     };
     let f = count_to_null(wrapping);
     assert_eq!(left(&f, gvn), 1);
-    assert_eq!(left(&f, |f| _ = loop_opt::run(f, &OptConfig::for_mode(3))), 1);
+    // (The loop passes may make copies of the loop, each with its test.)
+    assert!(left(&f, |f| _ = loop_opt::run(f, &OptConfig::for_mode(3))) >= 1);
     // By a distance the loop does not change: a sum, and a product and a sum.
     for wraps in [false, true] {
         let ty = if wraps { Ty::I64 } else { Ty::Ptr };

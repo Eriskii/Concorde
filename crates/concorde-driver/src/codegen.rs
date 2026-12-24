@@ -95,9 +95,7 @@ fn stub_in_place(m: &mut ModuleBuf, f: usize, end: usize, undo: &mut Option<&mut
     for op in &mut m.ops.as_mut_slice()[first + 1..end] {
         *op = trap;
     }
-    if let Some(slot) = m.native_fns.get_mut(f) {
-        *slot = None;
-    }
+    m.replace_native_by_trap(f, first + 1..end);
     // What lowering's merge measured of it no longer holds (what lowering worked out the executable keeps does: a stub
     // refers to less).
     if let Some(ms) = m.measured.as_deref_mut() {

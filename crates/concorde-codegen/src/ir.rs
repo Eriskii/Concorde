@@ -289,6 +289,10 @@ pub struct ModuleBuf {
     /// Optional per-function native ARM64 machine code indexed by `FuncId.0`, populated by `concorde-opt` under
     /// `-O1..-O4`/`-Os`/`-Oz`. Empty on `-O0`/`--fast` (`0` overhead). Any `None` slot falls back seamlessly to
     /// `concorde-codegen`'s stencil emitter.
+    ///
+    /// Callers rely on which registers an optimized function overwrites (`concorde-opt`'s `ipra`). Once the optimizer
+    /// has filled this in, a single function may only be replaced by something that never returns; for anything else
+    /// compile its callers again, or drop all of them ([`ModuleBuf::replace_native_by_trap`]).
     pub native_fns: Vec<Option<NativeFn>>,
     /// Optional BOLT-style hot/cold `__TEXT.__text` placement order (slice of `FuncId.0`s). Empty on `-O0`/`--fast`.
     pub func_order: Vec<u32>,
@@ -431,6 +435,19 @@ impl ModuleBuf {
         let start = self.frame_objs.len() as u32;
         self.frame_objs.extend_from_slice(objs);
         self.func_frame_objs[fi] = (start, objs.len() as u32, orig_frame);
+    }
+
+    /// Drops the optimized code of `f`, whose ops are now `ops`. They must trap: `f`'s callers rely on what its
+    /// optimized code overwrites, which no other code keeps to (see `native_fns`).
+    pub fn replace_native_by_trap(&mut self, f: usize, ops: std::ops::Range<usize>) {
+        if self.native_fns.get(f).is_none_or(Option::is_none) {
+            return;
+        }
+        debug_assert!(
+            !ops.is_empty() && self.ops()[ops].iter().all(|op| op.code == OP_TRAP),
+            "optimized function {f} replaced by code that may return: its callers rely on what it overwrote"
+        );
+        self.native_fns[f] = None;
     }
 
     /// Returns `true` if any function in this module carries pre-compiled native ARM64 code (`concorde-opt`).

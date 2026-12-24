@@ -400,6 +400,8 @@ pub(crate) fn codegen(
             let ssa_opt_note = if let Some((mode, opt_target)) = should_run_ssa_opt(cfg) {
                 let t_opt = Instant::now();
                 let _s = trace::span("codegen: concorde-opt (SSA + Fat-LTO + Native Backend)");
+                // Other compilers use the GPU while the passes on the CPU run. The next command buffer takes the lock again.
+                concorde_gpu::release_lock_when_idle();
                 let mut ocfg = concorde_opt::OptConfig::for_mode_target(mode, opt_target);
                 ocfg.x64_features = x64_features(cfg, ocfg.x64_features);
                 ocfg.elf_lib = cfg.target.is_elf() && cfg.output_kind != crate::pipeline::OutputKind::Bin;

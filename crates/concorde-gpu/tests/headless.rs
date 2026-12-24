@@ -170,3 +170,33 @@ fn paravirtual_device_detection_matches_ci_vms_only() {
     assert!(is_paravirtual_name_or_memory("Apple Paravirtual device", false));
     assert!(is_paravirtual_name_or_memory("Discrete GPU", false));
 }
+
+/// A context that is only used for memory neither waits for the GPU lock nor keeps others from it.
+#[test]
+fn no_gpu_does_not_wait_for_the_gpu_lock() {
+    use std::os::fd::AsRawFd;
+    let _g = serial();
+    if std::env::var_os("CONCORDE_GPU_LOCK").is_some_and(|v| v == "0") {
+        return;
+    }
+    // Another process has the lock: another open file does. (Ours, if a test before this one took it, goes back first.)
+    concorde_gpu::release_lock_when_idle();
+    let path = std::env::temp_dir().join("concorde-gpu.lock");
+    let other = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap();
+    // SAFETY: `other` is open.
+    while unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) } != 0 {}
+
+    let saved_caps = Capabilities::global();
+    Capabilities::set_global(Capabilities::from_spec("no-gpu"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ctx = MetalContext::empty().expect("a context for memory");
+        let buf: GpuBuffer<u32> = ctx.upload_slice(&[1, 2, 3]).expect("a buffer");
+        let _ = tx.send(buf.as_slice()[..3].to_vec());
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+    Capabilities::set_global(saved_caps);
+    // (Closing `other` lets go of the lock.)
+    drop(other);
+    assert_eq!(got.expect("it waited for the lock"), [1, 2, 3]);
+}

@@ -2255,7 +2255,11 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                     } else if lhs == rhs {
                         match op {
                             IntBinOp::Sub | IntBinOp::Xor => {
-                                inst = Inst::Const { dst, ty, val: 0 };
+                                inst = if ty == Ty::I128 {
+                                    Inst::Const128 { dst, lo: 0, hi: 0 }
+                                } else {
+                                    Inst::Const { dst, ty, val: 0 }
+                                };
                                 changed = true;
                             }
                             IntBinOp::And | IntBinOp::Or => {
@@ -11801,5 +11805,26 @@ mod tests {
             let to = if threaded { body } else { header };
             assert_eq!(f.blocks[entry.index()].term, Terminator::Jump(to), "{next:?}");
         }
+    }
+
+    #[test]
+    fn a_wide_value_xor_itself_is_a_wide_zero() {
+        let mut f = SsaFn::new(0, "wide_zero".into());
+        let entry = f.new_block();
+        let p = f.new_val(Ty::Ptr);
+        let x = f.new_val(Ty::I128);
+        let z = f.new_val(Ty::I128);
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+        f.blocks[entry.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: x, ty: Ty::I128, ptr: p, off: 0 },
+            Inst::IntBin { dst: z, ty: Ty::I128, op: IntBinOp::Xor, lhs: x, rhs: x },
+            Inst::Store { ty: Ty::I128, ptr: p, off: 16, val: z },
+        ];
+        f.blocks[entry.index()].term = Terminator::Ret(vec![]);
+        f.verify().expect("valid before");
+        run(&mut f, 2);
+        f.verify().expect("valid SSA");
+        assert!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Const128 { lo: 0, hi: 0, .. })), "{:?}", f.blocks[0]);
     }
 }

@@ -2209,7 +2209,7 @@ long c_outer(long a, long idx) {
     }
     m.entry_func = f_main.0;
     m.add_export("concorde_cb", f_cb);
-    m.static_archives.push(ar);
+    m.link_files.push(ar);
 
     let cfg = ElfConfig { static_pie: true, ..ElfConfig::X86_64_LINUX_MUSL };
     let (cpu_elf, _) = compile_bytes(&mut m, cfg).expect("x86 static-PIE CPU");

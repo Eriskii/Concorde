@@ -1,30 +1,123 @@
 //! Static archive discovery (`.a`) for ELF & Mach-O, `N_PEXT` unhiding for hidden-visibility Mach-O archives,
 //! and cached wrapper dylib generation via `/usr/bin/clang`.
 
+use concorde_codegen::elf::ElfArch;
 use concorde_cpu::FxSet;
+use concorde_load::{Arch, Env, Os, TargetSpec};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Standard POSIX/Linux system libraries provided by libc/libm/libgcc (not static `.a` archives to embed).
-const ELF_SYSTEM_LIBS: &[&str] = &["c", "m", "dl", "pthread", "rt", "util", "gcc_s", "gcc", "unwind"];
+/// Libraries that every Linux program of ours has without asking: what is in them comes with libc, libm and libgcc.
+const ELF_SYSTEM_LIBS: &[&str] = &["c", "m", "dl", "pthread", "rt", "util", "gcc_s", "gcc", "gcc_eh", "unwind"];
+/// The same on musl, whose `libc.so` holds these too.
+const MUSL_SYSTEM_LIBS: &[&str] = &["crypt", "resolv", "xnet"];
+/// Libraries of glibc and GCC under the names that programs load them by, which never changed: they need no file here.
+const LINUX_SONAMES: &[(&str, &str)] =
+    &[("resolv", "libresolv.so.2"), ("anl", "libanl.so.1"), ("stdc++", "libstdc++.so.6")];
 
-/// Resolves `-l [static=]NAME` static archives (`lib<name>.a`) in `dirs` for ELF targets, skipping standard system
-/// libraries and deduplicating resolved canonical paths.
-pub fn find_elf_static_archives(names: &[String], dirs: &[String]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut seen = FxSet::default();
-    for name in names {
-        if ELF_SYSTEM_LIBS.contains(&name.as_str()) {
+/// The library a `-l` or `#[link]` asks for (`static=NAME` where it has to be an archive), without the kind.
+pub fn lib_name(lib: &str) -> &str {
+    lib.strip_prefix("static=").unwrap_or(lib)
+}
+
+/// What an ELF image is linked with because of `-l` and `#[link]`.
+#[derive(Debug, Default, PartialEq)]
+pub struct ElfLibs {
+    /// Archives, objects and shared libraries (`ModuleBuf::link_files`).
+    pub files: Vec<PathBuf>,
+    /// Libraries known by name only, to be loaded at run time (`ModuleBuf::dylibs`).
+    pub sonames: Vec<String>,
+}
+
+/// Finds the libraries `libs` in `dirs` as a linker does: the first folder with a `lib<name>.so` or `lib<name>.a` for
+/// this target has it, and the shared one is taken where both are. An archive only for `static=NAME`, and first of all
+/// with `prefer_static`. Of an archive every copy in `dirs` counts: crates may have different ones of one name
+/// (`tree-sitter-gleam` and `tree-sitter-nix` both have a `libparser.a`). An error names every library that is missing.
+pub fn find_elf_libs(
+    target: TargetSpec,
+    libs: &[String],
+    dirs: &[String],
+    prefer_static: bool,
+) -> Result<ElfLibs, String> {
+    let machine = if target.arch == Arch::Aarch64 { ElfArch::Aarch64 } else { ElfArch::X86_64 }.machine();
+    let mut out = ElfLibs::default();
+    let (mut seen, mut missing) = (FxSet::default(), Vec::new());
+    for name in libs.iter().map(|l| lib_name(l)) {
+        let system = ELF_SYSTEM_LIBS.contains(&name) || (target.env == Env::Musl && MUSL_SYSTEM_LIBS.contains(&name));
+        if system || !seen.insert(name) {
             continue;
         }
-        let file = if name.ends_with(".a") { name.clone() } else { format!("lib{name}.a") };
-        for p in dirs.iter().map(|d| Path::new(d).join(&file)).filter(|p| p.is_file()) {
-            let canon = p.canonicalize().unwrap_or(p);
-            if seen.insert(canon.clone()) {
-                out.push(canon);
+        let only_static = libs.iter().any(|l| l.strip_prefix("static=") == Some(name));
+        // `-l static:+verbatim=libfoo.a` gives the file's name.
+        let verbatim = name.ends_with(".a") || name.ends_with(".so") || name.contains(".so.");
+        let file = |ext: &str| if verbatim { name.to_string() } else { format!("lib{name}.{ext}") };
+        let mut unfit = Vec::new();
+        // (The folder's position, the file.)
+        let mut find = |ext: &str| -> Vec<(usize, PathBuf)> {
+            let mut found = Vec::new();
+            for (i, p) in dirs.iter().map(|d| Path::new(d).join(file(ext))).enumerate().filter(|(_, p)| p.is_file()) {
+                match fits(&p, machine) {
+                    Ok(()) => found.push((i, p)),
+                    Err(why) => unfit.push(format!("{} {why}", p.display())),
+                }
+            }
+            found
+        };
+        let mut files = find("a");
+        if !only_static
+            && !(prefer_static && !files.is_empty())
+            && let Some(shared) = find("so").into_iter().next()
+            && files.first().is_none_or(|a| shared.0 <= a.0)
+        {
+            files = vec![shared];
+        }
+        for (_, p) in &files {
+            let p = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if !out.files.contains(&p) {
+                out.files.push(p);
             }
         }
+        if !files.is_empty() {
+            continue;
+        }
+        let soname = LINUX_SONAMES.iter().find(|s| s.0 == name && !only_static && target.os == Os::Linux);
+        if let Some((_, soname)) = soname {
+            out.sonames.push(soname.to_string());
+            continue;
+        }
+        let wanted = match (verbatim, only_static) {
+            (true, _) => name.to_string(),
+            (_, true) => format!("{name} ({})", file("a")),
+            _ => format!("{name} ({} or {})", file("so"), file("a")),
+        };
+        missing.push(std::iter::once(wanted).chain(unfit).collect::<Vec<_>>().join("; "));
     }
-    out
+    if missing.is_empty() {
+        return Ok(out);
+    }
+    let dirs = if dirs.is_empty() { "no folder was given with -L".into() } else { format!("looked in {}", dirs.join(", ")) };
+    Err(format!(
+        "native libraries of the program (`#[link]`, `-l`) not found for {}: {}\n{dirs}; copy them from a system of this \
+         kind and give their folder with -L",
+        target.triple,
+        missing.join(", "),
+    ))
+}
+
+/// Whether the file `p` can be linked into an image for `machine`, and why not.
+fn fits(p: &Path, machine: u16) -> Result<(), String> {
+    let mut head = Vec::new();
+    let read = std::fs::File::open(p).and_then(|f| f.take(20).read_to_end(&mut head));
+    read.map_err(|e| format!("cannot be read ({e})"))?;
+    if head.starts_with(b"!<arch>\n") {
+        return Ok(());
+    }
+    if head.starts_with(b"\x7fELF") && head.len() == 20 {
+        let same = u16::from_le_bytes([head[18], head[19]]) == machine;
+        return if same { Ok(()) } else { Err("is for another processor".into()) };
+    }
+    // (A Linux `libncurses.so` is the text `INPUT(libncurses.so.6 -ltinfo)`.)
+    Err("is not a library (a linker script? link what it names)".into())
 }
 
 /// Finds all distinct canonical static archives (`lib<name>.a`) across `dirs` (only when no on-disk `.dylib` of the

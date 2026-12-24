@@ -112,7 +112,8 @@ pub enum ElfArch {
 }
 
 impl ElfArch {
-    pub(super) const fn machine(self) -> u16 {
+    /// The file header's `e_machine`.
+    pub const fn machine(self) -> u16 {
         match self {
             ElfArch::Aarch64 => EM_AARCH64,
             ElfArch::X86_64 => EM_X86_64,

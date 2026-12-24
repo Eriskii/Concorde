@@ -305,7 +305,8 @@ pub struct Stats {
     pub shard_ms: Vec<f64>,
     /// Thread-local statics whose initializer could not be evaluated (each thread starts with zeros): why.
     pub tls_zeroed: Vec<String>,
-    /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`), in order, once each.
+    /// The native libraries the user crate's `extern` blocks name (`#[link(name = "..")]`), in order, once each
+    /// (`static=NAME` for `kind = "static"`).
     pub link_libs: Vec<String>,
     /// `Opts::keep`: what a later lowering of the same world takes (`Env::prior`), its module aside.
     pub prior: Option<Box<crate::prior::Prior>>,

@@ -1,3 +1,4 @@
+use super::archive::ElfLibs;
 use super::macho::image_matches;
 use super::*;
 
@@ -187,17 +188,67 @@ fn resolves_x86_64_darwin_sdk_tbd_libraries_and_frameworks() {
     assert_eq!(libs.ordinal_of("_SecRandomCopyBytes"), Some(6));
 }
 
+/// The start of an ELF file for `machine` (`find_elf_libs` reads no more).
+fn elf_head(machine: u16) -> Vec<u8> {
+    let mut b = b"\x7fELF\x02\x01\x01".to_vec();
+    b.resize(20, 0);
+    b[18..20].copy_from_slice(&machine.to_le_bytes());
+    b
+}
+
 #[test]
-fn finds_elf_static_archives_in_search_dirs() {
-    let d = std::env::temp_dir().join(format!("concorde-elf-archives-{}", std::process::id()));
+fn finds_elf_libraries_as_a_linker_does() {
+    use concorde_load::TargetSpec;
+    let gnu = TargetSpec::AARCH64_UNKNOWN_LINUX_GNU;
+    let d = std::env::temp_dir().join(format!("concorde-elf-libs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    let a1 = d.join("libfoo.a");
-    let a2 = d.join("libbar.a");
-    std::fs::write(&a1, b"!<arch>\n").unwrap();
-    std::fs::write(&a2, b"!<arch>\n").unwrap();
-    let dir = d.to_string_lossy().into_owned();
-    let found = find_elf_static_archives(&toks(&["c", "m", "foo", "bar", "foo", "missing"]), &toks(&[&dir]));
-    assert_eq!(found, vec![a1.canonicalize().unwrap(), a2.canonicalize().unwrap()]);
+    let write = |f: &str, b: &[u8]| {
+        std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+        std::fs::write(d.join(f), b).unwrap();
+    };
+    for f in ["1/libfoo.a", "1/libboth.a", "1/libtwice.a", "2/libtwice.a", "2/liblate.a"] {
+        write(f, b"!<arch>\n");
+    }
+    for f in ["1/libboth.so", "1/liblate.so", "2/libtwice.so"] {
+        write(f, &elf_head(183));
+    }
+    write("1/libother.so", &elf_head(62));
+    write("2/libother.so", &elf_head(183));
+    write("1/libx64.so", &elf_head(62));
+    write("1/libscript.so", b"INPUT(libscript.so.6 -ltinfo)");
+    let dirs = [d.join("1"), d.join("2")].map(|p| p.to_string_lossy().into_owned());
+    let real = |f: &str| d.join(f).canonicalize().unwrap();
+    let find = |libs: &[&str], prefer_static| find_elf_libs(gnu, &toks(libs), &dirs, prefer_static);
+    let files = |libs: &[&str], prefer_static| find(libs, prefer_static).unwrap().files;
+
+    // libc's own are there already; each library once.
+    assert_eq!(files(&["c", "m", "pthread", "foo", "foo"], false), [real("1/libfoo.a")]);
+    // The shared one of a folder, unless an archive is asked for (by any crate) or preferred.
+    assert_eq!(files(&["both"], false), [real("1/libboth.so")]);
+    assert_eq!(files(&["both", "static=both"], false), [real("1/libboth.a")]);
+    assert_eq!(files(&["both"], true), [real("1/libboth.a")]);
+    // The first folder that has it; then every copy of an archive.
+    assert_eq!(files(&["late"], false), [real("1/liblate.so")]);
+    assert_eq!(files(&["twice"], false), [real("1/libtwice.a"), real("2/libtwice.a")]);
+    // Files for another processor are passed over.
+    assert_eq!(files(&["other"], false), [real("2/libother.so")]);
+    // glibc's and GCC's by their fixed names; musl has the first in libc.so.
+    let found = find(&["resolv", "stdc++"], false).unwrap();
+    assert_eq!((found.files.len(), found.sonames), (0, toks(&["libresolv.so.2", "libstdc++.so.6"])));
+    let musl = find_elf_libs(TargetSpec::AARCH64_UNKNOWN_LINUX_MUSL, &toks(&["resolv"]), &dirs, false);
+    assert_eq!(musl, Ok(ElfLibs::default()));
+
+    // What is missing is named, all of it, with the files that did not fit.
+    let err = find(&["foo", "gone", "static=late2", "x64", "script"], false).unwrap_err();
+    for part in [
+        "aarch64-unknown-linux-gnu: gone (libgone.so or libgone.a), late2 (liblate2.a), x64 (",
+        "1/libx64.so is for another processor",
+        "1/libscript.so is not a library",
+        &format!("looked in {}, {}", dirs[0], dirs[1]),
+    ] {
+        assert!(err.contains(part), "{part:?} is not in {err}");
+    }
+    assert!(!err.contains("foo"), "{err}");
+    assert!(find_elf_libs(gnu, &toks(&["z"]), &[], false).unwrap_err().contains("no folder was given"));
     let _ = std::fs::remove_dir_all(&d);
 }

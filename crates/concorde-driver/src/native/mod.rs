@@ -23,7 +23,7 @@ use std::ffi::CString;
 use std::path::Path;
 use tbd::{TbdCache, load_tbd_exports_cached, tbd_target_name};
 
-pub use archive::find_elf_static_archives;
+pub use archive::{find_elf_libs, lib_name};
 pub use tbd::{libsystem_tbd_exports, sdk_root};
 
 /// Libraries libSystem re-exports (every Concorde executable links `/usr/lib/libSystem.B.dylib` as ordinal 1).

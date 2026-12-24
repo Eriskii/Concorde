@@ -268,6 +268,17 @@ ar rcs libhelper.a helper.o
 concorde build main.rs -L native=. -l static=helper -o app
 ```
 
+### Linking shared libraries (`.so`) for Linux
+
+A program for Linux that uses a library besides glibc's own (`#[link(name = "z")]`, `-l z`, or the same in a dependency) needs a copy of that library at build time, as with a cross linker. Copy it from a system of the target's kind (on Debian and Ubuntu: `/usr/lib/aarch64-linux-gnu/libz.so.1` or `/usr/lib/x86_64-linux-gnu/libz.so.1`), name it `lib<name>.so`, and give its folder with `-L`:
+
+```bash
+mkdir -p linux-libs && cp libz.so.1 linux-libs/libz.so
+concorde build main.rs --target aarch64-unknown-linux-gnu -L linux-libs -o app
+```
+
+Concorde reads from the file which name the program must load it by (`libz.so.1`) and which symbols it has. The folders are searched in order, and in one folder the `.so` is taken before the `.a`; `static=` takes only the `.a`. A library that the program names but does not use is left out. If a library is not found, the build fails and names it. Without a file you can link glibc's own libraries, `resolv`, `anl` and `stdc++`.
+
 ---
 
 ## 6. FFI Recipes: `cdylib` & `staticlib`

@@ -78,7 +78,7 @@ pub(crate) fn start_pre_native(cfg: &Cfg, cr: &Crates<'_>, link_frameworks: &[St
     if cfg.output_kind == crate::pipeline::OutputKind::Staticlib || !cfg.target.is_macho() || cfg.in_memory {
         return None;
     }
-    let names = dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)));
+    let names = lib_names(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)));
     let frameworks =
         dedup_strs(cfg.frameworks.iter().chain(cr.libs.iter().flat_map(|m| &m.1.frameworks)).chain(link_frameworks));
     if names.is_empty() && frameworks.is_empty() {
@@ -216,6 +216,12 @@ fn dedup_strs<'a>(it: impl IntoIterator<Item = &'a String>) -> Vec<String> {
     it.into_iter().filter(|s| seen.insert(s.as_str())).cloned().collect()
 }
 
+/// The native libraries `libs`, once each, without their kind (Mach-O takes what it finds).
+fn lib_names<'a>(libs: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let names: Vec<String> = libs.into_iter().map(|l| crate::native::lib_name(l).to_string()).collect();
+    dedup_strs(&names)
+}
+
 /// Maps driver `opt_mode` (`concorde_lower::opt_mode`) to `concorde_opt::OptConfig::opt_mode`.
 /// Returns `0` (disabled, `0.000 ms` overhead) for `-O0` (`DEFAULT`) and `--fast` (`FAST`).
 #[inline]
@@ -335,8 +341,8 @@ pub(crate) fn codegen(
                     let libs = if let Some(pre) = pre_native {
                         let mut libs =
                             pre.handle.join().map_err(|_| "native library discovery thread panicked".to_string())??;
-                        let extra: Vec<String> = dedup_strs(
-                            ls.link_libs.iter().filter(|n| !pre.names.iter().any(|p| p == *n)),
+                        let extra: Vec<String> = lib_names(
+                            ls.link_libs.iter().filter(|n| !pre.names.iter().any(|p| p == crate::native::lib_name(n))),
                         );
                         if !extra.is_empty()
                             && !libs.extend_for_target(cfg.target, &extra, &pre.dirs, &[], &pre.fw_dirs)?
@@ -354,7 +360,7 @@ pub(crate) fn codegen(
                         libs
                     } else {
                         let names =
-                            dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
+                            lib_names(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
                         let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
                         let frameworks = dedup_strs(
                             cfg.frameworks
@@ -372,9 +378,8 @@ pub(crate) fn codegen(
                     let names =
                         dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
                     let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
-                    if !names.is_empty() && !dirs.is_empty() {
-                        m.static_archives = crate::native::find_elf_static_archives(&names, &dirs);
-                    }
+                    let libs = crate::native::find_elf_libs(cfg.target, &names, &dirs, cfg.static_pie)?;
+                    (m.link_files, m.dylibs) = (libs.files, libs.sonames);
                     vec![]
                 }
             } else {

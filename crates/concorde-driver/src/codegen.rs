@@ -78,7 +78,7 @@ impl Undo {
         }
         m.dylibs.clear();
         m.import_lib.clear();
-        m.static_archives.clear();
+        m.link_files.clear();
         m.strip_plan = None;
         m.native_fns.clear();
         m.func_order.clear();

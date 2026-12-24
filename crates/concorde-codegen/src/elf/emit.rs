@@ -8,7 +8,7 @@ use concorde_cpu::{FxMap, shared_pool};
 use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuBackend, CpuTimes, par_chunks, write_file};
-use crate::elf_link::{LinkLayout, LinkedArchives, link_archives};
+use crate::elf_link::{LinkLayout, LinkedArchives, SharedLib, link_archives, read_shared_lib};
 use crate::ir::{ModuleBuf, NativeReloc, RelocTarget};
 use crate::macho::check_ids_opt;
 use crate::macho_fixups::par_copy_bytes;
@@ -338,13 +338,23 @@ pub(super) fn compile_inner(
     eh_frame_size += 4; // 0-length terminator
     let eh_frame_hdr_size = if eh_count == 0 { 0usize } else { 12 + 8 * eh_count };
 
-    // 6. Optional in-memory `.a`/`.o` static archive linking (`0.00 ms` when `m.static_archives` is empty)
+    // 6. Optional in-memory `.a`/`.o` static archive linking (`0.00 ms` when `m.link_files` is empty)
     //    + dynamic tables (`.interp`, `.dynstr`, `.dynsym`, `.gnu.hash`, `.rela.dyn`, `.dynamic`, `.got`).
     let (data_relocs, tdata_relocs) = collect_live_relocs(m, fr);
 
     // Collect live exported functions & statics (used by `.dynsym`, `.gnu.hash`, `.symtab`, and `elf_link`).
+    let (mut shared_libs, mut archives) = (Vec::new(), Vec::new());
+    for p in &m.link_files {
+        match read_shared_lib(p, cfg.arch).map_err(CompileError::Other)? {
+            Some(_) if !is_dyn => {
+                return Err(CompileError::Other(format!("`{}`: this target has no shared libraries", p.display())));
+            }
+            Some(lib) => shared_libs.push(lib),
+            None => archives.push(p.clone()),
+        }
+    }
     let mut live_exports: Vec<(&str, DynExport)> = Vec::new();
-    if is_dyn || !m.static_archives.is_empty() {
+    if is_dyn || !archives.is_empty() {
         for (name, f) in &m.exports {
             if name.is_empty() || name.contains('\0') {
                 continue;
@@ -369,7 +379,7 @@ pub(super) fn compile_inner(
         live_exports.dedup_by_key(|x| x.0);
     }
 
-    let linked: LinkedArchives = if !m.static_archives.is_empty() {
+    let linked: LinkedArchives = if !archives.is_empty() {
         let mut init_needs: Vec<String> = Vec::new();
         for (i, name) in m.imports.iter().enumerate() {
             if live_imp[i]
@@ -387,7 +397,7 @@ pub(super) fn compile_inner(
         if !is_shared && (m.entry_func as usize) < m.n_funcs {
             concorde_def.insert("main".to_string());
         }
-        link_archives(&m.static_archives, cfg.arch, &init_needs, &concorde_def).map_err(CompileError::Other)?
+        link_archives(&archives, cfg.arch, &init_needs, &concorde_def).map_err(CompileError::Other)?
     } else {
         LinkedArchives::default()
     };
@@ -501,22 +511,26 @@ pub(super) fn compile_inner(
                 .and_then(|s| s.to_str())
                 .unwrap_or("libconcorde.so");
             soname_off = dynstr.add(soname);
-            if !imp_sym_names.is_empty() {
-                for &lib in ElfKind::LinuxGnu.default_needed() {
-                    needed_offs.push(dynstr.add(lib));
-                }
-            }
-        } else if !effective_static_pie {
-            for &lib in cfg.kind.default_needed() {
-                needed_offs.push(dynstr.add(lib));
-            }
         }
+        // The libraries the program names come before the system's, so that what they define wins, as with a linker.
         if !effective_static_pie {
-            for d in &m.dylibs {
-                if !d.is_empty() && !d.ends_with(".dylib") && !d.contains("libSystem") {
-                    needed_offs.push(dynstr.add(d));
+            let used = |lib: &SharedLib| {
+                let wanted = |n: &String| m.weak_imports.binary_search(n).is_err() && lib.defined.contains(n);
+                name_to_dynsym.keys().any(wanted)
+            };
+            let named = m.dylibs.iter().filter(|d| !d.is_empty() && !d.ends_with(".dylib") && !d.contains("libSystem"));
+            let mut needed: Vec<&str> = Vec::new();
+            for lib in shared_libs.iter().filter(|l| used(l)).map(|l| &l.soname).chain(named).map(String::as_str) {
+                if !needed.contains(&lib) {
+                    needed.push(lib);
                 }
             }
+            if !is_shared {
+                needed.extend(cfg.kind.default_needed());
+            } else if !imp_sym_names.is_empty() {
+                needed.extend(ElfKind::LinuxGnu.default_needed());
+            }
+            needed_offs.extend(needed.into_iter().map(|lib| dynstr.add(lib)));
         }
         // Ensure `__libc_start_main` has a GOT slot for our built-in `_start` CRT stub on dynamic executables.
         if has_crt_stub {

@@ -261,9 +261,9 @@ pub struct ModuleBuf {
     /// Exported data symbols (`(name, data_off)`) for `#[no_mangle]`/`#[export_name]` statics in `m.data`.
     /// Empty on normal `bin` builds (zero overhead).
     pub data_exports: Vec<(String, u32)>,
-    /// Static native archive/object paths (`.a` / `.o`) linked in-memory on ELF64 targets (`-l static=...`).
-    /// Empty on normal builds (zero overhead).
-    pub static_archives: Vec<std::path::PathBuf>,
+    /// The files of native libraries an ELF image is linked with, in order: an archive or object (`.a`, `.o`) is linked
+    /// in, a shared library (`.so`) becomes a `DT_NEEDED` entry if it defines something the image imports.
+    pub link_files: Vec<std::path::PathBuf>,
     /// What the executable keeps (`Funcs::reachable`), worked out ahead by the frontend (lowering does, to name only
     /// those functions): a dead-stripping back end takes it instead of working it out again. Whatever changes the ops
     /// after that must drop it.
@@ -380,7 +380,7 @@ impl ModuleBuf {
             names: Vec::new(),
             exports: Vec::new(),
             data_exports: Vec::new(),
-            static_archives: Vec::new(),
+            link_files: Vec::new(),
             strip_plan: None,
             vtable_method_relocs: Vec::new(),
             virt_called: Vec::new(),

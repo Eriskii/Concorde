@@ -164,6 +164,11 @@ instead of 1) changed nothing.
 expander (gated) have out-of-line functions taking only `thread const` references and returning up to 20 bytes; the
 type stage, parser, checker, flat lowering and codegen have none.
 
+**No function calls itself,** directly or through others, not even in tail position. The compiler may turn such a call
+into a loop, but nothing guarantees it, and otherwise the input decides how deep the calls go while the GPU's call stack
+is fixed. Fuel does not help: it bounds the time, not the stack. A walk that has to come back keeps a stack of its own
+with a limit, as `syn_parse` does.
+
 ## The arena the kernels index
 
 Resolve, the header pass, the body resolver and collect walk the spliced arena by its `parent` and `size` columns. A

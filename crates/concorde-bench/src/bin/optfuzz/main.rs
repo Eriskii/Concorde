@@ -237,7 +237,7 @@ impl Tools {
         let bad = |env: &Env| self.check(dir, way, env, want, runs).is_err_and(|f| same(&f));
         let one = |k: &'static str, v: String| vec![(k, v)];
         const NONE: &str = "4294967290";
-        let arch = if way.target.starts_with("x86") { "x64" } else { "arm64" };
+        let arch = if way.target.triple.starts_with("x86") { "x64" } else { "arm64" };
         if !bad(&vec![]) {
             return ("not again".into(), "the failure did not show again".into());
         }
@@ -412,7 +412,7 @@ fn passes(tools: &Tools, out: &Path, seeds: &[u64], functions: usize, ways: &[Wa
                 println!("optfuzz: the GPU watchdog's file is set: stopped");
                 exit(1);
             }
-            let log = case.join(format!("{}-{}.txt", way.target.split('-').next().unwrap(), way.mode));
+            let log = case.join(format!("{}-{}.txt", way.target.name, way.mode));
             let inputs = format!("{}..{}", seed * INPUTS, (seed + 1) * INPUTS);
             let mut c = tools.concorde(&case, way);
             c.args(["-o", "built"]).env("CONCORDE_OPT_RUN", &inputs);

@@ -291,7 +291,7 @@ pub fn check_imports(
         (op.code == OP_CALLEXT || (op.code == OP_GLOBALADDR && op.flags & 7 == 2))
             && miss.get(op.a as usize) == Some(&true)
     };
-    let hits: Vec<u32> = match calls {
+    let mut hits: Vec<u32> = match calls {
         // The merge's calls, then the ops added after it (the entry wrapper).
         Some((calls, upto)) => calls
             .into_iter()
@@ -300,6 +300,11 @@ pub fn check_imports(
             .collect(),
         None => ops.iter().enumerate().filter(|(_, op)| bad(op)).map(|(n, _)| n as u32).collect(),
     };
+    // Those are calls only. A missing import that none of them calls is an extern static, whose uses are looked for here.
+    let called: Vec<u32> = hits.iter().map(|&n| ops[n as usize].a).collect();
+    if (0..miss.len() as u32).any(|i| miss[i as usize] && !called.contains(&i)) {
+        hits = ops.iter().enumerate().filter(|(_, op)| bad(op)).map(|(n, _)| n as u32).collect();
+    }
     let mut out = vec![];
     if !hits.is_empty() {
         let mut done = std::collections::HashSet::new();
@@ -308,15 +313,17 @@ pub fn check_imports(
             if !done.insert(f) {
                 continue;
             }
-            let name = m.imports[m.ops()[n as usize].a as usize].clone();
+            let op = m.ops()[n as usize];
+            let name = m.imports[op.a as usize].clone();
+            let uses = if op.code == OP_CALLEXT { "calls" } else { "uses the static" };
             // (A function of the user crate that `main` does not reach is stubbed: rustc's linker strips it, and the
             // reference with it, `linking/executable-no-mangle-strip`.)
             if ls.user.get(f) == Some(&true) && ls.reachable.get(f) != Some(&false) && !keep_going {
                 let also = if libs.is_empty() { String::new() } else { format!(" (nor {})", libs.paths.join(", ")) };
-                return Err(format!("{} calls `{name}`, which libSystem does not define{also}", ls.name(f, paths)));
+                return Err(format!("{} {uses} `{name}`, which libSystem does not define{also}", ls.name(f, paths)));
             }
             stub_in_place(m, f, end, &mut undo);
-            out.push(Rejected { func: f, reason: format!("calls `{name}`, which libSystem does not define") });
+            out.push(Rejected { func: f, reason: format!("{uses} `{name}`, which libSystem does not define") });
         }
     }
     for (i, &x) in miss.iter().enumerate() {

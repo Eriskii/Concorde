@@ -10,7 +10,7 @@ use crate::gpu_eval::{GpuCand, GpuStokeParams, GpuSuperCand, GpuSuperVecs, GpuVe
 use crate::gpu_run::Kernel;
 
 /// What a command buffer may take: under `safety::TARGET_MS`, with a little left over.
-const MS: f64 = 49.0;
+pub const MS: f64 = 49.0;
 
 /// The most steps of a thread of the kernels over `GpuSuperCand` that are not further turns of a loop over lanes: 24
 /// instructions read, 64 vectors of 8 inputs, 24 instructions and a comparison.
@@ -27,14 +27,15 @@ pub const DELAY_MS: f64 = 12.0;
 
 /// What the longest thread may take, in ms. 32 threads run in step, and when each has another instruction the
 /// evaluator's `switch` takes their cases one after the other, so a step costs more than in the branchy class (500 ns).
-/// These are twice what `tests/kernels.rs`, `alone`, measured on an M5 Pro with 32 different programs of the slowest
-/// instructions side by side: 0.6 us in `superopt_eval_batch`, 2.3 us in the others, 0.09 us for a turn over lanes.
-/// (Threads that do nearly the same: 1.4 us, `clock_same`.)
+/// Measured on an M5 Pro with different programs of the slowest instructions side by side (`tests/kernels.rs`, `alone`
+/// and `clock_differ`): up to 1.7 us in `superopt_eval_batch`, 4.4 us in the others, 0.09 us for a turn over lanes. At
+/// most two thirds of the charge may be used, and nothing below 8.5 us is charged for the large `switch` without a
+/// measurement that shows it.
 fn thread_ms(k: Kernel, cap: u32) -> f64 {
     let ns = match k {
-        Kernel::Batch => cap as f64 * 1300.0,
-        Kernel::Mutate => cap as f64 * 4600.0,
-        _ => cap.min(WHOLE) as f64 * 4600.0 + cap.saturating_sub(WHOLE) as f64 * 200.0,
+        Kernel::Batch => cap as f64 * 2500.0,
+        Kernel::Mutate => cap as f64 * 8500.0,
+        _ => cap.min(WHOLE) as f64 * 8500.0 + cap.saturating_sub(WHOLE) as f64 * 200.0,
     };
     ns / 1e6
 }
@@ -175,7 +176,7 @@ mod tests {
         let caps = [batch_steps(&c, &v).1, super_steps(&s, &scalar).1, super_steps(&s, &vector).1, mutate];
         assert_eq!(caps, [841, WHOLE, 25177, 2858]);
         for (cap, k) in caps.into_iter().zip([Kernel::Batch, Kernel::Super, Kernel::Print, Kernel::Mutate]) {
-            assert!(check(k, cap, room(k, cap) as u32).is_ok() && room(k, cap) > 20_000_000, "{cap}");
+            assert!(check(k, cap, room(k, cap) as u32).is_ok() && room(k, cap) > 12_000_000, "{cap}");
             assert!(check(k, cap, room(k, cap) as u32 + 2_000_000).is_err());
         }
     }

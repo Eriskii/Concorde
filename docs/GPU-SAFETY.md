@@ -112,6 +112,10 @@ command buffer is recorded from its commit until it completes:
 - the kernels encoded in it (the pipelines bound, named when they are created);
 - separately, how long the process waited for the cross-process lock.
 
+`CONCORDE_UNITS=no-gpu` keeps the compiler off the GPU, but not the tests of `concorde-gpu` itself: they open it with
+`MetalContext::empty`, which does not look at the variable. So `cargo test -p concorde-gpu` (also `--workspace`) always
+runs on the GPU.
+
 On an abort the tripwire note and stderr carry a headline (`#12 queued (syn_parse x60, ...)` or `#12 running`) and every
 command buffer in flight with its status, how long it has been queued or running and its kernels, plus the last eight
 that completed with their queue and GPU times. The short note is written first and the report added only if it is
@@ -343,9 +347,9 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   longest thread + all steps at the branchy class's throughput; `bound::split` cuts a batch into command buffers under
   49 ms, and `gpu_run.rs` checks each again before its commit. The longest thread is charged more than the branchy
   class's 500 ns a step: 32 threads run in step, and when each has another instruction the `switch` takes their cases one
-  after the other. Measured with 32 different programs of the slowest instructions side by side:
-  0.62 us a step in `superopt_eval_batch`, 2.3 us in the others, 0.09 us for a turn over lanes; charged twice that (1.3,
-  4.6, 0.2 us).
+  after the other. Charged are 2.5 us a step in `superopt_eval_batch`, 8.5 us in the others and 0.2 us for a turn over
+  lanes; a measurement with different programs of the slowest instructions side by side has to stay below two thirds of
+  that (below).
 - **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify` in the process, and none beside the
   front end's or code generation's (the guard's turns); other batches wait on the host, at most 8 a session. The session
   waits for its buffers before it goes away.
@@ -369,6 +373,8 @@ in brackets; measured when a command buffer held up to 49 ms of calculated work,
 The longest thread alone (1,024 threads of the slowest programs, so that the throughput does not count): 0.48 ms of 1.0
 in `superopt_eval_batch`, 4.8 ms of 9.8 in the three others, 11.95 ms of 26.6 in the mutations.
 
+(These were measured when a step was charged 1.3 and 4.6 us; the command buffers are smaller since.)
+
 **The delay.** Now and then a command buffer takes several ms longer, whatever is in it. Measured on an M5 Pro while other
 programs ran (load 11 to 21): buffers with 1.9, 5 and 10 ms of calculated work, each 20 times after a pause (0.2 s, four
 of them 1 s) and 20 times right behind another one, in turn with chains of plain fills (`ops_fill_u32` over 4 MB) of about
@@ -389,9 +395,14 @@ the same length (`tests/kernels.rs`, `clock_same`; the mutations all start from 
 | `superopt_eval_batch`, 10.00 ms, 8.7M steps | 2.46 / 7.33 | 2.24 / 8.07 | 3.45 / 7.96 | 9 of 40 |
 | 60 fills | 1.57 / 9.09 | 1.34 / 1.60 | 1.28 / 2.63 | 7 of 40 |
 
+Every command buffer of a kernel in this table was one of two handed in together: "after a pause" the first, "right
+behind another" the second. Two that share nothing they write to may run at the same time, so these times can hold the
+work of both, and a cost per step taken from them is not that of one command buffer. (The fills all write the same
+buffer and take turns.)
+
 The fills meet it as often as the kernels, up to 10.8 ms over their median, so it is a fixed part and no cost of a step.
 The medians lie on lines: 0.15 to 0.19 ms + 1.32 to 1.37 us a step of the longest thread for the mutations, 0.29 to 0.43
-ms + 0.21 to 0.36 ns a step of all threads for `superopt_eval_batch` (charged 4.6 us and 1.04 ns). A pause before the
+ms + 0.21 to 0.36 ns a step of all threads for `superopt_eval_batch` (charged 1.04 ns). A pause before the
 command buffer changes a median by at most 12 %. Longer command buffers met the delay more often, so a full one may meet
 it more than once: of the full ones measured above, none took over 13.95 ms.
 

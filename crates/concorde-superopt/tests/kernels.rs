@@ -493,35 +493,24 @@ impl Fills {
     }
 }
 
-/// Times of one kind of command buffer: right after a pause, and right behind another one.
-#[derive(Default)]
-struct Times {
-    paused: Vec<f64>,
-    behind: Vec<f64>,
+/// The times of one kind of command buffer, each after a pause: the median, the slowest, and how many came late.
+fn times(v: &[f64]) -> String {
+    let m = median(v);
+    let late = v.iter().filter(|t| **t > m + 1.0).count();
+    format!("{m:.2}, slowest {:.2}, {late} of {} over 1 ms later", v.iter().copied().fold(0.0, f64::max), v.len())
 }
 
-impl Times {
-    fn median(v: &[f64]) -> f64 {
-        let mut v = v.to_vec();
-        v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
-    }
-
-    fn row(&self) -> String {
-        let mut out = String::new();
-        for (what, v) in [("after a pause", &self.paused), ("behind another", &self.behind)] {
-            let m = Self::median(v);
-            let slowest = v.iter().copied().fold(0.0, f64::max);
-            let late = v.iter().filter(|t| **t > m + 1.0).count();
-            out += &format!(" | {what}: {m:.2}, slowest {slowest:.2}, {late} of {} over 1 ms later", v.len());
-        }
-        out
-    }
+fn median(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
 }
 
-/// What a command buffer costs besides its steps, and what a step costs: a few sizes, each 20 times after a pause (0.2 s)
-/// and 20 times right behind another one, with chains of fills of about the same length in between. The first run of
-/// each kernel counts apart. A command buffer over the limit of `gpu_run::too_long` ends it.
+/// What a command buffer costs besides its steps, and what a step costs: a few sizes, each 20 times by itself after a
+/// pause (0.1 s), in turn with a chain of fills of about the same length; then, if that kept the rule, 20 times two at
+/// once. Two command buffers that share nothing they write to run side by side, and each one's time then holds the
+/// other's work: a pair is compared with the longest thread and the steps of both. The first run of each kernel counts
+/// apart. A command buffer over the limit of `gpu_run::too_long` ends it.
 fn series(differ: bool) {
     let mut g = gpu();
     let fills = g.is_some().then(Fills::new);
@@ -532,10 +521,13 @@ fn series(differ: bool) {
     let one_fill = fills.as_ref().map(|f| {
         let ms = [(); 5].map(|()| check("fills", f.commit(20).wait().unwrap(), Fills::worst(20)));
         println!("20 fills, five times: {ms:.2?} ms");
-        Times::median(&ms) / 20.0
+        median(&ms) / 20.0
     });
-    // (Of each size: the steps that count, and the medians after a pause and behind another.)
-    let mut points: Vec<(Kernel, f64, f64, f64)> = vec![];
+    // One row of the table a process, so that the GPU is not kept from others for long: `CLOCK=score,2` is the third.
+    let wanted = std::env::var("CLOCK").ok();
+    let skip = |k: &str, i: usize| wanted.as_ref().is_some_and(|w| *w != format!("{k},{i}"));
+    // (Of each size: the steps that count, and the median by itself.)
+    let mut points: Vec<(Kernel, f64, f64)> = vec![];
     let mut row = |k: Kernel, input: &[u8], vecs: &[u8], params: &[u8], out: usize, part: Part| {
         let job = Job { kernel: k, input, vecs, params, out, threads: part.threads, cap: part.cap, pool: part.pool };
         let mut twin = Session::twin();
@@ -559,33 +551,49 @@ fn series(differ: bool) {
             println!("  first run: {:.2} ms", run(1)[0]);
         }
         let n_fills = ((run(1)[0] / one_fill) as usize).clamp(1, Fills::MOST);
-        let (mut own, mut control) = (Times::default(), Times::default());
-        let pause = || std::thread::sleep(std::time::Duration::from_millis(200));
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+        let (mut own, mut control) = (vec![], vec![]);
         for _ in 0..20 {
             pause();
-            let a = run(2);
+            own.extend(run(1));
             pause();
-            let two = [(); 2].map(|()| fills.commit(n_fills));
-            let b = two.map(|p| check("fills", p.wait().unwrap(), Fills::worst(n_fills)));
-            for (to, v) in [(&mut own, &a[..]), (&mut control, &b[..])] {
-                to.paused.push(v[0]);
-                to.behind.push(v[1]);
-            }
+            control.push(check("fills", fills.commit(n_fills).wait().unwrap(), Fills::worst(n_fills)));
         }
-        println!("  kernel{}\n  {n_fills} fills{}", own.row(), control.row());
+        println!("  alone: {}\n  {n_fills} fills: {}", times(&own), times(&control));
         // (The longest thread decides the mutations' time, all steps together that of the others.)
-        let x = if k == Kernel::Mutate { most as f64 } else { steps as f64 };
-        points.push((k, x, Times::median(&own.paused), Times::median(&own.behind)));
+        points.push((k, if k == Kernel::Mutate || differ { most as f64 } else { steps as f64 }, median(&own)));
+        // What a step is charged is confirmed if there is a third to spare, by the steps really taken.
+        let holds = |what: &str, ms: f64, work: f64| {
+            println!(
+                "  {what}: {:.0} % of the {work:.2} ms its steps are charged, {:.2} us a step of the longest thread",
+                ms / work * 100.0,
+                ms * 1e3 / most as f64
+            );
+            assert!(!differ || ms < work * 2.0 / 3.0, "TOO LONG: over two thirds of what the steps are charged");
+        };
+        holds("alone", median(&own), bound::work_ms(k, most, steps as u32));
+        // (Two at once only as far as both fit the bound of one.)
+        if bound::DELAY_MS + 2.0 * work > bound::MS {
+            return println!("  no pairs: two are over {:.0} ms", bound::MS);
+        }
+        let pairs: Vec<f64> = (0..20)
+            .map(|_| {
+                pause();
+                run(2).into_iter().fold(0.0, f64::max)
+            })
+            .collect();
+        println!("  the longer of two at once: {}", times(&pairs));
+        holds("two at once", median(&pairs), bound::work_ms(k, most, 2 * steps as u32));
     };
     let copy = GpuSuperInst { word0: 2, imm: 0 };
     let slow = [9, 10, 11, 12, 13, 14, 53, 54, 55, 57, 59, 60, 61, 62, 63, 82, 83];
     // Trials, vectors, and how much work (ms) the threads are to fill.
-    let sizes: &[(u32, u32, f64)] = if differ {
-        &[(1, 38, 5.0), (2, 38, 10.0), (2, 64, 20.0), (2, 64, 99.0)]
-    } else {
-        &[(1, 12, 2.0), (1, 38, 5.0), (2, 38, 10.0)]
-    };
-    for &(n_trials, n_vecs, ms) in sizes {
+    let sizes: &[(u32, u32, f64)] =
+        &[(1, 12, 3.5), (1, 38, 8.5), (2, 38, 17.0), (2, 64, 28.0), (2, 64, 99.0)][..if differ { 5 } else { 3 }];
+    for (i, &(n_trials, n_vecs, ms)) in sizes.iter().enumerate() {
+        if skip("mutate", i) {
+            continue;
+        }
         let mut r = Rng(9);
         let (_, _, mut p) = mutations(4, 3, 1024, 64, 16);
         // An input is the result, whatever becomes of the instructions: every vector is looked at.
@@ -617,7 +625,54 @@ fn series(differ: bool) {
         let part = Part { threads: p.n_cands as usize, cap, pool: p.n_cands * cap };
         row(Kernel::Mutate, bytes(&seeds), bytes(&[vecs]), bytes(&[p]), p.room as usize * 4, part);
     }
-    for &(_, _, ms) in sizes {
+    for (i, &(_, _, ms)) in sizes.iter().enumerate().filter(|_| differ) {
+        if skip("score", i) {
+            continue;
+        }
+        // 64 programs of 24 of the slowest instructions; the first three sizes by the number of vectors.
+        let mut r = Rng(5);
+        let input = GpuSuperCand { header: 1 | 8 << 8, insts: [copy; 24], pad: 0 };
+        let vecs = vectors(&mut r, 3, 8, [9, 26, 52, 64, 64][i], |_| input);
+        let some: Vec<_> = (0..64)
+            .map(|_| {
+                let mut c = GpuSuperCand { header: 24 | 31 << 8, ..input };
+                for k in 0..23 {
+                    c.insts[k] = program(&mut r, 3, 8 + k as u32, 1).insts[0];
+                    c.insts[k].word0 = c.insts[k].word0 & !0xff | slow[r.below(slow.len() as u32) as usize];
+                }
+                c
+            })
+            .collect();
+        let steps = bound::super_steps(&some[0], &vecs).1;
+        let mut n = 1024;
+        while bound::work_ms(Kernel::Score, steps, (n + 1) * steps) <= ms.min(37.0) {
+            n += 1;
+        }
+        let cands: Vec<_> = some.iter().cycle().take(n as usize).copied().collect();
+        let part = Part { threads: n as usize, cap: steps, pool: n * steps };
+        let run = Run { n, max_matches: 8192, cap: steps, pad: 0 };
+        row(Kernel::Score, bytes(&cands), bytes(&[vecs]), bytes(&[run]), n as usize * 8, part);
+    }
+    // Few threads, so that the longest decides, with a quarter of the vectors and with all: the difference is the cost of
+    // its steps, without what every command buffer takes.
+    for (i, n_vecs) in [16, 64].into_iter().enumerate() {
+        if !differ || skip("few", i) {
+            continue;
+        }
+        let (mut cands, mut v) = legacy(8, 3, 1024);
+        v.n_vecs = n_vecs;
+        cands.iter_mut().for_each(|c| {
+            c.header = 8 | 10 << 8;
+            c.insts[7] = GpuInst { word0: 6 | 1 << 16, imm: 0 };
+        });
+        let part = bound::split(Kernel::Batch, cands.iter().map(|c| bound::batch_steps(c, &v).1), 1024)[0];
+        let run = Run { n: 1024, max_matches: 8192, cap: part.cap, pad: 0 };
+        row(Kernel::Batch, bytes(&cands), bytes(&[v]), bytes(&[run]), 8192 * 4, part);
+    }
+    for (i, &(_, _, ms)) in sizes.iter().enumerate() {
+        if skip("batch", i) {
+            continue;
+        }
         let (cands, v) = legacy(8, 3, 1 << 17);
         let mut part = bound::split(Kernel::Batch, cands.iter().map(|c| bound::batch_steps(c, &v).1), 1 << 17)[0];
         while bound::work_ms(Kernel::Batch, part.cap, part.pool) > ms {
@@ -630,24 +685,24 @@ fn series(differ: bool) {
     // The line through the medians (least squares).
     for k in [Kernel::Mutate, Kernel::Batch] {
         let of: Vec<_> = points.iter().filter(|p| p.0 == k).collect();
-        for (what, y) in [("after a pause", 0), ("behind another", 1)] {
-            let y = |p: &&(Kernel, f64, f64, f64)| if y == 0 { p.2 } else { p.3 };
-            let n = of.len() as f64;
-            let (mx, my) = (of.iter().map(|p| p.1).sum::<f64>() / n, of.iter().map(y).sum::<f64>() / n);
-            let slope = of.iter().map(|p| (p.1 - mx) * (y(p) - my)).sum::<f64>()
-                / of.iter().map(|p| (p.1 - mx) * (p.1 - mx)).sum::<f64>();
-            println!(
-                "{} {what}: {:.2} ms + {:.3} ns a step ({})",
-                k.name(),
-                my - slope * mx,
-                slope * 1e6,
-                if k == Kernel::Mutate { "of the longest thread" } else { "of all together" },
-            );
+        if of.len() < 2 {
+            continue;
         }
+        let n = of.len() as f64;
+        let (mx, my) = (of.iter().map(|p| p.1).sum::<f64>() / n, of.iter().map(|p| p.2).sum::<f64>() / n);
+        let slope = of.iter().map(|p| (p.1 - mx) * (p.2 - my)).sum::<f64>()
+            / of.iter().map(|p| (p.1 - mx) * (p.1 - mx)).sum::<f64>();
+        println!(
+            "{}: {:.2} ms + {:.3} ns a step ({})",
+            k.name(),
+            my - slope * mx,
+            slope * 1e6,
+            if k == Kernel::Mutate || differ { "of the longest thread" } else { "of all together" },
+        );
     }
 }
 
-/// The mutations start from one program, so that threads side by side do nearly the same: up to 10 ms of work. Not a
+/// The mutations start from one program, so that threads side by side do nearly the same: up to 17 ms of work. Not a
 /// test: `CONCORDE_SUPEROPT_GPU=1 CONCORDE_GPU_MAX_MS=100 cargo test --release -p concorde-superopt --test kernels
 /// clock_same -- --ignored --nocapture`.
 #[test]
@@ -658,7 +713,8 @@ fn clock_same() {
 
 /// 64 different programs of the slowest instructions, so that threads side by side differ as much as they can: up to a
 /// full command buffer. It confirms what a step is charged (docs/GPU-SAFETY.md). Not a test, and only for whoever has
-/// asked: such inputs are the worst for the machine.
+/// asked: such inputs are the worst for the machine. Each row in a process of its own (`CLOCK=few,0`, `few,1`,
+/// `batch,0` to `batch,4`, `score,0` to `score,4`, `mutate,0` to `mutate,4`), with pauses between them.
 #[test]
 #[ignore = "measures"]
 fn clock_differ() {

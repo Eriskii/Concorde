@@ -1117,7 +1117,7 @@ fn run_licm(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAttrs]>)
         }
 
         // Extract hoisted instructions in topological discovery order, deduplicating identical hoisted
-        // invariant `SlotLoad`/`Load`s (unifying duplicate `Vec::len`/`Slice::len` loads right before `run_bce`!).
+        // invariant `SlotLoad`/`Load`s (unifying duplicate `Vec::len`/`Slice::len` loads right before `ranges`!).
         let mut hoisted_insts = Vec::with_capacity(to_hoist.len());
         let mut load_dedup: FxMap<(crate::mem_opt::MemLoc, Ty), Val> = FxMap::default();
         let mut load_remap: FxMap<u32, Val> = FxMap::default();

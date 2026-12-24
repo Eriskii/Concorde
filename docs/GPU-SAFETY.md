@@ -351,8 +351,10 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   lanes; a measurement with different programs of the slowest instructions side by side has to stay below two thirds of
   that (below).
 - **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify` in the process, and none beside the
-  front end's or code generation's (the guard's turns); other batches wait on the host, at most 8 a session. The session
-  waits for its buffers before it goes away.
+  front end's or code generation's (the guard's turns); other batches wait on the host, at most 8 a session. Two that run
+  side by side share the machine, and each one's time can hold the other's work, so a second one goes out only if the
+  calculated work of both and one delay stay under 49 ms (`gpu_run::Beside`, counted for the whole process): small
+  batches overlap, large ones take turns. The session waits for its buffers before it goes away.
 - **While measuring** (`CONCORDE_SUPEROPT_USE=1`, which also prints what each kernel took) every command buffer is compared
   with its own calculated work: the first one that takes longer than the delay + all of its work, or + half of it from 5
   ms of work on (`gpu_run::too_long`), ends the session. Nothing more goes to the GPU, and the CPU versions do the rest.
@@ -405,6 +407,37 @@ The medians lie on lines: 0.15 to 0.19 ms + 1.32 to 1.37 us a step of the longes
 ms + 0.21 to 0.36 ns a step of all threads for `superopt_eval_batch` (charged 1.04 ns). A pause before the
 command buffer changes a median by at most 12 %. Longer command buffers met the delay more often, so a full one may meet
 it more than once: of the full ones measured above, none took over 13.95 ms.
+
+**What a step costs.** The same with 64 different programs of the slowest instructions, so that threads side by side differ
+as much as they can (`clock_differ`; every row a process of its own; load 30 to 48): 20 times one command buffer alone after
+a pause of 0.1 s, then 20 times two at once, of which the longer one counts. "Charged" is the calculated work of the steps
+really taken (for two at once: the longest thread and the steps of both).
+
+| command buffer | threads x longest | alone: median / slowest (ms) | of what is charged | two at once | of what is charged |
+| --- | --- | --- | --- | --- | --- |
+| `superopt_eval_batch` | 1,024 x 201 | 0.33 / 0.72 | 46 % of 0.72 | 0.32 / 1.00 | 34 % of 0.93 |
+| `superopt_eval_batch` | 1,024 x 777 | 1.06 / 2.82 | 38 % of 2.77 | 1.06 / 3.06 | 29 % of 3.60 |
+| `superopt_stoke_mutate_score` | 1,024 x 320 | 1.51 / 4.90 | 49 % of 3.07 | 1.57 / 4.71 | 46 % of 3.42 |
+| `superopt_eval_batch` | 2,744 x 777 | 0.67 / 2.09 | 19 % of 3.50 | 1.04 / 2.23 | 21 % of 5.06 |
+| `superopt_score_super_batch` | 2,280 x 322 | 1.43 / 3.52 | 41 % of 3.50 | 1.41 / 3.70 | 33 % of 4.26 |
+| `superopt_stoke_mutate_score` | 1,024 x 866 | 3.58 / 8.78 | 44 % of 8.23 | 3.70 / 8.96 | 41 % of 9.11 |
+| `superopt_eval_batch` | 11,481 x 777 | 1.23 / 2.83 | 14 % of 8.50 | 2.13 / 5.11 | 14 % of 15.06 |
+| `superopt_score_super_batch` | 1,084 x 883 | 4.20 / 9.34 | 49 % of 8.50 | 3.93 / 11.84 | 41 % of 9.49 |
+| `superopt_stoke_mutate_score` | 1,024 x 1,732 | 7.06 / 12.30 | 43 % of 16.52 | 8.11 / 13.09 | 44 % of 18.31 |
+| `superopt_eval_batch` | 26,371 x 777 | 2.08 / 5.34 | 12 % of 17.00 | 3.96 / 7.01 | 12 % of 32.06 |
+| `superopt_score_super_batch` | 1,217 x 1,741 | 7.60 / 12.94 | 45 % of 17.00 | 7.53 / 16.11 | 39 % of 19.20 |
+| `superopt_eval_batch` | 45,711 x 777 | 3.06 / 7.24 | 11 % of 28.00 | - | - |
+| `superopt_score_super_batch` | 4,429 x 2,137 | 9.33 / 20.54 | 33 % of 28.00 | - | - |
+| `superopt_stoke_mutate_score` | 1,248 x 2,824 | 11.82 / 15.51 | 43 % of 27.45 | - | - |
+| `superopt_eval_batch` | 61,500 x 777 | 3.86 / 9.29 | 10 % of 37.00 | - | - |
+| `superopt_score_super_batch` | 8,483 x 2,137 | 12.01 / 23.56 | 32 % of 37.00 | - | - |
+| `superopt_stoke_mutate_score` | 4,279 x 2,824 | 12.85 / 16.70 | 36 % of 35.77 | - | - |
+
+The largest part of a charge that was used is 49 %. Two at once take hardly longer than one while the threads are few: the
+longest thread decides, not the number of steps. In the kernels with the large `switch` it takes 4.1 to 4.8 us a step after
+a pause (at least 1,024 threads, up to 3.3M steps together); 4.6 us were too little to charge. In some sizes the
+first run, right behind other work and not after a pause, was much shorter (2.19 ms for a median of 4.20, 3.70 for 7.60,
+5.89 for 11.82), so part of the cost may be a lower clock of the GPU after a pause; that was not measured.
 
 Real programs (`-O4` with a budget of 30 s on the benchmark files `heap.rs` and `numeric.rs`, the CPU versions counting
 in place of the kernels, `CONCORDE_SUPEROPT_TWIN=1 CONCORDE_SUPEROPT_USE=1`): at most 357 steps a thread for

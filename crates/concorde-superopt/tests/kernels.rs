@@ -461,6 +461,36 @@ fn two_sessions() {
     assert_eq!(end(&mut b, next), 1, "on the GPU again");
 }
 
+/// Batches whose work together is over the bound of one command buffer take turns.
+#[test]
+fn large_batches_take_turns() {
+    let Some(mut g) = gpu() else { return };
+    let (cands, vecs) = sample(78, 3, 1024, 8, 64, 24);
+    let cap = cands.iter().map(|c| bound::super_steps(c, &vecs).1).max().unwrap();
+    let run = Run { n: 1024, max_matches: 8192, cap, pad: 0 };
+    let job = Job {
+        kernel: Kernel::Score,
+        input: bytes(&cands),
+        vecs: bytes(std::slice::from_ref(&vecs)),
+        params: bytes(std::slice::from_ref(&run)),
+        out: 1024 * 8,
+        threads: 1024,
+        cap,
+        pool: 1024 * cap,
+    };
+    assert!(bound::DELAY_MS + 2.0 * bound::work_ms(Kernel::Score, cap, 1024 * cap) > bound::MS);
+    let tickets = [(); 4].map(|()| {
+        let t = g.submit(&job, 1024).unwrap().unwrap();
+        assert_eq!(g.on_gpu(), 1);
+        t
+    });
+    let right = score_super_batch_cpu(&cands, &vecs);
+    for t in tickets {
+        assert_eq!(g.collect(t, |s| view::<GpuScore>(&s.out, 1024).to_vec()).unwrap(), right);
+        assert!(g.on_gpu() <= 1);
+    }
+}
+
 /// Chains of plain fills, to tell what a kernel takes from what the machine adds to any command buffer.
 struct Fills {
     ctx: MetalContext,

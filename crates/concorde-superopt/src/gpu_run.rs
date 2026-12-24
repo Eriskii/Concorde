@@ -1,14 +1,17 @@
 //! Runs the kernels of `shaders/superopt_eval.metal` for [`crate::gpu_eval::Evaluator`].
 //!
-//! A batch gets a [`Slot`] of buffers and a place in the queue. At most `MAX_IN_FLIGHT` command buffers are on the GPU;
-//! the others wait here, filled, and go out whenever anyone looks at the queue ([`Session::pump`]). Every command buffer
-//! holds one dispatch and is refused unless its worst case is under the target (`bound::check`).
+//! A batch gets a [`Slot`] of buffers and a place in the queue. At most `MAX_IN_FLIGHT` command buffers are on the GPU,
+//! and two only if the work of both fits the bound of one ([`Beside`]); the others wait here, filled, and go out whenever
+//! anyone looks at the queue ([`Session::pump`]). Every command buffer holds one dispatch and is refused unless its worst
+//! case is under the target (`bound::check`).
 //!
 //! A batch whose threads ran out of fuel is an error, except for the mutations: their steps are not known beforehand, so
 //! such a batch is done again in parts that cannot run out, with the same result.
 //!
 //! The same queue can run the CPU versions of the kernels instead ([`Session::twin`]): on every program the search meets,
 //! what the threads take is measured without a GPU (`CONCORDE_SUPEROPT_TWIN=1`).
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::time::{Duration, Instant};
 
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, Place};
@@ -133,8 +136,36 @@ pub struct Slot {
 enum State {
     Free,
     Queued,
-    Running(PendingBatch),
+    Running(PendingBatch, Beside),
     Done(Result<(), String>),
+}
+
+/// The calculated work (ns) of the process's batches that are on the GPU.
+static ON_GPU: AtomicU64 = AtomicU64::new(0);
+
+/// The work of a batch on the GPU, taken from what may be there at once. Command buffers that run side by side share the
+/// machine, and each one's time can hold the work of the others: so all of them together, and the delay any can meet,
+/// have the bound of one (`bound::MS`). It is given back when the batch was waited for.
+struct Beside(u64);
+
+impl Beside {
+    /// `None` if a batch of `work` ms has to wait for those that are running.
+    fn take(work: f64) -> Option<Self> {
+        let ns = (work * 1e6).ceil() as u64;
+        ON_GPU.try_update(AcqRel, Acquire, |on| beside(on, ns)).ok().map(|_| Beside(ns))
+    }
+}
+
+/// The work on the GPU with another `ns` beside the `on` that is there, if that fits (a batch by itself always does).
+fn beside(on: u64, ns: u64) -> Option<u64> {
+    let most = ((bound::MS - bound::DELAY_MS) * 1e6) as u64;
+    (on == 0 || on + ns <= most).then_some(on + ns)
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        ON_GPU.fetch_sub(self.0, AcqRel);
+    }
 }
 
 /// A batch handed in: its slot, and its number (a slot is used again).
@@ -272,13 +303,16 @@ impl Session {
     /// Takes finished batches off the GPU and sends the oldest waiting ones.
     pub fn pump(&mut self) {
         for i in 0..self.slots.len() {
-            if matches!(&self.slots[i].state, State::Running(p) if p.is_complete()) {
+            if matches!(&self.slots[i].state, State::Running(p, _) if p.is_complete()) {
                 self.finish(i);
             }
         }
-        // (The places on the GPU are the process's: another session may have them.)
+        // (The places on the GPU are the process's: another session may have them. The oldest goes first, also when a
+        // later one would fit beside what is running.)
         while let Some(i) = self.oldest(|s| matches!(s, State::Queued)) {
-            let place = if self.twin { None } else { Place::take() };
+            let s = &self.slots[i];
+            let work = bound::work_ms(s.kernel, s.cap, s.pool);
+            let place = if self.twin { None } else { Place::take().and_then(|p| Some((p, Beside::take(work)?))) };
             if place.is_none() && !self.twin {
                 break;
             }
@@ -291,10 +325,10 @@ impl Session {
     }
 
     /// Commits slot `i`'s dispatch, or runs the CPU version if it has no place on the GPU.
-    fn start(&mut self, i: usize, place: Option<Place>) -> State {
+    fn start(&mut self, i: usize, place: Option<(Place, Beside)>) -> State {
         let s = &mut self.slots[i];
         s.fuel.as_mut_slice().copy_from_slice(&[s.pool, 0]);
-        let Some(place) = place else {
+        let Some((place, beside)) = place else {
             let most = &mut self.most[s.kernel as usize];
             *most = gpu_eval::twin(s.kernel, s).max(*most);
             return State::Done(self.account(i, 0.0));
@@ -316,7 +350,7 @@ impl Session {
             Ok(batch.commit_queued(place, || {}))
         };
         match commit() {
-            Ok(p) => State::Running(p),
+            Ok(p) => State::Running(p, beside),
             Err(e) => State::Done(Err(e)),
         }
     }
@@ -325,7 +359,11 @@ impl Session {
     fn finish(&mut self, i: usize) {
         let state = std::mem::replace(&mut self.slots[i].state, State::Free);
         self.slots[i].state = match state {
-            State::Running(p) => State::Done(p.wait().and_then(|ms| self.account(i, ms))),
+            State::Running(p, beside) => {
+                let end = p.wait();
+                drop(beside);
+                State::Done(end.and_then(|ms| self.account(i, ms)))
+            }
             other => other,
         };
     }
@@ -393,7 +431,7 @@ impl Session {
                 State::Free => return Err("no such batch".to_string()),
                 other => self.slots[i].state = other,
             }
-            if let Some(oldest) = self.oldest(|s| matches!(s, State::Running(_))) {
+            if let Some(oldest) = self.oldest(|s| matches!(s, State::Running(..))) {
                 self.finish(oldest);
             } else if start.elapsed() > PATIENCE {
                 self.used[self.slots[i].kernel as usize].cpu += 1;
@@ -425,6 +463,11 @@ impl Session {
             at += n;
         }
         Ok(())
+    }
+
+    /// How many of the session's batches are on the GPU.
+    pub fn on_gpu(&self) -> usize {
+        self.slots.iter().filter(|s| matches!(s.state, State::Running(..))).count()
     }
 
     /// A line per kernel that ran.
@@ -463,5 +506,19 @@ impl Drop for Session {
         if std::env::var_os("CONCORDE_SUPEROPT_USE").is_some() {
             eprint!("{}", self.report());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_batches_have_the_bound_of_one() {
+        let ns = |ms: f64| (ms * 1e6) as u64;
+        assert_eq!(beside(0, ns(37.0)), Some(ns(37.0)));
+        assert_eq!(beside(ns(10.0), ns(27.0)), Some(ns(37.0)));
+        assert_eq!(beside(ns(10.0), ns(27.1)), None);
+        assert_eq!(beside(ns(37.0), 1), None);
     }
 }

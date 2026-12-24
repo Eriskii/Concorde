@@ -2380,28 +2380,31 @@ mod tests {
         assert!(differs(&w, &build(1), &build(3), 0..24, &mut Ran::default()).is_some());
     }
 
-    /// `f(p) = (*p + 24).is_null()`, or as if a sum were never 0.
+    /// `f(p) = (*p).wrapping_add(24).is_null()`, or as if a sum were never 0. A step inside of an object is never 0
+    /// (`Inst::address_step`), so with `add` instead of `wrapping_add` the two are the same.
     #[test]
     fn sums_that_are_0_are_tried() {
-        let build = |never: bool| {
+        let build = |ty: Ty, never: bool| {
             let mut f = SsaFn::new(0, "f".into());
             f.new_block();
-            let [p, x, q, r] = [Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::I8].map(|t| f.new_val(t));
+            let [p, x, q, r] = [Ty::Ptr, ty, ty, Ty::I8].map(|t| f.new_val(t));
             f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
             f.blocks[0].insts = vec![
                 Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-                Inst::Load { dst: x, ty: Ty::Ptr, ptr: p, off: 0 },
-                Inst::IntBinImm { dst: q, ty: Ty::Ptr, op: IntBinOp::Add, lhs: x, imm: 24 },
+                Inst::Load { dst: x, ty, ptr: p, off: 0 },
+                Inst::IntBinImm { dst: q, ty, op: IntBinOp::Add, lhs: x, imm: 24 },
                 match never {
                     true => Inst::Const { dst: r, ty: Ty::I8, val: 0 },
-                    false => Inst::ICmpImm { dst: r, ty: Ty::Ptr, op: ICmpOp::Eq, lhs: q, imm: 0 },
+                    false => Inst::ICmpImm { dst: r, ty, op: ICmpOp::Eq, lhs: q, imm: 0 },
                 },
             ];
             f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, r)]);
             f
         };
         let w = World::default();
-        assert!(differs(&w, &build(false), &build(true), 0..24, &mut Ran::default()).is_some());
+        let differ = |ty| differs(&w, &build(ty, false), &build(ty, true), 0..24, &mut Ran::default());
+        assert!(differ(Ty::I64).is_some());
+        assert_eq!(differ(Ty::Ptr), None);
     }
 
     /// `f(x) = g(x) + 1`, where `g` returns `x + 5` in another register than before.

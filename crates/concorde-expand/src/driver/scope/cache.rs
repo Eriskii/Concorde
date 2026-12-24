@@ -27,6 +27,14 @@ impl<T: Copy + Default, const N: usize> std::ops::Deref for SmallBuf<T, N> {
     }
 }
 
+impl<T: Copy + Default, const N: usize> FromIterator<T> for SmallBuf<T, N> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        let mut b = Self::new();
+        items.into_iter().for_each(|v| b.push(v));
+        b
+    }
+}
+
 impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
     #[inline]
     pub(super) fn new() -> Self {
@@ -238,7 +246,7 @@ impl<'a> ResolveCtxMemo<'a> {
 
     #[inline]
     pub(crate) fn is_use_alias(&self, sym: u32) -> Option<bool> {
-        self.renames.map(|r| r.alias_names.contains(&sym))
+        self.renames.map(|r| r.is_alias(sym))
     }
     #[inline]
     fn sync_epoch(&mut self, epoch: (usize, u64)) {

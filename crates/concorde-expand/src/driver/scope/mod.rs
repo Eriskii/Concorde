@@ -10,7 +10,7 @@ use crate::arena::k;
 use cache::{CacheShard, QualKey, SmallBuf, shard_hash};
 
 pub(crate) use cache::{ResolveCache, ResolveCtxMemo};
-pub use renames::Renames;
+pub use renames::{Renames, SavedUses};
 
 /// `USE_TREE` (a kind the expander does not otherwise read) and its flags (`crates/concorde-syntax/AST.md`).
 pub(super) const USE_TREE: u16 = 6;
@@ -326,7 +326,7 @@ impl Expander {
 
     /// Whether `name` is introduced as an alias by any `use ... as name;` item across loaded crates.
     pub(crate) fn is_use_alias(&self, name: u32) -> bool {
-        self.with_renames(|r| r.alias_names.contains(&name))
+        self.with_renames(|r| r.is_alias(name))
     }
 
     /// Resolves a macro path as written at node `at`: `segs` are `(name, first token)` of its segments.
@@ -458,8 +458,8 @@ impl Expander {
 
     fn resolve_context_with(&self, at: u32, r: &Renames) -> ((usize, u64), u16, u32, u32) {
         let a = &self.arena;
-        let has_blocks = !r.block_anchors.is_empty();
-        let inner_block = if has_blocks && a.kind(at as usize) == k::E_BLOCK && r.block_anchors.contains(&at) {
+        let has_blocks = r.has_anchors();
+        let inner_block = if has_blocks && a.kind(at as usize) == k::E_BLOCK && r.is_anchor(at) {
             at
         } else {
             NONE
@@ -484,7 +484,7 @@ impl Expander {
                 return ((self.macros.len(), r.rev), own, mod_node, inner_block);
             }
             match a.kind(p as usize) {
-                k::E_BLOCK if inner_block == NONE && has_blocks && r.block_anchors.contains(&p) => {
+                k::E_BLOCK if inner_block == NONE && has_blocks && r.is_anchor(p) => {
                     inner_block = p;
                 }
                 k::MOD if mod_node == NONE => mod_node = p,
@@ -499,13 +499,13 @@ impl Expander {
     fn resolve_context_memo(&self, at: u32, memo: &mut ResolveCtxMemo<'_>) -> ((usize, u64), u16, u32, u32) {
         let a = &self.arena;
         if let Some(r) = memo.renames {
-            let has_blocks = !r.block_anchors.is_empty();
-            if !(has_blocks && a.kind(at as usize) == k::E_BLOCK && r.block_anchors.contains(&at)) {
+            let has_blocks = r.has_anchors();
+            if !(has_blocks && a.kind(at as usize) == k::E_BLOCK && r.is_anchor(at)) {
                 let mut anc = a.parent[at as usize];
                 while anc != NONE {
                     match a.kind(anc as usize) {
                         k::MOD | k::FILE => break,
-                        k::E_BLOCK if has_blocks && r.block_anchors.contains(&anc) => break,
+                        k::E_BLOCK if has_blocks && r.is_anchor(anc) => break,
                         _ => anc = a.parent[anc as usize],
                     }
                 }
@@ -560,9 +560,9 @@ impl Expander {
     fn with_use_anchors<T>(&self, at: u32, f: impl FnOnce(&Renames, &[u32]) -> T) -> T {
         self.with_renames(|r| {
             let a = &self.arena;
-            let has_blocks = !r.block_anchors.is_empty();
+            let has_blocks = r.has_anchors();
             let mut anchors: SmallBuf<u32, 8> = SmallBuf::new();
-            if has_blocks && a.kind(at as usize) == k::E_BLOCK && r.block_anchors.contains(&at) {
+            if has_blocks && a.kind(at as usize) == k::E_BLOCK && r.is_anchor(at) {
                 anchors.push(at);
             }
             let (mut mod_node, mut cur) = (NONE, at);
@@ -572,7 +572,7 @@ impl Expander {
                     break;
                 }
                 match a.kind(p as usize) {
-                    k::E_BLOCK if has_blocks && r.block_anchors.contains(&p) => anchors.push(p),
+                    k::E_BLOCK if has_blocks && r.is_anchor(p) => anchors.push(p),
                     k::MOD if mod_node == NONE => mod_node = p,
                     _ => {}
                 }
@@ -615,7 +615,7 @@ impl Expander {
         let (cands, local_submod): (SmallBuf<u32, 8>, bool) = self.with_use_anchors(at, |r, anchors| {
             let mut out = SmallBuf::new();
             for &anc in anchors {
-                for map in [&r.scoped_ren, &r.scoped_plain] {
+                for map in self.uses_of(r, own).flat_map(|r| [&r.scoped_ren, &r.scoped_plain]) {
                     if let Some(vs) = map.get(&(own, anc, first)) {
                         for &t in vs {
                             out.push(t);
@@ -625,7 +625,7 @@ impl Expander {
             }
             let at_mod = *anchors.last().unwrap_or(&NONE);
             let at_mod_sym = if at_mod == NONE { NONE } else { self.arena.payload[at_mod as usize] };
-            let submod = r.submods.contains(&(own, at_mod_sym, first));
+            let submod = self.uses_of(r, own).any(|r| r.submods.contains(&(own, at_mod_sym, first)));
             (out, submod)
         });
         let tail = &segs[1..];
@@ -675,7 +675,7 @@ impl Expander {
         let cands: SmallBuf<u32, 8> = self.with_use_anchors(at, |r, anchors| {
             let mut out = SmallBuf::new();
             for &anc in anchors {
-                for map in [&r.scoped_ren, &r.scoped_plain] {
+                for map in self.uses_of(r, own).flat_map(|r| [&r.scoped_ren, &r.scoped_plain]) {
                     if let Some(vs) = map.get(&(own, anc, name)) {
                         for &t in vs {
                             if !seen.visited(t, depth, dep_fallback) {
@@ -711,11 +711,11 @@ impl Expander {
         }
         let cands: SmallBuf<u32, 8> = self.with_use_anchors(at, |r, anchors| {
             let mut out = SmallBuf::new();
-            if !r.globs.contains_key(&own) {
+            if !self.uses_of(r, own).any(|r| r.globs.contains_key(&own)) {
                 return out;
             }
             for &anc in anchors {
-                if let Some(gs) = r.scoped_globs.get(&(own, anc)) {
+                for gs in self.uses_of(r, own).filter_map(|r| r.scoped_globs.get(&(own, anc))) {
                     for &t in gs {
                         if !seen.visited(t, depth, false) {
                             out.push(t);
@@ -744,10 +744,9 @@ impl Expander {
         let last = seg.0;
         let targets: SmallBuf<u32, 4> = self.with_renames(|r| {
             let mut out = SmallBuf::new();
-            let Some(list) = r.macro_use_externs.get(&own) else {
-                return out;
-            };
-            for e in list.iter().rev() {
+            let lists = self.uses_of(r, own).filter_map(|r| r.macro_use_externs.get(&own));
+            let lists: SmallBuf<&[_], 2> = lists.map(Vec::as_slice).collect();
+            for e in lists.iter().rev().flat_map(|l| l.iter().rev()) {
                 if (e.anchor == NONE || self.is_descendant(at, e.anchor))
                     && e.filter.as_ref().is_none_or(|f| f.contains(&last))
                 {
@@ -774,7 +773,8 @@ impl Expander {
             }
             let explicit: SmallBuf<u32, 8> = self.with_renames(|r| {
                 let mut out = SmallBuf::new();
-                for list in [r.map.get(&(dep, last)), r.plain.get(&(dep, last))].into_iter().flatten() {
+                let lists = self.uses_of(r, dep).flat_map(|r| [r.map.get(&(dep, last)), r.plain.get(&(dep, last))]);
+                for list in lists.flatten() {
                     for &t in list {
                         if self.module_node(t) == NONE && self.use_vis_rank(t) == 2 {
                             out.push(t);
@@ -788,7 +788,7 @@ impl Expander {
             }
             let root_globs: SmallBuf<u32, 8> = self.with_renames(|r| {
                 let mut out = SmallBuf::new();
-                if let Some(gs) = r.globs_by_mod.get(&(dep, NONE)) {
+                for gs in self.uses_of(r, dep).filter_map(|r| r.globs_by_mod.get(&(dep, NONE))) {
                     for &t in gs {
                         if self.module_node(t) == NONE && self.use_vis_rank(t) == 2 {
                             out.push(t);
@@ -960,10 +960,10 @@ impl Expander {
         let cross_crate = rc.is_some_and(|c| c != own);
         let (mut explicit_match, mut explicit_other) = self.with_renames(|r| {
             let (mut em, mut eo) = (Vec::new(), Vec::new());
-            for (is_rename, list) in [
-                (true, r.map.get(&(target_crate, last))),
-                (false, r.plain.get(&(target_crate, last))),
-            ] {
+            let key = (target_crate, last);
+            for (is_rename, list) in
+                self.uses_of(r, target_crate).flat_map(|r| [(true, r.map.get(&key)), (false, r.plain.get(&key))])
+            {
                 let Some(vs) = list else { continue };
                 for &t in vs {
                     let vis = self.use_vis_rank(t);
@@ -1003,17 +1003,15 @@ impl Expander {
         if bare || segs.len() >= 2 {
             let last_seg = *segs.last()?;
             let matched_globs = self.with_renames(|r| {
-                let gs = if bare {
-                    r.globs.get(&target_crate).map(Vec::as_slice)
-                } else {
-                    r.globs_by_mod.get(&(target_crate, trail_mod)).map(Vec::as_slice)
-                };
-                match gs {
-                    Some(sl) if !sl.is_empty() => {
-                        self.rank_use_slices(&[sl], path_mods, true, bare, dep_fallback, cross_crate, at_mod)
-                    }
-                    _ => Vec::new(),
+                let in_mod = (target_crate, trail_mod);
+                let gs = self.uses_of(r, target_crate).filter_map(|r| {
+                    if bare { r.globs.get(&target_crate) } else { r.globs_by_mod.get(&in_mod) }
+                });
+                let gs: SmallBuf<&[u32], 2> = gs.map(Vec::as_slice).collect();
+                if gs.is_empty() {
+                    return Vec::new();
                 }
+                self.rank_use_slices(&gs, path_mods, true, bare, dep_fallback, cross_crate, at_mod)
             });
             if let Some(m) = self.try_uses(ids(&matched_globs), &[], Some(last_seg), false, depth, seen, dep_fallback) {
                 return Some(m);
@@ -1028,12 +1026,13 @@ impl Expander {
                 let seg = mod_segs[idx].0;
                 let prefix_mods = &path_mods[..idx];
                 let cands = self.with_renames(|r| {
-                    let ren = r.map.get(&(target_crate, seg)).map_or(&[][..], Vec::as_slice);
-                    let pl = r.plain.get(&(target_crate, seg)).map_or(&[][..], Vec::as_slice);
-                    if ren.is_empty() && pl.is_empty() {
+                    let key = (target_crate, seg);
+                    let lists = self.uses_of(r, target_crate).flat_map(|r| [r.map.get(&key), r.plain.get(&key)]);
+                    let lists: SmallBuf<&[u32], 4> = lists.flatten().map(Vec::as_slice).collect();
+                    if lists.is_empty() {
                         Vec::new()
                     } else {
-                        self.rank_use_slices(&[ren, pl], prefix_mods, false, bare, dep_fallback, cross_crate, at_mod)
+                        self.rank_use_slices(&lists, prefix_mods, false, bare, dep_fallback, cross_crate, at_mod)
                     }
                 });
                 if !cands.is_empty()
@@ -1045,21 +1044,16 @@ impl Expander {
                 let parent_mod = if idx == 0 { NONE } else { path_mods[idx - 1] };
                 // A declared `mod <seg>` in `parent_mod` shadows any glob import of the same module name.
                 let glob_cands = self.with_renames(|r| {
-                    if r.submods.contains(&(target_crate, parent_mod, seg)) {
+                    let tables = || self.uses_of(r, target_crate);
+                    if tables().any(|r| r.submods.contains(&(target_crate, parent_mod, seg))) {
                         return Vec::new();
                     }
-                    match r.globs_by_mod.get(&(target_crate, parent_mod)) {
-                        Some(gs) if !gs.is_empty() => self.rank_use_slices(
-                            &[gs.as_slice()],
-                            prefix_mods,
-                            false,
-                            bare,
-                            dep_fallback,
-                            cross_crate,
-                            at_mod,
-                        ),
-                        _ => Vec::new(),
+                    let gs = tables().filter_map(|r| r.globs_by_mod.get(&(target_crate, parent_mod)));
+                    let gs: SmallBuf<&[u32], 2> = gs.map(Vec::as_slice).collect();
+                    if gs.is_empty() {
+                        return Vec::new();
                     }
+                    self.rank_use_slices(&gs, prefix_mods, false, bare, dep_fallback, cross_crate, at_mod)
                 });
                 if !glob_cands.is_empty()
                     && let Some(m) =
@@ -1138,7 +1132,7 @@ impl Expander {
             let bytes = self.syms.text(&self.src, first);
             bytes == self.crates[c as usize].name.as_bytes()
                 || self.crates[own as usize].deps.iter().any(|(n, d)| *d == c && n.as_bytes() == bytes)
-                || self.with_renames(|r| r.externs.contains_key(&(own, first)))
+                || self.with_renames(|r| self.uses_of(r, own).any(|r| r.externs.contains_key(&(own, first))))
         });
         for &(s, tok) in &prefix[usize::from(skip_first)..] {
             if s != DOLLAR_CRATE && !self.is_path_kw(s) {
@@ -1212,7 +1206,7 @@ impl Expander {
             Some(own)
         } else {
             self.dep_crate_by_sym(own, first).or_else(|| {
-                self.with_renames(|r| r.externs.get(&(own, first)).copied())
+                self.with_renames(|r| self.uses_of(r, own).find_map(|r| r.externs.get(&(own, first)).copied()))
                     .and_then(|a| self.dep_crate_by_sym(own, a))
             })
         };
@@ -1222,7 +1216,8 @@ impl Expander {
         let module = self.module_node(at);
         let (same_cands, outer_cands): (SmallBuf<u32, 4>, SmallBuf<u32, 4>) = self.with_renames(|r| {
             let (mut same, mut outer) = (SmallBuf::new(), SmallBuf::new());
-            for list in [r.map.get(&(own, first)), r.plain.get(&(own, first))].into_iter().flatten() {
+            let lists = self.uses_of(r, own).flat_map(|r| [r.map.get(&(own, first)), r.plain.get(&(own, first))]);
+            for list in lists.flatten() {
                 for &t in list {
                     let tm = self.module_node(t);
                     if tm == module {

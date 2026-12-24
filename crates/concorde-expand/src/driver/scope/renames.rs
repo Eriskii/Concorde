@@ -29,9 +29,38 @@ pub(super) struct MacroUseExtern {
     pub(super) filter: Option<Vec<u32>>,
 }
 
-/// The `use`, `mod`, and `extern crate` index of the arena's first `upto` nodes.
+/// What a snapshot keeps of `Renames`: enough to make it again, and what every program asks for.
+#[derive(Clone, Default)]
+pub struct SavedUses {
+    /// The nodes that have entries, crate by crate; among the uses of one name their order is kept.
+    pub nodes: Vec<u32>,
+    /// Where each crate's nodes end.
+    pub ends: Vec<u32>,
+    /// `alias_names` and `block_anchors`, sorted.
+    pub aliases: Vec<u32>,
+    pub anchors: Vec<u32>,
+}
+
+impl SavedUses {
+    fn nodes_of(&self, krate: usize) -> &[u32] {
+        let Some(&end) = self.ends.get(krate) else { return &[] };
+        let start = if krate == 0 { 0 } else { self.ends[krate - 1] };
+        self.nodes.get(start as usize..end as usize).unwrap_or(&[])
+    }
+}
+
+/// The index of a snapshot's nodes, the first `len`, with a table per crate that is filled at its first use.
+struct Before {
+    len: usize,
+    saved: SavedUses,
+    tables: Vec<std::sync::OnceLock<Box<Renames>>>,
+}
+
+/// The `use`, `mod`, and `extern crate` index of the arena's first `upto` nodes. In a program on a snapshot the entries
+/// of the snapshot's nodes are in `before`: `Expander::uses_of` gives both.
 #[derive(Default)]
 pub struct Renames {
+    before: Option<Box<Before>>,
     upto: usize,
     /// Monotonic revision incremented whenever a new `use`, `mod`, or `extern crate` entry is inserted.
     pub(super) rev: u64,
@@ -60,6 +89,28 @@ pub struct Renames {
     cands: Vec<u32>,
     /// Preloaded submodule ranges (`lo..hi`) linked after `upto` moved past them.
     relink: Vec<(usize, usize)>,
+}
+
+impl Renames {
+    /// Whether any block has `use`s: no need to ask `is_anchor` otherwise. (A node that came after the snapshot may be
+    /// in a block of the snapshot: the body of a function in a `const _: () = { .. }`.)
+    #[inline]
+    pub(super) fn has_anchors(&self) -> bool {
+        !self.block_anchors.is_empty() || self.before.as_ref().is_some_and(|b| !b.saved.anchors.is_empty())
+    }
+
+    /// Whether `node` is an `E_BLOCK` with `use`s of its own.
+    pub(super) fn is_anchor(&self, node: u32) -> bool {
+        match &self.before {
+            Some(b) if (node as usize) < b.len => b.saved.anchors.binary_search(&node).is_ok(),
+            _ => self.block_anchors.contains(&node),
+        }
+    }
+
+    pub(super) fn is_alias(&self, name: u32) -> bool {
+        let old = self.before.as_ref().map_or(&[][..], |b| &b.saved.aliases);
+        self.alias_names.contains(&name) || old.binary_search(&name).is_ok()
+    }
 }
 
 impl Expander {
@@ -353,43 +404,67 @@ impl Expander {
         }
     }
 
-    /// The nodes whose entries make up `renames`, for a snapshot: `restore_uses` makes an equal index from them. (Their
-    /// order matters only among the uses of one name in one crate, and is kept.)
-    pub fn use_nodes(&self) -> Vec<u32> {
+    /// What a snapshot keeps of the index (`SavedUses`).
+    pub fn saved_uses(&self) -> SavedUses {
         let a = &self.arena;
-        let mut nodes: Vec<u32> = (0..a.len().min(self.dead.len()))
-            .filter(|&i| matches!(a.kind(i), k::EXTERN_CRATE | k::MOD) && !self.is_dead(i))
-            .map(|i| i as u32)
-            .collect();
         self.with_renames(|r| {
+            let old = r.before.as_deref();
+            let mut of: Vec<Vec<u32>> = vec![vec![]; self.crates.len()];
+            for (c, list) in of.iter_mut().enumerate() {
+                list.extend_from_slice(old.map_or(&[], |b| b.saved.nodes_of(c)));
+            }
+            for i in old.map_or(0, |b| b.len)..a.len().min(self.dead.len()) {
+                if matches!(a.kind(i), k::EXTERN_CRATE | k::MOD) && !self.is_dead(i) {
+                    of[self.crate_of(i as u32) as usize].push(i as u32);
+                }
+            }
             for by_name in [&r.map, &r.plain] {
                 let mut lists: Vec<_> = by_name.iter().collect();
                 lists.sort_unstable_by_key(|l| l.0);
-                nodes.extend(lists.iter().flat_map(|l| l.1));
+                lists.iter().for_each(|((c, _), l)| of[*c as usize].extend_from_slice(l));
             }
-            let mut globs: Vec<_> = r.globs.iter().collect();
-            globs.sort_unstable_by_key(|l| l.0);
-            nodes.extend(globs.iter().flat_map(|l| l.1));
-        });
-        nodes
+            r.globs.iter().for_each(|(c, l)| of[*c as usize].extend_from_slice(l));
+            let sorted = |new: &concorde_cpu::FxSet<u32>, old: &[u32]| {
+                let mut all: Vec<u32> = new.iter().chain(old).copied().collect();
+                all.sort_unstable();
+                all.dedup();
+                all
+            };
+            let mut ends = vec![];
+            let mut nodes = vec![];
+            for list in of {
+                nodes.extend(list);
+                ends.push(nodes.len() as u32);
+            }
+            let aliases = sorted(&r.alias_names, old.map_or(&[], |b| &b.saved.aliases));
+            let anchors = sorted(&r.block_anchors, old.map_or(&[], |b| &b.saved.anchors));
+            SavedUses { nodes, ends, aliases, anchors }
+        })
     }
 
-    /// Fills `renames` for all nodes there are, those of a snapshot, from its `use_nodes`. (Left empty, the index would
-    /// start with the crates that come on top, and no `use` of the snapshot's crates would be known.)
-    pub(in crate::driver) fn restore_uses(&self, nodes: &[u32]) {
-        const PART: usize = 512;
-        let _span = concorde_cpu::trace::span("pack: the index of uses");
-        let extracted = self.par_map_blocks(nodes.len().div_ceil(PART), 1, 256, |p| {
-            let mut memo = Default::default();
-            let part = &nodes[p * PART..nodes.len().min((p + 1) * PART)];
-            part.iter().filter_map(|&i| self.extract_use(i as usize, &mut memo)).collect::<Vec<_>>()
+    /// Has the index of the nodes there are, those of a snapshot, made from `saved` when something asks for it, crate
+    /// by crate: few programs ask for any (`thread_local!` does).
+    pub(in crate::driver) fn restore_uses(&mut self, saved: SavedUses) {
+        let len = self.arena.len().min(self.dead.len());
+        let tables = saved.ends.iter().map(|_| Default::default()).collect();
+        let before = Some(Box::new(Before { len, saved, tables }));
+        self.renames = std::sync::RwLock::new(Renames { upto: len, ahead: len, before, ..Default::default() });
+    }
+
+    /// The tables that may have entries of crate `cr`: the one of a snapshot, and `r` with those that came later.
+    pub(super) fn uses_of<'r>(&self, r: &'r Renames, cr: u16) -> impl Iterator<Item = &'r Renames> {
+        let old = r.before.as_deref().filter(|b| (cr as usize) < b.tables.len());
+        let old = old.map(|b| {
+            &**b.tables[cr as usize].get_or_init(|| {
+                let _span = concorde_cpu::trace::span("pack: the uses of a crate");
+                let (mut t, mut memo) = (Box::<Renames>::default(), Default::default());
+                for e in b.saved.nodes_of(cr as usize).iter().filter_map(|&i| self.extract_use(i as usize, &mut memo)) {
+                    self.insert_use(&mut t, e);
+                }
+                t
+            })
         });
-        let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
-        for e in extracted.into_iter().flatten() {
-            self.insert_use(&mut r, e);
-        }
-        r.upto = self.arena.len().min(self.dead.len());
-        r.ahead = r.upto;
+        old.into_iter().chain(std::iter::once(r))
     }
 
     /// Commits all reachable `EXTERN_CRATE`/`MOD`/`USE_TREE` candidates collected during the initial `ex.start()`

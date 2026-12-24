@@ -38,6 +38,7 @@ pub use files::FileMeta;
 pub use harness::HarnessCfg;
 pub(crate) use outs::{LastExpand, Out};
 pub use round::RoundStats;
+pub use scope::SavedUses;
 pub use snapshot::{ExpanderPrivateRef, ExpanderSnapshotParts};
 pub use stage::{DerivedLexed, DerivedTexts, StagePart, StagePlan};
 

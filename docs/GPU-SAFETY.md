@@ -361,7 +361,8 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   ends (`release_lock_when_idle` after every commit), so the CPU parts of the search keep nobody waiting. When its batches
   follow each other without a gap it makes a break of 2 ms after 400 ms (`gpu_run::STRETCH`). While
   another process has the GPU, one thread of this one stands in the queue for it (`wait_for_lock`), and the batches wait:
-  they are not done on the CPU instead. A batch that is still waiting when its part of the search is over is dropped.
+  they are not done on the CPU instead. A batch that is still waiting when the whole search is over is dropped, and
+  what comes back late is used all the same.
   `--superopt-stats` prints how long the process held the lock, in all and at a time.
 - **While measuring** (`CONCORDE_SUPEROPT_USE=1`, which also prints what each kernel took) every command buffer is compared
   with its own calculated work: the first one that takes longer than the delay + all of its work, or + half of it from 5

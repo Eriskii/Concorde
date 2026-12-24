@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::bound::{self, Fuel, Part};
 use crate::gpu_run::{Job, Kernel, OUT_OF_TIME, Run, Session, Slot, Ticket, bytes, view, view_mut};
-use crate::prover::until;
 use crate::slice::{Inst, MAX_CAND_INSTS, MAX_INPUTS, Program, Width, eval_inst, op};
 
 /// Thread-safe handle to a single shared Metal GPU [`Evaluator`] fed concurrently by CPU workers.
@@ -1009,6 +1008,14 @@ impl Evaluator {
         }
     }
 
+    /// No batch waits longer than this for a GPU that another process has.
+    pub fn wait_until(&mut self, until: Option<std::time::Instant>) {
+        self.ensure_gpu();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.until = until;
+        }
+    }
+
     /// A batch that failed is a bug or a GPU in trouble: the rest runs on the CPU.
     fn failed<T>(&mut self, r: Result<T, String>) -> Result<T, String> {
         if let Err(e) = &r
@@ -1334,11 +1341,14 @@ fn wait_unlocked(gpu_ref: &SharedEvaluator, ticket: Ticket) -> Result<(), String
         if ev.is_ready(ticket) {
             break;
         }
-        let kept_out = ev.gpu.as_ref().is_some_and(Session::kept_out);
+        let kept_out = ev.gpu.as_ref().filter(|gpu| gpu.kept_out()).map(|gpu| gpu.until);
         drop(ev);
-        if kept_out {
-            // Another process has the GPU. This one queues up for it, and the next look here sends what waits.
-            let got = concorde_gpu::wait_for_lock(until());
+        if let Some(until) = kept_out {
+            // Another process has the GPU. This one queues up for it, and the next look here sends what waits. (Also if
+            // it takes longer than this part of the search should: a part whose batch comes back late uses it still.)
+            let start = std::time::Instant::now();
+            let got = concorde_gpu::wait_for_lock(until);
+            crate::prover::later(start.elapsed());
             if let Ok(mut ev) = gpu_ref.lock() {
                 ev.is_ready(ticket);
                 if !got && ev.gpu.as_mut().is_some_and(|gpu| gpu.forget(ticket)) {

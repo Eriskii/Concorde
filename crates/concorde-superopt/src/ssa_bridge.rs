@@ -2819,6 +2819,12 @@ impl PortfolioRunner {
             BudgetSpec::Duration(d) => Some(Until::new(start + d)),
             BudgetSpec::Infinite => None,
         };
+        if let Some(mut gpu) = engines.gpu.as_ref().and_then(|gpu| gpu.lock().ok()) {
+            gpu.wait_until(match self.cfg.budget {
+                BudgetSpec::Duration(d) => Some(start + d),
+                BudgetSpec::Infinite => None,
+            });
+        }
         let mut stats = PortfolioStats::default();
         if self.cfg.budget.is_zero() || fns.is_empty() {
             return (Vec::new(), stats);

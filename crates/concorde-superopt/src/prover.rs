@@ -34,17 +34,17 @@ impl Until {
     }
 }
 
+/// This thread waited `d` for something that is no work of its own: its proofs may take until that much later.
+pub fn later(d: std::time::Duration) {
+    PROOFS_UNTIL.set(PROOFS_UNTIL.get().map(|t| t + d));
+}
+
 /// How many proofs were given up because it was too late.
 pub fn given_up() -> u64 {
     GIVEN_UP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static GIVEN_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// When what this thread does has to end.
-pub fn until() -> Option<std::time::Instant> {
-    PROOFS_UNTIL.get()
-}
 
 impl Drop for Until {
     fn drop(&mut self) {

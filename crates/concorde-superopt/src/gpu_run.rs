@@ -18,7 +18,6 @@ use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, Place};
 
 use crate::bound;
 use crate::gpu_eval::{self, GpuStokeParams};
-use crate::prover::until;
 
 const SOURCES: &[(&str, &str)] = &[
     ("prelude", "#include <metal_stdlib>\nusing namespace metal;\n"),
@@ -220,6 +219,8 @@ pub struct Session {
     pause: Option<Instant>,
     /// Whether batches wait only because another process has the GPU.
     kept_out: bool,
+    /// When the whole search ends: no batch waits longer for the GPU.
+    pub until: Option<Instant>,
 }
 
 /// Whether a command buffer whose work may take `work` ms took longer than a measured one may: the delay any command
@@ -259,7 +260,7 @@ impl Session {
 
     fn with(ctx: MetalContext, twin: bool) -> Self {
         let strict = !twin && std::env::var_os("CONCORDE_SUPEROPT_USE").is_some();
-        Session { ctx, twin, slots: vec![], next: 1, used: Default::default(), most: [0; 5], strict, stop: None, pause: None, kept_out: false }
+        Session { ctx, twin, slots: vec![], next: 1, used: Default::default(), most: [0; 5], strict, stop: None, pause: None, kept_out: false, until: None }
     }
 
     /// Puts a batch into the queue; `None` when all slots are taken.
@@ -478,7 +479,7 @@ impl Session {
             if let Some(oldest) = self.oldest(|s| matches!(s, State::Running(..))) {
                 self.finish(oldest);
             } else if self.kept_out {
-                if !concorde_gpu::wait_for_lock(until()) {
+                if !concorde_gpu::wait_for_lock(self.until) {
                     self.slots[i].state = State::Free;
                     return Err(OUT_OF_TIME.to_string());
                 }

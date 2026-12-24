@@ -144,7 +144,8 @@ fn outcome(
         Kernel::Score => n * 8,
         Kernel::Mutate => part.threads * 16,
     };
-    let job = Job { kernel, input, vecs, params, out, threads: part.threads, cap: part.cap, pool: part.pool };
+    let (threads, cap, pool) = (part.threads, part.cap, part.pool);
+    let job = Job { kernel, input, vecs, params, out, threads, cap, pool, check: None };
     let t = s.submit(&job, n)?.expect("a free slot");
     s.collect(t, |s| {
         let counts = s.counts.as_slice()[..10].to_vec();
@@ -293,6 +294,26 @@ fn first_vecs(v: &GpuSuperVecs) -> GpuSuperVecs {
     GpuSuperVecs { n_vecs: v.n_vecs.min(N_FIRST_VECS as u32), ..*v }
 }
 
+/// The hits of mutations as the search hands them in: the kernel gets the first vectors, and the scoring kernel tries the
+/// programs that are right on those on the others.
+fn checked(s: &mut Session, m: &(Vec<GpuSuperCand>, GpuSuperVecs, GpuStokeParams)) -> Vec<GpuStokeHit> {
+    let few = [first_vecs(&m.1)];
+    let (p, part) = mutate_part(&(m.0.clone(), few[0], m.2), 2);
+    let job = Job {
+        kernel: Kernel::Mutate,
+        input: bytes(&m.0),
+        vecs: bytes(&few),
+        params: bytes(std::slice::from_ref(&p)),
+        out: p.room as usize * 4,
+        threads: part.threads,
+        cap: part.cap,
+        pool: part.pool,
+        check: Some(&m.1),
+    };
+    let t = s.submit(&job, part.threads).unwrap().expect("a free slot");
+    s.collect(t, |s| s.hits()).unwrap()
+}
+
 /// What both sides find, program by program, however the trials are divided among threads, and the hits kept of it.
 /// Returns how many were found.
 fn mutate_both(
@@ -324,6 +345,7 @@ fn mutate_both(
     for s in std::iter::once(twin).chain(gpu) {
         let got = outcome(s, Kernel::Mutate, bytes(seeds), bytes(&[few]), bytes(&[p]), part.threads, part).unwrap();
         assert_eq!(found_hits(&got.0[..p.room as usize], seeds, vecs, &p), hits, "the first vectors");
+        assert_eq!(checked(s, m), hits, "the scoring kernel tries them on the others");
     }
     first.unwrap().iter().filter(|w| **w != 0).count()
 }
@@ -440,8 +462,44 @@ fn mutations_in_parts() {
             })
             .into();
         println!("{} candidates in {parts} command buffers: {}", m.2.n_cands * m.2.n_trials, times(&ms));
+        let ms: Vec<_> = [(); 9]
+            .map(|()| {
+                let t = std::time::Instant::now();
+                checked(g, &m);
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .into();
+        println!("with those that are right tried on the other vectors: {}", times(&ms));
     }
     print!("{}{}", twin.report(), g.map_or(String::new(), |g| g.report()));
+}
+
+/// Programs that are right on the first 16 vectors and wrong on others are no hits, and the right ones after them move up:
+/// more of them than are tried at once take the scoring kernel several times.
+#[test]
+fn right_on_the_first_vectors_only() {
+    let (mut g, mut twin) = (gpu(), Session::twin());
+    let (mut again, mut wrong) = (0, 0);
+    for seed in 0..6 {
+        let mut m = mutations(seed, 3, 2048, 64, 6);
+        // (In the first vectors every input is 0 or 1: many programs agree with the goal there.)
+        let goal = m.0[2];
+        for i in 0..N_FIRST_VECS {
+            m.1.inputs[i].iter_mut().enumerate().for_each(|(k, x)| x.lo = (i >> (k % 4) & 1) as u64);
+            m.1.expected[i] = value_of(&goal, &m.1, i);
+        }
+        let first = stoke_mutate_score_cpu(&m.0, &first_vecs(&m.1), &m.2);
+        let hits = stoke_mutate_score_cpu(&m.0, &m.1, &m.2);
+        for s in std::iter::once(&mut twin).chain(&mut g) {
+            let before = s.used[Kernel::Score as usize].buffers;
+            assert_eq!(checked(s, &m), hits, "seed {seed}");
+            again += (s.used[Kernel::Score as usize].buffers - before > 1) as usize;
+        }
+        let right = |h: &[GpuStokeHit]| h.iter().filter(|h| h.vec_mismatches == 0).count();
+        wrong += (right(&first) > right(&hits)) as usize;
+        println!("seed {seed}: {} right on the first vectors, {} on all", right(&first), right(&hits));
+    }
+    assert!(again > 0 && wrong > 0);
 }
 
 /// More batches than slots, from several threads.
@@ -493,6 +551,7 @@ fn two_sessions() {
         threads: 64,
         cap,
         pool: 64 * cap,
+        check: None,
     };
     let right = score_super_batch_cpu(&cands, &vecs);
     let end = |s: &mut Session, t| {
@@ -527,6 +586,7 @@ fn large_batches_take_turns() {
         threads: 1024,
         cap,
         pool: 1024 * cap,
+        check: None,
     };
     assert!(bound::DELAY_MS + 2.0 * bound::work_ms(Kernel::Score, cap, 1024) > bound::MS);
     let tickets = [(); 4].map(|()| {
@@ -625,7 +685,8 @@ fn series(rows: Rows) {
     // (Of each size: the steps that count, and the median by itself.)
     let mut points: Vec<(Kernel, f64, f64)> = vec![];
     let mut row = |k: Kernel, input: &[u8], vecs: &[u8], params: &[u8], out: usize, part: Part| {
-        let job = Job { kernel: k, input, vecs, params, out, threads: part.threads, cap: part.cap, pool: part.pool };
+        let (threads, cap, pool) = (part.threads, part.cap, part.pool);
+        let job = Job { kernel: k, input, vecs, params, out, threads, cap, pool, check: None };
         let mut twin = Session::twin();
         let t = twin.submit(&job, part.threads).unwrap().unwrap();
         twin.collect(t, |_| ()).unwrap();

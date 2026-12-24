@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, Place};
 
 use crate::bound;
-use crate::gpu_eval::{self, GpuStokeParams};
+use crate::gpu_eval::{self, Found, GpuScore, GpuStokeHit, GpuStokeParams, GpuSuperCand, GpuSuperVecs};
 
 const SOURCES: &[(&str, &str)] = &[
     ("prelude", "#include <metal_stdlib>\nusing namespace metal;\n"),
@@ -46,6 +46,10 @@ const REVIEWED: bool = true;
 
 /// Another process had the GPU until it was too late for the batch.
 pub const OUT_OF_TIME: &str = "no time left to wait for the GPU";
+
+/// The bytes of the programs a batch of mutations tries on more vectors ([`Slot::check`]), and of their scores.
+const CHECKED: usize = Found::MOST * size_of::<GpuSuperCand>();
+const CHECKED_OUT: usize = Found::MOST * size_of::<GpuScore>();
 
 /// The process's waits for the GPU: its threads that wait now and since when, all the waiting so far, and the batches given
 /// up because it was too late for them.
@@ -160,6 +164,9 @@ pub struct Job<'a> {
     pub cap: u32,
     /// The most steps the threads of a command buffer may take together.
     pub pool: u32,
+    /// For mutations that are scored on the first of these vectors: before the batch is done, the programs that are right
+    /// on those go through the scoring kernel with the others, and [`Slot::hits`] has what is left.
+    pub check: Option<&'a GpuSuperVecs>,
 }
 
 /// The bytes of plain values without padding.
@@ -201,6 +208,7 @@ pub struct Slot {
     most_pool: u32,
     /// Its time on the GPU.
     pub ms: f64,
+    found: Option<Found>,
     state: State,
 }
 
@@ -220,14 +228,46 @@ impl Slot {
         self.state = State::Queued;
     }
 
-    /// What comes after a command buffer that ended with `r`: the next threads of its batch, or the batch's end.
+    /// What comes after a command buffer that ended with `r`: the next threads of its batch, the mutations that have to be
+    /// tried on more vectors, or the batch's end.
     fn go_on(&mut self, r: Result<(), String>) {
-        if r.is_err() || self.left == 0 {
-            self.state = State::Done(r);
-        } else {
+        if r.is_ok() && self.left > 0 {
             view_mut::<GpuStokeParams>(&mut self.params, 1)[0].base += self.threads as u32;
             self.fill();
+        } else if r.is_err() || !self.check() {
+            self.state = State::Done(r);
         }
+    }
+
+    /// Makes the slot a batch of the scoring kernel, with programs its mutations found right on the first vectors and the
+    /// other vectors. `false` if there are none to be tried (any more).
+    fn check(&mut self) -> bool {
+        let Some(found) = &mut self.found else {
+            return false;
+        };
+        if self.kernel == Kernel::Mutate {
+            let room = view::<GpuStokeParams>(&self.params, 1)[0].room;
+            found.take(view(&self.out, room as usize));
+        } else {
+            found.tried(view(&self.out, self.threads));
+        }
+        let cands = found.next();
+        if cands.is_empty() {
+            return false;
+        }
+        let need = || cands.iter().map(|c| bound::super_steps(c, &found.others).1);
+        (self.kernel, self.left) = (Kernel::Score, cands.len());
+        (self.cap, self.most_pool) = (need().max().unwrap_or(0), need().sum());
+        view_mut(&mut self.input, cands.len()).copy_from_slice(&cands);
+        view_mut(&mut self.vecs, 1)[0] = found.others;
+        view_mut(&mut self.params, 1)[0] = Run { n: cands.len() as u32, max_matches: 0, cap: self.cap, pad: 0 };
+        self.fill();
+        true
+    }
+
+    /// The hits of a batch of mutations with [`Job::check`].
+    pub fn hits(&self) -> Vec<GpuStokeHit> {
+        self.found.as_ref().map_or(vec![], Found::hits)
     }
 }
 
@@ -380,6 +420,7 @@ impl Session {
                     pool: 0,
                     most_pool: 0,
                     ms: 0.0,
+                    found: None,
                     state: State::Free,
                 });
                 self.slots.len() - 1
@@ -387,7 +428,8 @@ impl Session {
             None => return Ok(None),
         };
         let s = &mut self.slots[slot];
-        for (buf, bytes) in [(&mut s.input, job.input.len()), (&mut s.out, job.out)] {
+        let input = if job.check.is_some() { job.input.len().max(CHECKED) } else { job.input.len() };
+        for (buf, bytes) in [(&mut s.input, input), (&mut s.out, job.out.max(CHECKED_OUT))] {
             if buf.byte_len() < bytes {
                 *buf = self.ctx.alloc_buffer(bytes.div_ceil(8).next_power_of_two())?;
             }
@@ -400,6 +442,10 @@ impl Session {
             // (A thread writes only what it finds.)
             view_mut::<u8>(&mut s.out, job.out).fill(0);
         }
+        s.found = job.check.map(|vecs| {
+            let p = &view::<GpuStokeParams>(&s.params, 1)[0];
+            Found::new(view(&s.input, p.n_seeds as usize), vecs, p)
+        });
         (s.kernel, s.left, s.cap, s.most_pool, s.ms) = (job.kernel, job.threads, job.cap, job.pool, 0.0);
         s.fill();
         s.id = self.next;

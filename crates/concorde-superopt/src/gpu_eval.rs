@@ -148,7 +148,6 @@ pub struct GpuSuperVecs {
     pub n_vecs: u32,
     pub n_inputs: u32,
     pub mask: u64,
-    /// Not for the kernels: how many vectors there are, if a batch looks at the first ones only.
     pub pad: u64,
     pub consts: [GpuVal128; MAX_SUPER_GPU_CONSTS],
     pub inputs: [[GpuVal128; MAX_SUPER_GPU_INPUTS]; N_FAST_VECS],
@@ -1047,6 +1046,7 @@ impl Evaluator {
             threads: n,
             cap: part.cap,
             pool: part.pool,
+            check: None,
         };
         self.hand_in(&job, n)
     }
@@ -1289,8 +1289,8 @@ impl Evaluator {
     /// the other (`gpu_run::Slot`).
     ///
     /// The kernel gets the first 16 vectors only. Its scores are over those in any case, and more threads fit into a
-    /// command buffer when the longest has 16 vectors before it and not 64. The few programs that are right on all 16 are
-    /// tried on the others when the batch is collected ([`found_hits`]).
+    /// command buffer when the longest has 16 vectors before it and not 64. The few programs that are right on all 16 go
+    /// through the scoring kernel with the others before the batch is done ([`Found`]).
     pub fn try_submit_stoke_mutate_score(
         &mut self,
         seeds: &[GpuSuperCand],
@@ -1304,7 +1304,7 @@ impl Evaluator {
         self.ensure_gpu();
         let seeds = &seeds[..seeds.len().min(MAX_GPU_STOKE_SEEDS)];
         let p = GpuStokeParams { n_seeds: seeds.len() as u32, n_cands: numbers as u32, base: 0, ..*params };
-        let first = GpuSuperVecs { n_vecs: vecs.n_vecs.min(N_FIRST_VECS as u32), pad: vecs.n_vecs as u64, ..*vecs };
+        let first = GpuSuperVecs { n_vecs: vecs.n_vecs.min(N_FIRST_VECS as u32), ..*vecs };
         let p = p.divide(bound::SHARE, &first);
         let (threads, cap) = (p.n_cands as usize, p.cap);
         let job = Job {
@@ -1316,6 +1316,7 @@ impl Evaluator {
             threads,
             cap,
             pool: u32::MAX,
+            check: Some(vecs),
         };
         self.hand_in(&job, numbers * p.n_trials as usize)
     }
@@ -1329,13 +1330,7 @@ impl Evaluator {
         out_hits: &mut Vec<GpuStokeHit>,
     ) -> Result<(), String> {
         out_hits.clear();
-        self.collect(ticket, |s| {
-            let p = &view::<GpuStokeParams>(&s.params, 1)[0];
-            let seeds = view::<GpuSuperCand>(&s.input, p.n_seeds as usize);
-            let mut vecs = view::<GpuSuperVecs>(&s.vecs, 1)[0];
-            vecs.n_vecs = vecs.pad as u32;
-            *out_hits = found_hits(view(&s.out, p.room as usize), seeds, &vecs, p);
-        })
+        self.collect(ticket, |s| *out_hits = s.hits())
     }
 }
 
@@ -1387,40 +1382,113 @@ pub fn collect_stoke_mutate_unlocked(
     }
 }
 
-/// The hits kept of all the kernel found with the first 16 of `vecs`, or with all of them: those it takes for right have
-/// to be right on the others too.
+/// What the kernel found with the first 16 vectors, on its way to the hits that are kept: the programs it takes for right
+/// have to be right on the others too, and the scoring kernel says whether they are.
+pub struct Found {
+    seeds: Vec<GpuSuperCand>,
+    p: GpuStokeParams,
+    /// The vectors after the first 16.
+    pub others: GpuSuperVecs,
+    /// The hits kept so far, by kind.
+    tiers: [Vec<GpuStokeHit>; 2 + GPU_STOKE_NEAR_BINS],
+    /// The programs right on the first vectors that were not tried yet (place in the kernel's output, and its word), in
+    /// their order, and those that are tried now.
+    right: [std::collections::VecDeque<(usize, u32)>; 2],
+    now: Vec<(usize, GpuStokeHit)>,
+}
+
+/// More programs than there is room for are tried at once, so that a few wrong ones do not cost another command buffer.
+const SPARE: usize = 32;
+
+impl Found {
+    /// The most programs tried at once.
+    pub const MOST: usize = MAX_GPU_STOKE_ZERO_HITS + 2 * SPARE;
+
+    pub fn new(seeds: &[GpuSuperCand], vecs: &GpuSuperVecs, p: &GpuStokeParams) -> Self {
+        let n = (vecs.n_vecs as usize).min(N_FAST_VECS);
+        let first = n.min(N_FIRST_VECS);
+        let mut others = GpuSuperVecs { n_vecs: (n - first) as u32, ..*vecs };
+        others.inputs.copy_within(first..n, 0);
+        others.expected.copy_within(first..n, 0);
+        let (tiers, right) = Default::default();
+        Found { seeds: seeds.to_vec(), p: *p, others, tiers, right, now: vec![] }
+    }
+
+    /// Takes the kernel's output, a word for each trial.
+    pub fn take(&mut self, words: &[u32]) {
+        for (at, &w) in words.iter().enumerate().filter(|w| *w.1 != 0) {
+            let near = (at / 4 % self.p.n_seeds.max(1) as usize) & 7;
+            match (w >> 26 & 3) as usize {
+                kind @ (0 | 1) => self.right[kind].push_back((at, w)),
+                _ if self.tiers[2 + near].len() < tier_room(2) => {
+                    let hit = self.again(at, w);
+                    self.tiers[2 + near].extend(hit);
+                }
+                _ => (),
+            }
+        }
+    }
+
+    /// The program of a word, made again.
+    fn again(&self, at: usize, w: u32) -> Option<GpuStokeHit> {
+        let mut pool = u32::MAX;
+        let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
+        let mut made = None;
+        let (id, trial) = (at as u32 / 4, at as u32 % 4);
+        mutate(&self.seeds, &self.others, &self.p, id, trial, false, &mut fuel, &mut |_, hit| {
+            let (bit_err, vec_mismatches, approx_words) = (w & 0xffff, w >> 16 & 31, w >> 21 & 31);
+            made = Some(GpuStokeHit { bit_err, vec_mismatches, approx_words, ..hit });
+        });
+        made
+    }
+
+    /// The programs to try next on the other vectors: none when the hits are complete.
+    pub fn next(&mut self) -> Vec<GpuSuperCand> {
+        for kind in 0..2 {
+            let room = tier_room(kind) - self.tiers[kind].len();
+            let n = if room > 0 { (room + SPARE).min(self.right[kind].len()) } else { 0 };
+            for (at, w) in self.right[kind].drain(..n).collect::<Vec<_>>() {
+                let hit = self.again(at, w);
+                self.now.extend(hit.map(|hit| (kind, hit)));
+            }
+        }
+        if self.others.n_vecs == 0 {
+            // (There were no more than 16.)
+            self.tried(&vec![GpuScore::default(); self.now.len()]);
+        }
+        self.now.iter().map(|t| t.1.cand).collect()
+    }
+
+    /// Takes the scores of those programs: the right ones are kept, the first ones as many as there is room for.
+    pub fn tried(&mut self, scores: &[GpuScore]) {
+        for ((kind, hit), s) in self.now.drain(..).zip(scores) {
+            if s.vec_mismatches == 0 && self.tiers[kind].len() < tier_room(kind) {
+                self.tiers[kind].push(hit);
+            }
+        }
+    }
+
+    pub fn hits(&self) -> Vec<GpuStokeHit> {
+        self.tiers.concat()
+    }
+}
+
+/// The hits kept of the kernel's output, with the CPU version of the scoring kernel.
 pub fn found_hits(
     words: &[u32],
     seeds: &[GpuSuperCand],
     vecs: &GpuSuperVecs,
     p: &GpuStokeParams,
 ) -> Vec<GpuStokeHit> {
-    let mut tiers: [Vec<GpuStokeHit>; 2 + GPU_STOKE_NEAR_BINS] = Default::default();
-    let n = (vecs.n_vecs as usize).min(N_FAST_VECS);
-    let first = n.min(N_FIRST_VECS);
-    let mut others = GpuSuperVecs { n_vecs: (n - first) as u32, ..*vecs };
-    others.inputs.copy_within(first..n, 0);
-    others.expected.copy_within(first..n, 0);
-    for (at, &w) in words.iter().enumerate().filter(|w| *w.1 != 0) {
-        let (id, trial) = (at as u32 / 4, at as u32 % 4);
-        let near = (id as usize % p.n_seeds.max(1) as usize) & 7;
-        let tier = [0, 1, 2 + near][(w >> 26 & 3).min(2) as usize];
-        if tiers[tier].len() == tier_room(tier) {
-            continue;
+    let mut found = Found::new(seeds, vecs, p);
+    found.take(words);
+    loop {
+        let cands = found.next();
+        if cands.is_empty() {
+            return found.hits();
         }
-        let mut pool = u32::MAX;
-        let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
-        mutate(seeds, vecs, p, id, trial, false, &mut fuel, &mut |_, hit| {
-            let mut pool = u32::MAX;
-            let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
-            if tier < 2 && others.n_vecs > 0 && match_thread(&hit.cand, &others, &mut fuel) != Some(true) {
-                return;
-            }
-            let (bit_err, vec_mismatches, approx_words) = (w & 0xffff, w >> 16 & 31, w >> 21 & 31);
-            tiers[tier].push(GpuStokeHit { bit_err, vec_mismatches, approx_words, ..hit });
-        });
+        found.tried(&score_super_batch_cpu(&cands, &found.others));
     }
-    tiers.concat()
 }
 
 /// CPU version of `superopt_stoke_mutate_score`: the same hits in the same order as `collect_stoke_mutate_into` gives.

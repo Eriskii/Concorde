@@ -349,9 +349,12 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
 - **Status word.** `fuel[1]` counts the threads that ran out. A batch with one is an error, the session ends and the CPU
   version does the work.
 - **Sixteen vectors.** The mutation kernel scores by the first 16 vectors and looks at others only to confirm a program
-  that is right on all 16. The search hands it those 16 alone, so its longest thread takes 674 steps and not 2,306, and
-  the host tries the right ones on the others (`gpu_eval::found_hits`), at most until it has the 320 it keeps. What is
-  found is the same.
+  that is right on all 16. The search hands it those 16 alone, so its longest thread takes 674 steps and not 2,306.
+  When the last part of a batch is done, its slot becomes a batch of the scoring kernel (`gpu_run::Slot::check`): the
+  programs that are right on the 16, the first ones of each kind, on the other 48 vectors, at most 384 at once. If so
+  many of them are wrong that there is room left for hits, the next ones follow in another command buffer; each takes
+  programs off a list that nothing is added to. The batch is done after that, and its hits are the same ones in the same
+  order as with all vectors in the first kernel (`tests/kernels.rs`, `checked`).
 - **Parts.** A batch of mutations (up to 49,152 program numbers, 98,304 threads) takes as many command buffers as it needs,
   one after the other. A thread's number decides its mutations, and it writes one word for each of its trials at its own
   place and nothing else, so the parts leave what the whole would, in any order; the host makes the programs of the hits
@@ -387,6 +390,7 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   | mutations of up to 12 instructions, 4 inputs, 16 vectors | 674 | 40,960 | 35.8 ms | 47.8 ms |
   | mutations of up to 16 instructions, 4 inputs, 16 vectors | 842 | 30,720 | 34.7 ms | 46.7 ms |
   | mutations of up to 16 instructions, 64 vectors (only the tests) | 2,858 | 5,120 | 32.2 ms | 44.2 ms |
+  | right programs on the other 48 vectors | 1,025 | 384 | 9.3 ms | 21.3 ms |
   | scores of 24 instructions, 64 vectors | 2,137 | 15,360 | 35.5 ms | 47.5 ms |
   | scores of 24 instructions, 16 vectors | 553 | 81,920 | 36.4 ms | 48.4 ms |
 - **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify` in the process, and none beside the

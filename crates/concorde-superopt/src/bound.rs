@@ -254,6 +254,9 @@ mod tests {
         let rooms = [(Kernel::Mutate, 674), (Kernel::Mutate, 842), (Kernel::Mutate, 2858), (Kernel::Score, 2137)]
             .map(|(k, cap)| MEASURED.room(k, cap));
         assert_eq!(rooms, [40_960, 30_720, 5_120, 15_360]);
+        // (16 instructions and 4 inputs on the 48 vectors after the first 16.)
+        let tried = MEASURED.work_ms(Kernel::Score, 1 + 16 + 48 * 21, crate::gpu_eval::Found::MOST);
+        assert!((9.2..9.4).contains(&tried), "{tried}");
     }
 
     /// No command buffer with different programs side by side took longer than its price without the margin

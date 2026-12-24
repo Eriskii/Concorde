@@ -295,6 +295,12 @@ impl<'a> SelCx<'a> {
         }
     }
 
+    /// The register to pass `val` in. Functions of this program ignore what is above an `I8` or `I16`; C functions,
+    /// which an import or a function pointer may be, count on zeros there.
+    fn arg_reg(&mut self, out: &mut Vec<X64Inst>, target: &CallTarget, val: Val, ty: Ty) -> X64Reg {
+        if matches!(target, CallTarget::Direct(_)) { self.vreg(val) } else { self.clean_narrow(out, val, ty, false) }
+    }
+
     /// Materializes a 64-bit/32-bit constant into a GPR, hoisting loop-invariant >32-bit 64-bit constants to the
     /// function entry block (capped at 4 per function; `regalloc` still rematerializes them if pressure is high) and
     /// CSE-ing repeated immediates within the same basic block.
@@ -2316,12 +2322,9 @@ impl<'a> SelCx<'a> {
                                 arg_gpr_mask |= (1u16 << r0) | (1u16 << r1);
                             } else {
                                 let &r = SYSV_ARG_GPRS.get(k as usize)?;
-                                self.mf.set_hint(self.vreg(val), r);
-                                arg_moves.push(X64CopyMove {
-                                    dst: X64Reg::phys(r),
-                                    src: self.vreg(val),
-                                    class: X64RegClass::Gpr,
-                                });
+                                let src = self.arg_reg(out, &ci.target, val, ty);
+                                self.mf.set_hint(src, r);
+                                arg_moves.push(X64CopyMove { dst: X64Reg::phys(r), src, class: X64RegClass::Gpr });
                                 arg_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -2993,12 +2996,10 @@ impl<'a> SelCx<'a> {
                                 ret_gpr_mask |= (1u16 << RAX) | (1u16 << RDX);
                             } else {
                                 let &r = SYSV_RET_GPRS.get(k as usize)?;
-                                self.mf.set_hint(self.vreg(val), r);
-                                ret_moves.push(X64CopyMove {
-                                    dst: X64Reg::phys(r),
-                                    src: self.vreg(val),
-                                    class: X64RegClass::Gpr,
-                                });
+                                // C callers count on zeros above an `I8` or `I16`.
+                                let src = self.clean_narrow(out, val, ty, false);
+                                self.mf.set_hint(src, r);
+                                ret_moves.push(X64CopyMove { dst: X64Reg::phys(r), src, class: X64RegClass::Gpr });
                                 ret_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -3050,11 +3051,8 @@ impl<'a> SelCx<'a> {
                                 arg_gpr_mask |= (1u16 << r0) | (1u16 << r1);
                             } else {
                                 let &r = SYSV_ARG_GPRS.get(k as usize)?;
-                                arg_moves.push(X64CopyMove {
-                                    dst: X64Reg::phys(r),
-                                    src: self.vreg(val),
-                                    class: X64RegClass::Gpr,
-                                });
+                                let src = self.arg_reg(out, &target, val, ty);
+                                arg_moves.push(X64CopyMove { dst: X64Reg::phys(r), src, class: X64RegClass::Gpr });
                                 arg_gpr_mask |= 1u16 << r;
                             }
                         }

@@ -307,6 +307,8 @@ fn search(most: usize, bad: impl Fn(usize) -> bool) -> usize {
 }
 
 fn main() {
+    let with_value = "--seeds --modes --targets --functions --runs --jobs --concorde --out --file --show";
+    only_args(&with_value.split(' ').collect::<Vec<_>>(), &["--no-reduce"]);
     let functions: usize = arg("--functions", "30").parse().expect("--functions N");
     if has("--show") {
         print!("{}", generate::program(arg("--show", "0").parse().expect("--show SEED"), functions).text());

@@ -147,12 +147,17 @@ pub fn check(t: &Target, mode: &str, concorde: &str, dir: &Path, path: &str) -> 
         for (who, t) in [("rustc", &host), ("concorde", t)] {
             let (exe, made) = (dir.join(format!("{who}-{}", kind.replace(' ', "-"))), dir.join(format!("{who}-c")));
             std::fs::create_dir_all(&made).map_err(|e| e.to_string())?;
-            let mut c = Command::new("cc");
-            c.arg(format!("--target={}", if t.triple == HOST { "arm64-apple-macos11" } else { &t.triple }));
-            ok(run(c.args(["-O1", "-fPIC", "-c", "-o"]).arg(made.join("program_c.o")).arg(tests.join("program.c"))))?;
+            // (The C++ code gets by without a C++ library.)
+            let cc_flags = ["-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics"];
+            let objects = ["program_c.o", "program_cc.o"];
+            for (from, to, flags) in [("program.c", objects[0], &[][..]), ("program_cc.cc", objects[1], &cc_flags)] {
+                let mut c = Command::new("cc");
+                c.arg(format!("--target={}", if t.triple == HOST { "arm64-apple-macos11" } else { &t.triple }));
+                ok(run(c.args(flags).args(["-O1", "-fPIC", "-c", "-o"]).arg(made.join(to)).arg(tests.join(from))))?;
+            }
             // (This Mac's `ar` cannot make an index of Linux objects; Concorde does not need one.)
             let index = if t.ssh.is_some() { "crS" } else { "crs" };
-            ok(run(Command::new("ar").current_dir(&made).args([index, "libprogram_c.a", "program_c.o"])))?;
+            ok(run(Command::new("ar").current_dir(&made).args([index, "libprogram_c.a"]).args(objects)))?;
             let mut c = compiler(who, t);
             c.args(how).arg("-L").arg(format!("native={}", made.display()));
             c.arg("-o").arg(&exe).arg(tests.join("program.rs"));

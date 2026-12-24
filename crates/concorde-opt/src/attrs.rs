@@ -246,7 +246,7 @@ fn encode_write_bound(direct_words: u8) -> u8 {
 
 /// Conservative attribute classification for known C libc / system imports (`_`-prefix tolerant).
 #[inline]
-fn classify_ext_import(sym: &str) -> FnAttrs {
+pub(crate) fn classify_ext_import(sym: &str) -> FnAttrs {
     let base = sym.strip_prefix('_').unwrap_or(sym);
     match base {
         // Read-only, never-unwinding C memory/string inspection routines (never capture pointer args!).

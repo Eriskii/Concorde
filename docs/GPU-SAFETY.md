@@ -322,7 +322,7 @@ own tests and measurements): otherwise the kernels' CPU versions in `gpu_eval.rs
 | `superopt_eval_batch` | 8 instructions read, 64 vectors x (4 inputs + 8 instructions + 1) | 841 | at most 262,144 |
 | `superopt_eval_super`, `superopt_fingerprint_super`, `superopt_score_super_batch` | 24 instructions read, 64 vectors x (8 inputs + 24 instructions + 1) | 2,137 | at most 262,144 |
 | the same on 128-bit vectors | an instruction with a loop over lanes counts its turns: 16 (bytes) or 8 (halves, the byte sum) | 25,177 | at most 262,144 |
-| `superopt_stoke_mutate_score` | 4 trials x (the seed copied, 3 mutations that move every instruction, 64 vectors x (inputs + instructions + 1), the comparison with the seed, the hit written) | 5,784 | at most 49,152 |
+| `superopt_stoke_mutate_score` | 4 trials x (the seed copied, 3 mutations that move every instruction, 64 vectors x (inputs + instructions + 1), the comparison with the seed) | 5,716 | at most 49,152 |
 
 - **Fuel.** No free steps (`fuel_begin_chunk(pool, cap, 0, ..)`), so the pool bounds all threads together. A thread of an
   evaluating kernel knows its steps when it has read its program: it prepays all of them with one atomic (two for
@@ -331,7 +331,9 @@ own tests and measurements): otherwise the kernels' CPU versions in `gpu_eval.rs
   they go, in runs of 64 to 512.
 - **Status word.** `fuel[1]` counts the threads that ran out. An evaluating batch is then an error, the session ends and
   the CPU version does the work. A batch of mutations is done again in parts whose threads all have their most steps in
-  the pool; a thread's number decides its mutations (`base`), so the parts find what the whole would have.
+  the pool; a thread's number decides its mutations (`base`), so the parts find what the whole would have. A thread
+  writes one word for each of its trials at its own place and nothing else, so what is kept does not depend on the order
+  in which threads run; the host makes the programs of the hits it keeps again from their numbers.
 - **Time.** `bound::ms` = the longest thread + all steps at the branchy class's throughput; `bound::split` cuts a batch
   into command buffers under 49 ms, and `gpu_run.rs` checks each again before its commit. The longest thread is charged
   more than the branchy class's 500 ns a step: 32 threads run in step, and when each has another instruction the `switch`
@@ -360,7 +362,7 @@ in `superopt_eval_batch`, 4.8 ms of 9.8 in the three others, 11.95 ms of 26.6 in
 
 Real programs (`-O4` with a budget of 30 s on the benchmark files `heap.rs` and `numeric.rs`, the CPU versions counting
 in place of the kernels, `CONCORDE_SUPEROPT_TWIN=1 CONCORDE_SUPEROPT_USE=1`): at most 357 steps a thread for
-fingerprints and 721 for scores of 2,137 (no pool ran dry), at most 3,422 of 5,784 for the mutations, 285 to 336 on
+fingerprints and 721 for scores of 2,137 (no pool ran dry), at most 3,422 of 5,784 (now 5,716) for the mutations, 285 to 336 on
 average; 1 to 5 in 100 of their batches needed more than their pool and were done again in parts.
 
 ## Status: every default-path command buffer

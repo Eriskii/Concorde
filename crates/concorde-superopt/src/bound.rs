@@ -73,11 +73,11 @@ pub fn super_steps(c: &GpuSuperCand, v: &GpuSuperVecs) -> (u32, u32) {
 }
 
 /// The most steps a thread of `superopt_stoke_mutate_score` takes: per trial the seed copied, three mutations that move
-/// every instruction, every vector, the comparison with the seed and the hit written.
+/// every instruction, every vector, and the comparison with the seed.
 pub fn mutate_cap(p: &GpuStokeParams, v: &GpuSuperVecs) -> u32 {
     let n_in = v.n_inputs.min(8);
     let ops = p.max_ops.min(16).min(20 - n_in);
-    p.n_trials.clamp(1, TRIALS) * (6 * (1 + ops) + v.n_vecs.min(64) * (n_in + ops + 1))
+    p.n_trials.clamp(1, TRIALS) * (5 * (1 + ops) + v.n_vecs.min(64) * (n_in + ops + 1))
 }
 
 /// Cuts `need` (steps by thread) into runs of at most `most` threads that fit a command buffer each. A thread that does
@@ -160,7 +160,7 @@ mod tests {
             mutate = mutate.max(mutate_cap(&p, &GpuSuperVecs { n_inputs, ..scalar }));
         }
         let caps = [batch_steps(&c, &v).1, super_steps(&s, &scalar).1, super_steps(&s, &vector).1, mutate];
-        assert_eq!(caps, [841, WHOLE, 25177, 5784]);
+        assert_eq!(caps, [841, WHOLE, 25177, 5716]);
         for (cap, k) in caps.into_iter().zip([Kernel::Batch, Kernel::Super, Kernel::Print, Kernel::Mutate]) {
             assert!(check(k, cap, room(k, cap) as u32).is_ok() && room(k, cap) > 20_000_000, "{cap}");
             assert!(check(k, cap, room(k, cap) as u32 + 2_000_000).is_err());

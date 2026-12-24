@@ -192,7 +192,7 @@ pub struct GpuScore {
     pub vec_mismatches: u32,
 }
 
-/// Parameters for `superopt_stoke_mutate_score` (440 bytes, as in the shader).
+/// Parameters for `superopt_stoke_mutate_score` (448 bytes, as in the shader).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuStokeParams {
@@ -213,6 +213,9 @@ pub struct GpuStokeParams {
     /// The first thread's number (a batch done again in parts), and the most steps a thread may take (`bound`).
     pub base: u32,
     pub cap: u32,
+    /// Words the kernel may write: 4 for each thread, by its number.
+    pub room: u32,
+    pub pad: u32,
 }
 
 impl Default for GpuStokeParams {
@@ -234,11 +237,13 @@ impl Default for GpuStokeParams {
             target_max_words: 0,
             base: 0,
             cap: 0,
+            room: 0,
+            pad: 0,
         }
     }
 }
 
-/// Compact hit record emitted atomically by `superopt_stoke_mutate_score` (`216` bytes, exact Metal ABI match).
+/// A program the mutations found, with its scores. (The kernel writes a word for it: see [`found_word`].)
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct GpuStokeHit {
@@ -867,12 +872,10 @@ pub(crate) fn twin(kernel: Kernel, s: &mut Slot) -> u32 {
             Kernel::Mutate => {
                 let p = &view::<GpuStokeParams>(&s.params, 1)[0];
                 let seeds = view::<GpuSuperCand>(&s.input, p.n_seeds as usize);
-                let (counts, out) = (s.counts.as_mut_slice(), view_mut(&mut s.out, MAX_GPU_STOKE_HITS));
-                mutate_thread(seeds, &vecs[0], p, i as u32, &mut fuel, &mut |tier, hit| {
-                    let (first, room) = tier_places(tier);
-                    if (counts[tier] as usize) < room {
-                        out[first + counts[tier] as usize] = hit;
-                        counts[tier] += 1;
+                let out = view_mut::<u32>(&mut s.out, p.room as usize);
+                mutate_thread(seeds, &vecs[0], p, i as u32, None, &mut fuel, &mut |tier, hit| {
+                    if let Some(o) = out.get_mut((hit.cand.pad / 8 * 4 + hit.cand.pad % 8) as usize) {
+                        *o = found_word(tier, &hit);
                     }
                 })
             }
@@ -884,13 +887,16 @@ pub(crate) fn twin(kernel: Kernel, s: &mut Slot) -> u32 {
     most
 }
 
-/// Where a tier's hits go (0: shorter than the target, 1: as long, 2..: near misses by island), and how many fit.
-fn tier_places(tier: usize) -> (usize, usize) {
-    match tier {
-        0 => (0, MAX_GPU_STOKE_SHORT_HITS),
-        1 => (MAX_GPU_STOKE_SHORT_HITS, MAX_GPU_STOKE_EQ_HITS),
-        t => (MAX_GPU_STOKE_ZERO_HITS + (t - 2) * GPU_STOKE_NEAR_PER_BIN, GPU_STOKE_NEAR_PER_BIN),
-    }
+/// The hits kept of each kind: programs shorter than the target, as long, and near misses by island.
+fn tier_room(tier: usize) -> usize {
+    [MAX_GPU_STOKE_SHORT_HITS, MAX_GPU_STOKE_EQ_HITS, GPU_STOKE_NEAR_PER_BIN][tier.min(2)]
+}
+
+/// What the kernel writes for a hit: its kind, words, wrong vectors and distance. (Those two count over the first 16
+/// vectors: at most 16, and 16 times 320.)
+fn found_word(tier: usize, h: &GpuStokeHit) -> u32 {
+    let scores = h.approx_words << 21 | h.vec_mismatches << 16 | h.bit_err.min(0xffff);
+    1 << 31 | (tier.min(2) as u32) << 26 | scores
 }
 
 // ============================================================================
@@ -1264,14 +1270,15 @@ impl Evaluator {
         self.ensure_gpu();
         let seeds = &seeds[..seeds.len().min(MAX_GPU_STOKE_SEEDS)];
         let cap = bound::mutate_cap(params, vecs);
-        let mut p = GpuStokeParams { n_seeds: seeds.len() as u32, n_cands: threads as u32, cap, ..*params };
+        let (n_seeds, n_cands, room) = (seeds.len() as u32, threads as u32, threads as u32 * 4);
+        let mut p = GpuStokeParams { n_seeds, n_cands, cap, room, base: 0, ..*params };
         p.n_trials = p.n_trials.clamp(1, bound::TRIALS);
         let job = Job {
             kernel: Kernel::Mutate,
             input: bytes(seeds),
             vecs: bytes(std::slice::from_ref(vecs)),
             params: bytes(std::slice::from_ref(&p)),
-            out: MAX_GPU_STOKE_HITS * size_of::<GpuStokeHit>(),
+            out: p.room as usize * 4,
             threads,
             cap,
             pool: bound::room(Kernel::Mutate, cap).min(threads as u64 * cap as u64) as u32,
@@ -1279,7 +1286,9 @@ impl Evaluator {
         self.hand_in(&job, threads * p.n_trials as usize)
     }
 
-    /// Waits for the mutations and copies their hits: right and shorter, right and as long, near misses by island.
+    /// Waits for the mutations and gives their hits: right and shorter, right and as long, near misses by island. The
+    /// kernel says which thread and trial found what; the programs of the first ones of each kind, as many as fit, are
+    /// made again here.
     pub fn collect_stoke_mutate_into(
         &mut self,
         ticket: StokeMutTicket,
@@ -1287,19 +1296,10 @@ impl Evaluator {
     ) -> Result<(), String> {
         out_hits.clear();
         self.collect(ticket, |s| {
-            let hits = view::<GpuStokeHit>(&s.out, MAX_GPU_STOKE_HITS);
-            for tier in 0..2 + GPU_STOKE_NEAR_BINS {
-                let (first, room) = tier_places(tier);
-                let n = (s.counts.as_slice()[tier] as usize).min(room);
-                let from = out_hits.len();
-                out_hits.extend_from_slice(&hits[first..first + n]);
-                // In the threads' order, and nothing of an older batch behind the program.
-                out_hits[from..].sort_unstable_by_key(|h| h.cand.pad);
-                for h in &mut out_hits[from..] {
-                    let n = (h.cand.header & 0xff) as usize;
-                    h.cand.insts[n.min(MAX_SUPER_GPU_OPS)..].fill(GpuSuperInst::default());
-                }
-            }
+            let p = &view::<GpuStokeParams>(&s.params, 1)[0];
+            let seeds = view::<GpuSuperCand>(&s.input, p.n_seeds as usize);
+            let vecs = &view::<GpuSuperVecs>(&s.vecs, 1)[0];
+            *out_hits = found_hits(view(&s.out, p.room as usize), seeds, vecs, p);
         })
     }
 }
@@ -1336,8 +1336,33 @@ pub fn collect_stoke_mutate_unlocked(
     }
 }
 
-/// CPU version of `superopt_stoke_mutate_score`: the hits in the threads' order, as `collect_stoke_mutate_into` gives them
-/// (when more are found than fit, the GPU keeps other ones).
+/// The hits kept of all the kernel found.
+pub fn found_hits(
+    words: &[u32],
+    seeds: &[GpuSuperCand],
+    vecs: &GpuSuperVecs,
+    p: &GpuStokeParams,
+) -> Vec<GpuStokeHit> {
+    let mut tiers: [Vec<GpuStokeHit>; 2 + GPU_STOKE_NEAR_BINS] = Default::default();
+    for (at, &w) in words.iter().enumerate().filter(|w| *w.1 != 0) {
+        let (id, trial) = (at as u32 / 4, at as u32 % 4);
+        let near = (id as usize % p.n_seeds.max(1) as usize) & 7;
+        let tier = [0, 1, 2 + near][(w >> 26 & 3).min(2) as usize];
+        if tiers[tier].len() == tier_room(tier) {
+            continue;
+        }
+        let mut pool = u32::MAX;
+        let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
+        let from = GpuStokeParams { base: id, ..*p };
+        mutate_thread(seeds, vecs, &from, 0, Some(trial), &mut fuel, &mut |_, hit| {
+            let (bit_err, vec_mismatches, approx_words) = (w & 0xffff, w >> 16 & 31, w >> 21 & 31);
+            tiers[tier].push(GpuStokeHit { bit_err, vec_mismatches, approx_words, ..hit });
+        });
+    }
+    tiers.concat()
+}
+
+/// CPU version of `superopt_stoke_mutate_score`: the same hits in the same order as `collect_stoke_mutate_into` gives.
 pub fn stoke_mutate_score_cpu(
     seeds: &[GpuSuperCand],
     vecs: &GpuSuperVecs,
@@ -1347,8 +1372,8 @@ pub fn stoke_mutate_score_cpu(
     for thread in 0..params.n_cands {
         let mut pool = u32::MAX;
         let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
-        mutate_thread(seeds, vecs, params, thread, &mut fuel, &mut |tier, hit| {
-            if tiers[tier].len() < tier_places(tier).1 {
+        mutate_thread(seeds, vecs, params, thread, None, &mut fuel, &mut |tier, hit| {
+            if tiers[tier].len() < tier_room(tier) {
                 tiers[tier].push(hit);
             }
         });
@@ -1356,12 +1381,14 @@ pub fn stoke_mutate_score_cpu(
     tiers.concat()
 }
 
-/// One thread of `superopt_stoke_mutate_score`: `hit` gets each program found and its tier. `false` without fuel.
+/// One thread of `superopt_stoke_mutate_score`: `hit` gets each program found and its tier. With `only`, it gets the
+/// program of that trial, not scored, and nothing else. `false` without fuel.
 fn mutate_thread(
     seeds: &[GpuSuperCand],
     vecs: &GpuSuperVecs,
     params: &GpuStokeParams,
     thread: u32,
+    only: Option<u32>,
     fuel: &mut Fuel,
     hit: &mut dyn FnMut(usize, GpuStokeHit),
 ) -> bool {
@@ -1694,8 +1721,19 @@ fn mutate_thread(
                 }
             }
         }
-        if !changed {
+        if !changed || only.is_some_and(|t| trial < t) {
             continue;
+        }
+        let mut cand = GpuSuperCand {
+            header: (n_insts & 0xFF) | ((out_reg & 0xFF) << 8),
+            pad: tid * 8 + trial,
+            insts: [GpuSuperInst::default(); MAX_SUPER_GPU_OPS],
+        };
+        cand.insts[..(n_insts as usize)].copy_from_slice(&linsts[..(n_insts as usize)]);
+        let mut found = GpuStokeHit { seed_idx: seed_idx as u32, cand, ..Default::default() };
+        if only.is_some() {
+            hit(0, found);
+            return true;
         }
 
         let fast_vecs = n_vecs.min(16);
@@ -1775,20 +1813,9 @@ fn mutate_thread(
         } else {
             None
         };
-        if !fuel.pay(1 + n_insts) {
-            return false;
-        }
         if let Some(tier) = tier {
-            let mut cand = GpuSuperCand {
-                header: (n_insts & 0xFF) | ((out_reg & 0xFF) << 8),
-                pad: tid * 8 + trial,
-                insts: [GpuSuperInst::default(); MAX_SUPER_GPU_OPS],
-            };
-            cand.insts[..(n_insts as usize)].copy_from_slice(&linsts[..(n_insts as usize)]);
-            hit(
-                tier,
-                GpuStokeHit { seed_idx: seed_idx as u32, bit_err, vec_mismatches, approx_words: eff_words, cand },
-            );
+            (found.bit_err, found.vec_mismatches, found.approx_words) = (bit_err, vec_mismatches, eff_words);
+            hit(tier, found);
         }
     }
     true
@@ -2209,7 +2236,7 @@ mod tests {
 
     #[test]
     fn wave84_on_gpu_stoke_mutate_score_abi_and_live_gpu_zero_hit_discovery() {
-        assert_eq!(std::mem::size_of::<GpuStokeParams>(), 440);
+        assert_eq!(std::mem::size_of::<GpuStokeParams>(), 448);
         assert_eq!(std::mem::size_of::<GpuStokeHit>(), 216);
 
         // Spec: `x & !y` (`Bic(x, y)`), seeded with 2-op `[Not(y), And(x, 2)]` — on-GPU STOKE must discover 1-op `Bic(0, 1)`!

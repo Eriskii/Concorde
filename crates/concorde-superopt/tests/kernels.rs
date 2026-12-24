@@ -137,7 +137,7 @@ fn outcome(
         Kernel::Batch | Kernel::Super => 8192 * 4,
         Kernel::Print => n * 16,
         Kernel::Score => n * 8,
-        Kernel::Mutate => MAX_GPU_STOKE_HITS * size_of::<GpuStokeHit>(),
+        Kernel::Mutate => part.threads * 16,
     };
     let job = Job { kernel, input, vecs, params, out, threads: part.threads, cap: part.cap, pool: part.pool };
     let t = s.submit(&job, n)?.expect("a free slot");
@@ -274,12 +274,11 @@ fn mutations(
     p.palette.iter_mut().for_each(|o| *o = [r.below(87), 128][(r.below(16) == 0) as usize]);
     p.imms.iter_mut().for_each(|o| *o = r.value() as u32);
     p.shifts.iter_mut().for_each(|o| *o = r.below(64));
-    p.cap = bound::mutate_cap(&p, &vecs);
+    (p.cap, p.room) = (bound::mutate_cap(&p, &vecs), threads * 4);
     (seeds, vecs, p)
 }
 
-/// The hits of both sides, by the thread and trial that made them. Where a tier overflows, which hits it keeps depends on
-/// the threads' order: there each of the GPU's must be one the CPU version finds when it runs that thread alone.
+/// What both sides find, thread by thread, and the hits kept of it. Returns how many were found.
 fn mutate_both(
     gpu: &mut Option<Session>,
     twin: &mut Session,
@@ -292,49 +291,12 @@ fn mutate_both(
         let vecs = bytes(std::slice::from_ref(vecs));
         outcome(s, Kernel::Mutate, bytes(seeds), vecs, bytes(&[*p]), part.threads, part).unwrap()
     };
-    let hits = |words: &[u32], counts: &[u32]| {
-        let mut all = vec![];
-        for tier in 0..10 {
-            let (first, room) = if tier == 0 {
-                (0, 192)
-            } else if tier == 1 {
-                (192, 128)
-            } else {
-                (320 + (tier - 2) * 24, 24)
-            };
-            for i in first..first + (counts[tier] as usize).min(room) {
-                let w = &words[i * 54..][..54];
-                all.push((tier, w[5], w[..6 + 2 * (w[4] & 0xff) as usize].to_vec()));
-            }
-        }
-        all.sort();
-        all
-    };
     let cpu = go(twin);
-    let found = hits(&cpu.0, &cpu.1);
+    assert_eq!(found_hits(&cpu.0, seeds, vecs, p), stoke_mutate_score_cpu(seeds, vecs, p), "programs made again");
     if let Some(g) = gpu.as_mut() {
-        let got = go(g);
-        assert_eq!(got.2, cpu.2, "fuel");
-        let theirs = hits(&got.0, &got.1);
-        for tier in 0..10 {
-            let room = [192, 128, 24][tier.min(2)];
-            let of = |all: &[(usize, u32, Vec<u32>)]| all.iter().filter(|h| h.0 == tier).cloned().collect::<Vec<_>>();
-            if cpu.1[tier] < room {
-                assert_eq!(of(&theirs), of(&found), "tier {tier}");
-                continue;
-            }
-            assert!(got.1[tier] >= room, "tier {tier}");
-            for h in of(&theirs).iter().take(8) {
-                let alone = GpuStokeParams { base: h.1 / 8, n_cands: 1, ..*p };
-                let again = stoke_mutate_score_cpu(seeds, vecs, &alone);
-                assert!(
-                    again.iter().any(|a| bytes(std::slice::from_ref(a)).starts_with(bytes(&h.2))),
-                    "tier {tier}: {h:?}"
-                );
-            }
-        }
+        assert_eq!(go(g), cpu);
     }
-    found.len()
+    cpu.0.iter().filter(|w| **w != 0).count()
 }
 
 /// A few threads of every kernel: what runs first after a change, with `CONCORDE_GPU_MAX_MS=100`.

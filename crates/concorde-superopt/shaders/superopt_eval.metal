@@ -1136,14 +1136,9 @@ struct GpuStokeParams {
     uint base;
     // The most steps a thread may take.
     uint cap;
-};
-
-struct GpuStokeHit {
-    uint seed_idx;
-    uint bit_err;
-    uint vec_mismatches;
-    uint approx_words;
-    GpuSuperCand cand;
+    // Words of `found`: 4 for each thread.
+    uint room;
+    uint pad;
 };
 
 __attribute__((always_inline)) static inline ulong stoke_rng_next(thread ulong& state) {
@@ -1289,8 +1284,7 @@ __attribute__((noinline)) bool stoke_eq_seed(
 kernel void superopt_stoke_mutate_score(
     device const GpuSuperCand* seeds      [[buffer(0)]],
     constant GpuSuperVecs& vecs           [[buffer(1)]],
-    device GpuStokeHit* out_hits          [[buffer(2)]],
-    device atomic_uint* hit_counts        [[buffer(3)]],
+    device uint* found                    [[buffer(2)]],
     device const GpuStokeParams* params   [[buffer(4)]],
     device atomic_uint* fuel              [[buffer(5)]],
     uint tid                              [[thread_position_in_grid]],
@@ -1331,7 +1325,6 @@ kernel void superopt_stoke_mutate_score(
     uint max_keep = params->max_keep_dist;
     uint n_trials = clamp(params->n_trials, 1u, 4u);
     uint target_words = (params->target_max_words > 0u) ? min(params->target_max_words, eff_max_ops) : orig_n_insts;
-    uint island_bin = seed_idx & 7u;
     ulong rng = params->rng_seed ^ ((ulong)id * 0x9E3779B97F4A7C15ul) ^ 0xD1B54A32D192ED03ul;
     ulong regs[20];
     GpuFuel f = fuel_begin_chunk(fuel, params->cap, 0u, 512u);
@@ -1637,19 +1630,12 @@ kernel void superopt_stoke_mutate_score(
             }
         }
 
-        // 3-tier priority hit buffer (`512` slots, `10` atomic counters):
-        // - Tier 0 (`[0..192)`, `hit_counts[0]`): STRICTLY SHORTER wins (`eff_words < target_words`) — NEVER crowded out!
-        // - Tier 1 (`[192..320)`, `hit_counts[1]`): EQUAL-LENGTH distinct zero-error variants (`eff_words == target_words`).
-        // - Tier 2 (`[320..512)`, `hit_counts[2 + (seed_idx & 7)]`): per-island stratified near-misses (24/island so all 8 PT islands evolve!).
-        uint dst_slot = 512u;
+        // What was found, in the word of this thread and trial; the host makes the programs of the hits it wants again.
+        // No order of the threads can change what it sees.
+        uint tier = 3u;
         if (vec_mismatches == 0u) {
             if (eff_words < target_words) {
-                if (atomic_load_explicit(&hit_counts[0], memory_order_relaxed) < 192u) {
-                    uint s = atomic_fetch_add_explicit(&hit_counts[0], 1u, memory_order_relaxed);
-                    if (s < 192u) {
-                        dst_slot = s;
-                    }
-                }
+                tier = 0u;
             } else if (eff_words == target_words) {
                 if (!so_pay(f, 1u + n_insts)) {
                     dry = true;
@@ -1658,39 +1644,14 @@ kernel void superopt_stoke_mutate_score(
                 if (n_insts == orig_n_insts && out_reg == orig_out_reg && stoke_eq_seed(linsts, dseed, n_insts)) {
                     continue;
                 }
-                if (atomic_load_explicit(&hit_counts[1], memory_order_relaxed) < 128u) {
-                    uint s = atomic_fetch_add_explicit(&hit_counts[1], 1u, memory_order_relaxed);
-                    if (s < 128u) {
-                        dst_slot = 192u + s;
-                    }
-                }
+                tier = 1u;
             }
         } else if (n_insts <= target_words || (trial == 0u && (id & 3u) == 0u)) {
-            uint cnt_idx = 2u + island_bin;
-            if (atomic_load_explicit(&hit_counts[cnt_idx], memory_order_relaxed) < 24u) {
-                uint s = atomic_fetch_add_explicit(&hit_counts[cnt_idx], 1u, memory_order_relaxed);
-                if (s < 24u) {
-                    dst_slot = 320u + island_bin * 24u + s;
-                }
-            }
+            tier = 2u;
         }
-        // (Paid for whether there is room for the hit or not, so that a thread's steps do not depend on the others.)
-        if (!so_pay(f, 1u + n_insts)) {
-            dry = true;
-            break;
-        }
-        if (dst_slot < 512u) {
-            out_hits[dst_slot].seed_idx = seed_idx;
-            out_hits[dst_slot].bit_err = bit_err;
-            out_hits[dst_slot].vec_mismatches = vec_mismatches;
-            out_hits[dst_slot].approx_words = eff_words;
-            out_hits[dst_slot].cand.header = (n_insts & 0xFFu) | ((out_reg & 0xFFu) << 8);
-            // Which thread and trial it came from: the host sorts by it.
-            out_hits[dst_slot].cand.pad = id * 8u + trial;
-            #pragma clang loop unroll(disable)
-            for (uint k = 0u; k < n_insts; ++k) {
-                out_hits[dst_slot].cand.insts[k] = linsts[k];
-            }
+        uint at = id * 4u + trial;
+        if (tier < 3u && at < params->room) {
+            found[at] = 1u << 31 | tier << 26 | eff_words << 21 | vec_mismatches << 16 | min(bit_err, 0xFFFFu);
         }
     }
     if (dry) {

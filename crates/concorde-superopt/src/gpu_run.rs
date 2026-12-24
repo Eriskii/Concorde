@@ -233,6 +233,10 @@ impl Session {
             view_mut::<u8>(buf, bytes.len()).copy_from_slice(bytes);
         }
         s.counts.as_mut_slice().fill(0);
+        if job.kernel == Kernel::Mutate {
+            // (A thread writes only what it finds.)
+            view_mut::<u8>(&mut s.out, job.out).fill(0);
+        }
         (s.kernel, s.threads, s.cap, s.pool) = (job.kernel, job.threads, job.cap, job.pool);
         (s.id, s.state) = (self.next, State::Queued);
         self.next += 1;
@@ -362,7 +366,6 @@ impl Session {
         self.used[Kernel::Mutate as usize].again += 1;
         let (threads, cap) = (self.slots[i].threads, self.slots[i].cap);
         let part = (bound::room(Kernel::Mutate, cap) / cap as u64).max(1) as usize;
-        self.slots[i].counts.as_mut_slice().fill(0);
         let first = view::<GpuStokeParams>(&self.slots[i].params, 1)[0].base;
         let mut at = 0;
         while at < threads {

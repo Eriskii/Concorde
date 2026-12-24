@@ -37,6 +37,8 @@ pub struct Defs {
 impl Defs {
     pub fn new(f: &SsaFn) -> Defs {
         let mut at = vec![(u32::MAX, 0); f.val_ty.len()];
+        // Parameters: defined at the top of the entry block, by no phi or instruction (an index no phi has).
+        f.params.iter().for_each(|p| at[p.2.index()] = (0, u32::MAX));
         for (bi, b) in f.blocks.iter().enumerate() {
             for (i, p) in b.phis.iter().enumerate() {
                 at[p.dst.index()] = (bi as u32, i as u32 | PHI);
@@ -48,7 +50,7 @@ impl Defs {
         Defs { at }
     }
 
-    /// The block defining `v` ([`BlockId::INVALID`] if none does).
+    /// The block defining `v`, the entry block for a parameter ([`BlockId::INVALID`] if there is no definition).
     #[inline]
     pub fn block(&self, v: Val) -> BlockId {
         self.at.get(v.index()).map_or(BlockId::INVALID, |&(b, _)| BlockId(b))
@@ -205,7 +207,7 @@ impl Lin {
     }
 
     /// The same combination modulo a smaller width.
-    fn trunc(&self, bits: u32) -> Lin {
+    pub fn trunc(&self, bits: u32) -> Lin {
         let z = Lin::konst_of(bits, 0);
         z.add_scaled(self, 1).expect("as many terms as before")
     }

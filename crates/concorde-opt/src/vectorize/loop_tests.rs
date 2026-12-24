@@ -660,6 +660,127 @@ pub fn random_case(r: &mut Rng) -> Case {
     Case { f: b.f, arrays }
 }
 
+/// A function `(p0, p1, p2, p3, n, m, out, x)` with a loop over up to `n` elements of `p0` that ends where a condition on
+/// the element holds, or at `m`. Results go to `out`: how it ended, and where.
+fn random_search(r: &mut Rng) -> Case {
+    let mut b = Builder { f: SsaFn::new(0, "search".into()), cur: BlockId::ENTRY };
+    b.block();
+    let tys = [Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::I64, Ty::I64, Ty::Ptr, Ty::I64];
+    let params: Vec<Val> = tys.iter().map(|&t| b.f.new_val(t)).collect();
+    b.f.params = params.iter().enumerate().map(|(i, &v)| (AbiReg::Gpr(i as u8), tys[i], v)).collect();
+    let defs = b.f.params.iter().map(|&(reg, ty, dst)| Inst::Param { dst, ty, reg });
+    b.f.blocks[0].insts = defs.collect();
+    let (n, m, res, x) = (params[4], params[5], params[6], params[7]);
+    let ty = r.pick(&[Ty::I8, Ty::I8, Ty::I16, Ty::I32, Ty::I32, Ty::I64, Ty::F32, Ty::F64]);
+    let size = ty.bytes() as u64;
+    let mut pool: Pool = Vec::new();
+    for ty in [Ty::I8, Ty::I32] {
+        pool.push(b.push(ty, |dst| Inst::Trunc { dst, dst_ty: ty, src_ty: Ty::I64, src: x }));
+    }
+    // The loop ends by its pointer or by its counter, before the element is read or after.
+    let (by_ptr, bottom, other) = (r.one_in(2), r.one_in(2), r.below(4));
+    let end = b.push(Ty::Ptr, |dst| Inst::PtrIdx { dst, base: params[0], idx: n, scale: size.trailing_zeros() as u8 });
+    let last = b.push(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: n, imm: 1 });
+    let zero = b.konst(Ty::I64, 0);
+    let (pre, head, none) = (b.block(), b.block(), b.block());
+    let empty = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: n, imm: 0, then_bb: none, else_bb: pre };
+    b.end(if bottom { empty } else { Terminator::Jump(pre) }, pre);
+    b.end(Terminator::Jump(head), head);
+    let i = b.phi(head, Ty::I64, vec![(pre, zero)]);
+    let p = b.phi(head, Ty::Ptr, vec![(pre, params[0])]);
+    let test = |b: &mut Builder, r: &mut Rng, i: Val, p: Val, go: BlockId| {
+        let (lhs, op, rhs) = match r.below(3) {
+            _ if by_ptr => (p, ICmpOp::Ne, end),
+            0 if bottom => (i, ICmpOp::ULe, last),
+            0 | 1 => (i, ICmpOp::ULt, n),
+            _ => (i, ICmpOp::Ne, n),
+        };
+        let ty = Ty::I64;
+        match r.below(3) {
+            0 => Terminator::BrICmp { ty, op: op.invert(), lhs, rhs, then_bb: none, else_bb: go },
+            1 => Terminator::BrICmp { ty, op: op.swap(), lhs: rhs, rhs: lhs, then_bb: go, else_bb: none },
+            _ => {
+                let cond = b.push(Ty::I8, |dst| Inst::ICmp { dst, ty, op, lhs, rhs });
+                Terminator::BrIf { cond, then_bb: go, else_bb: none }
+            }
+        }
+    };
+    if !bottom {
+        let body = b.block();
+        let t = test(&mut b, r, i, p, body);
+        b.end(t, body);
+    }
+    if other == 0 {
+        let go = b.block();
+        b.end(Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: i, rhs: m, then_bb: none, else_bb: go }, go);
+    }
+    if other == 1 {
+        let go = b.block();
+        b.end(Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: p, imm: 0, then_bb: none, else_bb: go }, go);
+    }
+    let v = b.push(ty, |dst| Inst::Load { dst, ty, ptr: p, off: 0 });
+    pool.push(v);
+    let array = |ty, step| Array { ty, step, lo: 0, hi: 0, written: false };
+    let mut arrays = vec![array(ty, 1)];
+    // What it is compared with may be behind a pointer.
+    let mut at = vec![p];
+    if r.one_in(4) {
+        arrays.push(array(ty, 0));
+        at.push(params[1]);
+        let ptr = params[1];
+        pool.push(b.push(ty, |dst| Inst::Load { dst, ty, ptr, off: 0 }));
+    }
+    let mut hits = Vec::new();
+    let mut g = Body { b: &mut b, r, arrays, at, main: ty };
+    for _ in 0..1 + g.r.one_in(4) as u32 {
+        for _ in 0..g.r.below(4) {
+            g.step(&mut pool);
+        }
+        // Mostly something rare.
+        let cond = match g.r.below(4) {
+            0 => g.cond(&pool),
+            1 | 2 if ty.is_float() => {
+                let (rhs, op) = (g.get(&pool, ty), g.r.pick(&FCMPS));
+                g.b.push(Ty::I8, |dst| Inst::FCmp { dst, ty, op, lhs: v, rhs })
+            }
+            _ => {
+                let ints: Vec<Val> = pool.iter().copied().filter(|&v| !g.b.f.val_ty(v).is_float()).collect();
+                let v = if ty.is_float() || g.r.one_in(3) { g.r.pick(&ints) } else { v };
+                let (ty, imm) = (g.b.f.val_ty(v), g.r.below(300));
+                let lhs = v;
+                let op = if g.r.one_in(6) { ICmpOp::Ne } else { ICmpOp::Eq };
+                g.b.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty, op, lhs, imm: imm & ty.mask_u64() })
+            }
+        };
+        let (hit, go) = (g.b.block(), g.b.block());
+        hits.push(hit);
+        g.b.end(Terminator::BrIf { cond, then_bb: hit, else_bb: go }, go);
+    }
+    let arrays = g.arrays;
+    let next = b.push(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: i, imm: 1 });
+    let bump = b.push(Ty::Ptr, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: p, imm: size });
+    let latch = b.cur;
+    let t = if bottom { test(&mut b, r, next, bump, head) } else { Terminator::Jump(head) };
+    b.end(t, none);
+    b.f.blocks[head.index()].phis[0].args.push((latch, next));
+    b.f.blocks[head.index()].phis[1].args.push((latch, bump));
+    let show = |b: &mut Builder, how: u64, what: &[Val]| {
+        let how = b.konst(Ty::I64, how);
+        for (k, &val) in [how].iter().chain(what).enumerate() {
+            let ty = b.f.val_ty(val);
+            b.out(Inst::Store { ty, ptr: res, off: 8 * k as i32, val });
+        }
+        b.f.blocks[b.cur.index()].term = Terminator::Ret(Vec::new());
+    };
+    show(&mut b, 1, &[]);
+    for (k, hit) in hits.into_iter().enumerate() {
+        b.cur = hit;
+        show(&mut b, 2 + k as u64, &[i, p, v]);
+    }
+    crate::sccp::simplify_cfg(&mut b.f);
+    Case { f: b.f, arrays }
+}
+
 fn latch_of(f: &SsaFn, exit: BlockId, entry: BlockId) -> BlockId {
     f.preds()[exit.index()].iter().copied().find(|&b| b != entry).expect("the latch")
 }
@@ -715,7 +836,7 @@ pub fn setup(r: &mut Rng, c: &Case, n: u64, base: u64) -> (Vec<Region>, Vec<u128
             let mut data = vec![0; (hi - lo) as usize];
             fill(r, a.ty, &mut data);
             args[i] = (at as i64 - lo) as u64;
-            at += data.len() as u64 + 64 + r.below(8);
+            at += data.len() as u64 + 256 + r.below(8);
             regions.push(Region { base: args[i].wrapping_add(lo as u64), data, writable: a.written });
         }
     }
@@ -728,19 +849,30 @@ pub fn setup(r: &mut Rng, c: &Case, n: u64, base: u64) -> (Vec<Region>, Vec<u128
     (regions, args.into_iter().map(|a| a as u128).collect())
 }
 
-/// What of `regions` the accesses `seen` prove to be there: the 64-byte blocks with an access, writable only if some
-/// access stores to the region. A program may rely on no more, whatever its conditions are.
-fn needed(regions: &[Region], seen: &[(u64, usize, bool)]) -> Vec<Region> {
+/// `regions` with more bytes on both sides, up to multiples of `size`.
+fn widen(r: &mut Rng, regions: &mut [Region], size: u64) {
+    for g in regions {
+        let end = g.base + g.data.len() as u64;
+        let (from, to) = (g.base & !(size - 1), end.next_multiple_of(size));
+        let mut data: Vec<u8> = (from..to).map(|_| r.below(256) as u8).collect();
+        data[(g.base - from) as usize..(end - from) as usize].copy_from_slice(&g.data);
+        (g.base, g.data) = (from, data);
+    }
+}
+
+/// What of `regions` the accesses `seen` prove to be there: the blocks of `size` bytes with an access, writable only if
+/// some access stores to the region. A program may rely on no more, whatever its conditions are.
+fn needed(regions: &[Region], seen: &[(u64, usize, bool)], size: u64) -> Vec<Region> {
     let mut out = Vec::new();
     for r in regions {
         let end = r.base + r.data.len() as u64;
         let mine: Vec<_> = seen.iter().filter(|a| a.0 >= r.base && a.0 < end).collect();
         let writable = mine.iter().any(|a| a.2);
         let blocks: std::collections::BTreeSet<u64> =
-            mine.iter().flat_map(|a| a.0 / 64..=(a.0 + a.1 as u64 - 1) / 64).collect();
+            mine.iter().flat_map(|a| a.0 / size..=(a.0 + a.1 as u64 - 1) / size).collect();
         let mut last: Option<Region> = None;
         for b in blocks {
-            let (from, to) = ((b * 64).max(r.base), (b * 64 + 64).min(end));
+            let (from, to) = ((b * size).max(r.base), (b * size + size).min(end));
             let data = &r.data[(from - r.base) as usize..(to - r.base) as usize];
             match &mut last {
                 Some(l) if l.base + l.data.len() as u64 == from => l.data.extend_from_slice(data),
@@ -765,7 +897,15 @@ impl Drop for Which {
 
 /// Vectorizes `cases` random loops with `uf` vectors per round and compares. Returns how many were vectorized and why
 /// the others were not.
-fn compare(seed: u64, cases: usize, target: OptTarget, uf: Option<u32>) -> (usize, BTreeMap<&'static str, usize>) {
+fn compare(
+    seed: u64,
+    cases: usize,
+    target: OptTarget,
+    uf: Option<u32>,
+    search: bool,
+) -> (usize, BTreeMap<&'static str, usize>) {
+    // Searches read whole blocks.
+    let size = if search { 128 } else { 64 };
     let mut done = 0;
     let mut whys = BTreeMap::new();
     // `CASES=20` runs twenty times as many, `SEED=1` others.
@@ -774,7 +914,7 @@ fn compare(seed: u64, cases: usize, target: OptTarget, uf: Option<u32>) -> (usiz
     let seed = seed + 1000 * env("SEED").unwrap_or(0);
     for c in 0..cases {
         let mut r = Rng(seed ^ (c as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let mut case = random_case(&mut r);
+        let mut case = if search { random_search(&mut r) } else { random_case(&mut r) };
         // As the passes before leave it: with the test at the bottom, behind a copy of the test.
         if c % 2 == 0 && crate::rotate::run(&mut case.f) > 0 {
             crate::sccp::run(&mut case.f);
@@ -796,16 +936,21 @@ fn compare(seed: u64, cases: usize, target: OptTarget, uf: Option<u32>) -> (usiz
         }
         done += 1;
         v.verify().unwrap_or_else(|e| panic!("case {c}: {e}\n{}", crate::dump::text(&v)));
-        for n in 0..68 {
+        let max = if search { 300 } else { 68 };
+        for n in 0..max {
             // All counts for one case in a few, some for the others.
             if c % 8 != 0 && r.below(4) != 0 {
                 continue;
             }
-            let (regions, args) = setup(&mut r, &case, n, 0x10_0000);
+            let base = 0x10_0000 + if search { r.below(128) } else { 0 };
+            let (mut regions, args) = setup(&mut r, &case, n, base);
+            if search {
+                widen(&mut r, &mut regions, size);
+            }
             let mut a = Mem::new(regions.clone());
             let want = run(&case.f, &args, &mut a, 100_000);
-            let mut b = Mem::new(needed(&regions, &a.1));
-            let after = needed(&a.0, &a.1);
+            let mut b = Mem::new(needed(&regions, &a.1, size));
+            let after = needed(&a.0, &a.1, size);
             let got = run(&v, &args, &mut b, 200_000);
             let show =
                 || format!("case {c}, n {n}, seed {seed}\n{}\n{}", crate::dump::text(&case.f), crate::dump::text(&v));
@@ -824,7 +969,7 @@ fn random_loops_compute_the_same() {
     let mut whys: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut done = 0;
     for (i, uf) in [1, 2, 4].into_iter().enumerate() {
-        let (d, w) = compare(77 + i as u64, 1500, OptTarget::Arm64Macos, Some(uf));
+        let (d, w) = compare(77 + i as u64, 1500, OptTarget::Arm64Macos, Some(uf), false);
         done += d;
         w.into_iter().for_each(|(k, n)| *whys.entry(k).or_insert(0) += n);
     }
@@ -834,8 +979,21 @@ fn random_loops_compute_the_same() {
 
 #[test]
 fn random_loops_for_x86_compute_the_same() {
-    let (done, whys) = compare(5, 1500, OptTarget::X86_64Linux, Some(2));
+    let (done, whys) = compare(5, 1500, OptTarget::X86_64Linux, Some(2), false);
     eprintln!("{done} vectorized; not: {whys:#?}");
+}
+
+#[test]
+fn random_searches_compute_the_same() {
+    let mut whys: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut done = 0;
+    for (i, uf) in [Some(1), Some(2), Some(4), None].into_iter().enumerate() {
+        let (d, w) = compare(177 + i as u64, 150, OptTarget::Arm64Macos, uf, true);
+        done += d;
+        w.into_iter().for_each(|(k, n)| *whys.entry(k).or_insert(0) += n);
+    }
+    eprintln!("{done} searches vectorized; not: {whys:#?}");
+    assert!(done > 300, "{done}");
 }
 
 #[test]

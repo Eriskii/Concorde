@@ -637,13 +637,18 @@ fn is_sinkable_pure_vreg_alu(inst: &X64Inst) -> bool {
 }
 
 #[inline]
+fn is_block_end(inst: &X64Inst) -> bool {
+    // (The landing pad of a call may read what is defined before it.)
+    inst.is_terminator() || matches!(inst, X64Inst::ParCopy(_) | X64Inst::Call { lpad: Some(_), .. })
+}
+
+#[inline]
 fn is_sink_barrier(inst: &X64Inst) -> bool {
     // Stop before any terminator, ParCopy, or RFLAGS producer/consumer so sinking an Alu never clobbers RFLAGS!
-    inst.is_terminator()
+    is_block_end(inst)
         || matches!(
             inst,
-            X64Inst::ParCopy(_)
-                | X64Inst::Cmp { .. }
+            X64Inst::Cmp { .. }
                 | X64Inst::CmpImm { .. }
                 | X64Inst::CmpMem { .. }
                 | X64Inst::CmpMemImm { .. }
@@ -852,10 +857,7 @@ fn sink_backedge_phi_defs(mf: &mut X64Func, n_vregs: usize, n_words: usize, live
         }
         // `Lea` never touches RFLAGS so it can sink past `Cmp`/`Test`/`CMov` all the way to `ParCopy`/terminator!
         let end_lim = if matches!(blk.insts[def_idx], X64Inst::Lea { .. }) {
-            blk.insts
-                .iter()
-                .position(|i| i.is_terminator() || matches!(i, X64Inst::ParCopy(_)))
-                .unwrap_or(blk.insts.len())
+            blk.insts.iter().position(is_block_end).unwrap_or(blk.insts.len())
         } else {
             blk.insts.iter().position(is_sink_barrier).unwrap_or(blk.insts.len())
         };
@@ -3701,6 +3703,43 @@ mod tests {
             let in_loop = mf.blocks[1].insts.iter().chain(&mf.blocks[2].insts);
             let copies = in_loop.filter(|x| matches!(x, X64Inst::Mov { dst, .. } if *dst != X64Reg::phys(RDI))).count();
             assert_eq!(copies, pad_needs_i as usize, "{:?}", mf.blocks);
+        }
+    }
+
+    /// `loop { next = f + 8; f(); f = next }`, where the landing pad of the call returns `next`: without arguments, no copy
+    /// stands before the call.
+    #[test]
+    fn a_definition_does_not_sink_below_a_call_whose_landing_pad_reads_it() {
+        for lpad in [None, Some(2)] {
+            let mut mf = empty_fn();
+            let [callee, next] = [0; 2].map(|_| mf.new_vreg(X64RegClass::Gpr));
+            let copy = |dst, src| X64Inst::ParCopy(vec![X64CopyMove { dst, src, class: X64RegClass::Gpr }]);
+            let call = X64Inst::Call {
+                target: X64CallTarget::Indirect(callee),
+                arg_gpr_mask: 0,
+                arg_xmm_mask: 0,
+                ret_gpr_mask: 0,
+                ret_xmm_mask: 0,
+                clobber_gpr: CALLER_SAVED_GPR_MASK,
+                clobber_xmm: CALLER_SAVED_XMM_MASK,
+                lpad,
+                lpad_catch: false,
+            };
+            let step = X64Inst::Lea { dst: next, mem: X64Mem::BaseDisp { base: callee, disp: 8 } };
+            let ret = X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 };
+            let blocks = [
+                (vec![copy(callee, X64Reg::phys(RDI)), X64Inst::Jmp(1)], vec![1], 0),
+                (vec![step, call, X64Inst::Jmp(3)], vec![3, 2], 1),
+                (vec![copy(X64Reg::phys(RAX), next), ret], vec![], 0),
+                (vec![copy(callee, next), X64Inst::Jmp(1)], vec![1], 1),
+            ];
+            mf.has_calls = true;
+            mf.blocks =
+                blocks.map(|(insts, succs, loop_depth)| X64Block { insts, succs, loop_depth, is_cold: false }).into();
+            let (_, live_out) = compute_liveness(&mf, 2, 1);
+            sink_backedge_phi_defs(&mut mf, 2, 1, &live_out);
+            let first = matches!(mf.blocks[1].insts[0], X64Inst::Lea { .. });
+            assert_eq!(first, lpad.is_some(), "{:?}", mf.blocks[1].insts);
         }
     }
 }

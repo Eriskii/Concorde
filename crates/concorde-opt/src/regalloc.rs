@@ -761,6 +761,8 @@ fn is_block_end_barrier(inst: &MInst) -> bool {
             | MInst::Ret { .. }
             | MInst::TailCall { .. }
             | MInst::Trap
+            // The landing pad may read what is defined before it.
+            | MInst::Call { lpad: Some(_), .. }
     )
 }
 
@@ -4047,5 +4049,53 @@ mod tests {
             2,
             "4x LdrSlot(V128) must pair into 2x `ldp q, [sp]` matching Stock LLVM: {post_call:?}"
         );
+    }
+
+    /// `loop { next = f + 8; f(); f = next }`, where the landing pad of the call returns `next`: without arguments, no copy
+    /// stands before the call.
+    #[test]
+    fn a_definition_does_not_sink_below_a_call_whose_landing_pad_reads_it() {
+        for lpad in [None, Some(2)] {
+            let mut mf = MFunc {
+                func_id: 0,
+                blocks: Vec::new(),
+                vreg_class: Vec::new(),
+                vreg_hint: Vec::new(),
+                slots: Vec::new(),
+                slot_offs: Vec::new(),
+                out_args: 0,
+                has_calls: true,
+                uses_fp: false,
+                frame_bytes: 0,
+                local_bytes: 0,
+                saved_gpr_mask: 0,
+                saved_fpr_mask: 0,
+                has_fp_lr: true,
+                frameless: false,
+            };
+            let [callee, next] = [0; 2].map(|_| mf.new_vreg(RegClass::Gpr));
+            let copy = |dst, src| MInst::ParCopy(vec![CopyMove { dst, src, class: RegClass::Gpr }]);
+            let call = MInst::Call {
+                target: MCallTarget::Indirect(callee),
+                arg_gpr_mask: 0,
+                arg_fpr_mask: 0,
+                ret_gpr_mask: 0,
+                ret_fpr_mask: 0,
+                lpad,
+                lpad_catch: false,
+            };
+            let step = MInst::AddSubImm { dst: next, is64: true, is_sub: false, lhs: callee, imm12: 8, shift12: false };
+            let blocks = [
+                (vec![copy(callee, VReg::phys(0)), MInst::Jump(1)], vec![1], 0),
+                (vec![step, call, MInst::Jump(3)], vec![3, 2], 1),
+                (vec![copy(VReg::phys(0), next), MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![], 0),
+                (vec![copy(callee, next), MInst::Jump(1)], vec![1], 1),
+            ];
+            mf.blocks = blocks.map(|(insts, succs, loop_depth)| MBlock { insts, succs, loop_depth, is_cold: false }).into();
+            let (_, live_out) = compute_liveness(&mf, 2, 1);
+            sink_backedge_phi_defs(&mut mf, 2, 1, &live_out);
+            let first = matches!(mf.blocks[1].insts[0], MInst::AddSubImm { .. });
+            assert_eq!(first, lpad.is_some(), "{:?}", mf.blocks[1].insts);
+        }
     }
 }

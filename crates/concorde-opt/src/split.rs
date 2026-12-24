@@ -279,6 +279,10 @@ fn clear(a: &Access, lo: i64, hi: i64) -> bool {
     hi <= a.at.off || a.at.off + a.size <= lo
 }
 
+/// An access by index; the largest numbers of bytes it may be away from its start, with the fields each is about, as bits;
+/// and the address to read from instead, if it reads a table.
+type Test<'a> = (&'a Access, Vec<(i64, u64)>, Option<(Val, i64)>);
+
 /// Moves `fields` into slots of their own, reads tables from the constants, and puts the tests in front of the accesses
 /// by index. A failed test stores the numbers of the fields it is about, as bits, at [`MARK`].
 fn split(f: &mut SsaFn, all: &[Access], fields: &[Field]) {
@@ -300,13 +304,13 @@ fn split(f: &mut SsaFn, all: &[Access], fields: &[Field]) {
             if let Some(t) = x.table {
                 return Err(table(f, t));
             }
-            let old = f.slots[x.slot as usize].clone();
+            let old = f.slots[x.slot as usize];
             let align = if x.lo == 0 { old.align } else { old.align.min(1 << x.lo.trailing_zeros().min(4)) };
             let off = if old.orig_off == u32::MAX { u32::MAX } else { old.orig_off.saturating_add(x.lo as u32) };
             Ok(f.new_slot((x.hi - x.lo) as u32, align, off))
         })
         .collect();
-    let mut tests: Vec<(&Access, Vec<(i64, u64)>, Option<(Val, i64)>)> = Vec::new();
+    let mut tests: Vec<Test> = Vec::new();
     for a in all {
         let of = || fields.iter().enumerate().filter(|(_, x)| x.slot == a.at.slot);
         let home = of().find(|(_, x)| x.lo <= a.at.off && a.at.off < x.hi);

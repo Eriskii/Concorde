@@ -83,7 +83,7 @@
 
 ### What's missing today
 - SIMD (`OP_SIMD64`) is currently narrow/pattern-driven (e.g., `hashbrown` control-byte probing), not a general vectorizer.
-- `loop_opt.rs` has basic induction-variable recognition, not full Scalar Evolution (`SCEV`), Loop Strength Reduction (LSR), Loop Unswitching, or Loop Peeling.
+- Scalar evolution, strength reduction, rotation, full and partial unrolling and peeling by state are there since 2026-12 (`docs/LOOPS.md`). Loop unswitching and partial redundancy elimination are not.
 
 ### What to build
 1. **Scalar Evolution (`SCEV`) + Loop Strength Reduction (LSR):**

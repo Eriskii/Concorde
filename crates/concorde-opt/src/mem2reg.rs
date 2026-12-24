@@ -1,10 +1,103 @@
 //! Pruned SSA construction (`mem2reg`) using Cooper-Harvey-Kennedy dominators and dominance frontiers.
 //!
-//! Promotes every non-escaping scalar `StackSlot` (`1, 2, 4, 8, 16` B, accessed only at offset 0 with matching width)
-//! directly into SSA values and minimal pruned `Phi` nodes, inserting `Inst::Bitcast` cleanly when a slot is
-//! type-punned across same-width types (e.g. `I64` <-> `F64`, `I64` <-> `Ptr`, `I32` <-> `F32`).
+//! Promotes every non-escaping `StackSlot` accessed only at offset 0 to SSA values and minimal pruned `Phi` nodes, as
+//! long as every store writes at least as many bytes as the widest load reads. The value has the width of that load,
+//! whatever the slot's size: a wider store keeps its low bytes (`Trunc`), a narrower load reads them, and an access of
+//! another type of the same width is a `Bitcast` (`convert`). So a float that a generic call passes in an `I64` slot
+//! stays a float.
 
 use crate::ir::*;
+
+/// How a slot is read and written.
+#[derive(Clone, Default)]
+struct Accesses {
+    /// Its address is taken, it is copied as a whole, or an access is not at offset 0.
+    other: bool,
+    /// A store writes 16 bytes.
+    store16: bool,
+    /// Types of the widest load and of the narrowest store: of several, a float or a pointer before an integer.
+    load: Option<Ty>,
+    store: Option<Ty>,
+}
+
+/// The more telling of two types of one width.
+fn prefer(a: Ty, b: Ty) -> Ty {
+    if matches!(a, Ty::I32 | Ty::I64) { b } else { a }
+}
+
+impl Accesses {
+    fn load(&mut self, ty: Ty, off: u32) {
+        self.other |= off != 0;
+        self.load = Some(match self.load {
+            Some(t) if t.bytes() > ty.bytes() => t,
+            Some(t) if t.bytes() == ty.bytes() => prefer(t, ty),
+            _ => ty,
+        });
+    }
+
+    fn store(&mut self, ty: Ty, off: u32) {
+        self.other |= off != 0;
+        self.store16 |= ty.bytes() == 16;
+        self.store = Some(match self.store {
+            Some(t) if t.bytes() < ty.bytes() => t,
+            Some(t) if t.bytes() == ty.bytes() => prefer(t, ty),
+            _ => ty,
+        });
+    }
+
+    /// The type to give the value of a slot of `size` bytes, if it can live in registers.
+    fn value_ty(&self, size: u32) -> Option<Ty> {
+        let ty = match (self.load, self.store) {
+            (Some(l), Some(s)) if l.bytes() > s.bytes() => return None,
+            (Some(l), Some(s)) if l.bytes() == s.bytes() => prefer(s, l),
+            (l, s) => l.or(s)?,
+        };
+        // `Trunc` has no 16-byte source.
+        let ok = !self.other && ty.bytes() <= size && (ty.bytes() == 16 || !self.store16);
+        ok.then_some(ty)
+    }
+}
+
+/// Appends to `out` what reads the low bytes of `v`, of type `from`, as a `to` (not wider), and returns the result: `dst`
+/// if given (the types must differ then), else `v` itself or a new value.
+fn convert(
+    f: &mut SsaFn,
+    remap: &mut Vec<Val>,
+    out: &mut Vec<Inst>,
+    v: Val,
+    from: Ty,
+    to: Ty,
+    dst: Option<Val>,
+) -> Val {
+    if from == to {
+        return v;
+    }
+    let mut new = |ty: Ty| {
+        remap.push(Val::INVALID);
+        f.new_val(ty)
+    };
+    let dst = dst.unwrap_or_else(|| new(to));
+    if from.bytes() == to.bytes() {
+        out.push(Inst::Bitcast { dst, dst_ty: to, src: v });
+        return dst;
+    }
+    let int = |ty: Ty| match ty {
+        Ty::F32 => Ty::I32,
+        Ty::F64 | Ty::Ptr => Ty::I64,
+        t => t,
+    };
+    let (src_ty, low_ty) = (int(from), int(to));
+    let src = if src_ty == from { v } else { new(src_ty) };
+    if src != v {
+        out.push(Inst::Bitcast { dst: src, dst_ty: src_ty, src: v });
+    }
+    let low = if low_ty == to { dst } else { new(low_ty) };
+    out.push(Inst::Trunc { dst: low, dst_ty: low_ty, src_ty, src });
+    if low != dst {
+        out.push(Inst::Bitcast { dst, dst_ty: to, src: low });
+    }
+    dst
+}
 
 /// Promotes all eligible scalar `StackSlot`s in `f` to pruned SSA form. Returns the number of promoted slots.
 pub fn run(f: &mut SsaFn) -> usize {
@@ -19,61 +112,18 @@ fn run_pass(f: &mut SsaFn) -> usize {
     let ns = f.slots.len();
     let nb = f.blocks.len();
 
-    // Step 1: Identify promotable slots and their canonical SSA `Ty`.
-    // Also supports full-width `SlotStore` + narrower offset-0 `SlotLoad` (e.g. `OP_TRUNC` reading low `u16`/`u32`
-    // from an `I64` slot on little-endian ARM64), forwarding directly to `Inst::Trunc` with zero stack spills!
-    let mut eligible = vec![true; ns];
-    let mut canon_ty: Vec<Option<Ty>> = vec![None; ns];
-    let mut has_access = vec![false; ns];
-    let mut has_narrow_load = vec![false; ns];
-
-    for (si, s) in f.slots.iter().enumerate() {
-        if s.dead || s.escaped || !matches!(s.size, 1 | 2 | 4 | 8 | 16) {
-            eligible[si] = false;
-        }
-    }
-
+    // Step 1: the slots to promote and the type of each one's value.
+    let mut acc = vec![Accesses::default(); ns];
     for b in &f.blocks {
         for inst in &b.insts {
             match *inst {
-                Inst::StackAddr { slot, .. } => {
-                    eligible[slot.index()] = false;
-                }
+                Inst::StackAddr { slot, .. } => acc[slot.index()].other = true,
                 Inst::SlotCopy { dst_slot, src_slot, .. } => {
-                    eligible[dst_slot.index()] = false;
-                    eligible[src_slot.index()] = false;
+                    acc[dst_slot.index()].other = true;
+                    acc[src_slot.index()].other = true;
                 }
-                Inst::SlotLoad { ty, slot, off, .. } => {
-                    let si = slot.index();
-                    has_access[si] = true;
-                    let ssz = f.slots[si].size;
-                    if off != 0 || ty.bytes() > ssz {
-                        eligible[si] = false;
-                    } else if ty.bytes() < ssz {
-                        if ssz <= 8 && ty.is_scalar_gpr() {
-                            has_narrow_load[si] = true;
-                        } else {
-                            eligible[si] = false;
-                        }
-                    } else if canon_ty[si].is_none() {
-                        canon_ty[si] = Some(ty);
-                    }
-                }
-                Inst::SlotStore { ty, slot, off, .. } => {
-                    let si = slot.index();
-                    has_access[si] = true;
-                    if off != 0 || ty.bytes() != f.slots[si].size {
-                        eligible[si] = false;
-                    } else {
-                        // Prefer store type as canonical (especially `Ptr`/`F64`/`F32` over generic `I64`/`I32`).
-                        match canon_ty[si] {
-                            None => canon_ty[si] = Some(ty),
-                            Some(Ty::I64) if matches!(ty, Ty::Ptr | Ty::F64) => canon_ty[si] = Some(ty),
-                            Some(Ty::I32) if ty == Ty::F32 => canon_ty[si] = Some(ty),
-                            _ => {}
-                        }
-                    }
-                }
+                Inst::SlotLoad { ty, slot, off, .. } => acc[slot.index()].load(ty, off),
+                Inst::SlotStore { ty, slot, off, .. } => acc[slot.index()].store(ty, off),
                 _ => {}
             }
         }
@@ -82,26 +132,14 @@ fn run_pass(f: &mut SsaFn) -> usize {
     let mut slot_to_prom = vec![u32::MAX; ns];
     let mut prom_slots: Vec<SlotId> = Vec::new();
     let mut prom_tys: Vec<Ty> = Vec::new();
-    for si in 0..ns {
-        if eligible[si] && has_access[si] {
-            // If only narrow loads existed (uninitialized read), default canonical type to integer of `s.size`.
-            let ty = canon_ty[si].or_else(|| {
-                if has_narrow_load[si] {
-                    match f.slots[si].size {
-                        2 => Some(Ty::I16),
-                        4 => Some(Ty::I32),
-                        8 => Some(Ty::I64),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-            if let Some(ty) = ty {
-                slot_to_prom[si] = prom_slots.len() as u32;
-                prom_slots.push(SlotId(si as u32));
-                prom_tys.push(ty);
-            }
+    for (si, (s, a)) in f.slots.iter().zip(&acc).enumerate() {
+        if !s.dead
+            && !s.escaped
+            && let Some(ty) = a.value_ty(s.size)
+        {
+            slot_to_prom[si] = prom_slots.len() as u32;
+            prom_slots.push(SlotId(si as u32));
+            prom_tys.push(ty);
         }
     }
     let np = prom_slots.len();
@@ -122,15 +160,7 @@ fn run_pass(f: &mut SsaFn) -> usize {
                 Inst::SlotStore { ty, slot, val, .. } if slot_to_prom[slot.index()] != u32::MAX => {
                     let pi = slot_to_prom[slot.index()] as usize;
                     let cty = prom_tys[pi];
-                    let v = if ty != cty {
-                        let cast = f.new_val(cty);
-                        val_remap.push(Val::INVALID);
-                        new_insts.push(Inst::Bitcast { dst: cast, dst_ty: cty, src: val });
-                        cast
-                    } else {
-                        val
-                    };
-                    cur_val[pi] = Some(v);
+                    cur_val[pi] = Some(convert(f, &mut val_remap, &mut new_insts, val, ty, cty, None));
                 }
                 Inst::SlotLoad { dst, ty, slot, .. } if slot_to_prom[slot.index()] != u32::MAX => {
                     let pi = slot_to_prom[slot.index()] as usize;
@@ -150,21 +180,10 @@ fn run_pass(f: &mut SsaFn) -> usize {
                         undef_zero[pi] = Some(z);
                         z
                     };
-                    if ty.bytes() < cty.bytes() {
-                        let (src_v, src_int_ty) = if cty.is_float() {
-                            let ity = if cty == Ty::F64 { Ty::I64 } else { Ty::I32 };
-                            let cast = f.new_val(ity);
-                            val_remap.push(Val::INVALID);
-                            new_insts.push(Inst::Bitcast { dst: cast, dst_ty: ity, src: cur });
-                            (cast, ity)
-                        } else {
-                            (cur, cty)
-                        };
-                        new_insts.push(Inst::Trunc { dst, dst_ty: ty, src_ty: src_int_ty, src: src_v });
-                    } else if ty != cty {
-                        new_insts.push(Inst::Bitcast { dst, dst_ty: ty, src: cur });
-                    } else {
+                    if ty == cty {
                         val_remap[dst.index()] = cur;
+                    } else {
+                        convert(f, &mut val_remap, &mut new_insts, cur, cty, ty, Some(dst));
                     }
                 }
                 other => new_insts.push(other),
@@ -382,14 +401,7 @@ fn run_pass(f: &mut SsaFn) -> usize {
                             Inst::SlotStore { ty, slot, val, .. } if slot_to_prom[slot.index()] != u32::MAX => {
                                 let pi = slot_to_prom[slot.index()] as usize;
                                 let cty = prom_tys[pi];
-                                let v = if ty != cty {
-                                    let cast = f.new_val(cty);
-                                    val_remap.push(Val::INVALID);
-                                    new_insts.push(Inst::Bitcast { dst: cast, dst_ty: cty, src: val });
-                                    cast
-                                } else {
-                                    val
-                                };
+                                let v = convert(f, &mut val_remap, &mut new_insts, val, ty, cty, None);
                                 stacks[pi].push(v);
                                 pushed_pool.push(pi);
                             }
@@ -405,22 +417,10 @@ fn run_pass(f: &mut SsaFn) -> usize {
                                     &mut entry_inits,
                                 );
                                 let cty = prom_tys[pi];
-                                if ty.bytes() < cty.bytes() {
-                                    // Little-endian narrow read at offset 0 of a wider full-store slot -> `Inst::Trunc`.
-                                    let (src_v, src_int_ty) = if cty.is_float() {
-                                        let ity = if cty == Ty::F64 { Ty::I64 } else { Ty::I32 };
-                                        let cast = f.new_val(ity);
-                                        val_remap.push(Val::INVALID);
-                                        new_insts.push(Inst::Bitcast { dst: cast, dst_ty: ity, src: cur });
-                                        (cast, ity)
-                                    } else {
-                                        (cur, cty)
-                                    };
-                                    new_insts.push(Inst::Trunc { dst, dst_ty: ty, src_ty: src_int_ty, src: src_v });
-                                } else if ty != cty {
-                                    new_insts.push(Inst::Bitcast { dst, dst_ty: ty, src: cur });
-                                } else {
+                                if ty == cty {
                                     val_remap[dst.index()] = cur;
+                                } else {
+                                    convert(f, &mut val_remap, &mut new_insts, cur, cty, ty, Some(dst));
                                 }
                             }
                             other => new_insts.push(other),
@@ -554,4 +554,120 @@ fn resolve_remap(remap: &[Val], mut v: Val) -> Val {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: SlotId = SlotId(0);
+
+    fn func(size: u32, vals: &[Ty], blocks: Vec<(Vec<Inst>, Terminator)>) -> SsaFn {
+        let mut f = SsaFn::new(0, "f".into());
+        f.slots.push(StackSlot { size, align: 8, orig_off: u32::MAX, escaped: false, dead: false });
+        f.val_ty = vals.to_vec();
+        f.blocks = blocks.into_iter().map(|(insts, term)| Block { insts, term, ..Block::empty() }).collect();
+        f
+    }
+
+    fn param(dst: u32, ty: Ty, reg: AbiReg) -> Inst {
+        Inst::Param { dst: Val(dst), ty, reg }
+    }
+    fn store(ty: Ty, off: u32, val: u32) -> Inst {
+        Inst::SlotStore { ty, slot: S, off, val: Val(val) }
+    }
+    fn load(dst: u32, ty: Ty) -> Inst {
+        Inst::SlotLoad { dst: Val(dst), ty, slot: S, off: 0 }
+    }
+    fn ret(ty: Ty, v: u32) -> Terminator {
+        let reg = if ty.is_float() { AbiReg::Fpr(0) } else { AbiReg::Gpr(0) };
+        Terminator::Ret(vec![(reg, ty, Val(v))])
+    }
+    fn casts(f: &SsaFn) -> usize {
+        let cast = |i: &&Inst| matches!(i, Inst::Bitcast { .. } | Inst::Trunc { .. } | Inst::ZExt { .. });
+        f.blocks.iter().flat_map(|b| &b.insts).filter(cast).count()
+    }
+
+    /// `f32` parameters stored as `zext(bits(x))` in an 8-byte slot and read back as `f32`, in one block and in a loop.
+    #[test]
+    fn a_float_passed_in_an_integer_slot_stays_a_float() {
+        use Ty::{F32, I32, I64};
+        let widen = |x: u32, bits: u32, wide: u32| {
+            [
+                Inst::Bitcast { dst: Val(bits), dst_ty: I32, src: Val(x) },
+                Inst::ZExt { dst: Val(wide), dst_ty: I64, src_ty: I32, src: Val(bits) },
+                store(I64, 0, wide),
+            ]
+        };
+        let mut insts = vec![param(0, F32, AbiReg::Fpr(0))];
+        insts.extend(widen(0, 1, 2));
+        insts.push(load(3, F32));
+        let mut f = func(8, &[F32, I32, I64, F32], vec![(insts, ret(F32, 3))]);
+        assert_eq!(run(&mut f), 1);
+        f.verify().unwrap();
+        crate::gvn::run(&mut f, 3);
+        assert_eq!(casts(&f), 0, "{}", crate::dump::text(&f));
+
+        // bb1: x = load; x += p; store x; while p < x.
+        let mut entry = vec![param(0, F32, AbiReg::Fpr(0))];
+        entry.extend(widen(0, 1, 2));
+        let sum = Inst::FltBin { dst: Val(4), ty: F32, op: FltBinOp::FAdd, lhs: Val(3), rhs: Val(0) };
+        let mut body = vec![load(3, F32), sum];
+        body.extend(widen(4, 5, 6));
+        body.push(Inst::FCmp { dst: Val(7), ty: F32, op: FCmpOp::Lt, lhs: Val(0), rhs: Val(4) });
+        let again = Terminator::BrIf { cond: Val(7), then_bb: BlockId(1), else_bb: BlockId(2) };
+        let tys = [F32, I32, I64, F32, F32, I32, I64, Ty::I8, F32];
+        let exit = (vec![load(8, F32)], ret(F32, 8));
+        let mut f = func(8, &tys, vec![(entry, Terminator::Jump(BlockId(1))), (body, again), exit]);
+        assert_eq!(run(&mut f), 1);
+        f.verify().unwrap();
+        assert_eq!(f.blocks[1].phis[0].ty, F32);
+        crate::gvn::run(&mut f, 3);
+        assert_eq!(casts(&f), 0, "{}", crate::dump::text(&f));
+    }
+
+    /// Each store/load pair of types, and whether the slot leaves the stack.
+    #[test]
+    fn widths_that_fit_are_promoted_and_no_others() {
+        use Ty::{F32, F64, I8, I16, I32, I64, I128, Ptr, V128};
+        let one = |size: u32, st: Ty, ld: Ty| {
+            let insts = vec![param(0, st, AbiReg::Gpr(0)), store(st, 0, 0), load(1, ld)];
+            let mut f = func(size, &[st, ld], vec![(insts, ret(ld, 1))]);
+            let n = run(&mut f);
+            f.verify().unwrap();
+            n == 1
+        };
+        let fit = [(I64, F32), (I64, I8), (F64, F32), (F64, I16), (Ptr, I32), (Ptr, F64), (F32, I8), (I128, V128)];
+        for (st, ld) in fit {
+            assert!(one(st.bytes(), st, ld), "{st:?} read as {ld:?}");
+        }
+        assert!(one(40, I64, F32), "a slot larger than its accesses");
+        for (st, ld) in [(I32, I64), (F32, F64), (I8, I16), (I64, I128), (I128, I64), (V128, F32)] {
+            assert!(!one(16, st, ld), "{st:?} read as {ld:?}");
+        }
+    }
+
+    #[test]
+    fn slots_with_other_accesses_stay_in_memory() {
+        use Ty::{I64, I128, Ptr};
+        let base = |extra: Inst| {
+            let insts = vec![param(0, I64, AbiReg::Gpr(0)), store(I64, 0, 0), extra, load(1, I64)];
+            func(16, &[I64, I64, Ptr, I128], vec![(insts, ret(I64, 1))])
+        };
+        let addr = Inst::StackAddr { dst: Val(2), slot: S, off: 0 };
+        for extra in [addr, store(I64, 8, 0), store(I128, 0, 3), store(Ty::I32, 0, 0)] {
+            assert_eq!(run(&mut base(extra.clone())), 0, "{extra:?}");
+        }
+        let mut f = base(store(I64, 0, 0));
+        f.slots[0].escaped = true;
+        assert_eq!(run(&mut f), 0, "an escaped slot");
+    }
+
+    #[test]
+    fn a_slot_read_before_any_store_reads_as_zero() {
+        let mut f = func(8, &[Ty::F32], vec![(vec![load(0, Ty::F32)], ret(Ty::F32, 0))]);
+        assert_eq!(run(&mut f), 1);
+        f.verify().unwrap();
+        assert!(matches!(f.blocks[0].insts[..], [Inst::Const { ty: Ty::F32, val: 0, .. }]));
+    }
 }

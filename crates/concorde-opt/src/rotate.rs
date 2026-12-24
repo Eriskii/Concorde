@@ -1,8 +1,10 @@
 //! Loop rotation: a loop that tests at the top gets its test at the bottom, behind a copy of the test for the first time.
 //!
+//! ```text
 //!     head: if done { exit }              if done { exit }
 //!           body                    body: body
 //!           goto head                     if !done { goto body }
+//! ```
 //!
 //! One branch per iteration instead of two; and what the body computes is known to run once the first test has passed,
 //! so invariant loads can move out, and facts the body establishes (its pointer is not null) hold in the test.
@@ -56,7 +58,9 @@ fn rotate_all(f: &mut SsaFn) -> usize {
 /// A header that steps the counter before it tests, as `Iterator::next` does, leaves two phis when it is rotated: the
 /// next value, and this one, which is the next one of the iteration before. The other way round it is one counter:
 ///
+/// ```text
 ///     i = phi(0, next); next = phi(0 + 1, next + 1)        i = phi(0, next); next = i + 1
+/// ```
 fn one_phi_per_counter(f: &mut SsaFn) -> usize {
     let mut defs = Defs::new(f);
     let two = |f: &SsaFn, defs: &Defs, b: &Block| {

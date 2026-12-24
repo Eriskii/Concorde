@@ -7,7 +7,9 @@
 //! what it does, and where it passes values from one variable to the next (`h = g; g = f; f = e; ..`): the copies pass
 //! names instead. If the number of iterations is known, one copy keeps the test. If not,
 //!
+//! ```text
 //!     groups = iterations / 4;  if groups != 0 { do { 4 iterations } while --groups != 0 }  the loop as it was
+//! ```
 //!
 //! Every other way out of the loop stays in every copy: panics and effects keep their order.
 

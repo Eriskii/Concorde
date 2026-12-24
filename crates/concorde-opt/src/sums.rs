@@ -1,6 +1,8 @@
 //! Running sums, products and bit sets of a loop. An iteration that adds several things to one adds them up first:
 //!
+//! ```text
 //!     loop { s = s + a; s = s + b; s = s + c }        loop { t = a + b; t = t + c; s = s + t }
+//! ```
 //!
 //! The next iteration has to wait for one addition then instead of three. Above all this is what several iterations put
 //! into one (`unroll`) look like. Integers only: for them every order of the additions gives the same number.

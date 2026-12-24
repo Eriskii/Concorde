@@ -1,6 +1,8 @@
 //! Loops that count by clearing one bit after another.
 //!
+//! ```text
 //!     while x != 0 { x &= x - 1; n += k; }
+//! ```
 //!
 //! runs once per set bit of `x`. That is how the lowering spells `count_ones`, and how people write it by hand. The loop
 //! becomes the number of set bits, and what it added up in the meantime becomes a product.

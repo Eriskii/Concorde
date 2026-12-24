@@ -2,7 +2,9 @@
 //!
 //! [`addresses`] gives accesses that move along together a pointer of their own:
 //!
+//! ```text
 //!     loop { x = a[i]; y = a[i + 1]; z = a[i + 2]; i += 3 }      loop { x = p[0]; y = p[1]; z = p[2]; p += 3; i += 3 }
+//! ```
 //!
 //! It does so where more instructions go than come. An access like `a[i]` needs none for its address, so a loop with one
 //! counter and several arrays stays as it is.

@@ -3,7 +3,9 @@
 //! and again. This pass gives the loop one copy per state, with the edges leading from copy to copy, so that nobody has
 //! to ask:
 //!
+//! ```text
 //!     loop { if first { first = false } else { a() } b() }        b(); loop { a(); b() }
+//! ```
 //!
 //! It works on pairs (block, what is known there). Two states that differ in nothing a block or its successors ask for
 //! share the block. What is known decides only which copy an edge leads to, not what the copies do: a wrong guess costs

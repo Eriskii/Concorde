@@ -138,6 +138,8 @@ pub struct LinkedArchives {
     pub got_syms: Vec<String>,
     /// Symbols still unresolved after linking (need to be dynamic imports in `.dynsym` + `.got`).
     pub dyn_imports: Vec<String>,
+    /// Those of the undefined symbols that some object cannot do without (the others are weak: they may be missing).
+    pub required: FxSet<String>,
     /// PLT thunks appended to the end of `text`: `(symbol_name, offset_in_text)`.
     plt_thunks: FxMap<String, u64>,
     pending: Vec<PendingReloc>,
@@ -558,6 +560,9 @@ pub fn link_archives(
                 }
                 let Some(sym) = obj.syms.get(r.sym as usize) else { continue };
                 let target = if sym.shndx == SHN_UNDEF {
+                    if sym.bind != STB_WEAK && !out.required.contains(&sym.name) {
+                        out.required.insert(sym.name.clone());
+                    }
                     if !sym.name.is_empty() && seen_needs.insert(sym.name.clone()) {
                         worklist.push(sym.name.clone());
                     }

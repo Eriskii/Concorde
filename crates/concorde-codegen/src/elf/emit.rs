@@ -498,6 +498,29 @@ pub(super) fn compile_inner(
         }
     }
 
+    // What nothing defines fails the build, as with a linker, not the start of the program. (A library may count on the
+    // program that loads it. Of libraries known by name only, `m.dylibs`, and of musl nobody knows here what they have.)
+    if cfg.kind == ElfKind::LinuxGnu && m.dylibs.is_empty() {
+        let required = |n: &str| {
+            let ours = m.imports.iter().zip(&live_imp).any(|(i, &live)| live && i == n);
+            (ours && !m.weak_imports.iter().any(|w| w == n)) || linked.required.contains(n)
+        };
+        let mut missing: Vec<&str> = name_to_dynsym
+            .keys()
+            .map(String::as_str)
+            .filter(|n| !glibc::defines(n) && !shared_libs.iter().any(|l| l.defined.contains(*n)) && required(n))
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            return Err(CompileError::Other(format!(
+                "undefined symbols: {} (not in the program, its libraries or glibc {}; the libc.so.6 of a newer glibc can be \
+                 given as libc.so in a folder of -L, with -l c)",
+                missing.join(", "),
+                glibc::NEWEST
+            )));
+        }
+    }
+
     // Static-PIE (`+crt-static`): emit zero-`PT_INTERP` `ET_DYN` when 0 dynamic imports remain.
     let effective_static_pie = is_dyn && !is_shared && cfg.static_pie && imp_sym_names.is_empty();
     let has_interp = is_dyn && !is_shared && !effective_static_pie;
@@ -525,11 +548,12 @@ pub(super) fn compile_inner(
                     needed.push(lib);
                 }
             }
-            if !is_shared {
-                needed.extend(cfg.kind.default_needed());
-            } else if !imp_sym_names.is_empty() {
-                needed.extend(ElfKind::LinuxGnu.default_needed());
-            }
+            let system = match is_shared {
+                false => cfg.kind.default_needed(),
+                true if !imp_sym_names.is_empty() => ElfKind::LinuxGnu.default_needed(),
+                true => &[],
+            };
+            needed.extend(system.iter().filter(|s| !shared_libs.iter().any(|l| used(l) && l.soname == **s)));
             needed_offs.extend(needed.into_iter().map(|lib| dynstr.add(lib)));
         }
         // Ensure `__libc_start_main` has a GOT slot for our built-in `_start` CRT stub on dynamic executables.

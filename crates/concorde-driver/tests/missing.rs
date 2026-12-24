@@ -64,5 +64,8 @@ fn missing_symbols_and_libraries_fail_the_build() {
                 fn main() { println!(\"{:?}\", unsafe { zlibVersion() }); }\n";
     for target in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
         fails("library", target, zlib, &["z (libz.so or libz.a)", target, "-L"]);
+        fails("function", target, function, &["undefined symbols: no_such_function"]);
+        // A weak symbol may be missing.
+        build("weak", target, &weak("no_such_static")).unwrap();
     }
 }

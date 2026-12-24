@@ -223,6 +223,12 @@ fn finds_elf_libraries_as_a_linker_does() {
 
     // libc's own are there already; each library once.
     assert_eq!(files(&["c", "m", "pthread", "foo", "foo"], false), [real("1/libfoo.a")]);
+    // Only a copy of libc itself is taken, not the script that stands for it in a system's folder.
+    write("1/libc.so", b"GROUP ( /lib/libc.so.6 )");
+    assert_eq!(files(&["c"], false), [] as [std::path::PathBuf; 0]);
+    write("2/libc.so", &elf_head(183));
+    assert_eq!(files(&["c"], false), [d.join("2/libc.so")]);
+    std::fs::remove_file(d.join("2/libc.so")).unwrap();
     // The shared one of a folder, unless an archive is asked for (by any crate) or preferred.
     assert_eq!(files(&["both"], false), [real("1/libboth.so")]);
     assert_eq!(files(&["both", "static=both"], false), [real("1/libboth.a")]);

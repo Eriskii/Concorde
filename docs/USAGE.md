@@ -277,7 +277,7 @@ mkdir -p linux-libs && cp libz.so.1 linux-libs/libz.so
 concorde build main.rs --target aarch64-unknown-linux-gnu -L linux-libs -o app
 ```
 
-Concorde reads from the file which name the program must load it by (`libz.so.1`) and which symbols it has. The folders are searched in order, and in one folder the `.so` is taken before the `.a`; `static=` takes only the `.a`. A library that the program names but does not use is left out. If a library is not found, the build fails and names it. Without a file you can link glibc's own libraries, `resolv`, `anl` and `stdc++`.
+Concorde reads from the file which name the program must load it by (`libz.so.1`) and which symbols it has. The folders are searched in order, and in one folder the `.so` is taken before the `.a`; `static=` takes only the `.a`. A library that the program names but does not use is left out. If a library is not found, the build fails and names it, and so it does for a symbol that neither the program nor any of its libraries defines (`*-linux-gnu` programs; Concorde knows what glibc 2.41 has. For symbols of a newer one, put its `libc.so.6` in a `-L` folder as `libc.so` and add `-l c`). Without a file you can link glibc's own libraries, `resolv`, `anl` and `stdc++`.
 
 ---
 

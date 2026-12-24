@@ -43,8 +43,16 @@ pub fn find_elf_libs(
     let mut out = ElfLibs::default();
     let (mut seen, mut missing) = (FxSet::default(), Vec::new());
     for name in libs.iter().map(|l| lib_name(l)) {
+        if !seen.insert(name) {
+            continue;
+        }
         let system = ELF_SYSTEM_LIBS.contains(&name) || (target.env == Env::Musl && MUSL_SYSTEM_LIBS.contains(&name));
-        if system || !seen.insert(name) {
+        if system {
+            // (A copy of glibc's says what a newer one than we know has. In a system's folder `libc.so` is a script.)
+            if target.env == Env::Gnu && matches!(name, "c" | "m") {
+                let copies = dirs.iter().map(|d| Path::new(d).join(format!("lib{name}.so")));
+                out.files.extend(copies.filter(|p| p.is_file() && fits(p, machine).is_ok()).take(1));
+            }
             continue;
         }
         let only_static = libs.iter().any(|l| l.strip_prefix("static=") == Some(name));

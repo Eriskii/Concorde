@@ -443,6 +443,27 @@ fn elf64_shared_libraries_are_needed_where_used() {
             ro.lines().filter_map(|l| l.split_once("Shared library: [")?.1.split(']').next()).collect();
         assert_eq!(needed, ["libused.so", "libresolv.so.2", "libc.so.6", "libm.so.6", "libgcc_s.so.1"]);
 
+        // A name that nothing defines: in our code (unless it is weak), and in C code.
+        let undefined =
+            |m: &mut ModuleBuf| compile_bytes(m, cfg).map(drop).map_err(|e| e.contains("undefined symbols: "));
+        let mut lone = module(None, Some("from_used"));
+        lone.link_files = files[1..].to_vec();
+        assert_eq!(undefined(&mut lone), Err(true));
+        lone.weak_imports.push("from_used".into());
+        assert_eq!(undefined(&mut lone), Ok(()));
+        for (weak, want) in [("", Err(true)), ("__attribute__((weak))", Ok(()))] {
+            let (src, obj) = (dir.join("undefined.c"), dir.join("undefined.o"));
+            let code = format!("long gone(void) {weak}; long in_c(void) {{ return gone ? gone() : 7; }}");
+            std::fs::write(&src, code).unwrap();
+            let triple = if tag == "a64" { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
+            let mut cc = Command::new("/usr/bin/clang");
+            cc.args(["-target", triple, "-O2", "-w", "-fPIC", "-c"]).arg(&src).arg("-o").arg(&obj);
+            assert!(cc.status().expect("run clang").success());
+            let mut m = module(None, Some("in_c"));
+            m.link_files = vec![obj];
+            assert_eq!(undefined(&mut m), want, "{tag}: `gone` {weak}");
+        }
+
         let other = if tag == "a64" { ElfConfig::X86_64_LINUX_GNU } else { ElfConfig::AARCH64_LINUX_GNU };
         assert!(compile_bytes(&mut m, other).is_err(), "a library for another processor");
         assert!(compile_bytes(&mut m, bare).unwrap_err().contains("no shared libraries"));

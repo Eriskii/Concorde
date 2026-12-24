@@ -460,6 +460,7 @@ pub(super) struct LiveFn {
 
 mod dwarf;
 mod emit;
+mod glibc;
 mod stubs;
 
 pub(crate) use dwarf::{

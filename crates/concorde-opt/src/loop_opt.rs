@@ -1929,11 +1929,14 @@ fn try_vectorize_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
     // Verify every instruction in `body_bb` is either the IV increment, a reduction add, or a vectorizable lane op.
     let red_nexts: FxSet<u32> = reds.iter().map(|r| r.next.0).collect();
     let red_phis: FxSet<u32> = reds.iter().map(|r| r.phi_dst.0).collect();
+    // The IV, its increment and the reductions' values change with every scalar iteration and get no vector of their own:
+    // no lane op may read them.
+    let scalar_only = |v: Val| v == civ.iv || v == civ.next || red_phis.contains(&v.0) || red_nexts.contains(&v.0);
     // Ensure reduction operands do not reference `civ.iv` or any reduction Phi!
     for r in &reds {
         let bad = match r.kind {
-            RedKind::Add(v) => v == civ.iv || red_phis.contains(&v.0),
-            RedKind::MAdd(a, b) => a == civ.iv || b == civ.iv || red_phis.contains(&a.0) || red_phis.contains(&b.0),
+            RedKind::Add(v) => scalar_only(v),
+            RedKind::MAdd(a, b) => scalar_only(a) || scalar_only(b),
         };
         if bad {
             return false;
@@ -1954,17 +1957,13 @@ fn try_vectorize_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
         {
             continue;
         }
-        // Check no body inst directly uses `civ.iv` except `LoadIdx`/`StoreIdx` and `civ.next`, and none uses `red.phi_dst`
-        // except `red.next`.
+        // Check no body inst uses them except as the index of `LoadIdx`/`StoreIdx`.
         let mut bad_use = false;
-        inst.for_each_use(|u| {
-            if red_phis.contains(&u.0) {
-                bad_use = true;
-            }
-            if u == civ.iv && !matches!(inst, Inst::LoadIdx { .. } | Inst::StoreIdx { .. }) {
-                bad_use = true;
-            }
-        });
+        match *inst {
+            Inst::LoadIdx { base, .. } => bad_use = scalar_only(base),
+            Inst::StoreIdx { base, val, .. } => bad_use = scalar_only(base) || scalar_only(val),
+            _ => inst.for_each_use(|u| bad_use |= scalar_only(u)),
+        }
         if bad_use {
             return false;
         }

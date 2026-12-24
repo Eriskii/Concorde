@@ -4206,6 +4206,68 @@ mod tests {
             .filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. }))
             .count();
         assert_eq!(n_muls, 1, "unknown-trip slice-hash loop must NOT 4x-unroll!");
+
+        // 3. Known-large constant-trip (`0..64`) memory store loop: MUST vectorize (`VecStore`) or 4x-unroll!
+        let mut f_const = SsaFn::new(2, "_w88_const64_store".into());
+        {
+            let pre = f_const.new_block();
+            let hdr = f_const.new_block();
+            let body = f_const.new_block();
+            let exit = f_const.new_block();
+            let dst = f_const.new_val(Ty::Ptr);
+            let c0 = f_const.new_val(Ty::I64);
+            let iv = f_const.new_val(Ty::I64);
+            let iv1 = f_const.new_val(Ty::I64);
+            f_const.params = vec![(AbiReg::Gpr(0), Ty::Ptr, dst)];
+            f_const.blocks[pre.index()].insts = vec![
+                Inst::Param { dst, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            ];
+            f_const.blocks[pre.index()].term = Terminator::Jump(hdr);
+            f_const.blocks[hdr.index()].phis =
+                vec![Phi { dst: iv, ty: Ty::I64, args: vec![(pre, c0), (body, iv1)] }];
+            f_const.blocks[hdr.index()].term =
+                Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, imm: 64, then_bb: body, else_bb: exit };
+            f_const.blocks[body.index()].insts = vec![
+                Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+                Inst::StoreIdx { ty: Ty::I64, base: dst, idx: iv, scale: 3, val: iv1 },
+            ];
+            f_const.blocks[body.index()].term = Terminator::Jump(hdr);
+            f_const.blocks[exit.index()].term = Terminator::Ret(vec![]);
+        }
+        let mut f_const_scalar = f_const.clone();
+        run(&mut f_const, &cfg3);
+        f_const.verify().expect("valid SSA");
+        let n_vec_stores: usize = f_const
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, Inst::VecStore { .. }))
+            .count();
+        let n_const_stores: usize = f_const
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, Inst::StoreIdx { .. } | Inst::Store { .. }))
+            .count();
+        assert!(
+            n_vec_stores >= 1 || n_const_stores >= 4,
+            "known-large 64-trip store loop must vectorize or 4x-unroll, got vec={n_vec_stores} scalar={n_const_stores}"
+        );
+        let mut cfg3_novec = OptConfig::for_mode(3);
+        cfg3_novec.vectorize = false;
+        run(&mut f_const_scalar, &cfg3_novec);
+        f_const_scalar.verify().expect("valid SSA");
+        let n_scalar_unrolled: usize = f_const_scalar
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, Inst::StoreIdx { .. } | Inst::Store { .. }))
+            .count();
+        assert!(
+            n_scalar_unrolled >= 4,
+            "known-large 64-trip scalar store loop must 4x-unroll when not vectorized, got {n_scalar_unrolled}"
+        );
     }
 
     #[test]

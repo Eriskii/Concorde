@@ -1177,6 +1177,163 @@ fn random_searches_compute_the_same() {
 }
 
 #[test]
+fn narrow_any_reduction_from_wider_splat_verifies_and_computes_the_same() {
+    // Regression for H4: `let mut found: u8 = 7; for i in 0..len { if a[i] == 42 { found = x as u8; } }`.
+    // `Graph::low` folds `Trunc(I64 -> I8, Splat(I64, x))` into `Node::Splat { elem: I8, val: x }` whose IR type is
+    // still `Ty::I64`; `finish()` must normalize `val` to `Ty::I8` before building `Inst::Select`.
+    let mut f = SsaFn::new(0, "narrow_any_splat".into());
+    let (entry, head, body, exit) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
+    let ptr = f.new_val(Ty::Ptr);
+    let len = f.new_val(Ty::I64);
+    let x = f.new_val(Ty::I64);
+    let z0 = f.new_val(Ty::I64);
+    let init = f.new_val(Ty::I8);
+    let iv = f.new_val(Ty::I64);
+    let found = f.new_val(Ty::I8);
+    let elem = f.new_val(Ty::I8);
+    let hit = f.new_val(Ty::I8);
+    let x_and = f.new_val(Ty::I64);
+    let x_lo = f.new_val(Ty::I8);
+    let found_n = f.new_val(Ty::I8);
+    let iv_n = f.new_val(Ty::I64);
+    f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, ptr), (AbiReg::Gpr(1), Ty::I64, len)];
+    f.blocks[entry.index()].insts = vec![
+        Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+        Inst::IntBinImm { dst: x, ty: Ty::I64, op: IntBinOp::Xor, lhs: len, imm: 0x1234_5678_9ABC_DE99 },
+        Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        Inst::Const { dst: init, ty: Ty::I8, val: 7 },
+    ];
+    f.blocks[entry.index()].term = Terminator::Jump(head);
+    f.blocks[head.index()].phis = vec![
+        Phi { dst: iv, ty: Ty::I64, args: vec![(entry, z0), (body, iv_n)] },
+        Phi { dst: found, ty: Ty::I8, args: vec![(entry, init), (body, found_n)] },
+    ];
+    f.blocks[head.index()].term =
+        Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: len, then_bb: body, else_bb: exit };
+    f.blocks[body.index()].insts = vec![
+        Inst::LoadIdx { dst: elem, ty: Ty::I8, base: ptr, idx: iv, scale: 0 },
+        Inst::ICmpImm { dst: hit, ty: Ty::I8, op: ICmpOp::Eq, lhs: elem, imm: 42 },
+        Inst::IntBinImm { dst: x_and, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: 0xFFFF },
+        Inst::Trunc { dst: x_lo, dst_ty: Ty::I8, src_ty: Ty::I64, src: x_and },
+        Inst::Select { dst: found_n, ty: Ty::I8, cond: hit, tval: x_lo, fval: found },
+        Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+    ];
+    f.blocks[body.index()].term = Terminator::Jump(head);
+    f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, found)]);
+    f.verify().unwrap();
+
+    let mut v = f.clone();
+    assert_eq!(vectorize_loops(&mut v, OptTarget::Arm64Macos, Some(1), &mut |_, _, _| ()), 1);
+    v.verify().unwrap();
+
+    for n in [0usize, 1, 15, 16, 17, 31, 32, 37] {
+        for place in [None, Some(0), Some(n.saturating_sub(1))] {
+            let mut data = vec![1u8; n];
+            if let Some(p) = place.filter(|&p| p < n) {
+                data[p] = 42;
+            }
+            let args = [0x1000u128, n as u128];
+            let [a, b] = [&f, &v].map(|func| {
+                let mut mem = Mem::new(vec![Region { base: 0x1000, data: data.clone(), writable: false }]);
+                super::interp::run(func, &args, &mut mem, 10_000).unwrap().end
+            });
+            assert_eq!(a, b, "mismatch for n={n}, place={place:?}");
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        let nf = crate::emit_a64::compile_fn(&v).expect("compile narrow_any_splat");
+        let mut jit = super::neon_tests::jit(vec![nf]);
+        let mut data = vec![1u8; 37];
+        assert_eq!(jit.call_i64(sym_hash("_f0"), data.as_ptr() as i64, data.len() as i64).unwrap(), 7);
+        data[25] = 42;
+        assert_eq!(
+            jit.call_i64(sym_hash("_f0"), data.as_ptr() as i64, data.len() as i64).unwrap(),
+            ((37u64 ^ 0x1234_5678_9ABC_DE99) & 0xFF) as i64
+        );
+    }
+}
+
+#[test]
+fn trapping_divisions_in_loop_are_not_dropped() {
+    // Regression for M1: `UDiv`/`SDiv`/`URem`/`SRem` that may trap (variable divisor, 0, or signed -1) must block
+    // vectorization even when their result is unused, while safe constant divisions (e.g. / 3) still vectorize.
+    let build = |op: IntBinOp, rhs_kind: Option<u64>, use_result: bool| {
+        let mut f = SsaFn::new(0, "div_trap".into());
+        let (entry, head, body, exit) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
+        let a = f.new_val(Ty::Ptr);
+        let b = f.new_val(Ty::Ptr);
+        let out = f.new_val(Ty::Ptr);
+        let len = f.new_val(Ty::I64);
+        let z0 = f.new_val(Ty::I64);
+        let iv = f.new_val(Ty::I64);
+        let va = f.new_val(Ty::I32);
+        let vb = f.new_val(Ty::I32);
+        let q = f.new_val(Ty::I32);
+        let plus1 = f.new_val(Ty::I32);
+        let iv_n = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, a),
+            (AbiReg::Gpr(1), Ty::Ptr, b),
+            (AbiReg::Gpr(2), Ty::Ptr, out),
+            (AbiReg::Gpr(3), Ty::I64, len),
+        ];
+        f.blocks[entry.index()].insts = vec![
+            Inst::Param { dst: a, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: b, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: out, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[entry.index()].term = Terminator::Jump(head);
+        f.blocks[head.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(entry, z0), (body, iv_n)] }];
+        f.blocks[head.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: len, then_bb: body, else_bb: exit };
+        let mut insts = vec![Inst::LoadIdx { dst: va, ty: Ty::I32, base: a, idx: iv, scale: 2 }];
+        match rhs_kind {
+            None => {
+                insts.push(Inst::LoadIdx { dst: vb, ty: Ty::I32, base: b, idx: iv, scale: 2 });
+                insts.push(Inst::IntBin { dst: q, ty: Ty::I32, op, lhs: va, rhs: vb });
+            }
+            Some(imm) => {
+                insts.push(Inst::Const { dst: vb, ty: Ty::I32, val: imm });
+                insts.push(Inst::IntBin { dst: q, ty: Ty::I32, op, lhs: va, rhs: vb });
+            }
+        }
+        insts.push(Inst::IntBinImm { dst: plus1, ty: Ty::I32, op: IntBinOp::Add, lhs: va, imm: 1 });
+        insts.push(Inst::StoreIdx { ty: Ty::I32, base: out, idx: iv, scale: 2, val: if use_result { q } else { plus1 } });
+        insts.push(Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 });
+        f.blocks[body.index()].insts = insts;
+        f.blocks[body.index()].term = Terminator::Jump(head);
+        f.blocks[exit.index()].term = Terminator::Ret(vec![]);
+        f.verify().unwrap();
+        f
+    };
+
+    for (op, rhs) in [
+        (IntBinOp::UDiv, None),
+        (IntBinOp::SDiv, None),
+        (IntBinOp::UDiv, Some(0)),
+        (IntBinOp::SDiv, Some(0)),
+        (IntBinOp::SDiv, Some(0xFFFF_FFFF)),
+        (IntBinOp::SRem, Some(0xFFFF_FFFF)),
+    ] {
+        let mut f = build(op, rhs, false);
+        assert_eq!(
+            vectorize_loops(&mut f, OptTarget::Arm64Macos, Some(1), &mut |_, _, _| ()),
+            0,
+            "must not drop trapping {op:?} rhs={rhs:?}"
+        );
+    }
+    let mut safe = build(IntBinOp::UDiv, Some(3), true);
+    assert_eq!(vectorize_loops(&mut safe, OptTarget::Arm64Macos, Some(1), &mut |_, _, _| ()), 1);
+    safe.verify().unwrap();
+}
+
+#[test]
 fn show_case() {
     let k: usize = std::env::var("CASE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut r = Rng(5 ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));

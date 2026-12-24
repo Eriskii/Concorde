@@ -142,7 +142,7 @@ impl Tools {
         if rc == Some(0) { Ok(read(&out)) } else { Err(format!("the reference ended with {rc:?}")) }
     }
 
-    /// The compiler on `dir/p.rs`, at -O4 without the GPU.
+    /// The compiler on `dir/p.rs`.
     fn concorde(&self, dir: &Path, way: &Way) -> Command {
         let mut c = Command::new(&self.concorde);
         c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target.triple]);
@@ -309,7 +309,7 @@ fn search(most: usize, bad: impl Fn(usize) -> bool) -> usize {
 
 fn main() {
     let with_value = "--seeds --modes --targets --functions --runs --jobs --concorde --out --file --show";
-    only_args(&with_value.split(' ').collect::<Vec<_>>(), &["--no-reduce"]);
+    only_args(&with_value.split(' ').collect::<Vec<_>>(), &["--no-reduce", "--passes"]);
     let functions: usize = arg("--functions", "30").parse().expect("--functions N");
     if has("--show") {
         print!("{}", generate::program(arg("--show", "0").parse().expect("--show SEED"), functions).text());

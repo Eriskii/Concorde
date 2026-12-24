@@ -91,7 +91,12 @@ fn read() -> Chip {
             if CFGetTypeID(value) != CFDataGetTypeID() {
                 return None;
             }
-            let bytes = std::slice::from_raw_parts(CFDataGetBytePtr(value), CFDataGetLength(value) as usize);
+            let len = CFDataGetLength(value);
+            let ptr = CFDataGetBytePtr(value);
+            if len <= 0 || ptr.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, len as usize);
             highest_mhz(bytes)
         });
         Chip { cores, mhz }
@@ -119,6 +124,10 @@ unsafe fn property<T>(matching: *mut c_void, key: &CStr, f: impl FnOnce(*const c
             return None;
         }
         let key = CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), UTF8);
+        if key.is_null() {
+            IOObjectRelease(service);
+            return None;
+        }
         let value = IORegistryEntryCreateCFProperty(service, key, std::ptr::null(), 0);
         IOObjectRelease(service);
         CFRelease(key);

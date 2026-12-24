@@ -192,6 +192,7 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
     m.exports.clear();
     m.data_exports.clear();
     m.init_array = None;
+    m.has_nonnull = false;
     m.strip_plan = None;
     m.vtable_method_relocs.clear();
     m.virt_called.clear();

@@ -771,8 +771,17 @@ impl Fx<'_, '_, '_> {
 
     /// Copies `size` bytes in the widest aligned pieces, the reads (or with `store` the writes) as relaxed atomics: the
     /// same instructions as plain accesses, which no pass removes, repeats, forwards or moves out of a loop.
+    /// Caps inline unrolling at `VOLATILE_UNROLL_MAX_CHUNKS` (64) chunks and emits a compact O(1)-ops IR loop for
+    /// larger `align = 1` aggregates (e.g. `[u8; 4096]`).
     fn volatile_copy(&mut self, dst: Pl, src: Pl, size: u32, align: u32, store: bool) {
         let mut off = 0;
+        let (step, bulk) = volatile_copy_loop_shape(size, align);
+        if bulk > 0 {
+            let (sp, dp) = (self.addr(src), self.addr(dst));
+            let add_ty = self.step_ty();
+            emit_volatile_copy_loop(&mut self.b, dp, sp, bulk, step, add_ty, store);
+            off = bulk;
+        }
         while off < size {
             let n = [8, 4, 2, 1].into_iter().find(|&n| n <= align.max(1) && off + n <= size).unwrap_or(1);
             let ty = match n { 8 => TY_I64, 4 => TY_I32, 2 => TY_I16, _ => TY_I8 };
@@ -880,10 +889,67 @@ fn float_libm_name(base: &str) -> Option<&'static str> {
     })
 }
 
+/// Maximum inline unrolled chunks for `volatile_copy`; larger copies use a compact O(1)-ops IR loop (`M9`).
+const VOLATILE_UNROLL_MAX_CHUNKS: u32 = 64;
+
+/// Returns `(step_bytes, loop_bulk_bytes)` for `volatile_copy`: `loop_bulk_bytes == 0` means unroll inline.
+#[inline]
+fn volatile_copy_loop_shape(size: u32, align: u32) -> (u32, u32) {
+    let step = [8u32, 4, 2, 1].into_iter().find(|&n| n <= align.max(1) && n <= size).unwrap_or(1);
+    let n_chunks = size / step;
+    if n_chunks > VOLATILE_UNROLL_MAX_CHUNKS { (step, n_chunks * step) } else { (step, 0) }
+}
+
+/// Emits a compact O(1)-ops volatile copy loop over `bulk` bytes in `step`-byte relaxed-atomic chunks (`M9`).
+fn emit_volatile_copy_loop(
+    b: &mut concorde_codegen::builder::FuncBuilder<'_>,
+    dst_ptr: concorde_codegen::ir::Slot,
+    src_ptr: concorde_codegen::ir::Slot,
+    bulk: u32,
+    step: u32,
+    add_ty: u8,
+    store: bool,
+) {
+    let ty = match step {
+        8 => TY_I64,
+        4 => TY_I32,
+        2 => TY_I16,
+        _ => TY_I8,
+    };
+    let (cur_s, cur_d, left) = (b.slot(TY_PTR), b.slot(TY_PTR), b.slot(TY_I64));
+    let (zero, k_step, k_bulk) = (b.konst_new(TY_I64, 0), b.konst_new(TY_I64, step as u64), b.konst_new(TY_I64, bulk as u64));
+    b.copy(TY_PTR, cur_s, src_ptr);
+    b.copy(TY_PTR, cur_d, dst_ptr);
+    b.copy(TY_I64, left, k_bulk);
+    let (head, body, done) = (b.new_block(), b.new_block(), b.new_block());
+    b.br(head);
+    b.place(head);
+    b.jmp_cmp(OP_JMP_NE, TY_I64, left, zero, body);
+    b.br(done);
+    b.place(body);
+    if store {
+        let v = b.slot(ty);
+        b.load(ty, v, cur_s, 0);
+        b.atomic_store(ty, ORD_RELAXED, cur_d, v);
+    } else {
+        let v = b.atomic_load(ty, ORD_RELAXED, cur_s);
+        b.store(ty, cur_d, v, 0);
+    }
+    b.bin(OP_ADD, add_ty, cur_s, cur_s, k_step);
+    b.bin(OP_ADD, add_ty, cur_d, cur_d, k_step);
+    b.bin(OP_SUB, TY_I64, left, left, k_step);
+    b.br(head);
+    b.place(done);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Fx, clamp_atomic_ord, float_libm_name};
-    use concorde_codegen::opcodes::{ORD_ACQREL, ORD_ACQUIRE, ORD_RELAXED, ORD_RELEASE};
+    use super::{
+        Fx, clamp_atomic_ord, emit_volatile_copy_loop, float_libm_name, volatile_copy_loop_shape,
+    };
+    use concorde_codegen::opcodes::{
+        OP_ATOMIC_LOAD, OP_ATOMIC_STORE, ORD_ACQREL, ORD_ACQUIRE, ORD_RELAXED, ORD_RELEASE, TY_PTR,
+    };
 
     #[test]
     fn float_libm_name_handles_stable_suffixed_and_nightly_generic_stems() {
@@ -937,5 +1003,44 @@ mod tests {
         assert_eq!(clamp_atomic_ord("store", ORD_ACQREL), ORD_ACQREL);
         assert_eq!(clamp_atomic_ord("cxchg", ORD_ACQUIRE), ORD_ACQUIRE);
         assert_eq!(clamp_atomic_ord("cxchg", ORD_RELEASE), ORD_RELEASE);
+    }
+
+    #[test]
+    fn wave97_volatile_copy_caps_unroll_and_emits_o1_loop_for_4096b_unaligned() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        use concorde_gpu::MetalContext;
+
+        // Small aligned/unaligned copies stay inline; `[u8; 4096]` (`align = 1`) uses a compact loop.
+        assert_eq!(volatile_copy_loop_shape(64, 1), (1, 0));
+        assert_eq!(volatile_copy_loop_shape(65, 1), (1, 65));
+        assert_eq!(volatile_copy_loop_shape(512, 8), (8, 0));
+        assert_eq!(volatile_copy_loop_shape(520, 8), (8, 520));
+        assert_eq!(volatile_copy_loop_shape(4096, 1), (1, 4096));
+        assert_eq!(volatile_copy_loop_shape(4099, 4), (4, 4096));
+
+        for store in [false, true] {
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 2, blocks: 16 }).unwrap();
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let ps = b.params(&[TY_PTR, TY_PTR]);
+            let (step, bulk) = volatile_copy_loop_shape(4096, 1);
+            assert_eq!((step, bulk), (1, 4096));
+            emit_volatile_copy_loop(&mut b, ps[0], ps[1], bulk, step, TY_PTR, store);
+            b.ret();
+            b.finish();
+            assert!(
+                m.n_ops < 40,
+                "4096-byte align=1 volatile_copy(store={store}) must emit O(1) IR ops, got {}",
+                m.n_ops
+            );
+            let atomic_op = if store { OP_ATOMIC_STORE } else { OP_ATOMIC_LOAD };
+            assert_eq!(
+                m.ops()[..m.n_ops].iter().filter(|op| op.code == atomic_op).count(),
+                1,
+                "loop body must contain exactly 1 relaxed atomic op"
+            );
+        }
     }
 }

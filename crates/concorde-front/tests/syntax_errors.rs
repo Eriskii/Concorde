@@ -70,11 +70,19 @@ fn parsed_but_unsupported_syntax_fails_the_front() {
         "unsupported: glob fn delegation whose trait is not found",
         "4:5",
     );
+    // Pin ergonomics in bodies and plain fn signatures are supported, while `&pin mut self` and `&pin` in
+    // non-signature headers (struct fields, type aliases, nested generic args) must still fail in `splice/check.rs`.
     fails_at(
-        "pin",
-        "fn main() {\n    let mut x = 1;\n    let _ = &pin mut x;\n}\n",
-        "unsupported: pin ergonomics",
-        "3:13",
+        "pin_self",
+        "struct S;\nimpl S {\n    fn f(&pin mut self) {}\n}\nfn main() {}\n",
+        "unsupported: pin ergonomics (`&pin mut self`)",
+        "3:10",
+    );
+    fails_at(
+        "pin_field",
+        "struct S<'a> {\n    x: &'a pin mut i32,\n}\nfn main() {}\n",
+        "unsupported: pin ergonomics (`&pin mut T` / `&pin const T` in a signature)",
+        "2:8",
     );
 }
 

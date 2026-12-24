@@ -581,6 +581,16 @@ fn solve_tarjan_sccs(
     (final_bits.into_iter().map(FnAttrs::from_bits).collect(), sccs)
 }
 
+/// External calls that free or mutate pre-existing heap memory (`free`/`dealloc`/`realloc`).
+/// They never alias uncaptured caller stack slots (so `g0_words` / `sret_copy` stay valid),
+/// but any function that transitively calls them MUST NOT receive `FnAttrs::WRITES_G0_G8_ONLY`
+/// (which promises zero clobbering/freeing of pre-existing heap objects!).
+#[inline]
+fn ext_may_mut_heap(sym: &str) -> bool {
+    let base = sym.trim_start_matches('_');
+    matches!(base, "free" | "rust_dealloc" | "rdl_dealloc" | "realloc" | "rust_realloc" | "rdl_realloc")
+}
+
 /// Classifies external import for `g0_write_words`:
 /// `(returns_fresh_alloc, safe_when_g0_not_passed, is_mem_write_to_g0_dst, is_posix_memalign)`.
 #[inline]
@@ -696,6 +706,7 @@ struct LocalAliasScan {
     g0_access: u8,
     g8_access: u8,
     ret_fresh: bool,
+    may_mut_heap: bool,
     sret_cand: bool,
 }
 
@@ -713,6 +724,7 @@ fn scan_no_capture_local(
     ext_ro: &[u16],
     ext_nomem: &[bool],
     ext_g0: &[(bool, bool, bool, bool)],
+    ext_mut_heap: &[bool],
     deps: &mut Vec<(u16, u32, u8)>,
     g0_deps: &mut Vec<(u32, u8, u16)>,
     g0_fresh_deps: &mut Vec<u32>,
@@ -738,6 +750,7 @@ fn scan_no_capture_local(
             g0_access: 0xFF,
             g8_access: 0xFF,
             ret_fresh: false,
+            may_mut_heap: true,
             sret_cand: false,
         };
     }
@@ -781,6 +794,7 @@ fn scan_no_capture_local(
             g0_access: 0,
             g8_access: 0,
             ret_fresh: false,
+            may_mut_heap: true,
             sret_cand: false,
         };
     }
@@ -873,6 +887,7 @@ fn scan_no_capture_local(
             g0_access: 0xFF,
             g8_access: 0xFF,
             ret_fresh: false,
+            may_mut_heap: true,
             sret_cand: false,
         };
     }
@@ -1180,6 +1195,7 @@ fn scan_no_capture_local(
     let mut local_nc = FnAttrs::ALL_NC_MASK;
     let mut local_ro = FnAttrs::ALL_NC_MASK;
     let mut local_g0_words = 0u8;
+    let mut local_mut_heap = false;
     let mut local_g0_dir = 0u8;
     let mut local_g8_dir = 0u8;
     let mut local_g0_acc = 0u8;
@@ -1560,6 +1576,9 @@ fn scan_no_capture_local(
                                 }
                             }
                         }
+                        if live_exit && ext_mut_heap.get(imp as usize).copied().unwrap_or(false) {
+                            local_mut_heap = true;
+                        }
                         if live_exit && local_g0_words != 0xFF {
                             if !any_g0 && safe_no_g0 && (!is_pm || dst_safe) {
                                 // Safe allocator / deallocator / pure read-only ext call (and `posix_memalign` into local stack).
@@ -1752,6 +1771,9 @@ fn scan_no_capture_local(
                             }
                         }
                         if live_exit {
+                            if ext_mut_heap.get(imp as usize).copied().unwrap_or(false) {
+                                local_mut_heap = true;
+                            }
                             local_g0_words = 0xFF;
                         }
                     }
@@ -1798,6 +1820,7 @@ fn scan_no_capture_local(
         g0_access: local_g0_acc | local_g0_dir,
         g8_access: local_g8_acc | local_g8_dir,
         ret_fresh: any_ret && local_ret_fresh && (saw_alloc_ext || !ret_fresh_deps.is_empty()),
+        may_mut_heap: local_mut_heap,
         sret_cand: has_sret_ptr && f.blocks.len() <= 256,
     }
 }
@@ -3054,6 +3077,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
     let ext_ro: Vec<u16> = ext_classified.iter().map(|a| a.arg_readonly).collect();
     let ext_nomem: Vec<bool> = ext_classified.iter().map(|a| a.is_nomem()).collect();
     let ext_g0: Vec<(bool, bool, bool, bool)> = m.imports.iter().map(|s| classify_ext_g0(s)).collect();
+    let ext_mut_heap: Vec<bool> = m.imports.iter().map(|s| ext_may_mut_heap(s)).collect();
     let mut local_nc = vec![0u16; n];
     let mut local_ro = vec![0u16; n];
     let mut local_g0 = vec![0xFFu8; n];
@@ -3062,6 +3086,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
     let mut local_g0_acc = vec![0xFFu8; n];
     let mut local_g8_acc = vec![0xFFu8; n];
     let mut local_ret_fresh = vec![false; n];
+    let mut local_mut_heap = vec![false; n];
     let mut nc_deps: Vec<Vec<(u16, u32, u8)>> = vec![Vec::new(); n];
     let mut g0_deps: Vec<Vec<(u32, u8, u16)>> = vec![Vec::new(); n];
     let mut g0_fresh_deps: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -3080,6 +3105,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                     &ext_ro,
                     &ext_nomem,
                     &ext_g0,
+                    &ext_mut_heap,
                     &mut nc_deps[fid],
                     &mut g0_deps[fid],
                     &mut g0_fresh_deps[fid],
@@ -3095,6 +3121,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                 local_g0_acc[fid] = sc.g0_access;
                 local_g8_acc[fid] = sc.g8_access;
                 local_ret_fresh[fid] = sc.ret_fresh;
+                local_mut_heap[fid] = sc.may_mut_heap;
                 sret_cand[fid] = sc.sret_cand;
             }
         }
@@ -3107,6 +3134,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
         let g0a_raw = DisjointMut::new(&mut local_g0_acc);
         let g8a_raw = DisjointMut::new(&mut local_g8_acc);
         let rf_raw = DisjointMut::new(&mut local_ret_fresh);
+        let mh_raw = DisjointMut::new(&mut local_mut_heap);
         let deps_raw = DisjointMut::new(&mut nc_deps);
         let g0_deps_raw = DisjointMut::new(&mut g0_deps);
         let g0f_deps_raw = DisjointMut::new(&mut g0_fresh_deps);
@@ -3118,6 +3146,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
         let ext_ro_ref: &[u16] = &ext_ro;
         let ext_nomem_ref: &[bool] = &ext_nomem;
         let ext_g0_ref: &[(bool, bool, bool, bool)] = &ext_g0;
+        let ext_mh_ref: &[bool] = &ext_mut_heap;
         shared_pool().for_each_claimed(n, 64, |fid| {
             if let Some(f) = fns[fid].as_ref() {
                 let mut deps = Vec::new();
@@ -3133,6 +3162,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                     ext_ro_ref,
                     ext_nomem_ref,
                     ext_g0_ref,
+                    ext_mh_ref,
                     &mut deps,
                     &mut gdeps,
                     &mut gfdeps,
@@ -3150,6 +3180,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                     *g0a_raw.get_mut(fid) = sc.g0_access;
                     *g8a_raw.get_mut(fid) = sc.g8_access;
                     *rf_raw.get_mut(fid) = sc.ret_fresh;
+                    *mh_raw.get_mut(fid) = sc.may_mut_heap;
                     *deps_raw.get_mut(fid) = deps;
                     *g0_deps_raw.get_mut(fid) = gdeps;
                     *g0f_deps_raw.get_mut(fid) = gfdeps;
@@ -3168,9 +3199,10 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
     let mut g0_access = vec![0xFFu8; n];
     let mut g8_access = vec![0xFFu8; n];
     let mut ret_fresh = vec![false; n];
+    let mut may_mut_heap = vec![false; n];
 
-    // Solve `no_capture`, `arg_readonly`, `ret_fresh`, `g0_words`, `g0/g8_direct`, `g0/g8_access` & `sret_copy`
-    // in exact bottom-up Tarjan SCC order!
+    // Solve `no_capture`, `arg_readonly`, `ret_fresh`, `may_mut_heap`, `g0_words`, `g0/g8_direct`,
+    // `g0/g8_access` & `sret_copy` in exact bottom-up Tarjan SCC order!
     for scc in sccs.iter() {
         for &u in scc {
             let ui = u as usize;
@@ -3185,10 +3217,12 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                 g0_words[ui] = 0;
                 g0_direct[ui] = 0;
                 g8_direct[ui] = 0;
+                may_mut_heap[ui] = false;
             } else {
                 g0_words[ui] = local_g0[ui];
                 g0_direct[ui] = local_g0_dir[ui];
                 g8_direct[ui] = local_g8_dir[ui];
+                may_mut_heap[ui] = local_mut_heap[ui];
             }
             if attrs[ui].is_nomem() {
                 g0_access[ui] = 0;
@@ -3207,6 +3241,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                 let mut cur_nc = attrs[ui].no_capture;
                 let mut cur_ro = attrs[ui].arg_readonly;
                 let mut cur_rf = ret_fresh[ui];
+                let mut cur_mh = may_mut_heap[ui];
                 let mut cur_g0 = g0_words[ui];
                 let mut cur_d0 = g0_direct[ui];
                 let mut cur_d8 = g8_direct[ui];
@@ -3248,6 +3283,9 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                             let ca = attrs[callee as usize];
                             if ca.is_readonly() || ca.is_nomem() {
                                 continue;
+                            }
+                            if may_mut_heap[callee as usize] {
+                                cur_mh = true;
                             }
                             let cw = g0_words[callee as usize];
                             if cw == 0xFF || (g0_ro_mask & !ca.arg_readonly) != 0 {
@@ -3342,6 +3380,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                 if cur_nc != attrs[ui].no_capture
                     || cur_ro != attrs[ui].arg_readonly
                     || cur_rf != ret_fresh[ui]
+                    || cur_mh != may_mut_heap[ui]
                     || cur_g0 != g0_words[ui]
                     || cur_d0 != g0_direct[ui]
                     || cur_d8 != g8_direct[ui]
@@ -3351,6 +3390,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                     attrs[ui].no_capture = cur_nc;
                     attrs[ui].arg_readonly = cur_ro;
                     ret_fresh[ui] = cur_rf;
+                    may_mut_heap[ui] = cur_mh;
                     g0_words[ui] = cur_g0;
                     g0_direct[ui] = cur_d0;
                     g8_direct[ui] = cur_d8;
@@ -3370,6 +3410,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                 attrs[ui].no_capture = 0;
                 attrs[ui].arg_readonly = 0;
                 ret_fresh[ui] = false;
+                may_mut_heap[ui] = true;
                 g0_words[ui] = 0xFF;
                 g0_direct[ui] = 0xFF;
                 g8_direct[ui] = 0xFF;
@@ -3386,6 +3427,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
             let a8 = if attrs[ui].arg_no_capture(8) { encode_write_bound(g8_access[ui]) } else { 0 };
             attrs[ui].arg_access_bounds = (a0 & 0x0F) | ((a8 & 0x0F) << 4);
             if g0_words[ui] != 0xFF
+                && !may_mut_heap[ui]
                 && !attrs[ui].is_readonly()
                 && !attrs[ui].is_nomem()
                 && attrs[ui].arg_no_capture(0)
@@ -5623,5 +5665,78 @@ mod tests {
         assert!(!attrs[1].writes_g0_g8_only(), "writes_g1 must NOT infer WRITES_G0_G8_ONLY");
         assert!(!attrs[2].writes_g0_g8_only(), "writes_loaded_buf (Vec::push) must NOT infer WRITES_G0_G8_ONLY");
         assert!(attrs[3].is_readonly() && !attrs[3].writes_g0_g8_only());
+    }
+
+    #[test]
+    fn wave97_c1_free_dealloc_realloc_wrappers_never_infer_writes_g0_g8_only() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 4, blocks: 16 }).unwrap();
+        m.imports = vec!["_free".into(), "_realloc".into()];
+
+        // f0 (`Box::drop`): loads heap ptr `p = *g0` and calls `_free(p)`.
+        let mut f0 = SsaFn::new(0, "box_drop".into());
+        let b0 = f0.new_block();
+        let g0 = f0.new_val(Ty::Ptr);
+        let hp = f0.new_val(Ty::Ptr);
+        f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, g0)];
+        f0.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: g0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: hp, ty: Ty::Ptr, ptr: g0, off: 0 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(0),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, hp)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
+
+        // f1 (transitive wrapper calling `Box::drop(g0)`).
+        let mut f1 = SsaFn::new(1, "drop_wrapper".into());
+        let b1 = f1.new_block();
+        let w0 = f1.new_val(Ty::Ptr);
+        f1.params = vec![(AbiReg::Gpr(0), Ty::Ptr, w0)];
+        f1.blocks[b1.index()].insts = vec![
+            Inst::Param { dst: w0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, w0)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f1.blocks[b1.index()].term = Terminator::Ret(vec![]);
+
+        // f2 (`realloc` wrapper): loads `p = *g0`, calls `_realloc(p, 128)`, stores new ptr to `*g0`.
+        let mut f2 = SsaFn::new(2, "realloc_wrapper".into());
+        let b2 = f2.new_block();
+        let r0 = f2.new_val(Ty::Ptr);
+        let oldp = f2.new_val(Ty::Ptr);
+        let sz = f2.new_val(Ty::I64);
+        let newp = f2.new_val(Ty::Ptr);
+        f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, r0)];
+        f2.blocks[b2.index()].insts = vec![
+            Inst::Param { dst: r0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: oldp, ty: Ty::Ptr, ptr: r0, off: 0 },
+            Inst::Const { dst: sz, ty: Ty::I64, val: 128 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(1),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, oldp), (AbiReg::Gpr(1), Ty::I64, sz)],
+                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, newp)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Store { ty: Ty::Ptr, ptr: r0, off: 0, val: newp },
+        ];
+        f2.blocks[b2.index()].term = Terminator::Ret(vec![]);
+
+        let attrs = analyze(&[Some(f0), Some(f1), Some(f2)], &m);
+        assert!(!attrs[0].writes_g0_g8_only(), "Box::drop calling _free MUST NOT infer WRITES_G0_G8_ONLY!");
+        assert_eq!(attrs[0].arg_write_max_bytes(0), Some(0), "Box::drop still writes 0 direct bytes of g0 slot");
+        assert!(!attrs[1].writes_g0_g8_only(), "transitive wrapper of Box::drop MUST NOT infer WRITES_G0_G8_ONLY!");
+        assert_eq!(attrs[1].arg_write_max_bytes(0), Some(0));
+        assert!(!attrs[2].writes_g0_g8_only(), "realloc wrapper MUST NOT infer WRITES_G0_G8_ONLY!");
     }
 }

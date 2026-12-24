@@ -3805,9 +3805,15 @@ pub(crate) mod tests {
         let nf_col = emit_mfunc(&mf_col).expect("emit collatz");
         let add_uxtw_count = nf_col.words.iter().filter(|&&w| (w & 0xFFE0_FC00) == 0x8B20_4000).count();
         let and_u32_count = nf_col.words.iter().filter(|&&w| (w & 0xFFFF_FC00) == 0x9240_7C00).count();
+        let has_neon_hot = nf_col.words.iter().any(|&w| (w & 0xBFE0_FC00) == 0x4E20_1C00 || (w & 0xFFFF_FC00) == 0x5EF1_B800);
+        assert!(
+            has_neon_hot,
+            "expected NEON-vectorized hot loop in collatz, got {:08x?}",
+            nf_col.words
+        );
         assert!(
             add_uxtw_count >= 1,
-            "expected `add xd, xn, wm, uxtw` (0x8B20_4000) in collatz, got {add_uxtw_count}: {:08x?}",
+            "expected `add xd, xn, wm, uxtw` (0x8B20_4000) in collatz scalar tail, got {add_uxtw_count}: {:08x?}",
             nf_col.words
         );
         assert_eq!(

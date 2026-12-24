@@ -188,11 +188,36 @@ pub fn parallel<T: Sync, R: Send>(jobs: usize, items: &[T], f: impl Fn(&T) -> R 
     done.into_iter().map(|m| m.into_inner().unwrap().expect("every item ran")).collect()
 }
 
-/// Keeps a build at -O4 and above off the GPU, until the superoptimizer's kernels have passed their tests there. (Those
-/// tests set `CONCORDE_SUPEROPT_GPU=1`.) `mode` is an -O level without the dash (`O3`).
+/// Keeps a build at `-O4` and above off the GPU only when explicitly disabled via `CONCORDE_SUPEROPT_GPU=0`.
+/// By default live Metal GPU `-O4` runs normally (while still inheriting any explicit `CONCORDE_UNITS=no-gpu`
+/// in the caller's environment). `mode` is an `-O` level without the dash (`O3`, `O4`).
 pub fn no_gpu_for_superopt(c: &mut std::process::Command, mode: &str) {
-    let asked = std::env::var_os("CONCORDE_SUPEROPT_GPU").is_some_and(|v| v == "1");
-    if !asked && mode.strip_prefix('O').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 4) {
+    let disabled = std::env::var_os("CONCORDE_SUPEROPT_GPU").is_some_and(|v| v == "0");
+    if disabled && mode.strip_prefix('O').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 4) {
         c.env("CONCORDE_UNITS", "no-gpu");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn superopt_uses_live_gpu_by_default_and_honors_explicit_opt_out() {
+        let env_of = |c: &Command| -> Option<String> {
+            c.get_envs()
+                .find(|(k, _)| *k == "CONCORDE_UNITS")
+                .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+        };
+        // By default (`CONCORDE_SUPEROPT_GPU` unset or != "0"), `-O4` must NOT force `CONCORDE_UNITS=no-gpu`.
+        let mut c = Command::new("concorde");
+        if std::env::var_os("CONCORDE_SUPEROPT_GPU").as_deref() != Some(std::ffi::OsStr::new("0")) {
+            no_gpu_for_superopt(&mut c, "O4");
+            assert_eq!(env_of(&c), None);
+        }
+        // Lower opt levels are never touched.
+        let mut c3 = Command::new("concorde");
+        no_gpu_for_superopt(&mut c3, "O3");
+        assert_eq!(env_of(&c3), None);
     }
 }

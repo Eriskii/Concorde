@@ -74,7 +74,7 @@ fn bits_loop(
             [(a, next), (b, start)] | [(b, start), (a, next)] if a == latch && b != latch => (b, start, next),
             _ => return None,
         };
-        if p.ty.is_scalar_gpr() && clears_lowest(f, defs, p.dst, next) {
+        if matches!(p.ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) && clears_lowest(f, defs, p.dst, next) {
             bits = Some((p.dst, next, start, p.ty, from));
         }
     }
@@ -456,6 +456,8 @@ mod tests {
             assert_eq!(run(&mut or.clone(), OptTarget::Arm64Macos), 0);
             let square = bits(Ty::I64, IntBinOp::And, top, true, 1);
             assert_eq!(run(&mut square.clone(), OptTarget::Arm64Macos), 0);
+            let ptr_bits = bits(Ty::Ptr, IntBinOp::And, top, false, 1);
+            assert_eq!(run(&mut ptr_bits.clone(), OptTarget::Arm64Macos), 0);
         }
     }
 }

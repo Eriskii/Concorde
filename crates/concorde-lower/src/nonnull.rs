@@ -61,6 +61,20 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// Marks the two words of a fat pointer loaded into distinct slots `(d, m)` from `p` (handles large `p.off >= 4096*8`
+    /// where `load_fat` allocates an address temp between `d` and `m`, `L6`).
+    pub fn note_loaded_pair(&mut self, from: usize, p: Pl, d: Slot, m: Slot, tl: &TL) {
+        if self.nonnull && matches!(p.b, Base::Ptr(_)) {
+            let [w0, w1] = nonzero_words(tl);
+            if w0 {
+                self.b.m.mark_nonnull(from, d);
+            }
+            if w1 {
+                self.b.m.mark_nonnull(from, m);
+            }
+        }
+    }
+
     /// Marks what a parameter of layout `tl`, received in slot `d` by ops from `from` on, says about itself. A pointer to
     /// a value passed in memory is never null.
     pub fn note_param(&mut self, from: usize, d: Slot, abi: Abi, tl: &TL) {

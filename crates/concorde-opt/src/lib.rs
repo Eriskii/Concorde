@@ -723,7 +723,8 @@ where
     let run_peep = !bisect.skip_peep;
     let run_sched = !bisect.skip_sched && cfg.opt_mode >= 2;
     // Small callees first, so that a caller's register allocation knows what their code overwrites.
-    let ipra = (cfg.opt_mode >= 2).then(|| {
+    // Only x86-64 consumes `Clobbers` today; skip the call-graph order and wavefront barriers on ARM64.
+    let ipra = (cfg.opt_mode >= 2 && target.is_x86_64()).then(|| {
         let canon = inline::compute_canon_of(m, fns_ref);
         let order = ipra::Order::of_program(pool, fns_ref, &canon);
         let clobbers = ipra::Clobbers::new(&order, canon);

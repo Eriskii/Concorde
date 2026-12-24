@@ -55,7 +55,7 @@ pub const MAX_GPU_STOKE_HITS: usize = MAX_GPU_STOKE_ZERO_HITS + MAX_GPU_STOKE_NE
 pub const MAX_GPU_STOKE_CANDS: usize = 49_152;
 /// Threads of one for programs of more than 12 instructions.
 pub const MAX_GPU_STOKE_WIDE_CANDS: usize = 32_768;
-/// Multi-trial per-thread iterations for fast (`<= 12` ops) on-GPU STOKE dispatches (`1,048,576` cands/dispatch).
+/// Multi-trial per-thread iterations for fast (`<= 12` ops) on-GPU STOKE batches (`49,152 × 4 = 196,608` cands/batch).
 pub const GPU_STOKE_TRIALS_FAST: u32 = 4;
 
 // ============================================================================
@@ -1445,11 +1445,27 @@ impl Found {
         made
     }
 
+    /// Worst-case per-thread step cap of any candidate in `self` scored on `self.others` by `Kernel::Score`.
+    pub fn max_score_cap(&self) -> u32 {
+        let n_in = self.others.n_inputs.min(MAX_SUPER_GPU_INPUTS as u32);
+        let ops = self.p.max_ops.min(16).min(20u32.saturating_sub(n_in));
+        let n_vecs = self.others.n_vecs.min(N_FAST_VECS as u32);
+        1 + ops + n_vecs * (n_in + ops + 1)
+    }
+
     /// The programs to try next on the other vectors: none when the hits are complete.
     pub fn next(&mut self) -> Vec<GpuSuperCand> {
+        self.next_bounded(Self::MOST)
+    }
+
+    /// Like [`Found::next`], capped to at most `limit` candidates so one `Kernel::Score` command buffer always fits
+    /// `bound::room(Kernel::Score, cap)` on smaller Apple Silicon GPUs (e.g. 5–10 core Macs).
+    pub fn next_bounded(&mut self, limit: usize) -> Vec<GpuSuperCand> {
+        let cap = limit.clamp(1, Self::MOST);
         for kind in 0..2 {
             let room = tier_room(kind) - self.tiers[kind].len();
-            let most = if self.later { Self::MOST - self.now.len() } else { room + SPARE };
+            let left = cap.saturating_sub(self.now.len());
+            let most = if self.later { left } else { (room + SPARE).min(left) };
             let n = if room > 0 { most.min(self.right[kind].len()) } else { 0 };
             for (at, w) in self.right[kind].drain(..n).collect::<Vec<_>>() {
                 let hit = self.again(at, w);

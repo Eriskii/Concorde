@@ -322,6 +322,23 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
     }
     let gvn_changed = dom_gvn(f, attrs, &dom, &preds);
     changed |= gvn_changed;
+    if opt_mode >= 2
+        && (gvn_changed || ic1)
+        && (3..=512).contains(&f.blocks.len())
+        && f.blocks.iter().any(|b| {
+            matches!(
+                b.term,
+                Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. } | Terminator::BrIf { .. }
+            )
+        })
+    {
+        let decided = check::pass(f, "gvn.ranges_post", |f| crate::ranges::run(f, &dom, &preds));
+        changed |= decided != Default::default();
+        if decided.branches > 0 {
+            crate::sccp::simplify_cfg(f);
+            (dom, preds) = DomTree::compute_with_preds(f);
+        }
+    }
     if opt_mode >= 2 {
         let mut cfg_dirty = false;
         if fold_switch_chains_with_preds(f, &preds) {
@@ -1167,9 +1184,11 @@ impl DefInfo {
 fn record_def(inst: &Inst, defs: &mut [DefInfo]) {
     match *inst {
         Inst::Const { dst, ty, val } => defs[dst.index()] = DefInfo::Const(val & ty.mask_u64()),
-        // (The address of a weak import is null when the symbol is missing.)
+        // (The address of a weak import is null when the symbol is missing; match all `GlobalKind` variants explicitly.)
         Inst::GlobalAddr { kind: GlobalKind::ExtDataGot(_), .. } => {}
-        Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
+        Inst::StackAddr { dst, .. }
+        | Inst::GlobalAddr { dst, kind: GlobalKind::Data(_) | GlobalKind::Rodata(_) | GlobalKind::Func(_) | GlobalKind::Tls(_) }
+        | Inst::ParamAddr { dst, .. } => {
             defs[dst.index()] = DefInfo::NonZero;
         }
         Inst::IntBinImm { dst, ty, op, lhs, imm } => defs[dst.index()] = DefInfo::BinImm(ty, op, lhs, imm),
@@ -1744,7 +1763,12 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
             for inst in &f.blocks[bi].insts {
                 match *inst {
                     Inst::GlobalAddr { kind: GlobalKind::ExtDataGot(_), .. } => {}
-                    Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
+                    Inst::StackAddr { dst, .. }
+                    | Inst::GlobalAddr {
+                        dst,
+                        kind: GlobalKind::Data(_) | GlobalKind::Rodata(_) | GlobalKind::Func(_) | GlobalKind::Tls(_),
+                    }
+                    | Inst::ParamAddr { dst, .. } => {
                         nz.global[dst.index()] = true;
                     }
                     Inst::Const { dst, ty, val } if (val & ty.mask_u64()) != 0 => {
@@ -10727,5 +10751,52 @@ mod tests {
         run(&mut f, 2);
         f.verify().expect("valid SSA");
         assert!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::Const128 { lo: 0, hi: 0, .. })), "{:?}", f.blocks[0]);
+    }
+
+    #[test]
+    fn post_dom_gvn_ranges_eliminates_cse_exposed_bounds_check() {
+        // `lim1 = a + b; if idx < lim1 { lim2 = a + b; if idx < lim2 { ret 1 } else { trap } } else { ret 0 }`
+        // Before `dom_gvn`, `lim1 != lim2` so initial `ranges::run` cannot fold `idx < lim2`.
+        // `dom_gvn` CSEs `lim2 -> lim1`, and post-`dom_gvn` `ranges_post` eliminates the second bounds check!
+        let mut f = SsaFn::new(0, "post_gvn_bce".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let b2 = f.new_block();
+        let b3 = f.new_block();
+        let b4 = f.new_block();
+        let a = f.new_val(Ty::I64);
+        let b_arg = f.new_val(Ty::I64);
+        let idx = f.new_val(Ty::I64);
+        let lim1 = f.new_val(Ty::I64);
+        let lim2 = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, a),
+            (AbiReg::Gpr(1), Ty::I64, b_arg),
+            (AbiReg::Gpr(2), Ty::I64, idx),
+        ];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: b_arg, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::IntBin { dst: lim1, ty: Ty::I64, op: IntBinOp::Add, lhs: a, rhs: b_arg },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+        ];
+        f.blocks[b0.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, rhs: lim1, then_bb: b1, else_bb: b4 };
+        f.blocks[b1.index()].insts = vec![Inst::IntBin { dst: lim2, ty: Ty::I64, op: IntBinOp::Add, lhs: a, rhs: b_arg }];
+        f.blocks[b1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, rhs: lim2, then_bb: b2, else_bb: b3 };
+        f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c1)]);
+        f.blocks[b3.index()].term = Terminator::Trap;
+        f.blocks[b4.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c0)]);
+        f.verify().unwrap();
+
+        run(&mut f, 2);
+        f.verify().unwrap();
+        let traps = f.blocks.iter().filter(|b| matches!(b.term, Terminator::Trap)).count();
+        assert_eq!(traps, 0, "CSE-exposed redundant bounds check must be eliminated in gvn::run: {}", crate::dump::text(&f));
     }
 }

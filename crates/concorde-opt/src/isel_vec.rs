@@ -18,8 +18,9 @@ const fn fsize(elem: VecElem) -> u32 {
     (matches!(elem, VecElem::F64) as u32) << 22
 }
 
-/// `immh:immb` field of a right shift by `n` of `elem` lanes.
+/// `immh:immb` field of a right shift by `n` of `elem` lanes (`1 <= n <= elem.bits()`).
 const fn shr_imm(elem: VecElem, n: u8) -> u32 {
+    debug_assert!(n > 0 && (n as u32) <= elem.bits());
     (2 * elem.bits() - n as u32) << 16
 }
 
@@ -175,8 +176,12 @@ fn fuse(elem: VecElem, op: VecBinOp, inst: &Inst) -> Option<Fuse> {
             })
         }
         Inst::VecUn { elem: e, op: u, src, .. } if e == elem && add => match u {
-            VecUnOp::SShrImm(n) if n > 0 => Some(Fuse::Acc(0x4F00_1400 | shr_imm(e, n), src, None)),
-            VecUnOp::UShrImm(n) if n > 0 => Some(Fuse::Acc(0x6F00_1400 | shr_imm(e, n), src, None)),
+            VecUnOp::SShrImm(n) if n > 0 && (n as u32) < e.bits() => {
+                Some(Fuse::Acc(0x4F00_1400 | shr_imm(e, n), src, None))
+            }
+            VecUnOp::UShrImm(n) if n > 0 && (n as u32) < e.bits() => {
+                Some(Fuse::Acc(0x6F00_1400 | shr_imm(e, n), src, None))
+            }
             _ => None,
         },
         Inst::VecUn { op: VecUnOp::Not, src, .. } if op == VecBinOp::And => Some(Fuse::Two(0x4E60_1C00, src)),
@@ -525,7 +530,25 @@ fn is_shift_pair(elem: VecElem, a: &Inst, b: &Inst) -> bool {
         (
             &Inst::VecUn { elem: e, op: VecUnOp::ShlImm(x), .. },
             &Inst::VecUn { elem: g, op: VecUnOp::UShrImm(y), .. },
-        ) => e == elem && g == elem && y > 0 && x as u32 + y as u32 == elem.bits(),
+        ) => e == elem && g == elem && y > 0 && (y as u32) < elem.bits() && x as u32 + y as u32 == elem.bits(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuse_rejects_out_of_range_right_shift_immediates() {
+        for elem in [VecElem::I8, VecElem::I16, VecElem::I32, VecElem::I64] {
+            let bits = elem.bits() as u8;
+            for op in [VecUnOp::SShrImm(bits), VecUnOp::SShrImm(bits + 1), VecUnOp::UShrImm(bits), VecUnOp::UShrImm(0)] {
+                let inst = Inst::VecUn { dst: Val(1), elem, op, src: Val(0) };
+                assert!(fuse(elem, VecBinOp::Add, &inst).is_none(), "must reject {op:?} on {elem:?}");
+            }
+            let ok = Inst::VecUn { dst: Val(1), elem, op: VecUnOp::SShrImm(bits - 1), src: Val(0) };
+            assert!(fuse(elem, VecBinOp::Add, &ok).is_some(), "must allow max valid shift on {elem:?}");
+        }
     }
 }

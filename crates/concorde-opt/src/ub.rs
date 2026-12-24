@@ -6,7 +6,7 @@
 //! (it may not return) and no atomic access (volatile accesses are those too).
 
 use crate::clone::edge_removed;
-use crate::ir::{BlockId, Inst, SsaFn, Terminator, Ty, Val};
+use crate::ir::{BlockId, Inst, IntBinOp, SsaFn, Terminator, Ty, Val};
 use crate::sccp::apply_val_replacements;
 use crate::scev::Defs;
 
@@ -85,23 +85,35 @@ pub fn run(f: &mut SsaFn, arms: bool) -> bool {
     if holds.is_empty() && is.is_empty() {
         return changed;
     }
+    let mut any = false;
     let mut repl: Vec<Val> = (0..f.val_ty.len() as u32).map(Val).collect();
     for (dst, src) in is {
         if f.val_ty(dst) == f.val_ty(src) {
             repl[dst.index()] = src;
+            any = true;
         }
     }
     for (cond, yes) in holds {
-        // The instruction becomes the constant it always was.
+        // The instruction becomes the constant it always was: only pure, single-def `I8`
+        // instructions (never `Param` or memory loads), and for `yes == true` only `{0, 1}` booleans
+        // (since `BrIf`/`Select` treat any non-zero byte as true, e.g. `42 != 1`).
         if let Some((b, i)) = defs.pos(cond)
-            && defs.inst(f, cond).is_some_and(|i| i.dst() == Some(cond))
+            && let Some(inst) = defs.inst(f, cond)
+            && inst.dst() == Some(cond)
             && f.val_ty(cond) == Ty::I8
+            && !matches!(inst, Inst::Param { .. })
+            && !inst.has_side_effects()
+            && !inst.may_read_mem()
+            && (!yes || is_pure_bool(f, &defs, cond, 4))
         {
             f.blocks[b].insts[i] = Inst::Const { dst: cond, ty: Ty::I8, val: yes as u64 };
+            any = true;
         }
     }
-    apply_val_replacements(f, &mut repl);
-    true
+    if any {
+        apply_val_replacements(f, &mut repl);
+    }
+    changed || any
 }
 
 /// Takes the edge from the terminator of `from` to `to` away. A condition that nothing else is computed after holds, or
@@ -142,17 +154,35 @@ fn cut(f: &mut SsaFn, defs: &Defs, from: BlockId, to: BlockId, holds: &mut Vec<(
     true
 }
 
+/// Whether `v` is a pure `{0, 1}` boolean (safe to replace with `Const(1)` when proven non-zero).
+fn is_pure_bool(f: &SsaFn, defs: &Defs, v: Val, depth: u32) -> bool {
+    match defs.inst(f, v) {
+        Some(Inst::ICmp { .. } | Inst::ICmpImm { .. } | Inst::FCmp { .. }) => true,
+        Some(&Inst::Const { val, ty, .. }) => val & ty.mask_u64() <= 1,
+        Some(&Inst::IntBinImm { op: IntBinOp::And, imm: 1, .. }) => true,
+        Some(&Inst::IntBinImm { op: IntBinOp::Xor, imm: 1, lhs, .. }) if depth > 0 => {
+            is_pure_bool(f, defs, lhs, depth - 1)
+        }
+        Some(&Inst::IntBin { op: IntBinOp::And | IntBinOp::Or | IntBinOp::Xor, lhs, rhs, .. }) if depth > 0 => {
+            is_pure_bool(f, defs, lhs, depth - 1) && is_pure_bool(f, defs, rhs, depth - 1)
+        }
+        _ => false,
+    }
+}
+
 /// Whether the program may stop at `i`, or do something there that others see.
 fn may_stay(i: &Inst) -> bool {
-    matches!(
-        i,
+    match *i {
         Inst::Call(_)
-            | Inst::AtomicLoad { .. }
-            | Inst::AtomicStore { .. }
-            | Inst::AtomicRmw { .. }
-            | Inst::AtomicCas { .. }
-            | Inst::Fence { .. }
-    )
+        | Inst::AtomicLoad { .. }
+        | Inst::AtomicStore { .. }
+        | Inst::AtomicRmw { .. }
+        | Inst::AtomicCas { .. }
+        | Inst::Fence { .. } => true,
+        Inst::IntBin { op, .. } => op.divides(),
+        Inst::IntBinImm { ty, op, imm, .. } => op.divides() && (ty == Ty::I128 || op.may_trap_by(ty, imm)),
+        _ => false,
+    }
 }
 
 /// The pointer an access goes through, if the access is within the first bytes behind it.
@@ -288,5 +318,84 @@ mod tests {
         });
         let Terminator::Switch { ref cases, .. } = f.blocks[0].term else { panic!("{}", crate::dump::text(&f)) };
         assert_eq!((cases.len(), f.blocks.len()), (2, 4));
+    }
+
+    #[test]
+    fn non_bool_i8_param_and_load_not_folded_to_one() {
+        use crate::ir::AbiReg;
+        // Case 1: non-boolean `u8` parameter (`x = 42`) tested by `BrIf` against `Unreachable`.
+        let mut f = SsaFn::new(0, "ub_nonbool_param".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let b2 = f.new_block();
+        let x = f.new_val(Ty::I8);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I8, x)];
+        f.blocks[b0.index()].insts = vec![Inst::Param { dst: x, ty: Ty::I8, reg: AbiReg::Gpr(0) }];
+        f.blocks[b0.index()].term = Terminator::BrIf { cond: x, then_bb: b1, else_bb: b2 };
+        f.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, x)]);
+        f.blocks[b2.index()].term = Terminator::Unreachable;
+        f.verify().unwrap();
+
+        let before = f.clone();
+        run(&mut f, true);
+        f.verify().unwrap();
+        assert!(
+            f.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::Param { dst, .. } if *dst == x)),
+            "Inst::Param must never be overwritten with Const(1)!"
+        );
+        let r_before = crate::interp::run_with(&before, &[42], 64, |_, _| {});
+        let r_after = crate::interp::run_with(&f, &[42], 64, |_, _| {});
+        assert_eq!(r_before.end, crate::interp::End::Ret(vec![42]));
+        assert_eq!(r_after.end, crate::interp::End::Ret(vec![42]));
+
+        // Case 2: non-boolean `u8` load (`42`) feeding `Select(x, ptr, null); Load(at)`.
+        let mut g = SsaFn::new(1, "ub_nonbool_load".into());
+        let g0 = g.new_block();
+        let s = g.new_slot(8, 8, 0);
+        g.slots[s.index()].escaped = true;
+        let ptr = g.new_val(Ty::Ptr);
+        let c42 = g.new_val(Ty::I8);
+        let null = g.new_val(Ty::Ptr);
+        let loaded = g.new_val(Ty::I8);
+        let sel = g.new_val(Ty::Ptr);
+        let v = g.new_val(Ty::I8);
+        g.blocks[g0.index()].insts = vec![
+            Inst::StackAddr { dst: ptr, slot: s, off: 0 },
+            Inst::Const { dst: c42, ty: Ty::I8, val: 42 },
+            Inst::Store { ty: Ty::I8, ptr, off: 0, val: c42 },
+            Inst::Const { dst: null, ty: Ty::Ptr, val: 0 },
+            Inst::Load { dst: loaded, ty: Ty::I8, ptr, off: 0 },
+            Inst::Select { dst: sel, ty: Ty::Ptr, cond: loaded, tval: ptr, fval: null },
+            Inst::Load { dst: v, ty: Ty::I8, ptr: sel, off: 0 },
+        ];
+        g.blocks[g0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, loaded)]);
+        g.verify().unwrap();
+        let g_before = g.clone();
+        run(&mut g, true);
+        g.verify().unwrap();
+        let gr_before = crate::interp::run_with(&g_before, &[], 64, |_, _| {});
+        let gr_after = crate::interp::run_with(&g, &[], 64, |_, _| {});
+        assert_eq!(gr_before.end, crate::interp::End::Ret(vec![42]));
+        assert_eq!(gr_after.end, crate::interp::End::Ret(vec![42]));
+    }
+
+    #[test]
+    fn trapping_div_before_unreachable_preserved() {
+        let (mut b, p) = Build::new(3, 3);
+        let cond = b.def(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::Ne, lhs: p[0], imm: 0 });
+        let cond64 = b.def(Ty::I64, |dst| Inst::ZExt { dst, dst_ty: Ty::I64, src_ty: Ty::I8, src: cond });
+        let q = b.def(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::UDiv, lhs: p[1], rhs: cond64 });
+        b.f.blocks[0].term = Terminator::BrIf { cond, then_bb: BlockId(1), else_bb: BlockId(2) };
+        b.to(1);
+        b.ret(&[q]);
+        b.to(2);
+        b.f.blocks[2].term = Terminator::Unreachable;
+        b.f.verify().unwrap();
+        run(&mut b.f, true);
+        b.f.verify().unwrap();
+        assert!(
+            b.f.blocks[0].insts.iter().any(|i| matches!(i, Inst::ICmpImm { dst, .. } if *dst == cond)),
+            "cond before trapping UDiv must NOT be overwritten with Const(1)!"
+        );
     }
 }

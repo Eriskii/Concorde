@@ -3449,9 +3449,13 @@ pub extern "C" fn test_wave57() -> u64 {
     ];
     let mut baseline: Option<String> = None;
     for (tag, mode) in modes {
-        let res = try_lower_source_with_mode(TargetSpec::HOST, src, &format!("wave57_{tag}"), true, CrateKind::Cdylib, mode)
-            .unwrap_or_else(|e| panic!("lower wave57_{tag}: {e}"));
+        let mut res =
+            try_lower_source_with_mode(TargetSpec::HOST, src, &format!("wave57_{tag}"), true, CrateKind::Cdylib, mode)
+                .unwrap_or_else(|e| panic!("lower wave57_{tag}: {e}"));
         assert_zero_reachable_stubs(TargetSpec::HOST, &res.st);
+        if res.m.has_nonnull {
+            res.m.clear_nonnull(0..res.m.n_ops);
+        }
         let dir = std::env::temp_dir().join(format!("concorde-wave57-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");

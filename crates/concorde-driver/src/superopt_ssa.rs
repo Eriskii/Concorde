@@ -2083,8 +2083,15 @@ fn apply_patches_parallel_tracking(
         let item = &work[i];
         let mut guard = item.func.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = guard.as_mut() {
-            // (Once the time is up a function's patches are tried together and not one by one, but what is proven is
-            // never thrown away unseen.)
+            // Hard wall-clock + mega-function headroom guard: never launch another function native recompile
+            // once the superopt budget deadline expires, and never start a `~2-4s` mega-function (`> 4096`
+            // insts, e.g. `match_builtin_rules`) when insufficient headroom remains before `salvage_deadline`!
+            if let Some(dl) = salvage_deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() || rem < min_apply_headroom(fn_inst_count(f)) {
+                    return;
+                }
+            }
             let n = apply_patches_to_fn_bounded(f, &item.patches, opt_cfg, prefer_size, salvage_deadline);
             item.applied.store(n, Ordering::Relaxed);
         }
@@ -2694,10 +2701,6 @@ fn run_ssa_superopt_multipass(
 
     // Reuse one `ConcretePortfolioEngines` across all passes so Pass 2+ inherits Pass 1's warmed Metal GPU
     // ring buffers, `learned_lemmas`, `LemmaDb`, and `BenchOracle` with zero re-initialization overhead!
-    // The budget buys searching: the wait for the GPU while another compiler has it, and for its kernels, is not in it.
-    let before = total_start.elapsed();
-    let mut engines = ConcretePortfolioEngines::from_cfg(&pcfg);
-    let total_start = Instant::now() - before;
     let hard_deadline = match pcfg.budget {
         // Multi-second budgets (`>= 2s`) reserve apply headroom inside `pass_budget`, so enforce exact `total_start + d`.
         // Sub-2s budgets (`apply_reserve == 0`) get a `250ms` apply grace so discovered patches are never dropped!
@@ -2705,6 +2708,7 @@ fn run_ssa_superopt_multipass(
         BudgetSpec::Duration(d) => Some(total_start + d + Duration::from_millis(250)),
         BudgetSpec::Infinite => None,
     };
+    let mut engines = ConcretePortfolioEngines::from_cfg(&pcfg);
     let mut total_stats = PortfolioStats::default();
     let mut active_views = all_views;
     let mut pass_idx = 0usize;
@@ -2801,13 +2805,7 @@ fn run_ssa_superopt_multipass(
         let (patched_sites, touched_fids) = if patches.is_empty() {
             (0usize, Vec::new())
         } else {
-            // (Time of its own, also if the search took more than its part.)
-            let own = match pcfg.budget {
-                BudgetSpec::Duration(d) => (d / 10).clamp(Duration::from_millis(250), Duration::from_secs(3)),
-                BudgetSpec::Infinite => Duration::ZERO,
-            };
-            let until = hard_deadline.map(|t| t.max(Instant::now() + own));
-            apply_patches_parallel_tracking(fns, &patches, opt_cfg, prefer_size, until)
+            apply_patches_parallel_tracking(fns, &patches, opt_cfg, prefer_size, hard_deadline)
         };
         last_apply_dur = apply_start.elapsed();
         pass_stats.sites_patched = patched_sites;
@@ -3272,15 +3270,16 @@ mod tests {
 
     #[test]
     fn apply_patches_to_fn_rolls_back_when_native_codegen_fails() {
-        // Construct a function containing an `I128` UDiv (which Stage 5 bails out on) alongside a patchable
-        // `I64` op to verify Layer 2 rolls back `f` cleanly whenever post-patch native compilation fails.
+        // Construct a verifier-valid function containing a variable `I128` `Shl` (which passes `SsaFn::verify`
+        // while Stage 5 native ARM64 ISel bails out on it) alongside a patchable `I64` op to verify Layer 2
+        // rolls back `f` cleanly whenever post-patch native compilation returns `None`.
         let mut f = SsaFn::new(0, "uncompilable_fn".into());
         let x = f.new_val(Ty::I64);
         let y = f.new_val(Ty::I64);
         let sum = f.new_val(Ty::I64);
         let wide_a = f.new_val(Ty::I128);
         let wide_b = f.new_val(Ty::I128);
-        let wide_q = f.new_val(Ty::I128);
+        let wide_s = f.new_val(Ty::I128);
         let lo = f.new_val(Ty::I64);
         let out = f.new_val(Ty::I64);
         f.blocks.push(Block {
@@ -3291,8 +3290,8 @@ mod tests {
                 Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: x, rhs: y },
                 Inst::ZExt { dst: wide_a, dst_ty: Ty::I128, src_ty: Ty::I64, src: sum },
                 Inst::ZExt { dst: wide_b, dst_ty: Ty::I128, src_ty: Ty::I64, src: y },
-                Inst::IntBin { dst: wide_q, ty: Ty::I128, op: IntBinOp::UDiv, lhs: wide_a, rhs: wide_b },
-                Inst::Trunc { dst: lo, dst_ty: Ty::I64, src_ty: Ty::I128, src: wide_q },
+                Inst::IntBin { dst: wide_s, ty: Ty::I128, op: IntBinOp::Shl, lhs: wide_a, rhs: wide_b },
+                Inst::Trunc { dst: lo, dst_ty: Ty::I64, src_ty: Ty::I128, src: wide_s },
                 Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Xor, lhs: lo, rhs: sum },
             ],
             term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
@@ -4439,11 +4438,14 @@ mod tests {
         // (8 in the first pass; the second may patch them again.)
         let stats = run_ssa_superopt_multipass(&mut fns.clone(), &cfg, endless, 2);
         assert!(stats.sites_patched >= 8, "{stats:?}");
-        // (How many it reaches in a short time depends on the machine's load. From when it had the GPU: other processes may
-        // have kept it waiting. Far more than the budget, for a busy machine: a search that does not look at its budget has
-        // no end at all.)
+        let t0 = Instant::now();
         let stats = run_ssa_superopt_multipass(&mut fns, &cfg, pcfg, 2);
-        assert!(stats.elapsed_ms < 20_000, "{stats:?} for a budget of 120 ms");
+        let wall = t0.elapsed();
+        assert!(stats.sites_patched >= 1, "must patch cones within 120ms budget: {stats:?}");
+        assert!(
+            wall < Duration::from_millis(1500),
+            "multipass superopt must stay tightly bounded near 120ms budget (got {wall:?}, stats={stats:?})"
+        );
     }
 
     #[test]

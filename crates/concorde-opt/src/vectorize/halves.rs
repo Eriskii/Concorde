@@ -34,12 +34,16 @@ pub fn run(f: &mut SsaFn) -> usize {
     for (b, block) in f.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate().filter(|i| wide(i.1)) {
             let split = match *inst {
-                Inst::Store { val, .. } | Inst::StoreIdx { val, .. } if uses[val.index()] == 1 => {
+                Inst::Store { val, off, .. } if uses[val.index()] == 1 && off.checked_add(4).is_some() => {
                     joined(f, &defs, val).map(|(lo, hi)| Split::Store(lo, hi))
                 }
-                Inst::Load { dst, .. } | Inst::LoadIdx { dst, .. } => {
+                Inst::StoreIdx { val, .. } if uses[val.index()] == 1 => {
+                    joined(f, &defs, val).map(|(lo, hi)| Split::Store(lo, hi))
+                }
+                Inst::Load { dst, off, .. } if off.checked_add(4).is_some() => {
                     parted(f, &users, &uses, dst).map(|(lo, hi)| Split::Load(lo, hi))
                 }
+                Inst::LoadIdx { dst, .. } => parted(f, &users, &uses, dst).map(|(lo, hi)| Split::Load(lo, hi)),
                 _ => None,
             };
             splits.extend(split.map(|s| (b, i, s)));
@@ -58,9 +62,10 @@ pub fn run(f: &mut SsaFn) -> usize {
             }
             _ => unreachable!("a load or a store"),
         };
+        let hi_off = off.checked_add(4).expect("checked when collecting splits");
         match split {
             Split::Store(lo, hi) => {
-                for (half, off) in [(lo, off), (hi, off + 4)] {
+                for (half, off) in [(lo, off), (hi, hi_off)] {
                     let val = match half {
                         Half::Val(v) => v,
                         Half::Const(val) => {
@@ -73,7 +78,7 @@ pub fn run(f: &mut SsaFn) -> usize {
                 }
             }
             Split::Load(lo, hi) => {
-                for (vals, off) in [(lo, off), (hi, off + 4)] {
+                for (vals, off) in [(lo, off), (hi, hi_off)] {
                     // Who read the half out of the register now copies it.
                     let Some(&first) = vals.first() else { continue };
                     let ty = f.val_ty(first);
@@ -299,5 +304,43 @@ mod tests {
             assert!(a == b, "case {case}\n{}\n{}", crate::dump::text(&f), crate::dump::text(&g));
         }
         assert!(splits > stores / 2, "{splits} of {stores}");
+    }
+
+    #[test]
+    fn extreme_offset_does_not_overflow_when_splitting_halves() {
+        let mut f = SsaFn::new(0, "halves_ovf".into());
+        f.new_block();
+        let ptr = f.new_val(Ty::Ptr);
+        let lo = f.new_val(Ty::I32);
+        let hi = f.new_val(Ty::I32);
+        let zlo = f.new_val(Ty::I64);
+        let zhi = f.new_val(Ty::I64);
+        let sh = f.new_val(Ty::I64);
+        let joined = f.new_val(Ty::I64);
+        let ld = f.new_val(Ty::I64);
+        let a = f.new_val(Ty::I32);
+        let h = f.new_val(Ty::I64);
+        let b = f.new_val(Ty::I32);
+        let sum = f.new_val(Ty::I32);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, ptr), (AbiReg::Gpr(1), Ty::I32, lo), (AbiReg::Gpr(2), Ty::I32, hi)];
+        f.blocks[0].insts = vec![
+            Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: lo, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: hi, ty: Ty::I32, reg: AbiReg::Gpr(2) },
+            Inst::ZExt { dst: zlo, dst_ty: Ty::I64, src_ty: Ty::I32, src: lo },
+            Inst::ZExt { dst: zhi, dst_ty: Ty::I64, src_ty: Ty::I32, src: hi },
+            Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: zhi, imm: 32 },
+            Inst::IntBin { dst: joined, ty: Ty::I64, op: IntBinOp::Or, lhs: zlo, rhs: sh },
+            Inst::Store { ty: Ty::I64, ptr, off: i32::MAX - 2, val: joined },
+            Inst::Load { dst: ld, ty: Ty::I64, ptr, off: i32::MAX - 2 },
+            Inst::Trunc { dst: a, dst_ty: Ty::I32, src_ty: Ty::I64, src: ld },
+            Inst::IntBinImm { dst: h, ty: Ty::I64, op: IntBinOp::LShr, lhs: ld, imm: 32 },
+            Inst::Trunc { dst: b, dst_ty: Ty::I32, src_ty: Ty::I64, src: h },
+            Inst::IntBin { dst: sum, ty: Ty::I32, op: IntBinOp::Add, lhs: a, rhs: b },
+        ];
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, sum)]);
+        f.verify().unwrap();
+        assert_eq!(run(&mut f), 0);
+        f.verify().unwrap();
     }
 }

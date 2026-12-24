@@ -6,7 +6,7 @@
 //!
 //! Only instructions without an effect move, only down, and never into a loop: they run at most as often as before.
 
-use crate::ir::{BlockId, DomTree, Inst, SsaFn, Val};
+use crate::ir::{BlockId, DomTree, Inst, SsaFn, Ty, Val};
 use crate::scev::Defs;
 
 /// Where the uses of a value are, seen from the block that defines it.
@@ -140,28 +140,28 @@ fn numbers(dom: &DomTree, nb: usize) -> Vec<(u32, u32)> {
 
 /// Pure, with one result, and more than a constant or an address (which instruction selection makes where it is used).
 fn movable(i: &Inst) -> bool {
-    matches!(
-        i,
-        Inst::IntBin { .. }
-            | Inst::IntBinImm { .. }
-            | Inst::IntUn { .. }
-            | Inst::FltBin { .. }
-            | Inst::FltUn { .. }
-            | Inst::MAdd { .. }
-            | Inst::ICmp { .. }
-            | Inst::ICmpImm { .. }
-            | Inst::FCmp { .. }
-            | Inst::Select { .. }
-            | Inst::ZExt { .. }
-            | Inst::SExt { .. }
-            | Inst::Trunc { .. }
-            | Inst::IntToFlt { .. }
-            | Inst::FltToInt { .. }
-            | Inst::FpExt { .. }
-            | Inst::FpTrunc { .. }
-            | Inst::Bitcast { .. }
-            | Inst::PtrIdx { .. }
-    )
+    match *i {
+        Inst::IntBin { op, .. } => !op.divides(),
+        Inst::IntBinImm { ty, op, imm, .. } => !op.divides() || (ty != Ty::I128 && !op.may_trap_by(ty, imm)),
+        Inst::IntUn { .. }
+        | Inst::FltBin { .. }
+        | Inst::FltUn { .. }
+        | Inst::MAdd { .. }
+        | Inst::ICmp { .. }
+        | Inst::ICmpImm { .. }
+        | Inst::FCmp { .. }
+        | Inst::Select { .. }
+        | Inst::ZExt { .. }
+        | Inst::SExt { .. }
+        | Inst::Trunc { .. }
+        | Inst::IntToFlt { .. }
+        | Inst::FltToInt { .. }
+        | Inst::FpExt { .. }
+        | Inst::FpTrunc { .. }
+        | Inst::Bitcast { .. }
+        | Inst::PtrIdx { .. } => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -186,5 +186,66 @@ mod tests {
             }
         }
         assert!(moved > 1000, "{moved}");
+    }
+
+    #[test]
+    fn trapping_divisions_are_not_sunk() {
+        use crate::ir::{AbiReg, ICmpOp, IntBinOp, Terminator};
+        let mut f = SsaFn::new(0, "sink_no_div".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let b2 = f.new_block();
+        let a = f.new_val(Ty::I64);
+        let d = f.new_val(Ty::I64);
+        let cond = f.new_val(Ty::I64);
+        let ptr = f.new_val(Ty::Ptr);
+        let q_var = f.new_val(Ty::I64);
+        let q_m1 = f.new_val(Ty::I64);
+        let q_safe = f.new_val(Ty::I64);
+        let sum = f.new_val(Ty::I64);
+        let out = f.new_val(Ty::I64);
+        let one = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, a),
+            (AbiReg::Gpr(1), Ty::I64, d),
+            (AbiReg::Gpr(2), Ty::I64, cond),
+            (AbiReg::Gpr(3), Ty::Ptr, ptr),
+        ];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: d, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(3) },
+            Inst::IntBin { dst: q_var, ty: Ty::I64, op: IntBinOp::UDiv, lhs: a, rhs: d },
+            Inst::IntBinImm { dst: q_m1, ty: Ty::I64, op: IntBinOp::SDiv, lhs: a, imm: u64::MAX },
+            Inst::IntBinImm { dst: q_safe, ty: Ty::I64, op: IntBinOp::UDiv, lhs: a, imm: 7 },
+            Inst::Const { dst: one, ty: Ty::I64, val: 1 },
+            Inst::Store { ty: Ty::I64, ptr, off: 0, val: one },
+        ];
+        f.blocks[b0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: cond, imm: 0, then_bb: b1, else_bb: b2 };
+        f.blocks[b1.index()].insts = vec![
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: q_var, rhs: q_m1 },
+            Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: sum, rhs: q_safe },
+        ];
+        f.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+        f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, one)]);
+        f.verify().unwrap();
+
+        let (dom, preds) = DomTree::compute_with_preds(&f);
+        assert!(run(&mut f, &dom, &preds), "safe UDiv(_, 7) should still sink");
+        f.verify().unwrap();
+        assert!(
+            f.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::IntBin { dst, .. } if *dst == q_var)),
+            "variable UDiv must stay in b0 before Store/branch!"
+        );
+        assert!(
+            f.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::IntBinImm { dst, .. } if *dst == q_m1)),
+            "trapping SDiv(_, -1) must stay in b0 before Store/branch!"
+        );
+        assert!(
+            f.blocks[b1.index()].insts.iter().any(|i| matches!(i, Inst::IntBinImm { dst, .. } if *dst == q_safe)),
+            "non-trapping UDiv(_, 7) should sink into b1!"
+        );
     }
 }

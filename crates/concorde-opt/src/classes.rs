@@ -797,7 +797,11 @@ fn chains(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
         if branches < 2 {
             continue;
         }
+        let mut targets: Vec<BlockId> = Vec::new();
         for (b, to, set) in open {
+            if !targets.contains(&to) {
+                targets.push(to);
+            }
             if set.is_none() {
                 continue;
             }
@@ -850,8 +854,8 @@ fn chains(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
             f.blocks[h.index()].insts.extend(insts);
         }
         f.forget_nonnull(h, from);
-        for p in &places {
-            for phi in &mut f.blocks[p.to.index()].phis {
+        for &to in &targets {
+            for phi in &mut f.blocks[to.index()].phis {
                 phi.args.retain(|a| !chain.iter().any(|c| c.0 == a.0));
             }
         }
@@ -1193,5 +1197,44 @@ mod tests {
             changed += usize::from(check(f).1);
         }
         assert!(changed > 1000, "{changed}");
+    }
+
+    #[test]
+    fn chains_strips_dead_phi_args_on_empty_set_edges() {
+        // `b0`: if p[1] == 0 -> dead_target else -> b1 (chain head)
+        // `b1`: if p[0] == 1 -> t1 else -> b2
+        // `b2`: if p[0] == 1 -> dead_target (empty set!) else -> b3
+        // `b3`: if p[0] == 2 -> t1 else -> t2
+        // `dead_target` has a Phi with args from `b0` (live) and `b2` (empty-set chain edge!).
+        let (mut b, p) = Build::new(2, 7);
+        let c1 = b.konst(1);
+        let c2 = b.konst(2);
+        b.br_imm(ICmpOp::Eq, p[1], 0, 4, 1);
+        b.to(1);
+        b.br_imm(ICmpOp::Eq, p[0], 1, 5, 2);
+        b.to(2);
+        b.br_imm(ICmpOp::Eq, p[0], 1, 4, 3);
+        b.to(3);
+        b.br_imm(ICmpOp::Eq, p[0], 2, 5, 6);
+        b.to(4);
+        let phi_dead = b.phi(&[(0, c1), (2, c2)]);
+        b.ret(&[phi_dead]);
+        b.to(5);
+        b.ret(&[c1]);
+        b.to(6);
+        b.ret(&[c2]);
+        let before = b.f.clone();
+        before.verify().unwrap();
+        let mut f = before.clone();
+        let (dom, preds) = DomTree::compute_with_preds(&f);
+        let (changed, blocks) = run(&mut f, &dom, &preds);
+        assert!(changed && blocks, "chain should rewrite: {}", crate::dump::text(&f));
+        crate::sccp::compact_unreachable_blocks(&mut f);
+        f.verify().unwrap_or_else(|e| panic!("{e}\n{}", crate::dump::text(&f)));
+        for x in 0..5 {
+            for y in [0, 1] {
+                assert_eq!(run_with(&before, &[x, y], 64, |_, _| {}), run_with(&f, &[x, y], 64, |_, _| {}));
+            }
+        }
     }
 }

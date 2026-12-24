@@ -4,7 +4,7 @@
 use concorde_codegen::elf::ElfArch;
 use concorde_cpu::FxSet;
 use concorde_load::{Arch, Env, Os, TargetSpec};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Libraries that every Linux program of ours has without asking: what is in them comes with libc, libm and libgcc.
@@ -49,21 +49,30 @@ pub fn find_elf_libs(
         let system = ELF_SYSTEM_LIBS.contains(&name) || (target.env == Env::Musl && MUSL_SYSTEM_LIBS.contains(&name));
         if system {
             // (A copy of glibc's says what a newer one than we know has. In a system's folder `libc.so` is a script.)
-            if target.env == Env::Gnu && matches!(name, "c" | "m") {
-                let copies = dirs.iter().map(|d| Path::new(d).join(format!("lib{name}.so")));
-                out.files.extend(copies.filter(|p| p.is_file() && fits(p, machine).is_ok()).take(1));
+            if target.env == Env::Gnu
+                && matches!(name, "c" | "m")
+                && let Some(p) = dirs
+                    .iter()
+                    .map(|d| Path::new(d).join(format!("lib{name}.so")))
+                    .find(|p| p.is_file() && fits(p, machine).is_ok())
+            {
+                let p = p.canonicalize().unwrap_or(p);
+                if !out.files.contains(&p) {
+                    out.files.push(p);
+                }
             }
             continue;
         }
         let only_static = libs.iter().any(|l| l.strip_prefix("static=") == Some(name));
-        // `-l static:+verbatim=libfoo.a` gives the file's name.
-        let verbatim = name.ends_with(".a") || name.ends_with(".so") || name.contains(".so.");
-        let file = |ext: &str| if verbatim { name.to_string() } else { format!("lib{name}.{ext}") };
+        // `-l static:+verbatim=libfoo.a` or `-l +verbatim=libbar.so.1` gives the file's name.
+        let verbatim_a = name.ends_with(".a");
+        let verbatim_so = !verbatim_a && (name.ends_with(".so") || name.contains(".so."));
+        let verbatim = verbatim_a || verbatim_so;
         let mut unfit = Vec::new();
         // (The folder's position, the file.)
-        let mut find = |ext: &str| -> Vec<(usize, PathBuf)> {
+        let mut find = |filename: String| -> Vec<(usize, PathBuf)> {
             let mut found = Vec::new();
-            for (i, p) in dirs.iter().map(|d| Path::new(d).join(file(ext))).enumerate().filter(|(_, p)| p.is_file()) {
+            for (i, p) in dirs.iter().map(|d| Path::new(d).join(&filename)).enumerate().filter(|(_, p)| p.is_file()) {
                 match fits(&p, machine) {
                     Ok(()) => found.push((i, p)),
                     Err(why) => unfit.push(format!("{} {why}", p.display())),
@@ -71,14 +80,21 @@ pub fn find_elf_libs(
             }
             found
         };
-        let mut files = find("a");
-        if !only_static
-            && !(prefer_static && !files.is_empty())
-            && let Some(shared) = find("so").into_iter().next()
-            && files.first().is_none_or(|a| shared.0 <= a.0)
-        {
-            files = vec![shared];
-        }
+        let files = if verbatim_a {
+            find(name.to_string())
+        } else if verbatim_so {
+            if only_static { Vec::new() } else { find(name.to_string()).into_iter().take(1).collect() }
+        } else {
+            let mut files = find(format!("lib{name}.a"));
+            if !only_static
+                && !(prefer_static && !files.is_empty())
+                && let Some(shared) = find(format!("lib{name}.so")).into_iter().next()
+                && files.first().is_none_or(|a| shared.0 <= a.0)
+            {
+                files = vec![shared];
+            }
+            files
+        };
         for (_, p) in &files {
             let p = p.canonicalize().unwrap_or_else(|_| p.clone());
             if !out.files.contains(&p) {
@@ -95,8 +111,8 @@ pub fn find_elf_libs(
         }
         let wanted = match (verbatim, only_static) {
             (true, _) => name.to_string(),
-            (_, true) => format!("{name} ({})", file("a")),
-            _ => format!("{name} ({} or {})", file("so"), file("a")),
+            (_, true) => format!("{name} (lib{name}.a)"),
+            _ => format!("{name} (lib{name}.so or lib{name}.a)"),
         };
         missing.push(std::iter::once(wanted).chain(unfit).collect::<Vec<_>>().join("; "));
     }
@@ -112,17 +128,76 @@ pub fn find_elf_libs(
     ))
 }
 
+/// Validates a 64-bit little-endian ELF header (`EI_CLASS == ELFCLASS64`, `EI_DATA == ELFDATA2LSB`, `e_machine`).
+fn fits_elf_header(head: &[u8], machine: u16) -> Result<(), String> {
+    if head.len() < 20 || !head.starts_with(b"\x7fELF") {
+        return Err("is not a library (a linker script? link what it names)".into());
+    }
+    if head[4] != 2 || head[5] != 1 || u16::from_le_bytes([head[18], head[19]]) != machine {
+        return Err("is for another processor".into());
+    }
+    Ok(())
+}
+
+/// Validates the first object member of a standard `!<arch>\n` archive against `machine` (empty archives pass).
+fn fits_archive(file: &mut std::fs::File, machine: u16) -> Result<(), String> {
+    let file_len = file.metadata().map_err(|e| format!("cannot be read ({e})"))?.len();
+    let mut pos = 8u64;
+    let mut hdr = [0u8; 60];
+    let mut mhead = [0u8; 20];
+    while pos + 60 <= file_len {
+        file.seek(SeekFrom::Start(pos)).map_err(|e| format!("cannot be read ({e})"))?;
+        file.read_exact(&mut hdr).map_err(|e| format!("cannot be read ({e})"))?;
+        if &hdr[58..60] != b"`\n" {
+            return Err("is not a valid archive".into());
+        }
+        let size_str = std::str::from_utf8(&hdr[48..58]).unwrap_or("").trim();
+        let Ok(size) = size_str.parse::<u64>() else {
+            return Err("is not a valid archive".into());
+        };
+        let data_pos = pos + 60;
+        let Some(next) = data_pos.checked_add(size).and_then(|end| end.checked_add(size & 1)) else {
+            return Err("is not a valid archive".into());
+        };
+        let name = std::str::from_utf8(&hdr[0..16]).unwrap_or("").trim_end();
+        let is_meta = matches!(name, "/" | "//" | "/SYM64/") || name.starts_with("__.SYMDEF");
+        if !is_meta {
+            let bsd_ext = name.strip_prefix("#1/").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let obj_pos = data_pos.saturating_add(bsd_ext);
+            let obj_len = size.saturating_sub(bsd_ext);
+            if obj_len >= 4 && obj_pos + 4 <= file_len {
+                let to_read = obj_len.min(20) as usize;
+                file.seek(SeekFrom::Start(obj_pos)).map_err(|e| format!("cannot be read ({e})"))?;
+                file.read_exact(&mut mhead[..to_read]).map_err(|e| format!("cannot be read ({e})"))?;
+                if mhead[..4] == *b"\x7fELF" {
+                    return fits_elf_header(&mhead[..to_read], machine);
+                }
+                if matches!(
+                    &mhead[..4],
+                    b"\xCF\xFA\xED\xFE" | b"\xFE\xED\xFA\xCF" | b"\xCE\xFA\xED\xFE" | b"\xCA\xFE\xBA\xBE"
+                ) {
+                    return Err("is for another processor".into());
+                }
+            }
+        }
+        pos = next;
+    }
+    Ok(())
+}
+
 /// Whether the file `p` can be linked into an image for `machine`, and why not.
 fn fits(p: &Path, machine: u16) -> Result<(), String> {
+    let mut file = std::fs::File::open(p).map_err(|e| format!("cannot be read ({e})"))?;
     let mut head = Vec::new();
-    let read = std::fs::File::open(p).and_then(|f| f.take(20).read_to_end(&mut head));
-    read.map_err(|e| format!("cannot be read ({e})"))?;
+    (&mut file).take(20).read_to_end(&mut head).map_err(|e| format!("cannot be read ({e})"))?;
     if head.starts_with(b"!<arch>\n") {
-        return Ok(());
+        return fits_archive(&mut file, machine);
     }
-    if head.starts_with(b"\x7fELF") && head.len() == 20 {
-        let same = u16::from_le_bytes([head[18], head[19]]) == machine;
-        return if same { Ok(()) } else { Err("is for another processor".into()) };
+    if head.starts_with(b"!<thin>\n") {
+        return Err("is a thin archive (not supported; rebuild without `ar T`)".into());
+    }
+    if head.starts_with(b"\x7fELF") {
+        return fits_elf_header(&head, machine);
     }
     // (A Linux `libncurses.so` is the text `INPUT(libncurses.so.6 -ltinfo)`.)
     Err("is not a library (a linker script? link what it names)".into())

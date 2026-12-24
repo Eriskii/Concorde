@@ -681,14 +681,19 @@ pub(super) fn compile_macho_staticlib_inner(
     let all_syms_len = local_syms.len() + extdef_syms.len() + undef_syms.len();
     let mut nlist = Buf::new(all_syms_len * 16);
     let mut strtab = vec![0u8];
+    const N_WEAK_REF: u16 = 0x0040;
     for s in local_syms.iter().chain(&extdef_syms).chain(&undef_syms) {
         let strx = strtab.len() as u32;
         strtab.extend_from_slice(s.name.as_bytes());
         strtab.push(0);
+        let is_weak_undef = s.n_type == 0x01
+            && s.n_sect == 0
+            && (m.weak_imports.binary_search(&s.name).is_ok()
+                || s.name.strip_prefix('_').is_some_and(|raw| m.weak_imports.binary_search_by(|w| w.as_str().cmp(raw)).is_ok()));
         nlist.u32(strx);
         nlist.0.push(s.n_type);
         nlist.0.push(s.n_sect);
-        nlist.u16(0);
+        nlist.u16(if is_weak_undef { N_WEAK_REF } else { 0 });
         nlist.u64(s.n_value);
     }
     while strtab.len() % 8 != 0 {

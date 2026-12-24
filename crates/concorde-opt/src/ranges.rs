@@ -57,6 +57,7 @@ struct Edge {
 enum Undo {
     Lo(u32, u64),
     Hi(u32, u64),
+    Term(u32, Term),
     /// Pops the last edge, which starts at this node.
     Up(u32),
     Down(u32),
@@ -458,9 +459,18 @@ impl<'a> Walk<'a> {
             match self.undo.pop().expect("longer than the mark") {
                 Undo::Lo(n, x) => self.lo[n as usize] = x,
                 Undo::Hi(n, x) => self.hi[n as usize] = x,
+                Undo::Term(n, t) => self.term[n as usize] = t,
                 Undo::Up(n) => self.up[n as usize] = self.edges.pop().expect("one per undo").next,
                 Undo::Down(n) => self.down[n as usize] = self.edges.pop().expect("one per undo").next,
             }
+        }
+    }
+
+    fn set_term(&mut self, n: u32, t: Term) {
+        let old = self.term[n as usize];
+        if old != t {
+            self.undo.push(Undo::Term(n, old));
+            self.term[n as usize] = t;
         }
     }
 
@@ -799,7 +809,7 @@ impl<'a> Walk<'a> {
             Inst::Const { dst, ty, val } if ty.is_scalar_gpr() && f.val_ty(dst).is_scalar_gpr() => {
                 let k = (val & ty.mask_u64() & f.val_ty(dst).mask_u64()) as i128;
                 if let Some(k) = small(k) {
-                    self.term[node(dst) as usize] = (ZERO, k);
+                    self.set_term(node(dst), (ZERO, k));
                 } else {
                     self.at_least(node(dst), k);
                     self.at_most(node(dst), k);
@@ -810,23 +820,24 @@ impl<'a> Walk<'a> {
                     && f.val_ty(dst).is_scalar_gpr()
                     && f.val_ty(src).bits() == f.val_ty(dst).bits() =>
             {
-                self.term[node(dst) as usize] = self.t(src);
+                let t = self.t(src);
+                self.set_term(node(dst), t);
             }
             Inst::ZExt { dst, src_ty, src, .. } if f.val_ty(dst).is_scalar_gpr() => match self.side(src_ty, src) {
-                Some(t) => self.term[node(dst) as usize] = t,
+                Some(t) => self.set_term(node(dst), t),
                 None => self.at_most(node(dst), src_ty.mask_u64() as i128),
             },
             Inst::SExt { dst, dst_ty, src_ty, src } if f.val_ty(dst).is_scalar_gpr() => {
                 if let Some(t) = self.side(src_ty, src)
                     && self.not_negative(src_ty, t, 0) == Some(true)
                 {
-                    self.term[node(dst) as usize] = t;
+                    self.set_term(node(dst), t);
                     self.edit(b, i, Inst::ZExt { dst, dst_ty, src_ty, src });
                 }
             }
             Inst::Trunc { dst, dst_ty, src, .. } if f.val_ty(src).is_scalar_gpr() && f.val_ty(dst) == dst_ty => {
                 match self.side(dst_ty, src) {
-                    Some(t) => self.term[node(dst) as usize] = t,
+                    Some(t) => self.set_term(node(dst), t),
                     None => {
                         let s = self.t(src);
                         self.le((node(dst), 0), s, 0);
@@ -861,10 +872,15 @@ impl<'a> Walk<'a> {
             Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => {
                 self.checked(b, i, (dst_val, dst_ovf), ty, op, lhs, rhs);
             }
-            // The address of a weak import is null when the symbol is missing.
+            // The address of a weak import is null when the symbol is missing (match all `GlobalKind` variants explicitly).
             Inst::GlobalAddr { dst, kind: GlobalKind::ExtDataGot(_) } => self.at_most(node(dst), i64::MAX as i128),
             // Not null, and in the lower half as every address of a process.
-            Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
+            Inst::StackAddr { dst, .. }
+            | Inst::GlobalAddr {
+                dst,
+                kind: GlobalKind::Data(_) | GlobalKind::Rodata(_) | GlobalKind::Func(_) | GlobalKind::Tls(_),
+            }
+            | Inst::ParamAddr { dst, .. } => {
                 self.at_least(node(dst), 1);
                 self.at_most(node(dst), i64::MAX as i128);
             }
@@ -888,7 +904,7 @@ impl<'a> Walk<'a> {
     fn flag(&mut self, b: BlockId, i: usize, dst: Val, known: Option<bool>) {
         match known {
             Some(x) => {
-                self.term[node(dst) as usize] = (ZERO, x as i64);
+                self.set_term(node(dst), (ZERO, x as i64));
                 self.edit(b, i, Inst::Const { dst, ty: self.f.val_ty(dst), val: x as u64 });
             }
             None => self.at_most(node(dst), 1),
@@ -1003,7 +1019,7 @@ impl<'a> Walk<'a> {
     /// Records `v = a + by`, which does not wrap.
     fn shifted(&mut self, v: Term, a: Term, by: i128) {
         match small(a.1 as i128 + by) {
-            Some(c) => self.term[v.0 as usize] = (a.0, c),
+            Some(c) => self.set_term(v.0, (a.0, c)),
             None => {
                 self.le(v, a, by);
                 self.le(a, v, -by);
@@ -1020,7 +1036,7 @@ impl<'a> Walk<'a> {
         if self.f.val_ty(src).bits() != ty.bits() {
             return false;
         }
-        self.term[node(dst) as usize] = a;
+        self.set_term(node(dst), a);
         self.edit(b, i, Inst::Copy { dst, ty, src });
         true
     }
@@ -1034,7 +1050,8 @@ impl<'a> Walk<'a> {
         let c = self.t(cond);
         let taken = if self.lower(c) >= 1 { Some(x) } else { (self.upper(c) <= 0).then_some(y) };
         if let Some(src) = taken {
-            self.term[node(dst) as usize] = self.t(src);
+            let t = self.t(src);
+            self.set_term(node(dst), t);
             self.edit(b, i, Inst::Copy { dst, ty, src });
             return;
         }
@@ -1093,7 +1110,7 @@ impl<'a> Walk<'a> {
             OvfOp::SubU | OvfOp::SubS => IntBinOp::Sub,
             OvfOp::MulU | OvfOp::MulS => IntBinOp::Mul,
         };
-        self.term[node(flag) as usize] = (ZERO, 0);
+        self.set_term(node(flag), (ZERO, 0));
         let zero = Inst::Const { dst: flag, ty: self.f.val_ty(flag), val: 0 };
         let int = if ty == Ty::Ptr { Ty::I64 } else { ty };
         self.edits.push(Edit::Inst(b, i, Inst::IntBin { dst: v, ty: int, op, lhs: l, rhs: r }, Some(zero)));
@@ -1212,8 +1229,14 @@ impl<'a> Walk<'a> {
                 g.facts.retain(|&(ty, op, l, r)| self.decide(ty, op, l, r) == Some(true));
             } else {
                 g.begun = true;
+                let doms = |v: Val| {
+                    let def = self.defs.block(v);
+                    def != BlockId::INVALID && self.dom.dominates(def, s)
+                };
                 if let Some((c, yes, no)) = crate::scev::branch_cmp(self.f, self.defs, b)
                     && yes != no
+                    && doms(c.lhs)
+                    && c.rhs.map_or(true, doms)
                 {
                     g.facts.push((c.ty, if s == yes { c.op } else { c.op.invert() }, c.lhs, c.rhs));
                 }
@@ -1732,6 +1755,43 @@ mod tests {
         let term = f.blocks[header.index()].term.clone();
         ranges(&mut f);
         assert_eq!(f.blocks[header.index()].term, term);
+    }
+
+    #[test]
+    fn backtrack_restores_term_and_merge_edge_checks_dominance() {
+        // Diamond `b0 -> {b1, b2} -> b3`:
+        // - `b1`: checks `a >= 1`, defines `x = a - 1` (non-wrapping in b1 -> `term[x] = a - 1`), branches `x < 5 -> b3`
+        // - `b2`: checks `a == 0` -> jumps to `b3`
+        // - `b3`: checks `a == 0` (MUST NOT be folded to false via stale `term[x]` from `b1`!).
+        let (mut b, p) = Build::new(2, 7);
+        let a = p[0];
+        let c = p[1];
+        let zero = b.konst(0);
+        let one = b.konst(1);
+        b.br_imm(ICmpOp::Eq, c, 0, 1, 2);
+        b.to(1);
+        b.br_imm(ICmpOp::UGe, a, 1, 4, 6);
+        b.to(4);
+        let x = b.imm(IntBinOp::Sub, a, 1);
+        b.br_imm(ICmpOp::ULt, x, 5, 3, 6);
+        b.to(2);
+        b.br_imm(ICmpOp::Eq, a, 0, 3, 6);
+        b.to(3);
+        b.br_imm(ICmpOp::Eq, a, 0, 5, 6);
+        b.to(5);
+        b.ret(&[one]);
+        b.to(6);
+        b.ret(&[zero]);
+        let before = b.f.clone();
+        before.verify().unwrap();
+        let mut f = before.clone();
+        ranges(&mut f);
+        f.verify().unwrap();
+        // For `(a = 0, c = 1)`, execution goes `b0 -> b2 -> b3 -> b5` and MUST return 1!
+        let r_before = crate::interp::run_with(&before, &[0, 1], 64, |_, _| {});
+        let r_after = crate::interp::run_with(&f, &[0, 1], 64, |_, _| {});
+        assert_eq!(r_before.end, crate::interp::End::Ret(vec![1]));
+        assert_eq!(r_after.end, crate::interp::End::Ret(vec![1]), "{}", crate::dump::text(&f));
     }
 
     #[test]

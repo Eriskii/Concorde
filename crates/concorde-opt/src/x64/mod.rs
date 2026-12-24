@@ -321,7 +321,9 @@ mod tests {
         assert!(regalloc::allocate(&mut mf_clamp));
         peep::run(&mut mf_clamp);
         let c_clamp = emit::emit_fn(&mf_clamp).expect("emit clamp");
-        // (There is no 64-bit signed compare for vectors before SSE4.2.)
+        // `X64Target::MACOS` targets SSE4.1 (not SSE4.2), so `i64` vector `pcmpgtq` (`66 0F 38 37`) must NOT be emitted.
+        let has_pcmpgtq = c_clamp.bytes.windows(4).any(|w| w == [0x66, 0x0F, 0x38, 0x37]);
+        assert!(!has_pcmpgtq, "SSE4.1 target must not emit SSE4.2 pcmpgtq");
         let choices = |b: &crate::ir::Block| {
             let mut n = 0;
             b.for_each_succ(|_| n += 1);

@@ -9,6 +9,12 @@ use crate::{HOST, Target, no_gpu_for_superopt, root, run, run_for, tail};
 const BUILD_TIME: Duration = Duration::from_secs(300);
 const RUN_TIME: Duration = Duration::from_secs(60);
 
+/// Maps a Concorde mode (`O0`..`O4`, `Os`, `Oz`) to a valid `rustc -C opt-level=...` value (`O4`+ -> `3`).
+fn rustc_opt_level(mode: &str) -> &str {
+    let lvl = mode.trim_start_matches('O');
+    if lvl.parse::<u32>().is_ok_and(|n| n >= 4) { "3" } else { lvl }
+}
+
 fn ok((rc, out, err): (i32, String, String)) -> Result<String, String> {
     if rc == 0 { Ok(out) } else { Err(format!("exit {rc}: {}", tail(&format!("{out}{err}"), 10))) }
 }
@@ -108,7 +114,7 @@ pub fn check(t: &Target, mode: &str, concorde: &str, dir: &Path, path: &str) -> 
         let mut c = Command::new(if who == "rustc" { "rustc" } else { concorde });
         c.env("PATH", path);
         if who == "rustc" {
-            c.args(["-A", "warnings", "-C", &format!("opt-level={}", mode.trim_start_matches('O'))]);
+            c.args(["-A", "warnings", "-C", &format!("opt-level={}", rustc_opt_level(mode))]);
         } else {
             c.args(["build", &format!("-{mode}"), "--target", &t.triple]).env("CONCORDE_OPT_VERIFY", "1");
             no_gpu_for_superopt(&mut c, mode);
@@ -167,4 +173,20 @@ pub fn check(t: &Target, mode: &str, concorde: &str, dir: &Path, path: &str) -> 
         compare(kind, &outs)?;
     }
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rustc_opt_level;
+
+    #[test]
+    fn maps_superopt_modes_to_rustc_opt_level_3() {
+        assert_eq!(rustc_opt_level("O0"), "0");
+        assert_eq!(rustc_opt_level("O2"), "2");
+        assert_eq!(rustc_opt_level("O3"), "3");
+        assert_eq!(rustc_opt_level("O4"), "3");
+        assert_eq!(rustc_opt_level("O5"), "3");
+        assert_eq!(rustc_opt_level("Os"), "s");
+        assert_eq!(rustc_opt_level("Oz"), "z");
+    }
 }

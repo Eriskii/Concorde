@@ -1724,7 +1724,20 @@ impl<'a> Gen<'a> {
                 let imm = |g: &mut Self, op, imm| g.push(ty, |dst| Inst::IntBinImm { dst, ty, op, lhs: init, imm });
                 let (tval, fval) = match kind {
                     RedKind::Any(v) => match self.p.graph.at(v) {
-                        Node::Splat { val, .. } => (val, init),
+                        Node::Splat { val, .. } => {
+                            let own = self.f.val_ty(val);
+                            let val = if own == ty {
+                                val
+                            } else if own.bits() > ty.bits() && own.is_int() && ty.is_int() {
+                                self.push(ty, |dst| Inst::Trunc { dst, dst_ty: ty, src_ty: own, src: val })
+                            } else if own.bits() == ty.bits() {
+                                self.push(ty, |dst| Inst::Bitcast { dst, dst_ty: ty, src: val })
+                            } else {
+                                self.bad = true;
+                                return init;
+                            };
+                            (val, init)
+                        }
                         Node::Const { bits, .. } if !elem.is_float() => {
                             (self.push(ty, |dst| Inst::Const { dst, ty, val: bits }), init)
                         }

@@ -390,7 +390,27 @@ impl<'a> Build<'a> {
             Inst::StoreIdx { ty, base, idx, scale, val } => (Some(val), ty, base, Some(idx), scale, 0),
             Inst::Call(_) => return Err("a call"),
             Inst::Copy { .. } | Inst::Const { .. } | Inst::Bitcast { .. } => return Ok(0),
-            Inst::IntBin { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, .. } => return Ok(8),
+            Inst::IntBin { ty, op: op @ (IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem), rhs, .. } => {
+                let d = self.defs.konst(self.f, rhs).map(|k| k & ty.mask_u64());
+                let signed = matches!(op, IntBinOp::SDiv | IntBinOp::SRem);
+                if d.is_some_and(|d| d != 0 && (!signed || d != ty.mask_u64())) {
+                    return Ok(8);
+                }
+                return Err("a division that may trap");
+            }
+            Inst::IntBinImm {
+                ty,
+                op: op @ (IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem),
+                imm,
+                ..
+            } => {
+                let d = imm & ty.mask_u64();
+                let signed = matches!(op, IntBinOp::SDiv | IntBinOp::SRem);
+                if d != 0 && (!signed || d != ty.mask_u64()) {
+                    return Ok(8);
+                }
+                return Err("a division that may trap");
+            }
             ref x if x.has_side_effects() || x.may_read_mem() || x.may_write_mem() => {
                 return Err("an instruction with an effect");
             }

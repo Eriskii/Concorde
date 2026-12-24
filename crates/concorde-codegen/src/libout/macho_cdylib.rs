@@ -186,8 +186,13 @@ pub(crate) fn build_chained_fixups(
         let off = str_buf.len() as u32;
         str_buf.extend_from_slice(s.as_bytes());
         str_buf.push(0);
-        let ord = m.import_lib.get(*s).copied().unwrap_or(1) as u32;
-        imp_buf.u32(ord | (off << 9));
+        let is_weak = m.weak_imports.binary_search_by(|w| w.as_str().cmp(*s)).is_ok();
+        let ord = match m.import_lib.get(*s).copied() {
+            Some(ord) => ord as u32,
+            None if is_weak => 0xFE, // BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2i8 as u8)
+            None => 1,
+        };
+        imp_buf.u32(ord | (u32::from(is_weak) << 8) | (off << 9));
     }
     let syms_off = imports_off + imp_buf.0.len() as u32;
     let mut w = Buf::new(syms_off as usize + str_buf.len() + 8);

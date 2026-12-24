@@ -740,27 +740,28 @@ impl InlineBudget {
             // `-O3` / `-O4`: strict superset of `-O2` on every Round-1 parameter, paired with true bottom-up
             // CGSCC `inline -> simplify`, aggressive closure devirtualization (`spec_arg_bonus: 240`, ceiling `320`
             // tapered at `>= 500`/`>= 900`), constant-arg branch-collapse atomics (`always_folded_max: 120`, raw `<= 600`),
-            // and tight `[4K..16K)` caller growth caps (`max_caller_insts: 2000`, `max_inlines_per_caller: 56`)!
+            // and I-cache-disciplined multi-caller caps (`max_caller_insts: 1850`, `max_inlines_per_caller: 50`) so
+            // `-O3` strictly beats `-O2` on large multi-crate binaries (`rustc` Stage-2) as well as hot kernels!
             3 | 4 => InlineBudget {
                 tiny_always: 18,
                 single_caller_max: 260,
-                hot_loop_max: 130,
-                nested_loop_bonus: 36,
-                normal_max: 44,
+                hot_loop_max: 100,
+                nested_loop_bonus: 24,
+                normal_max: 40,
                 const_arg_bonus: 34,
                 const_arg_bonus_cap: 85,
                 spec_arg_bonus: 240,
                 spec_ceiling: 320,
                 stack_arg_bonus: 14,
                 leaf_bonus: 20,
-                inline_hint_bonus: 72,
+                inline_hint_bonus: 48,
                 inline_always_bonus: 80,
                 always_folded_max: 120,
                 always_raw_max: 600,
-                hot_small_helper_max: 100,
-                max_caller_insts: 2000,
+                hot_small_helper_max: 80,
+                max_caller_insts: 1850,
                 max_caller_slot_bytes: 36_864,
-                max_inlines_per_caller: 56,
+                max_inlines_per_caller: 50,
                 is_round2: false,
             },
             // `-O2` (and default): strong balanced 1-round Fat-LTO + constant-arg atomic collapse.
@@ -800,7 +801,7 @@ impl InlineBudget {
                 tiny_always: 0,
                 single_caller_max: 100,
                 hot_loop_max: 88,
-                nested_loop_bonus: 24,
+                nested_loop_bonus: 20,
                 normal_max: 0,
                 const_arg_bonus: 0,
                 const_arg_bonus_cap: 0,
@@ -812,10 +813,10 @@ impl InlineBudget {
                 inline_always_bonus: 0,
                 always_folded_max: 120,
                 always_raw_max: 600,
-                hot_small_helper_max: 64,
-                max_caller_insts: 1200,
+                hot_small_helper_max: 48,
+                max_caller_insts: 1150,
                 max_caller_slot_bytes: 24_576,
-                max_inlines_per_caller: 10,
+                max_inlines_per_caller: 6,
                 is_round2: true,
             },
             _ => Self::for_mode(mode),
@@ -1682,16 +1683,20 @@ fn run_with_budget(
                     let is_inline_small = (sum.hint & FN_HINT_INLINE) != 0 && sum.eff_cost <= INLINE_SMALL_MAX_COST;
                     let is_single_caller = call_cnt_ref[cid] == 1 && !addr_ref[cid];
                     let r2_tiny_ok = !budget.is_round2
-                        || (caller_insts < budget.max_caller_insts
+                        || (!bi_is_cold
+                            && caller_insts < budget.max_caller_insts
                             && (loop_d > 0
                                 || is_single_caller
                                 || is_always_hint
                                 || (sum.hint & FN_HINT_INLINE) != 0
                                 || sum.is_small_drop_helper));
+                    let cold_tiny_ok = !bi_is_cold
+                        || sum.total_insts <= 12
+                        || (sum.is_small_drop_helper && caller_insts < 1200);
                     let use_tiny_bypass = sum.is_tiny_leaf()
                         && allow_tiny
                         && r2_tiny_ok
-                        && (!sum.is_small_drop_helper || !bi_is_cold || caller_insts < 1200)
+                        && cold_tiny_ok
                         && (sum.eff_cost <= TINY_LEAF_MAX_COST || caller_insts < 2400);
                     let mut has_spec_arg = false;
                     let mut has_int_const_arg = false;
@@ -2146,7 +2151,11 @@ fn run_with_budget(
                 // refreshing `CalleeSummary`, so collapsed atomics (`casab`), `Sharded`, `RawTable`, `DroplessArena`,
                 // `Option::decode`, and `leb128` shrink 2-5x before level `lv + 1` costs them!
                 let mut ran_full_cgscc = false;
-                if has_higher_caller_ref[fid as usize] && !caller.is_cold && !is_cold_diag_caller_name(&caller.name) {
+                if has_higher_caller_ref[fid as usize]
+                    && !caller.is_cold
+                    && !is_cold_diag_caller_name(&caller.name)
+                    && caller.inst_count() <= 600
+                {
                     if let Some(cx) = cgscc {
                         if cx.full_cgscc {
                             let has_live_slots = caller.slots.iter().any(|s| !s.dead);
@@ -2309,10 +2318,12 @@ fn should_inline_with_raw(
     if b.is_round2 {
         // Surgical `-O3`/`-O4` Round-2 gate: Round-1 CGSCC already ran the full `-O3 >= -O2` budget,
         // so Round-2 targets: (a) newly devirtualized `VAL_FLAG_SPEC` calls, (b) `loop_depth >= 1` inner loops,
-        // (c) tapered `#[inline]` hot helpers, and (d) tapered single-caller helpers — curbing `[4K..16K)` bloat!
+        // (c) tapered `#[inline]` hot helpers with stack/const/loop/low-fanout benefit (preventing high-fanout
+        // depth-0 I-cache bloat!), and (d) tapered single-caller helpers.
         if is_inline_hint {
             let helper_cap = if caller_insts >= 800 { b.hot_small_helper_max.min(48) } else { b.hot_small_helper_max };
-            if sum.eff_cost <= helper_cap {
+            let r2_context_ok = loop_depth > 0 || is_single_caller || has_stack_arg || n_const_args > 0 || call_cnt <= 4;
+            if r2_context_ok && raw_total_insts <= 110 && sum.eff_cost <= helper_cap {
                 return true;
             }
         }
@@ -2339,13 +2350,26 @@ fn should_inline_with_raw(
         }
         return false;
     }
+    // Guard against cloning large-cold-body multi-caller callees at `loop_depth == 0` into many callers
+    // (a callee with `eff_cost = 45` hot ops but `raw_total_insts = 200` cold error/format ops duplicated
+    // across 16+ callers explodes `__text` and L2/I-cache misses across parallel compilation!).
+    if !is_single_caller && !is_always_hint && !has_spec_arg && loop_depth == 0 {
+        if (call_cnt >= 16 && raw_total_insts > 96 && !(sum.is_leaf && raw_total_insts <= 120))
+            || (call_cnt >= 6 && raw_total_insts > 136)
+            || (call_cnt >= 3 && raw_total_insts > 192)
+        {
+            return false;
+        }
+    }
     // Fanout pressure at `loop_depth == 0`: applies to unhinted multi-caller functions (curbing L1i bloat on
     // high-fanout 40+-inst non-`#[inline]` callees), while preserving hot `#[inline]` helpers in small/medium
-    // callers (`< 400 -> 100`, `400..800 -> 64`, `>= 800 -> 48`, stopping `stable_hash` `[4K..16K)` explosion!).
-    let eff_hot_helper_max = if caller_insts >= 800 {
+    // callers (`< 400 -> 80`, `400..600 -> 64`, `>= 600 -> 48`, stopping `stable_hash` `[4K..16K)` explosion!).
+    let eff_hot_helper_max = if caller_insts >= 600 {
+        b.hot_small_helper_max.min(48)
+    } else if caller_insts >= 300 && call_cnt >= 8 && !has_stack_arg && n_const_args == 0 {
         b.hot_small_helper_max.min(48)
     } else if caller_insts >= 400 {
-        b.hot_small_helper_max.min(84)
+        b.hot_small_helper_max.min(64)
     } else {
         b.hot_small_helper_max
     };
@@ -6478,6 +6502,32 @@ mod tests {
         assert!(
             !should_inline(hash_stable_80, false, 12, 0, false, 20, 900, 0, false, false, &b_o3),
             "giant (>=800) stable_hash caller must taper 80-cost #[inline] helper to cap [4K..16K) bloat!"
+        );
+        // Wave 97B (`M7`): high-fanout depth-0 callee with large cold body (`eff_cost = 40`, `total_insts = 160`)
+        // must NOT clone across 20 callers at depth 0 (while still inlining inside loops or with spec args)!
+        let cold_heavy_callee = CalleeSummary {
+            eligible: true,
+            is_leaf: false,
+            hint: FN_HINT_INLINE,
+            eff_cost: 40,
+            total_insts: 160,
+            ..Default::default()
+        };
+        assert!(
+            !should_inline(cold_heavy_callee, false, 20, 0, false, 4, 200, 0, false, false, &b_o3),
+            "high-fanout depth-0 cold-heavy callee must not bloat __text at -O3 R1!"
+        );
+        assert!(
+            !should_inline(cold_heavy_callee, false, 20, 0, false, 4, 200, 0, false, false, &b_r2),
+            "high-fanout depth-0 cold-heavy callee must not bloat __text at -O3 R2!"
+        );
+        assert!(
+            should_inline(cold_heavy_callee, false, 20, 1, false, 4, 200, 0, false, false, &b_o3),
+            "hot-loop call site must still inline cold-heavy callee at -O3!"
+        );
+        assert!(
+            should_inline(cold_heavy_callee, false, 20, 0, false, 4, 200, 0, true, false, &b_o3),
+            "spec-arg devirt call site must still inline cold-heavy callee at -O3!"
         );
         // Compact `#[inline]` leaf loop (`DroplessArena::write_from_iter` `192B` ~ 45 ops) must inline into depth-0 caller!
         let arena_write_44 = CalleeSummary {

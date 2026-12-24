@@ -117,14 +117,14 @@ fn ratio(t: [f64; 3], r: [f64; 3]) -> f64 {
     if t[1] > 0.0 && r[1] > 0.0 { t[1] / r[1] } else { t[0] / r[0].max(1.0) }
 }
 
-fn compile_times(concorde: &str, modes: &[&str], files: &[&str], dir: &Path) {
+fn compile_times(concorde: &str, modes: &[&str], files: &[&str], target: &str, dir: &Path) {
     println!("{:<10}{}", "build ms", files.iter().map(|f| format!("{f:>10}")).collect::<String>());
     for m in modes {
         let mut row = format!("-{m:<9}");
         for f in files {
             let best = (0..5).map(|_| {
                 let t = Instant::now();
-                let (rc, _, err) = run(&mut concorde_cmd(concorde, f, m, HOST, &dir.join("compile-time")));
+                let (rc, _, err) = run(&mut concorde_cmd(concorde, f, m, target, &dir.join("compile-time")));
                 if rc != 0 {
                     println!("  FAIL build {f} -{m}: {}", tail(&err, 10));
                     exit(1);
@@ -152,7 +152,7 @@ fn main() {
     std::fs::create_dir_all(&dir).expect("the output directory");
     let (modes, files): (Vec<&str>, Vec<&str>) = (modes.split(',').collect(), files.split(',').collect());
     if compile {
-        return compile_times(&concorde, &modes, &files, &dir);
+        return compile_times(&concorde, &modes, &files, target, &dir);
     }
     let path = tool_path();
     // (One cargo at a time off the host: the builds share a target directory.)
@@ -189,7 +189,12 @@ fn main() {
     for (fi, f) in files.iter().enumerate() {
         let (want, reference) = match &refs[fi] {
             Ok(exe) => {
-                let (_, out, err) = start(exe);
+                let (rc, out, err) = start(exe);
+                if rc != 0 {
+                    println!("  FAIL run rustc {f}: exit {rc}: {}", tail(&err, 5));
+                    bad = true;
+                    continue;
+                }
                 (out, times(&err))
             }
             Err(e) => {

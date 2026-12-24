@@ -250,7 +250,12 @@ impl Slot {
         } else {
             found.tried(view(&self.out, self.threads));
         }
-        let cands = found.next();
+        let limit = if found.others.n_vecs == 0 {
+            Found::MOST
+        } else {
+            bound::room(Kernel::Score, found.max_score_cap()).min(Found::MOST).max(1)
+        };
+        let cands = found.next_bounded(limit);
         if cands.is_empty() {
             return Ok(false);
         }
@@ -696,5 +701,91 @@ mod tests {
         assert_eq!(beside(ns(10.0), most - ns(10.0)), Some(most));
         assert_eq!(beside(ns(10.0), most - ns(9.9)), None);
         assert_eq!(beside(most, 1), None);
+    }
+
+    #[test]
+    fn wave97_h6_found_check_chunks_to_bound_room_on_5core_gpu() {
+        struct CoresGuard(Option<std::ffi::OsString>);
+        impl Drop for CoresGuard {
+            fn drop(&mut self) {
+                // SAFETY: unit tests run serially (`--test-threads=1`); restores env var on exit/panic.
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("CONCORDE_GPU_CORES", v),
+                        None => std::env::remove_var("CONCORDE_GPU_CORES"),
+                    }
+                }
+            }
+        }
+        let _guard = CoresGuard(std::env::var_os("CONCORDE_GPU_CORES"));
+        // SAFETY: unit tests run serially (`--test-threads=1`).
+        unsafe { std::env::set_var("CONCORDE_GPU_CORES", "5") };
+
+        let mut seed = gpu_eval::GpuSuperCand { header: 16 | (19 << 8), ..Default::default() };
+        for k in 0..16usize {
+            // Valid 16-op chain of Add(0, 1) -> reg 4+k.
+            seed.insts[k] = gpu_eval::GpuSuperInst { word0: 4 | (1 << 16), imm: 0 };
+        }
+        let mut vecs = GpuSuperVecs {
+            ty: 3,
+            bits: 64,
+            n_vecs: 64,
+            n_inputs: 4,
+            mask: u64::MAX,
+            ..Default::default()
+        };
+        for v in 0..64usize {
+            vecs.inputs[v][0] = gpu_eval::GpuVal128 { lo: (v as u64).wrapping_mul(3) + 1, hi: 0 };
+            vecs.inputs[v][1] = gpu_eval::GpuVal128 { lo: (v as u64).wrapping_mul(5) + 2, hi: 0 };
+            vecs.expected[v] = gpu_eval::GpuVal128 {
+                lo: vecs.inputs[v][0].lo.wrapping_add(vecs.inputs[v][1].lo),
+                hi: 0,
+            };
+        }
+        let p = GpuStokeParams {
+            n_seeds: 1,
+            n_cands: 12_000,
+            max_ops: 16,
+            n_trials: 4,
+            target_max_words: 16,
+            room: 48_000,
+            ..Default::default()
+        };
+        let mut found = Found::new(&[seed], &vecs, &p);
+        // Mark 12,000 Tier-0 hits whose first-16-vec check passed (tier=0, approx_words=1, mismatches=0, bit_err=0).
+        let words: Vec<u32> = (0..12_000).map(|_| (1u32 << 31) | (1u32 << 21)).collect();
+        found.take(&words);
+
+        let max_cap = found.max_score_cap();
+        let room = bound::room(Kernel::Score, max_cap);
+        assert!(room < Found::MOST, "5-core GPU room ({room}) must be strictly smaller than Found::MOST ({})", Found::MOST);
+        assert!(
+            bound::check(Kernel::Score, max_cap, Found::MOST).is_err(),
+            "old unchunked Found::MOST batch must exceed 5-core budget"
+        );
+
+        let limit = room.min(Found::MOST).max(1);
+        let mut chunks = 0usize;
+        let mut total_tried = 0usize;
+        loop {
+            let cands = found.next_bounded(limit);
+            if cands.is_empty() {
+                break;
+            }
+            chunks += 1;
+            total_tried += cands.len();
+            assert!(cands.len() <= limit, "chunk {} exceeded 5-core room {limit}", cands.len());
+            let actual_cap = cands.iter().map(|c| bound::super_steps(c, &found.others).1).max().unwrap_or(0);
+            assert!(
+                bound::check(Kernel::Score, actual_cap, cands.len()).is_ok(),
+                "chunk {chunks} ({} cands, cap {actual_cap}) must fit 5-core bound",
+                cands.len()
+            );
+            // Simulate all-wrong 48-vec scores so `found` keeps draining across multiple chunks!
+            let wrong = vec![GpuScore { bit_err: 4, vec_mismatches: 1 }; cands.len()];
+            found.tried(&wrong);
+        }
+        assert!(chunks >= 3, "12,000 hits on 5-core GPU must split into >= 3 chunks (got {chunks})");
+        assert!(total_tried > room, "must drain more candidates ({total_tried}) than one 5-core buffer ({room})");
     }
 }

@@ -11472,4 +11472,92 @@ mod tests {
             assert_eq!(&arena_buf2[0..896], &seed_src[..]);
         }
     }
+
+    #[test]
+    fn wave97_c1_elide_forward_copies_preserves_copy_before_box_drop_free() {
+        // Exact `valtree_to_pat` UAF repro:
+        //   slot_box = heap_ptr;
+        //   memcpy(slot_tmp, heap_ptr, 72);   // copy *box_pat BEFORE Box::drop frees heap_ptr!
+        //   Box::drop(&mut slot_box);         // calls _free(*slot_box)
+        //   memcpy(out_dst, slot_tmp, 72);    // copy from stack temp to Vec
+        // `elide_forward_copies` MUST NOT elide `slot_tmp` and read `heap_ptr` after `Box::drop`!
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = concorde_codegen::ir::ModuleBuf::new(
+            &ctx,
+            concorde_codegen::ir::Caps { ops: 16, funcs: 2, blocks: 8 },
+        )
+        .unwrap();
+        m.imports = vec!["_free".into()];
+
+        // fn 0: `Box::drop(&mut ptr)` -> `free(*ptr)`
+        let mut f_drop = SsaFn::new(0, "box_drop".into());
+        let db0 = f_drop.new_block();
+        let dp = f_drop.new_val(Ty::Ptr);
+        let dhp = f_drop.new_val(Ty::Ptr);
+        f_drop.params = vec![(AbiReg::Gpr(0), Ty::Ptr, dp)];
+        f_drop.blocks[db0.index()].insts = vec![
+            Inst::Param { dst: dp, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: dhp, ty: Ty::Ptr, ptr: dp, off: 0 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(0),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, dhp)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f_drop.blocks[db0.index()].term = Terminator::Ret(vec![]);
+
+        // fn 1: caller unboxing 72B `Box<Pat>`
+        let mut f = SsaFn::new(1, "unbox_pat".into());
+        let b0 = f.new_block();
+        let s_box = f.new_slot(8, 8, 0);
+        f.slots[s_box.index()].escaped = true;
+        let s_tmp = f.new_slot(72, 8, 8);
+        f.slots[s_tmp.index()].escaped = true;
+        let heap_ptr = f.new_val(Ty::Ptr);
+        let out_dst = f.new_val(Ty::Ptr);
+        let p_box = f.new_val(Ty::Ptr);
+        let p_tmp = f.new_val(Ty::Ptr);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, heap_ptr), (AbiReg::Gpr(1), Ty::Ptr, out_dst)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: heap_ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: out_dst, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::StackAddr { dst: p_box, slot: s_box, off: 0 },
+            Inst::StackAddr { dst: p_tmp, slot: s_tmp, off: 0 },
+            Inst::Store { ty: Ty::Ptr, ptr: p_box, off: 0, val: heap_ptr },
+            Inst::MemCpy { dst: p_tmp, src: heap_ptr, len: 72 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_box)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::MemCpy { dst: out_dst, src: p_tmp, len: 72 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![]);
+        f.verify().unwrap();
+
+        let attrs = crate::attrs::analyze(&[Some(f_drop), Some(f.clone())], &m);
+        assert!(!attrs[0].writes_g0_g8_only(), "Box::drop must NOT have WRITES_G0_G8_ONLY");
+        run_with_attrs(&mut f, Some(&attrs));
+        f.verify().unwrap();
+
+        // The 72B read from `heap_ptr` MUST still occur BEFORE the `Call(Direct(0))` (`Box::drop`),
+        // never moved after `Box::drop` as a use-after-free!
+        let call_pos = f.blocks[b0.index()]
+            .insts
+            .iter()
+            .position(|i| matches!(i, Inst::Call(ci) if matches!(ci.target, CallTarget::Direct(0))))
+            .expect("Box::drop call must stay");
+        let after_call_reads_heap = f.blocks[b0.index()].insts[call_pos + 1..]
+            .iter()
+            .any(|i| matches!(i, Inst::MemCpy { src, .. } if *src == heap_ptr));
+        assert!(
+            !after_call_reads_heap,
+            "USE-AFTER-FREE: MemCpy from heap_ptr moved past Box::drop! {:?}",
+            f.blocks[b0.index()].insts
+        );
+    }
 }

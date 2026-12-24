@@ -232,13 +232,16 @@ pub fn check_imports(
     mut undo: Option<&mut Undo>,
 ) -> Result<Vec<Rejected>, String> {
     let _span = concorde_cpu::trace::span("codegen: imports libSystem lacks");
-    // The answer lowering asked for beside its merge (with where the module's `CallExt` ops are), if the imports have
-    // not changed since; else everything is looked up and scanned here.
-    let (miss, calls) = match asked.and_then(|(h, calls, upto)| Some((h.join().ok()?, calls, upto))) {
-        Some((v, calls, upto)) if v.len() == m.imports.len() && upto <= m.n_ops => (v, Some((calls, upto))),
+    // The answer lowering asked for beside its merge, if the imports have not changed since; else everything is looked
+    // up here.
+    let miss = match asked.and_then(|(h, _calls, upto)| Some((h.join().ok()?, upto))) {
+        Some((v, upto)) if v.len() == m.imports.len() && upto <= m.n_ops => v,
         _ => {
-            let v = if target.is_host() { missing_of(&m.imports) } else { missing_of_x86_darwin(&m.imports) };
-            (v, None)
+            if target.is_host() {
+                missing_of(&m.imports)
+            } else {
+                missing_of_x86_darwin(&m.imports)
+            }
         }
     };
     let mut miss = miss;
@@ -280,29 +283,29 @@ pub fn check_imports(
     if !miss.iter().any(|&x| x) {
         return Ok(vec![]);
     }
+    // Weak imports (`#[linkage = "extern_weak"]`) may be missing at runtime (`dyld_chained_import.weak_import = 1`
+    // binds them to NULL): keep their real symbol names and never reject, stub, or rewrite them to `_abort`.
+    if !m.weak_imports.is_empty() {
+        for (i, is_miss) in miss.iter_mut().enumerate() {
+            if *is_miss && m.weak_imports.iter().any(|w| w == &m.imports[i]) {
+                *is_miss = false;
+            }
+        }
+        if !miss.iter().any(|&x| x) {
+            return Ok(vec![]);
+        }
+    }
     if let Some(u) = undo.as_deref_mut() {
         u.imports.get_or_insert_with(|| m.imports.clone());
     }
     let ops = m.ops();
-    // (A `GlobalAddr` of an import, `sub` 2: an extern static.)
+    // (A `GlobalAddr` of an import, `sub` 2: an extern static. Scan all ops on this missing-import slow path so a
+    // missing symbol referenced by both a dead `OP_CALLEXT` and a live `OP_GLOBALADDR` is never masked.)
     let bad = |op: &Op| {
         (op.code == OP_CALLEXT || (op.code == OP_GLOBALADDR && op.flags & 7 == 2))
             && miss.get(op.a as usize) == Some(&true)
     };
-    let mut hits: Vec<u32> = match calls {
-        // The merge's calls, then the ops added after it (the entry wrapper).
-        Some((calls, upto)) => calls
-            .into_iter()
-            .filter(|&n| bad(&ops[n as usize]))
-            .chain((upto..ops.len()).filter(|&n| bad(&ops[n])).map(|n| n as u32))
-            .collect(),
-        None => ops.iter().enumerate().filter(|(_, op)| bad(op)).map(|(n, _)| n as u32).collect(),
-    };
-    // Those are calls only. A missing import that none of them calls is an extern static, whose uses are looked for here.
-    let called: Vec<u32> = hits.iter().map(|&n| ops[n as usize].a).collect();
-    if (0..miss.len() as u32).any(|i| miss[i as usize] && !called.contains(&i)) {
-        hits = ops.iter().enumerate().filter(|(_, op)| bad(op)).map(|(n, _)| n as u32).collect();
-    }
+    let hits: Vec<u32> = ops.iter().enumerate().filter(|(_, op)| bad(op)).map(|(n, _)| n as u32).collect();
     let mut out = vec![];
     if !hits.is_empty() {
         let mut done = std::collections::HashSet::new();
@@ -641,5 +644,64 @@ mod tests {
             "bad\0sym".to_string(),
         ]);
         assert_eq!(x86_res, vec![false, false, false, true, true]);
+    }
+
+    #[test]
+    fn check_imports_preserves_weak_imports_and_catches_live_globaladdr_with_dead_callext() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        use concorde_codegen::opcodes::{OP_RET, TY_I8, TY_PTR};
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let target = concorde_load::TargetSpec::AARCH64_APPLE_DARWIN;
+        let paths = DefPaths::default();
+        let libs = crate::native::NativeLibs::default();
+
+        // 1. Missing weak import (`#[linkage = "extern_weak"]`) is kept intact (not rejected, not rewritten to `_abort`).
+        {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 1, blocks: 4 }).unwrap();
+            let weak_imp = m.import("__concorde_missing_weak_sym");
+            m.weaken_import(weak_imp);
+            let f0 = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, f0, 0);
+            let p = fb.slot(TY_PTR);
+            fb.got_addr(p, weak_imp);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            let ls = Stats { user: vec![true], reachable: vec![true], ..Stats::default() };
+            let rej = check_imports(&mut m, target, &ls, &paths, false, None, &libs, None).unwrap();
+            assert!(rej.is_empty(), "weak missing import must not be rejected (got {} rejections)", rej.len());
+            assert_eq!(m.imports[weak_imp.0 as usize], "__concorde_missing_weak_sym");
+        }
+
+        // 2. Missing strong symbol referenced by BOTH a dead `OP_CALLEXT` (in `asked.calls`) AND a live
+        //    `OP_GLOBALADDR` (not in `asked.calls`) must still fail on the live static reference!
+        {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 8 }).unwrap();
+            let imp = m.import("__concorde_missing_shared_sym");
+            // Func 0 (dead user fn): `OP_CALLEXT` on `imp`.
+            let f_dead = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, f_dead, 0);
+            let call_op = fb.m.n_ops as u32;
+            fb.call_ext(imp, &[], None);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            // Func 1 (live user fn): `OP_GLOBALADDR` (`got_addr`) on the exact same `imp`.
+            let f_live = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, f_live, 0);
+            let p = fb.slot(TY_PTR);
+            fb.got_addr(p, imp);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            let upto = m.n_ops;
+            let h = std::thread::spawn(|| vec![true]);
+            let ls = Stats { user: vec![true, true], reachable: vec![false, true], ..Stats::default() };
+            let err = match check_imports(&mut m, target, &ls, &paths, false, Some((h, vec![call_op], upto)), &libs, None) {
+                Err(e) => e,
+                Ok(_) => panic!("live OP_GLOBALADDR must fail even when dead OP_CALLEXT used the same missing import"),
+            };
+            assert!(err.contains("uses the static `__concorde_missing_shared_sym`"), "{err}");
+        }
     }
 }

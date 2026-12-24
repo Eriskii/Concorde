@@ -759,9 +759,15 @@ fn fixups(m: &ModuleBuf, d: &DataPlan, it: &ImportTable, w: &mut W) {
     }
     assert_eq!(w.buf.len() as u32, imports);
     for (&o, s) in offs.iter().zip(&it.names) {
-        // Lib ordinal (1: libSystem; 2..: `ModuleBuf::dylibs`), name offset.
-        let lib = m.import_lib.get(*s).copied().unwrap_or(1) as u32;
-        w.u32(lib | (o << 9));
+        // Lib ordinal (1: libSystem; 2..: `ModuleBuf::dylibs`; 0xFE: flat lookup for weak imports not in `import_lib`),
+        // bit 8: `weak_import` (`dyld` binds missing symbols to `NULL`), bits 9..31: name offset.
+        let is_weak = m.weak_imports.binary_search_by(|w| w.as_str().cmp(*s)).is_ok();
+        let lib = match m.import_lib.get(*s).copied() {
+            Some(ord) => ord as u32,
+            None if is_weak => 0xFE, // BIND_SPECIAL_DYLIB_FLAT_LOOKUP (-2i8 as u8)
+            None => 1,
+        };
+        w.u32(lib | (u32::from(is_weak) << 8) | (o << 9));
     }
     w.buf.extend_from_slice(&syms);
     w.pad_to(8);
@@ -1775,5 +1781,81 @@ mod tests {
             (par.text_off, par.ro_pad, par.data_pad, par.fixups_len, par.le_len, par.hash_off, par.got_size),
             (ser.text_off, ser.ro_pad, ser.data_pad, ser.fixups_len, ser.le_len, ser.hash_off, ser.got_size),
         );
+    }
+
+    #[test]
+    fn wave97_macho_weak_import_chained_fixups_and_live_dyld_resolution() {
+        use crate::builder::FuncBuilder;
+        use crate::ir::{Caps, ModuleBuf};
+        use crate::opcodes::*;
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 4, blocks: 8 }).unwrap();
+        let imp_miss = m.import("_concorde_w97_no_such_weak_sym");
+        m.weaken_import(imp_miss);
+        let imp_live = m.import("_getpid");
+        m.weaken_import(imp_live);
+        let _imp_strong = m.import("_exit");
+        let main_f = m.declare_func();
+        m.entry_func = main_f.0;
+        {
+            let mut b = FuncBuilder::new(&mut m, main_f, 0);
+            let p_miss = b.slot(TY_PTR);
+            let p_live = b.slot(TY_PTR);
+            b.got_addr(p_miss, imp_miss);
+            b.got_addr(p_live, imp_live);
+            let zero = b.konst_new(TY_I64, 0);
+            let bad = b.new_block();
+            let ok = b.new_block();
+            // Fail if missing weak sym != NULL OR present weak sym (_getpid) == NULL.
+            b.jmp_cmp(OP_JMP_NE, TY_I64, p_miss, zero, bad);
+            b.jmp_cmp(OP_JMP_EQ, TY_I64, p_live, zero, bad);
+            b.br(ok);
+            b.place(ok);
+            let rc42 = b.konst_new(TY_I64, 42);
+            b.ret_val(TY_I64, rc42);
+            b.place(bad);
+            let rc1 = b.konst_new(TY_I64, 1);
+            b.ret_val(TY_I64, rc1);
+            b.finish();
+        }
+
+        // Verify `dyld_chained_import` bit 8 (`weak_import`) and `lib_ordinal` (`0xFE` flat lookup vs `1` libSystem)
+        // in BOTH `macho::fixups` and `libout::build_chained_fixups`.
+        let it = import_table(&m);
+        let d = plan_data(&m, &it, None);
+        let mut w = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+        fixups(&m, &d, &it, &mut w);
+        let imports_off = u32::from_le_bytes(w.buf[8..12].try_into().unwrap()) as usize;
+        let read_entry = |buf: &[u8], off: usize, i: usize| {
+            u32::from_le_bytes(buf[off + 4 * i..off + 4 * i + 4].try_into().unwrap())
+        };
+        let e0 = read_entry(&w.buf, imports_off, 0);
+        let e1 = read_entry(&w.buf, imports_off, 1);
+        let e2 = read_entry(&w.buf, imports_off, 2);
+        assert_eq!(e0 & 0x1FF, 0x1FE, "weak missing import must encode flat-lookup 0xFE + weak bit 0x100");
+        assert_eq!(e1 & 0x1FF, 0x1FE, "weak present import must encode flat-lookup 0xFE + weak bit 0x100");
+        assert_eq!(e2 & 0x1FF, 0x001, "strong import must encode libSystem ordinal 1 + weak bit 0");
+
+        let md = crate::libout::plan_macho_data(&m, &it, None, 0x4000);
+        let cdylib_fx = crate::libout::build_chained_fixups(&m, &md, &it, 0x4000, 4, 1, 2, 2, 1, 0x4000, 0x8000);
+        let cd_off = u32::from_le_bytes(cdylib_fx[8..12].try_into().unwrap()) as usize;
+        assert_eq!(read_entry(&cdylib_fx, cd_off, 0) & 0x1FF, 0x1FE);
+        assert_eq!(read_entry(&cdylib_fx, cd_off, 1) & 0x1FF, 0x1FE);
+        assert_eq!(read_entry(&cdylib_fx, cd_off, 2) & 0x1FF, 0x001);
+
+        // Execute live on macOS ARM64 under `dyld` to prove missing weak sym resolves to NULL and `_getpid` to non-NULL!
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let dir = std::env::temp_dir().join(format!("concorde_w97_weak_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("weak_test");
+            let be = crate::cpu::CpuBackend::new().dead_strip(false);
+            be.compile(&m, exe.to_str().unwrap()).expect("compile weak_import Mach-O");
+            let st = std::process::Command::new(&exe).status().expect("run weak_import Mach-O");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(st.code(), Some(42), "dyld must bind missing weak import to NULL and _getpid to non-NULL");
+        }
     }
 }

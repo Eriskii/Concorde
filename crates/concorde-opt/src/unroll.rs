@@ -30,7 +30,7 @@ const MAX_STEPS: usize = 8192;
 
 /// How large the copies of one loop may become together, and those of one call.
 fn limits(opt_mode: u8) -> (usize, usize) {
-    if opt_mode >= 3 { (300, 3000) } else { (150, 1000) }
+    if opt_mode >= 3 { (160, 1100) } else { (150, 1000) }
 }
 
 /// What an instruction adds to the size of a function, roughly.
@@ -143,7 +143,7 @@ impl<'a> Trial<'a> {
             Inst::ICmpImm { ty, op, lhs, imm, .. } if ty != Ty::I128 => {
                 self.compare(ty, op, self.get(lhs), konst(imm)).and_then(|b| konst(b as u64))
             }
-            Inst::Select { cond, tval, fval, .. } => self.get(if self.num(cond)? & 1 == 1 { tval } else { fval }),
+            Inst::Select { cond, tval, fval, .. } => self.get(if self.num(cond)? != 0 { tval } else { fval }),
             Inst::ZExt { dst_ty, src_ty, src, .. } if dst_ty != Ty::I128 => konst(self.num(src)? & src_ty.mask_u64()),
             Inst::Trunc { dst_ty, src, .. } if dst_ty != Ty::I128 => konst(self.num(src)? & dst_ty.mask_u64()),
             Inst::SExt { dst_ty, src_ty, src, .. } if dst_ty != Ty::I128 => {
@@ -233,7 +233,7 @@ fn run_loop(t: &mut Trial, forest: &LoopForest, l: usize, runs: Option<u64>, max
             now += term_weight(&block.term);
             let way = match block.term {
                 Terminator::BrIf { cond, then_bb, else_bb } => {
-                    t.num(cond).map(|c| if c & 1 == 1 { then_bb } else { else_bb })
+                    t.num(cond).map(|c| if c != 0 { then_bb } else { else_bb })
                 }
                 Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
                     t.compare(ty, op, t.get(lhs), t.get(rhs)).map(|c| if c { then_bb } else { else_bb })
@@ -1047,5 +1047,38 @@ mod tests {
         // What the last copy hands on is what the first one starts with.
         let divs = |f: &SsaFn| f.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.dst().is_some()).count();
         assert_eq!(divs(&f), 4, "two parameters and two divisions: {}", crate::dump::text(&f));
+    }
+
+    #[test]
+    fn even_nonzero_brif_and_select_conditions_are_truthy() {
+        // `i = 4u8; sum = 0; while i != 0 { sum += (i != 0 ? 10 : 0); i -= 2 }` via `BrIf(i)` and `Select(i)`.
+        // Previously `Trial` tested `c & 1 == 1` and falsely exited on iteration 0 with `i = 4`!
+        let (mut b, p) = Build::new(1, 4);
+        let start = b.def(Ty::I8, |dst| Inst::Const { dst, ty: Ty::I8, val: 4 });
+        let zero = b.konst(0);
+        let ten = b.konst(10);
+        b.jump(1);
+        b.to(1);
+        let i = b.f.new_val(Ty::I8);
+        b.f.blocks[1].phis.push(Phi { dst: i, ty: Ty::I8, args: vec![(BlockId(0), start)] });
+        let sum = b.phi(&[(0, zero)]);
+        b.f.blocks[1].term = Terminator::BrIf { cond: i, then_bb: BlockId(2), else_bb: BlockId(3) };
+        b.to(2);
+        let add = b.def(Ty::I64, |dst| Inst::Select { dst, ty: Ty::I64, cond: i, tval: ten, fval: p[0] });
+        let sum1 = b.bin(IntBinOp::Add, sum, add);
+        let i1 = b.def(Ty::I8, |dst| Inst::IntBinImm { dst, ty: Ty::I8, op: IntBinOp::Sub, lhs: i, imm: 2 });
+        b.arg(i, 2, i1);
+        b.arg(sum, 2, sum1);
+        b.jump(1);
+        b.to(3);
+        b.ret(&[sum]);
+        let before = b.f.clone();
+        before.verify().unwrap();
+        let mut f = before.clone();
+        let n = full(&mut f, 3);
+        assert_eq!(n, 1, "known 2-iteration loop should fully unroll");
+        check(&before, &f, 1);
+        let r = crate::interp::run_with(&f, &[999], 64, |_, _| {});
+        assert_eq!(r.end, crate::interp::End::Ret(vec![20]), "{}", crate::dump::text(&f));
     }
 }

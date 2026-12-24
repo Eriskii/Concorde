@@ -762,9 +762,13 @@ impl<'a> ReadOnlyData<'a> {
 
     /// Whether nothing ever writes the `len` bytes from `base + off` on, all in one item.
     pub(crate) fn never_written(&self, base: u32, off: i64, len: i64) -> bool {
-        let lo = base as i64 + off;
+        if len < 0 {
+            return false;
+        }
+        let Some(lo) = (base as i64).checked_add(off) else { return false };
+        let Some(hi) = lo.checked_add(len) else { return false };
         let k = self.ro_items.partition_point(|i| i.0 as i64 <= lo);
-        k > 0 && len >= 0 && lo + len <= self.ro_items[k - 1].1 as i64
+        k > 0 && hi <= self.ro_items[k - 1].1 as i64
     }
 
     /// The function whose address `base + off` holds, always.
@@ -2202,6 +2206,11 @@ mod tests {
         assert_eq!(ro_data.load_const(16, 0, Ty::I64), None, "mutable static COUNTER must NEVER fold!");
         assert_eq!(ro_data.load_const(24, 0, Ty::I64), None, "relocated word at off 24 must NEVER fold!");
         assert_eq!(ro_data.load_const(24, 8, Ty::I64), Some(42), "non-relocated field at off 32 must fold!");
+        // `never_written` overflow / negative-length guard checks (`L3`).
+        assert!(ro_data.never_written(0, 0, 16));
+        assert!(!ro_data.never_written(0, 0, -1));
+        assert!(!ro_data.never_written(16, i64::MAX, 8));
+        assert!(!ro_data.never_written(0, 0, i64::MAX));
         // The address of a function is known where nobody can have changed it.
         assert_eq!([ro_data.load_fn(24, 0), ro_data.load_fn(24, 8), ro_data.load_fn(16, 0)], [Some(0), None, None]);
 

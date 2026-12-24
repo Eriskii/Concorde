@@ -153,7 +153,7 @@ impl Fx<'_, '_, '_> {
                     let (d, m) = self.load_fat(p);
                     if self.nonnull {
                         let tl = self.tl(t)?;
-                        self.note_loaded(from, p, d, &tl);
+                        self.note_loaded_pair(from, p, d, m, &tl);
                     }
                     Ok((d, Some(m)))
                 }

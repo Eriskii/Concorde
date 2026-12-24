@@ -486,6 +486,10 @@ fn cheap(i: &Inst) -> bool {
 
 /// `if (c ? x : 0) == 0 { z } else { n }` becomes `if !c { z } else if x == 0 { z } else { n }`.
 fn split(f: &mut SsaFn, defs: &Defs, b: usize) -> bool {
+    // Do not rewrite `not`'s phi predecessor `b -> new` if `b` also has an unwinding call edge to a landing pad.
+    if matches!(f.blocks[b].insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some()) {
+        return false;
+    }
     let Some((ty, op, v, 0, t, e)) = test_of(f, defs, b) else { return false };
     let (zero, not) = match op {
         ICmpOp::Eq => (t, e),
@@ -607,5 +611,43 @@ mod tests {
             }
         }
         assert!(changes[0] > 1000 && changes[1] > 1000, "{changes:?}");
+    }
+
+    #[test]
+    fn split_skips_block_ending_in_unwinding_call() {
+        use crate::ir::{AbiReg, CallInfo, CallTarget, Phi};
+        let mut f = SsaFn::new(0, "cond_split_lpad".into());
+        let b0 = f.new_block();
+        let b_zero = f.new_block();
+        let b_not = f.new_block();
+        let c = f.new_val(Ty::I8);
+        let x = f.new_val(Ty::I64);
+        let z = f.new_val(Ty::I64);
+        let s = f.new_val(Ty::I64);
+        let phi_v = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I8, c), (AbiReg::Gpr(1), Ty::I64, x)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: c, ty: Ty::I8, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+            Inst::Select { dst: s, ty: Ty::I64, cond: c, tval: x, fval: z },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(0),
+                args: vec![],
+                rets: vec![],
+                lpad: Some(b_not),
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: s, imm: 0, then_bb: b_zero, else_bb: b_not };
+        f.blocks[b_zero.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+        f.blocks[b_not.index()].phis = vec![Phi { dst: phi_v, ty: Ty::I64, args: vec![(b0, x)] }];
+        f.blocks[b_not.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, phi_v)]);
+        f.verify().unwrap();
+
+        let mut preds = f.preds();
+        assert!(!branches(&mut f, &mut preds), "must not split block ending in unwinding call");
+        f.verify().unwrap();
     }
 }

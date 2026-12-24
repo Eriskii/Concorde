@@ -251,7 +251,12 @@ impl Fx<'_, '_, '_> {
         let off = self.cx.linkage_static_data(self.b.m, def);
         let p = self.tmp(TY_PTR);
         self.b.global_addr(p, false, off);
-        self.b.store(TY_PTR, p, addr, 0);
+        if self.cx.ceval.mode {
+            self.b.store(TY_PTR, p, addr, 0);
+        } else {
+            // Relaxed atomic store avoids a formal non-atomic data race across concurrent readers (`L6`).
+            self.b.atomic_store(TY_PTR, ORD_RELAXED, p, addr);
+        }
         Ok(Pl::ptr(p))
     }
 

@@ -227,17 +227,47 @@ fn finds_elf_libraries_as_a_linker_does() {
     write("1/libc.so", b"GROUP ( /lib/libc.so.6 )");
     assert_eq!(files(&["c"], false), [] as [std::path::PathBuf; 0]);
     write("2/libc.so", &elf_head(183));
-    assert_eq!(files(&["c"], false), [d.join("2/libc.so")]);
+    assert_eq!(files(&["c"], false), [real("2/libc.so")]);
     std::fs::remove_file(d.join("2/libc.so")).unwrap();
     // The shared one of a folder, unless an archive is asked for (by any crate) or preferred.
     assert_eq!(files(&["both"], false), [real("1/libboth.so")]);
     assert_eq!(files(&["both", "static=both"], false), [real("1/libboth.a")]);
     assert_eq!(files(&["both"], true), [real("1/libboth.a")]);
-    // The first folder that has it; then every copy of an archive.
+    // The first folder that has it; then every copy of an archive (including verbatim `.a` names).
     assert_eq!(files(&["late"], false), [real("1/liblate.so")]);
     assert_eq!(files(&["twice"], false), [real("1/libtwice.a"), real("2/libtwice.a")]);
-    // Files for another processor are passed over.
+    assert_eq!(files(&["libtwice.a"], false), [real("1/libtwice.a"), real("2/libtwice.a")]);
+    assert_eq!(files(&["liblate.so"], false), [real("1/liblate.so")]);
+    // Files for another processor, 32-bit/big-endian ELF, wrong-arch `.a` members, or thin archives are rejected.
+    let ar_with_member = |member_name: &str, payload: &[u8]| -> Vec<u8> {
+        let mut ar = b"!<arch>\n".to_vec();
+        let hdr = format!("{member_name:<16}0           0     0     100644  {:<10}`\n", payload.len());
+        assert_eq!(hdr.len(), 60);
+        ar.extend_from_slice(hdr.as_bytes());
+        ar.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            ar.push(b'\n');
+        }
+        ar
+    };
+    let mut elf32 = elf_head(183);
+    elf32[4] = 1; // ELFCLASS32
+    let mut elfbe = elf_head(183);
+    elfbe[5] = 2; // ELFDATA2MSB
+    write("1/libelf32.so", &elf32);
+    write("1/libelfbe.so", &elfbe);
+    write("1/libar_x64.a", &ar_with_member("x.o/", &elf_head(62)));
+    write("2/libar_x64.a", &ar_with_member("a.o/", &elf_head(183)));
+    write("1/libthin.a", b"!<thin>\n");
+    write("1/libbadverb.a", &ar_with_member("x.o/", &elf_head(62)));
     assert_eq!(files(&["other"], false), [real("2/libother.so")]);
+    assert_eq!(files(&["ar_x64"], false), [real("2/libar_x64.a")]);
+    assert!(find(&["elf32"], false).unwrap_err().contains("is for another processor"));
+    assert!(find(&["elfbe"], false).unwrap_err().contains("is for another processor"));
+    assert!(find(&["thin"], false).unwrap_err().contains("is a thin archive"));
+    // Verbatim unfit `.a` must report each failing file once (not twice across `.a` and `.so` probes).
+    let bad_verb_err = find(&["libbadverb.a"], false).unwrap_err();
+    assert_eq!(bad_verb_err.matches("libbadverb.a is for another processor").count(), 1, "{bad_verb_err}");
     // glibc's and GCC's by their fixed names; musl has the first in libc.so.
     let found = find(&["resolv", "stdc++"], false).unwrap();
     assert_eq!((found.files.len(), found.sonames), (0, toks(&["libresolv.so.2", "libstdc++.so.6"])));

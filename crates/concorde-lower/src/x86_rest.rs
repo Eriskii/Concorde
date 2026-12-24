@@ -77,11 +77,35 @@ impl Fx<'_, '_, '_> {
         }
         let name = self.cx.name_str(def);
         match name {
-            // No leaves and so no features: programs take the ways that need none. (Without a body the result would be
-            // whatever was in memory.)
+            // Truthful baseline x86-64 CPUID leaves (`M10`): leaf 0 reports `eax = 1` (max basic leaf = 1),
+            // leaf 1 reports guaranteed x86-64 ISA features in `edx` (FPU/CMOV/MMX/FXSR/SSE/SSE2) plus enabled
+            // target features in `ecx` (never claiming OSXSAVE/AVX since `xgetbv` returns 0); other leaves return 0.
             "__cpuid_count" => {
                 let (out, rtl) = self.vec_out(ret)?;
                 self.zero(out, rtl.size);
+                if let Some(&leaf_pl) = pls.first()
+                    && rtl.size >= 16
+                {
+                    let leaf = self.ld(leaf_pl, TY_I32);
+                    let (k0, k1) = (self.konst(TY_I32, 0), self.konst(TY_I32, 1));
+                    let (leaf1_ecx, leaf1_edx) = cpuid_leaf1_features(self.cx.target);
+                    let (b_l0, b_chk1, b_l1, b_done) =
+                        (self.b.new_block(), self.b.new_block(), self.b.new_block(), self.b.new_block());
+                    self.b.jmp_cmp(OP_JMP_EQ, TY_I32, leaf, k0, b_l0);
+                    self.goto(b_chk1);
+                    self.b.place(b_l0);
+                    self.st(out, TY_I32, k1);
+                    self.goto(b_done);
+                    self.b.place(b_chk1);
+                    self.b.jmp_cmp(OP_JMP_EQ, TY_I32, leaf, k1, b_l1);
+                    self.goto(b_done);
+                    self.b.place(b_l1);
+                    let (ecx_v, edx_v) = (self.konst(TY_I32, leaf1_ecx as u64), self.konst(TY_I32, leaf1_edx as u64));
+                    self.st(out.at(8), TY_I32, ecx_v);
+                    self.st(out.at(12), TY_I32, edx_v);
+                    self.goto(b_done);
+                    self.b.place(b_done);
+                }
                 return Ok(Some(self.load_v(out, &rtl)));
             }
             "__readeflags" | "__writeeflags" | "_mm_mask_load_sh" | "_mm_maskz_load_sh" | "_mm_mask_store_sh"
@@ -610,5 +634,56 @@ impl Fx<'_, '_, '_> {
             }
         }
         Ok(Some(self.load_v(out, &rtl)))
+    }
+}
+
+/// Leaf-1 `(ecx, edx)` CPUID feature bitmasks truthfully reflecting `target`'s guaranteed x86-64 ISA (`M10`).
+pub(crate) fn cpuid_leaf1_features(target: concorde_load::TargetSpec) -> (u32, u32) {
+    // Baseline x86-64 ABI guarantees FPU (0), CMOV (15), MMX (23), FXSR (24), SSE (25), SSE2 (26).
+    let mut edx: u32 = (1 << 0) | (1 << 15) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26);
+    let mut ecx: u32 = 0;
+    for &entry in target.target_cfg() {
+        let Some(feat) = entry.strip_prefix("target_feature=") else { continue };
+        match feat {
+            "fxsr" => edx |= 1 << 24,
+            "sse" => edx |= 1 << 25,
+            "sse2" => edx |= 1 << 26,
+            "sse3" => ecx |= 1 << 0,
+            "pclmulqdq" => ecx |= 1 << 1,
+            "ssse3" => ecx |= 1 << 9,
+            "fma" => ecx |= 1 << 12,
+            "cmpxchg16b" => ecx |= 1 << 13,
+            "sse4.1" => ecx |= 1 << 19,
+            "sse4.2" => ecx |= 1 << 20,
+            "movbe" => ecx |= 1 << 22,
+            "popcnt" => ecx |= 1 << 23,
+            "aes" => ecx |= 1 << 25,
+            "f16c" => ecx |= 1 << 29,
+            "rdrand" => ecx |= 1 << 30,
+            _ => {}
+        }
+    }
+    (ecx, edx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cpuid_leaf1_features;
+    use concorde_load::TargetSpec;
+
+    #[test]
+    fn wave97_cpuid_leaf1_reports_truthful_x86_64_baseline_and_target_features() {
+        let (lin_ecx, lin_edx) = cpuid_leaf1_features(TargetSpec::X86_64_UNKNOWN_LINUX_GNU);
+        // Baseline SSE (bit 25) and SSE2 (bit 26) must always be reported on x86-64.
+        assert_ne!(lin_edx & (1 << 25), 0, "SSE bit must be set");
+        assert_ne!(lin_edx & (1 << 26), 0, "SSE2 bit must be set");
+        assert_eq!(lin_ecx, 0, "baseline Linux x86-64 must not falsely advertise SSE3/SSE4.1/AVX");
+
+        let (mac_ecx, mac_edx) = cpuid_leaf1_features(TargetSpec::X86_64_APPLE_DARWIN);
+        assert_ne!(mac_edx & (1 << 25), 0);
+        assert_ne!(mac_edx & (1 << 26), 0);
+        // macOS x86-64 target enables SSE3 (0), SSSE3 (9), CMPXCHG16B (13), SSE4.1 (19), and NOT AVX/OSXSAVE (27/28).
+        assert_eq!(mac_ecx, (1 << 0) | (1 << 9) | (1 << 13) | (1 << 19));
+        assert_eq!(mac_ecx & ((1 << 27) | (1 << 28)), 0, "must not claim OSXSAVE/AVX when xgetbv returns 0");
     }
 }

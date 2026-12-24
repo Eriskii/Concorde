@@ -359,12 +359,17 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   one after the other. A thread's number decides its mutations, and it writes one word for each of its trials at its own
   place and nothing else, so the parts leave what the whole would, in any order; the host makes the programs of the hits
   it keeps again from their numbers.
-- **Time.** `bound::ms` = 17.05 ms for the delay any command buffer can meet (`bound::DELAY_MS`, measured below) +
-  *longest thread* x (*L* + *n* x *t*) x 1.1 x the clock factor (`chip::slower`). *n* is the most SIMD groups of 32
-  threads a core gets: the threadgroups divided by the cores (`chip::cores`), rounded up, times the SIMD groups of one.
+- **Time.** The work of a command buffer of the search stays under 32 ms by calculation (31.95: `bound::MS` = 49 less
+  `bound::DELAY_MS` = 17.05, which is kept free for delays). The delay is the Mac's: now and then a command buffer takes
+  longer, whatever is in it. The longest one seen so far is 20.6 ms, more than is kept free, and there may be longer ones
+  ("The delay" below). With it and 5 ms for the GPU's lowest clock (an estimate) a full command buffer takes 57.6 ms, under
+  the 100 ms that no command buffer may reach.
+  The work (`bound::work_ms`) is *longest thread* x (*L* + *n* x *t*) x 1.1 x the clock factor (`chip::slower`). *n* is
+  the most SIMD groups of 32 threads a core gets: the threadgroups divided by the cores (`chip::cores`), rounded up,
+  times the SIMD groups of one.
   *L* is what a step takes when its SIMD group is alone on the core, *t* what each group of the core adds. Every thread is
   charged as if it were the longest, so it does not matter which core gets which, nor how the steps are spread.
-  `bound::room` turns that around: the most threads that stay under 49 ms. `bound::split` cuts a batch by it, and
+  `bound::room` turns that around: the most threads whose work stays under 32 ms. `bound::split` cuts a batch by it, and
   `gpu_run.rs` checks each command buffer again before its commit.
 
   | ns a step | *L* | *t* | full core (*n* = 24), with the 10 % |
@@ -385,7 +390,7 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   long threads share a core or come one block of 480 SIMD groups after the other: the command buffers of the mutations could
   have taken over 100 ms by it (they took 9.60 ms at most).
 
-  | command buffer on 20 cores | steps of the longest | threads | work | with the delay |
+  | command buffer on 20 cores | steps of the longest | threads | work | with 17.05 ms for delays |
   | --- | --- | --- | --- | --- |
   | mutations of up to 12 instructions, 4 inputs, 16 vectors | 674 | 35,840 | 31.8 ms | 48.8 ms |
   | mutations of up to 16 instructions, 4 inputs, 16 vectors | 842 | 25,600 | 29.6 ms | 46.7 ms |
@@ -396,7 +401,7 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
 - **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify` in the process, and none beside the
   front end's or code generation's (the guard's turns); other batches wait on the host, at most 8 a session. Two that run
   side by side share the machine, and each one's time can hold the other's work, so a second one goes out only if the
-  calculated work of both and one delay stay under 49 ms (`gpu_run::Beside`, counted for the whole process): small
+  calculated work of both together stays under 32 ms (`gpu_run::Beside`, counted for the whole process): small
   batches overlap, large ones take turns. The session waits for its buffers before it goes away.
 - **The GPU lock.** The process has it only while a batch of its own is on the GPU: it gives it back with the last one that
   ends (`release_lock_when_idle` after every commit), so the CPU parts of the search keep nobody waiting. When its batches
@@ -406,7 +411,7 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   what comes back late is used all the same.
   `--superopt-stats` prints how long the search had the lock and stood in line for it, and how many batches came too late.
 - **While measuring** (`CONCORDE_SUPEROPT_USE=1`, which also prints what each kernel took) every command buffer is compared
-  with its own calculated work: the first one that takes longer than the delay + all of its work, or + half of it from 5
+  with its own calculated work: the first one that takes longer than 17.05 ms + all of its work, or + half of it from 5
   ms of work on (`gpu_run::too_long`), ends the session. Nothing more goes to the GPU, and the CPU versions do the rest.
 
 Each kernel alone on the GPU, one command buffer at a time (`tests/kernels.rs`, `alone`; M5 Pro, median of 5, the longest
@@ -454,8 +459,9 @@ work of both, and a cost per step taken from them is not that of one command buf
 buffer and take turns.)
 
 The fills meet it as often as the kernels, up to 10.8 ms over their median, so it is a fixed part and no cost of a step.
-Later on 2026-12-24 it was longer: 17.05 ms on plain fills between 05:50 and 06:07 (load 76 to 78), and about 12:07 12.8 ms
-on a command buffer that takes 0.10 ms. The longest one seen is what is charged; whether there are longer ones is not known.
+Later on 2026-12-24 it was longer, each time on plain fills: 17.05 ms between 05:50 and 06:07 (load 76 to 78), 12.8 ms about
+12:07 on 7 fills that take 0.10 ms, and 20.6 ms at 12:27 (load 65; 100 fills took 21.97 ms once, 1.33 at the median). So
+the 17.05 ms that are kept free are not the longest one seen, and nothing says that 20.6 ms is.
 The medians lie on lines: 0.15 to 0.19 ms + 1.32 to 1.37 us a step of the longest thread for the mutations, 0.29 to 0.43
 ms + 0.21 to 0.36 ns a step of all threads for `superopt_eval_batch` (charged 1.04 ns). A pause before the
 command buffer changes a median by at most 12 %. Longer command buffers met the delay more often, so a full one may meet
@@ -551,7 +557,7 @@ Worst case by construction in the conservative class, and what the std graph mea
 largest: the type stage's first buffer 49.5 ms, the parser's units pass 49.1 ms, the resolver's body paths 48.0 ms), on
 any input: a larger or denser input gets more command buffers, the CPU twin, or (beyond the wide caps, or a type-stage
 group of more than about 7x the std graph's share) the fuel error, never a longer buffer. Off the default path: the
-parser's `run_pass` (test harnesses, 200+ ms), codegen (load class only), the search of `-O4` (within 50 ms), and the
+parser's `run_pass` (test harnesses, 200+ ms), codegen (load class only), the search of `-O4` (work under 32 ms), and the
 gated expander.
 
 ## Tests

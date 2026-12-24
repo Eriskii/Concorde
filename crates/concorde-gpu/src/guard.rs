@@ -35,9 +35,20 @@ struct LockState {
     held: bool,
     release_pending: bool,
     committing: usize,
+    /// When this process got the lock it holds, and the longest and the whole time it held it before.
+    since: Option<Instant>,
+    longest: Duration,
+    all: Duration,
 }
 
-static LOCK_STATE: Mutex<LockState> = Mutex::new(LockState { held: false, release_pending: false, committing: 0 });
+static LOCK_STATE: Mutex<LockState> = Mutex::new(LockState {
+    held: false,
+    release_pending: false,
+    committing: 0,
+    since: None,
+    longest: Duration::ZERO,
+    all: Duration::ZERO,
+});
 
 fn lock_path() -> std::path::PathBuf {
     std::env::temp_dir().join("concorde-gpu.lock")
@@ -81,6 +92,7 @@ fn ensure_flock(st: &mut LockState) {
         }
     }
     st.held = true;
+    st.since = Some(Instant::now());
     LOCK_AVAILABLE.store(true, Ordering::SeqCst);
 }
 
@@ -92,6 +104,9 @@ fn unlock_held(st: &mut LockState) {
             unsafe { libc::flock(fd, libc::LOCK_UN) };
         }
         st.held = false;
+        let time = st.since.take().map_or(Duration::ZERO, |t| t.elapsed());
+        st.longest = st.longest.max(time);
+        st.all += time;
     }
     st.release_pending = false;
     RELEASE_PENDING.store(false, Ordering::Release);
@@ -143,6 +158,21 @@ pub(crate) fn acquire_process_lock() {
 /// the wait for it. (Every context and every commit takes the lock too.)
 pub fn take_lock() {
     acquire_process_lock();
+}
+
+/// Takes the GPU lock if no other process has it, without waiting. A command buffer committed after it waits for nobody.
+pub fn try_lock() -> bool {
+    start_watchdog();
+    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.held {
+        refuse_if_tripped();
+        // SAFETY: as in `ensure_flock`, which finds the lock taken by this process and does not wait.
+        if lock_fd().is_some_and(|fd| unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0) {
+            return false;
+        }
+    }
+    ensure_flock(&mut st);
+    true
 }
 
 /// Holds the GPU lock across `flight::register` until the command buffer is recorded in `FLIGHTS.live`.
@@ -230,6 +260,21 @@ pub(crate) fn lock_wait_ns() -> u64 {
 /// Milliseconds this process waited for another process's GPU lock (0 if it did not), for timings.
 pub fn lock_wait_ms() -> f64 {
     lock_wait_ns() as f64 / 1e6
+}
+
+/// How long this process kept others from the GPU: without a break until now (zero if it does not hold the lock), the
+/// longest time without a break, and in all.
+#[derive(Clone, Copy, Debug)]
+pub struct LockHeld {
+    pub now: Duration,
+    pub longest: Duration,
+    pub all: Duration,
+}
+
+pub fn lock_held() -> LockHeld {
+    let st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = st.since.map_or(Duration::ZERO, |t| t.elapsed());
+    LockHeld { now, longest: st.longest.max(now), all: st.all + now }
 }
 
 fn env_ms(name: &str, default: u64) -> u64 {

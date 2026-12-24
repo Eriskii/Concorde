@@ -46,6 +46,10 @@ const SLOTS: usize = 8;
 /// How long a batch that is wanted now waits for a place on the GPU while other sessions of the process have all of them.
 const PATIENCE: Duration = Duration::from_millis(100);
 
+/// How long the process keeps other processes from the GPU without a break, and the break it makes then.
+const STRETCH: Duration = Duration::from_millis(400);
+const BREAK: Duration = Duration::from_millis(2);
+
 /// From this much work on (ms) a measured command buffer may take half of it only.
 pub const LARGE: f64 = 4.9;
 
@@ -208,6 +212,8 @@ pub struct Session {
     /// session: nothing more goes to the GPU.
     strict: bool,
     stop: Option<String>,
+    /// Until then the GPU is for other processes.
+    pause: Option<Instant>,
 }
 
 /// Whether a command buffer whose work may take `work` ms took longer than a measured one may: the delay any command
@@ -236,6 +242,7 @@ impl Session {
         }
         ctx.add_libraries(&[SPEC])?;
         concorde_gpu::take_lock();
+        concorde_gpu::release_lock_when_idle();
         Ok(Self::with(ctx, false))
     }
 
@@ -246,7 +253,7 @@ impl Session {
 
     fn with(ctx: MetalContext, twin: bool) -> Self {
         let strict = !twin && std::env::var_os("CONCORDE_SUPEROPT_USE").is_some();
-        Session { ctx, twin, slots: vec![], next: 1, used: Default::default(), most: [0; 5], strict, stop: None }
+        Session { ctx, twin, slots: vec![], next: 1, used: Default::default(), most: [0; 5], strict, stop: None, pause: None }
     }
 
     /// Puts a batch into the queue; `None` when all slots are taken.
@@ -313,12 +320,29 @@ impl Session {
         while let Some(i) = self.oldest(|s| matches!(s, State::Queued)) {
             let s = &self.slots[i];
             let work = bound::work_ms(s.kernel, s.cap, s.pool);
-            let place = if self.twin { None } else { Place::take().and_then(|p| Some((p, Beside::take(work)?))) };
+            let place = if self.twin { None } else { self.place(work) };
             if place.is_none() && !self.twin {
                 break;
             }
             self.slots[i].state = self.start(i, place);
+            if !self.twin {
+                // The lock goes back when the last batch that is on the GPU ends, whatever this process does then.
+                concorde_gpu::release_lock_when_idle();
+            }
         }
+    }
+
+    /// A place on the GPU for `work` ms, if there is one now: beside the process's other batches, and between those of
+    /// other processes. Batch after batch would keep these away for good: so after a [`STRETCH`] there is a [`BREAK`].
+    fn place(&mut self, work: f64) -> Option<(Place, Beside)> {
+        if concorde_gpu::lock_held().now > STRETCH {
+            self.pause = Some(Instant::now() + BREAK);
+        }
+        if self.pause.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        let place = (Place::take()?, Beside::take(work)?);
+        concorde_gpu::try_lock().then_some(place)
     }
 
     fn oldest(&self, which: impl Fn(&State) -> bool) -> Option<usize> {

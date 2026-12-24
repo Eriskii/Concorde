@@ -355,6 +355,11 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   side by side share the machine, and each one's time can hold the other's work, so a second one goes out only if the
   calculated work of both and one delay stay under 49 ms (`gpu_run::Beside`, counted for the whole process): small
   batches overlap, large ones take turns. The session waits for its buffers before it goes away.
+- **The GPU lock.** The process has it only while a batch of its own is on the GPU: it gives it back with the last one that
+  ends (`release_lock_when_idle` after every commit), so the CPU parts of the search keep nobody waiting. When its batches
+  follow each other without a gap it makes a break of 2 ms after 400 ms (`gpu_run::STRETCH`). It never waits for the lock
+  with a batch in hand (`try_lock`): a batch that finds the GPU taken for 100 ms is done by the CPU version.
+  `--superopt-stats` prints how long the process held the lock, in all and at a time.
 - **While measuring** (`CONCORDE_SUPEROPT_USE=1`, which also prints what each kernel took) every command buffer is compared
   with its own calculated work: the first one that takes longer than the delay + all of its work, or + half of it from 5
   ms of work on (`gpu_run::too_long`), ends the session. Nothing more goes to the GPU, and the CPU versions do the rest.

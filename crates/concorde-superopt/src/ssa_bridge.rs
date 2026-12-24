@@ -39,6 +39,7 @@ use crate::isa::{
 use crate::lemma_db::{CheckpointManager, LemmaDb, LemmaEntry, LemmaSource};
 use crate::mcts::{MctsCfg, search_mcts_with_gpu};
 use crate::obs_equiv::{ObsEquivCfg, search_obs_equiv_with_gpu};
+use crate::prover::Until;
 use crate::stoke_pt::{StokePtCfg, search_stoke_pt_with_gpu};
 use crate::synth::{SuperProveResult, prove_super_equiv_tiered, synthesize_algebraic};
 
@@ -2821,6 +2822,11 @@ impl PortfolioRunner {
         stop_flag: Option<&AtomicBool>,
     ) -> (Vec<SsaConePatch>, PortfolioStats) {
         let start = Instant::now();
+        // (Proofs on this thread. Those of the workers get a limit where they begin.)
+        let _until = match self.cfg.budget {
+            BudgetSpec::Duration(d) => Some(Until::new(start + d)),
+            BudgetSpec::Infinite => None,
+        };
         let mut stats = PortfolioStats::default();
         if self.cfg.budget.is_zero() || fns.is_empty() {
             return (Vec::new(), stats);
@@ -2944,6 +2950,7 @@ impl PortfolioRunner {
                         if is_stopped() || Instant::now() >= s0_deadline {
                             return;
                         }
+                        let _until = Until::new(s0_deadline);
                         let (ci, ref cand, cand_cost) = lemma_cands[li];
                         let cone = &active_cones[ci];
                         let outcome = match prove_super_equiv_tiered(&cone.orig, cand, sat_budget) {
@@ -3027,6 +3034,7 @@ impl PortfolioRunner {
                         if s1_rem.is_zero() {
                             return;
                         }
+                        let _until = Until::new(s1_deadline);
                         let eg_budget = self.slice_budget(start, s1_rem.min(Duration::from_millis(12)));
                         let ms = (eg_budget.as_millis() as u64).max(1);
                         let eg_cfg = if ms <= 6 { SaturationCfg::fast() } else { SaturationCfg::deep(ms) };
@@ -3207,6 +3215,7 @@ impl PortfolioRunner {
                         if rem.is_zero() {
                             return;
                         }
+                        let _until = Until::new(compound_deadline);
                         let ms = (rem.min(Duration::from_millis(10)).as_millis() as u64).max(1);
                         let eg_cfg = if ms <= 6 { SaturationCfg::fast() } else { SaturationCfg::deep(ms) };
                         let (cand, _st) =
@@ -3412,10 +3421,13 @@ impl PortfolioRunner {
                 let sat_budget = self.cfg.sat_conflict_budget;
                 let run_obs_this_cycle = cycle == tier_idx || cycle % 3 == 0;
 
+                // (A wave ends when its last worker does: no proof may outlast it by much.)
+                let wave_end = Instant::now() + self.slice_budget(start, Duration::from_millis(400));
                 pool.for_each_claimed(snapshots.len(), 2, |wi| {
                     if is_stopped() {
                         return;
                     }
+                    let _until = Until::new(wave_end);
                     let snap = &snapshots[wi];
                     let cone = &active_cones[snap.cone_idx];
                     let mut local_bank = snap.bank.clone();

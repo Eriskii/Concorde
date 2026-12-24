@@ -136,6 +136,8 @@ pub enum ShiftKind {
     Lsl = 0,
     Lsr = 1,
     Asr = 2,
+    /// Only for `and`, `orr`, `eor` and their negated forms.
+    Ror = 3,
 }
 
 /// ARM64 extended-register extension mode (`option[2:0]`) for `add/sub xd, xn, wm, ext [#imm3]`.
@@ -678,6 +680,11 @@ impl<'a> SelCx<'a> {
     /// Returns `true` if the ARM64 instruction defining `val` unconditionally zeroes all upper bits `>= bits`
     /// across the entire 64-bit physical register (eliminating redundant `uxtb`/`uxth`/`mov w, w`).
     fn is_known_zext(&self, val: Val, bits: u32) -> bool {
+        self.is_known_zext_within(val, bits, 4)
+    }
+
+    /// The same, looking through up to `depth` instructions that put clean values together.
+    fn is_known_zext_within(&self, val: Val, bits: u32, depth: u32) -> bool {
         if !val.is_valid() {
             return false;
         }
@@ -699,6 +706,21 @@ impl<'a> SelCx<'a> {
                 let w = ty.bits();
                 let sh = (imm as u32) & (w - 1);
                 w - sh <= bits
+            }
+            // Flags put together: `a < b && c < d`, `(a < b) != (a < c)`.
+            Inst::IntBin { ty: Ty::I8 | Ty::I16, op, lhs, rhs, .. } if depth > 0 => {
+                let clean = |v: Val| self.is_known_zext_within(v, bits, depth - 1);
+                match op {
+                    IntBinOp::And => clean(lhs) || clean(rhs),
+                    IntBinOp::Or | IntBinOp::Xor => clean(lhs) && clean(rhs),
+                    _ => false,
+                }
+            }
+            Inst::IntBinImm { ty: Ty::I8 | Ty::I16, op: IntBinOp::Or | IntBinOp::Xor, lhs, imm: 1, .. } if depth > 0 => {
+                self.is_known_zext_within(lhs, bits, depth - 1)
+            }
+            Inst::Select { ty: Ty::I8 | Ty::I16, tval, fval, .. } if depth > 0 => {
+                [tval, fval].iter().all(|&v| self.is_known_zext_within(v, bits, depth - 1))
             }
             Inst::ZExt { dst_ty, src_ty, .. } => dst_ty != Ty::I128 && src_ty.bits() <= bits,
             Inst::IntOvf { dst_ovf, .. } => val == dst_ovf,
@@ -734,6 +756,12 @@ impl<'a> SelCx<'a> {
         }
     }
 
+    /// The register to pass `val` in. Functions of this program ignore what is above an `I8` or `I16`; C functions,
+    /// which an import or a function pointer may be, count on zeros there (Apple's rule for ARM64).
+    fn arg_reg(&mut self, out: &mut Vec<MInst>, target: &CallTarget, val: Val, ty: Ty) -> VReg {
+        if matches!(target, CallTarget::Direct(_)) { self.vreg(val) } else { self.clean_narrow(out, val, ty, false) }
+    }
+
     /// Helper: returns `Some((src, ext))` if `inst` is a fusible 64-bit extend or low-bit mask (`ZExt`/`SExt` from
     /// `I8`/`I16`/`I32`, or `AndImm` with `0xFF`/`0xFFFF`/`0xFFFF_FFFF`) for ARM64 `add/sub xd, xn, wm, ext [#shift]`.
     #[inline]
@@ -757,6 +785,17 @@ impl<'a> SelCx<'a> {
                 0xFFFF_FFFF => Some((lhs, ExtKind::Uxtw)),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// The kind of shifted operand that `op` takes for the result of the shift `shift`.
+    fn operand_shift(op: IntBinOp, shift: IntBinOp) -> Option<ShiftKind> {
+        match shift {
+            IntBinOp::Shl => Some(ShiftKind::Lsl),
+            IntBinOp::LShr => Some(ShiftKind::Lsr),
+            IntBinOp::AShr => Some(ShiftKind::Asr),
+            IntBinOp::Ror if matches!(op, IntBinOp::And | IntBinOp::Or | IntBinOp::Xor) => Some(ShiftKind::Ror),
             _ => None,
         }
     }
@@ -1029,11 +1068,11 @@ impl<'a> SelCx<'a> {
                                 continue;
                             }
                         }
-                        // Try shifted-register ALU: `op(a, Shl/LShr/AShrImm(b, s))` (only 32/64-bit clean width).
+                        // Try shifted-register ALU: `op(a, Shl/LShr/AShr/RorImm(b, s))` (only 32/64-bit clean width).
                         if matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
                             if let Some(di) = self.single_use_in_block(*rhs, bi)
                                 && let Inst::IntBinImm { op: sop, imm, .. } = blk.insts[di]
-                                && matches!(sop, IntBinOp::Shl | IntBinOp::LShr | IntBinOp::AShr)
+                                && Self::operand_shift(*op, sop).is_some()
                                 && imm < ty.bits() as u64
                             {
                                 self.mark_fused(bi, di);
@@ -1042,7 +1081,7 @@ impl<'a> SelCx<'a> {
                             if *op != IntBinOp::Sub
                                 && let Some(di) = self.single_use_in_block(*lhs, bi)
                                 && let Inst::IntBinImm { op: sop, imm, .. } = blk.insts[di]
-                                && matches!(sop, IntBinOp::Shl | IntBinOp::LShr | IntBinOp::AShr)
+                                && Self::operand_shift(*op, sop).is_some()
                                 && imm < ty.bits() as u64
                             {
                                 self.mark_fused(bi, di);
@@ -1654,7 +1693,7 @@ impl<'a> SelCx<'a> {
                             return Some(());
                         }
                     }
-                    // 4. Shifted-register ALU (`add/sub/and/orr/eor rd, rn, rm, lsl/lsr/asr #s`)
+                    // 4. Shifted-register ALU (`add/sub/and/orr/eor rd, rn, rm, lsl/lsr/asr/ror #s`)
                     let alu_op = match op {
                         IntBinOp::Add => AluOp::Add,
                         IntBinOp::Sub => AluOp::Sub,
@@ -1664,12 +1703,7 @@ impl<'a> SelCx<'a> {
                     };
                     if let Some(di) = self.def_loc[rhs.index()].filter(|&(b, i)| b == bi && self.fused[b][i]).map(|(_, i)| i)
                         && let Inst::IntBinImm { op: sop, lhs: sl, imm, .. } = self.f.blocks[bi].insts[di]
-                        && let Some(sk) = match sop {
-                            IntBinOp::Shl => Some(ShiftKind::Lsl),
-                            IntBinOp::LShr => Some(ShiftKind::Lsr),
-                            IntBinOp::AShr => Some(ShiftKind::Asr),
-                            _ => None,
-                        }
+                        && let Some(sk) = Self::operand_shift(op, sop)
                     {
                         out.push(MInst::AluShift {
                             dst: d,
@@ -1685,12 +1719,7 @@ impl<'a> SelCx<'a> {
                     if op != IntBinOp::Sub
                         && let Some(di) = self.def_loc[lhs.index()].filter(|&(b, i)| b == bi && self.fused[b][i]).map(|(_, i)| i)
                         && let Inst::IntBinImm { op: sop, lhs: sl, imm, .. } = self.f.blocks[bi].insts[di]
-                        && let Some(sk) = match sop {
-                            IntBinOp::Shl => Some(ShiftKind::Lsl),
-                            IntBinOp::LShr => Some(ShiftKind::Lsr),
-                            IntBinOp::AShr => Some(ShiftKind::Asr),
-                            _ => None,
-                        }
+                        && let Some(sk) = Self::operand_shift(op, sop)
                     {
                         out.push(MInst::AluShift {
                             dst: d,
@@ -2345,8 +2374,9 @@ impl<'a> SelCx<'a> {
                                 arg_moves.push(CopyMove { dst: VReg::phys(r + 1), src: self.vhi(val), class: RegClass::Gpr });
                                 arg_gpr_mask |= (1u16 << r) | (1u16 << (r + 1));
                             } else {
-                                self.mf.set_hint(self.vreg(val), r);
-                                arg_moves.push(CopyMove { dst: VReg::phys(r), src: self.vreg(val), class: RegClass::Gpr });
+                                let src = self.arg_reg(out, &ci.target, val, ty);
+                                self.mf.set_hint(src, r);
+                                arg_moves.push(CopyMove { dst: VReg::phys(r), src, class: RegClass::Gpr });
                                 arg_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -3002,8 +3032,10 @@ impl<'a> SelCx<'a> {
                                 moves.push(CopyMove { dst: VReg::phys(r + 1), src: self.vhi(val), class: RegClass::Gpr });
                                 ret_gpr_mask |= (1u16 << r) | (1u16 << (r + 1));
                             } else {
-                                self.mf.set_hint(self.vreg(val), r);
-                                moves.push(CopyMove { dst: VReg::phys(r), src: self.vreg(val), class: RegClass::Gpr });
+                                // C callers count on zeros above an `I8` or `I16`.
+                                let src = self.clean_narrow(out, val, ty, false);
+                                self.mf.set_hint(src, r);
+                                moves.push(CopyMove { dst: VReg::phys(r), src, class: RegClass::Gpr });
                                 ret_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -3039,8 +3071,9 @@ impl<'a> SelCx<'a> {
                                 moves.push(CopyMove { dst: VReg::phys(r + 1), src: self.vhi(val), class: RegClass::Gpr });
                                 arg_gpr_mask |= (1u16 << r) | (1u16 << (r + 1));
                             } else {
-                                self.mf.set_hint(self.vreg(val), r);
-                                moves.push(CopyMove { dst: VReg::phys(r), src: self.vreg(val), class: RegClass::Gpr });
+                                let src = self.arg_reg(out, target, val, ty);
+                                self.mf.set_hint(src, r);
+                                moves.push(CopyMove { dst: VReg::phys(r), src, class: RegClass::Gpr });
                                 arg_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -3078,5 +3111,65 @@ impl<'a> SelCx<'a> {
             }
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AbiReg, Block, SsaFn};
+
+    /// `(a < b) != (a < c)` picks a value: the flags are clean bytes, and so is what `^` makes of them. A sum of two
+    /// bytes is not.
+    #[test]
+    fn flags_put_together_need_no_extension() {
+        let extensions = |op: IntBinOp| {
+            let mut f = SsaFn::new(0, "f".into());
+            let b = f.new_block();
+            let p: Vec<Val> = (0..3).map(|_| f.new_val(Ty::I64)).collect();
+            let v: Vec<Val> = (0..3).map(|_| f.new_val(Ty::I8)).collect();
+            let r = f.new_val(Ty::I64);
+            let mut insts: Vec<Inst> = Vec::new();
+            for (n, &dst) in p.iter().enumerate() {
+                insts.push(Inst::Param { dst, ty: Ty::I64, reg: AbiReg::Gpr(n as u8) });
+            }
+            insts.push(Inst::ICmp { dst: v[0], ty: Ty::I64, op: ICmpOp::ULt, lhs: p[0], rhs: p[1] });
+            insts.push(Inst::ICmp { dst: v[1], ty: Ty::I64, op: ICmpOp::ULt, lhs: p[0], rhs: p[2] });
+            insts.push(Inst::IntBin { dst: v[2], ty: Ty::I8, op, lhs: v[0], rhs: v[1] });
+            insts.push(Inst::Select { dst: r, ty: Ty::I64, cond: v[2], tval: p[1], fval: p[2] });
+            let term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+            f.blocks[b.index()] = Block { insts, term, ..Block::empty() };
+            f.verify().expect("valid");
+            let mf = select_fn(&f).expect("selected");
+            mf.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MInst::Extend { .. })).count()
+        };
+        assert_eq!([IntBinOp::Xor, IntBinOp::Or, IntBinOp::And, IntBinOp::Add].map(extensions), [0, 0, 0, 1]);
+    }
+
+    /// `a op (b rotated by 7)`: one instruction for `&`, `|` and `^`; additions take no rotated operand.
+    #[test]
+    fn rotated_operands() {
+        let shifts = |op: IntBinOp, first: bool| {
+            let mut f = SsaFn::new(0, "f".into());
+            let b = f.new_block();
+            let [x, y, t, r] = std::array::from_fn(|_| f.new_val(Ty::I32));
+            let insts = vec![
+                Inst::Param { dst: x, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: y, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+                Inst::IntBinImm { dst: t, ty: Ty::I32, op: IntBinOp::Ror, lhs: y, imm: 7 },
+                Inst::IntBin { dst: r, ty: Ty::I32, op, lhs: if first { t } else { x }, rhs: if first { x } else { t } },
+            ];
+            let term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, r)]);
+            f.blocks[b.index()] = Block { insts, term, ..Block::empty() };
+            f.verify().expect("valid");
+            let mf = select_fn(&f).expect("selected");
+            let all: Vec<_> = mf.blocks.iter().flat_map(|b| &b.insts).collect();
+            let rotated = |i: &MInst| matches!(i, MInst::AluShift { shift: ShiftKind::Ror, amt: 7, lhs, rhs, .. } if lhs != rhs);
+            (all.iter().filter(|i| rotated(i)).count(), all.iter().filter(|i| matches!(i, MInst::ShiftImm { .. })).count())
+        };
+        for op in [IntBinOp::And, IntBinOp::Or, IntBinOp::Xor] {
+            assert_eq!((shifts(op, false), shifts(op, true)), ((1, 0), (1, 0)), "{op:?}");
+        }
+        assert_eq!((shifts(IntBinOp::Add, false), shifts(IntBinOp::Sub, true)), ((0, 1), (0, 1)));
     }
 }

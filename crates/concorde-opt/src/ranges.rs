@@ -358,7 +358,15 @@ impl<'a> Walk<'a> {
             return Vec::new();
         }
         let mut sides: Vec<(Side, u32, i64)> = Vec::new();
+        let mut not_zero: Vec<u32> = Vec::new();
         let mut add = |ty: Ty, op: ICmpOp, l_: Val, r: Result<Val, u64>| {
+            if matches!(op, ICmpOp::Eq | ICmpOp::Ne)
+                && r == Err(0)
+                && let Some(i) = phis.iter().position(|p| p.dst == l_ && p.ty.bits() == ty.bits())
+                && !not_zero.contains(&(i as u32))
+            {
+                not_zero.push(i as u32);
+            }
             if op == ICmpOp::Eq || op.is_signed() {
                 return;
             }
@@ -396,7 +404,9 @@ impl<'a> Walk<'a> {
                 _ => {}
             }
         }
-        let mut out = Vec::new();
+        // A pointer that is asked for null each time: an iterator's, which never is.
+        let positive = |&i: &u32| Guess { left: Side::Zero, right: Side::Phi(i), c: -1, alive: true };
+        let mut out: Vec<Guess> = not_zero.iter().map(positive).collect();
         for (i, phi) in phis.iter().enumerate().filter(|(_, p)| p.ty.is_scalar_gpr()) {
             let me = Side::Phi(i as u32);
             if let Some(first) = first_of(self.forest, l, phi) {
@@ -827,7 +837,9 @@ impl<'a> Walk<'a> {
                     self.binary_of(b, i, dst, ty, op, x, y);
                 }
             }
-            Inst::IntUn { dst, ty, op: IntUnOp::Clz | IntUnOp::Popcnt, .. } => self.at_most(node(dst), ty.bits() as i128),
+            Inst::IntUn { dst, ty, op: IntUnOp::Clz | IntUnOp::Popcnt, .. } => {
+                self.at_most(node(dst), ty.bits() as i128)
+            }
             Inst::ICmp { dst, ty, op, lhs, rhs } => {
                 let r = self.decide(ty, op, lhs, Ok(rhs));
                 self.flag(b, i, dst, r);
@@ -852,12 +864,15 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Learns from a memory access that has run: its address is not null, and its end does not wrap around.
+    /// Learns from a memory access that has run: nothing can be accessed in the first and the last page of the address
+    /// space, so its address is not null, and neither it nor its end is on the other side of zero.
     fn accessed(&mut self, inst: &Inst) {
-        if let Inst::Load { ty, ptr, off: 0, .. } | Inst::Store { ty, ptr, off: 0, .. } = *inst {
+        if let Inst::Load { ty, ptr, off, .. } | Inst::Store { ty, ptr, off, .. } = *inst
+            && off.unsigned_abs() < 4096 - 64
+        {
             let p = self.t(ptr);
-            self.le((ZERO, 0), p, -1);
-            self.le(p, (ZERO, 0), (u64::MAX - ty.bytes() as u64) as i128);
+            self.le((ZERO, 0), p, -(1 - off.min(0) as i128));
+            self.le(p, (ZERO, 0), u64::MAX as i128 - (off + ty.bytes() as i32).max(0) as i128);
         }
     }
 
@@ -1514,6 +1529,47 @@ mod tests {
         assert_eq!(counted(Some(0), ICmpOp::ULe, 1), [false, false]);
         // A signed comparison says nothing about a length that may be negative as a signed number.
         assert_eq!(counted(None, ICmpOp::SLt, 1), [false, false]);
+    }
+
+    /// `loop { if p != null { sum += *p }; p += step; if p == null || i == n { break } }`, behind a test for null or not:
+    /// the tests of 1 and 3.
+    fn pointer(tested: bool, step: u64) -> Vec<bool> {
+        let (mut b, p) = Build::new(2, 6);
+        let zero = b.konst(0);
+        match tested {
+            true => b.br_imm(ICmpOp::Eq, p[0], 0, 5, 1),
+            false => b.jump(1),
+        }
+        b.to(1);
+        let (at, i, sum) = (b.phi(&[(0, p[0])]), b.phi(&[(0, zero)]), b.phi(&[(0, zero)]));
+        b.br_imm(ICmpOp::Eq, at, 0, 3, 2);
+        b.to(2);
+        let x = b.def(Ty::I64, |dst| Inst::Load { dst, ty: Ty::I64, ptr: at, off: 0 });
+        let more = b.bin(IntBinOp::Add, sum, x);
+        b.jump(3);
+        b.to(3);
+        let sum1 = b.phi(&[(1, sum), (2, more)]);
+        let next = b.imm(IntBinOp::Add, at, step);
+        b.br_imm(ICmpOp::Eq, next, 0, 5, 4);
+        b.to(4);
+        let i1 = b.imm(IntBinOp::Add, i, 1);
+        for (phi, v) in [(at, next), (i, i1), (sum, sum1)] {
+            b.arg(phi, 4, v);
+        }
+        b.br(ICmpOp::Ne, i1, p[1], 1, 5);
+        b.to(5);
+        b.ret(&[]);
+        // That it is always read is known once it is known not to be null.
+        ranges(&mut b.f);
+        folds(b, &[1, 3])
+    }
+
+    #[test]
+    fn a_pointer_that_was_not_null_and_is_read_stays_so() {
+        assert_eq!(pointer(true, 8), [true, true]);
+        // Further than what was read, it may wrap around to null.
+        assert_eq!(pointer(true, 16), [true, false]);
+        assert_eq!(pointer(false, 8), [false, false]);
     }
 
     /// `i = 0; while i < n { if c == 0 { i += a } else { i += b } }; check(i <= n)`: the branch of 5.

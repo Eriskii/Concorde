@@ -6,7 +6,7 @@ use crate::OptConfig;
 use crate::attrs::FnAttrs;
 use crate::check;
 use crate::ir::{
-    AbiReg, Block, BlockId, CallTarget, DomTree, ICmpOp, Inst, IntBinOp, Phi, SlotId, SsaFn,
+    AbiReg, Block, BlockId, CallTarget, DomTree, Inst, IntBinOp, Phi, SlotId, SsaFn,
     Terminator, Ty, Val,
 };
 use crate::mem_opt::{MemBase, PtrTable};
@@ -23,6 +23,7 @@ pub struct LoopOptStats {
     pub vectorized_loops: usize,
     pub bce_removed: usize,
     pub tce_applied: usize,
+    pub unrolled: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +36,11 @@ struct NaturalLoop {
 /// Discovers all natural loops (merged by header) and updates `Block::loop_depth` for `regalloc`.
 fn find_loops(f: &mut SsaFn) -> Vec<NaturalLoop> {
     find_loops_with_dom_preds(f).0
+}
+
+/// Sets [`Block::loop_depth`].
+pub fn set_loop_depths(f: &mut SsaFn) {
+    find_loops(f);
 }
 
 fn find_loops_with_dom_preds(f: &mut SsaFn) -> (Vec<NaturalLoop>, DomTree, Vec<Vec<BlockId>>) {
@@ -93,9 +99,11 @@ fn find_loops_with_dom_preds(f: &mut SsaFn) -> (Vec<NaturalLoop>, DomTree, Vec<V
     (loops, dom, preds)
 }
 
-/// Runs TCE, loop analysis (`loop_depth`), LICM, BCE, NEON auto-vectorization (`-O3`), and loop unrolling (`-O3`).
+/// [`run_with_attrs`] and [`finish`].
 pub fn run(f: &mut SsaFn, cfg: &OptConfig) -> LoopOptStats {
-    run_with_attrs(f, cfg, None)
+    let mut stats = run_with_attrs(f, cfg, None);
+    stats.changed |= finish(f, cfg);
+    stats
 }
 
 /// Runs TCE, loop analysis, attr-aware LICM (`READ_ONLY`/`NO_MEM` calls do not block load hoisting), BCE,
@@ -128,7 +136,13 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
         }
     }
 
-    // 2. Rotation: the test of a loop at its bottom. A bottom test knows what the body does, and what the body does is
+    // 2. One copy of the loop per state, where that leaves ordinary loops: above all, the first iteration on its own.
+    if cfg.opt_mode >= 2 {
+        let split = check::pass(f, "loop_opt.states", |f| crate::states::run(f, cfg.opt_mode, true));
+        stats.changed |= split > 0;
+    }
+
+    //    Rotation: the test of a loop at its bottom. A bottom test knows what the body does, and what the body does is
     //    known to happen, so more of it can move out.
     let rotated = cfg.opt_mode >= 2 && check::pass(f, "loop_opt.rotate", crate::rotate::run) > 0;
     if rotated {
@@ -169,16 +183,32 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
 
     // 6. Loops with a small, known number of iterations, from the inside out.
     for _ in 0..3 {
-        if check::pass(f, "loop_opt.unroll", |f| crate::unroll::full(f, cfg.opt_mode)) == 0 {
+        let n = check::pass(f, "loop_opt.unroll", |f| crate::unroll::full(f, cfg.opt_mode));
+        if n == 0 {
             break;
         }
+        stats.unrolled += n;
         stats.changed = true;
         crate::sccp::run(f);
     }
 
+    // Recompute final `Block::loop_depth` for `regalloc`.
+    let _ = find_loops(f);
+    stats
+}
+
+/// What is done to loops once, after the last round of everything else: it makes them hard to read for the passes above.
+pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
+    if cfg.opt_mode < 2 || f.blocks.is_empty() || f.inst_count() > MAX_LOOP_OPT_INSTS {
+        return false;
+    }
+    let mut stats = LoopOptStats::default();
     // 7. Induction-Variable Strength Reduction (`IVSR`, `-O2`/`-O3`/`-O4`):
     //    Replaces `Mul(iv, K)` with shadow induction variable `s = phi(init * K, s +/- step * K)`.
-    loops = find_loops(f);
+    let mut loops = find_loops(f);
+    if loops.is_empty() {
+        return false;
+    }
     if loops.len() <= MAX_LOOPS {
         let done: FxSet<u32> = f.vec_done.iter().map(|v| v.0).collect();
         let is_done = |b: &Block| !done.is_empty() && b.phis.iter().any(|p| done.contains(&p.dst.0));
@@ -193,17 +223,24 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
         crate::sccp::run(f);
     }
     f.vec_done = done;
+    stats.changed |= check::pass(f, "loop_opt.sums", crate::sums::run) > 0;
     decide(f, &mut stats);
+
+    //    Pointers for accesses that move along together.
+    let x64 = cfg.target.is_x86_64();
+    set_loop_depths(f);
+    stats.changed |= check::pass(f, "loop_opt.addresses", |f| crate::lsr::addresses(f, x64)) > 0;
 
     // 9. Countdown Trip-Counter Transform (`-O2`/`-O3`/`-O4`):
     //    Rewrites bottom-tested counted loops whose IV is dead in the body (`iv = phi(init, iv +/- 1);
     //    BrICmp(ULt|UGt|Ne, iv_next, limit)`) into `cnt = phi(trips, cnt - 1); BrICmpImm(Ne, cnt_next, 0)`,
     //    eliminating the loop-end compare (`add + cmp + b.lo` -> `sub + cbnz` / `subs + b.ne`).
-    stats.changed |= run_countdown_loops(f);
-
-    // Recompute final `Block::loop_depth` for `regalloc`.
+    stats.changed |= check::pass(f, "loop_opt.countdown", crate::lsr::countdown) > 0;
     let _ = find_loops(f);
-    stats
+
+    // 10. One copy of the loop per state, whatever the copies look like together (`loop_depth` stays what it was).
+    let split = check::pass(f, "loop_opt.machines", |f| crate::states::run(f, cfg.opt_mode, false));
+    stats.changed || split > 0
 }
 
 /// Moves computations to where they are needed and removes what value ranges decide. Returns whether blocks changed.
@@ -1568,463 +1605,10 @@ fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<
     any_changed
 }
 
-// ── 8. Countdown Trip-Counter Transform (`add + cmp + b.lo` -> `sub + cbnz` / `subs + b.ne`) ─────────────
-
-/// Rewrites bottom-tested single-latch counted loops whose induction variable `iv` is ONLY used by
-/// `iv_next = iv +/- 1` and the latch exit test `BrICmp(ULt|UGt|Ne, iv_next, limit)` into a countdown
-/// trip counter `cnt = phi(pre: trips, latch: cnt - 1); BrICmpImm(Ne, cnt_next, 0)`.
-fn run_countdown_loops(f: &mut SsaFn) -> bool {
-    crate::check::pass(f, "loop_opt.countdown", run_countdown_loops_pass)
-}
-
-fn run_countdown_loops_pass(f: &mut SsaFn) -> bool {
-    let (loops, dom, preds) = find_loops_with_dom_preds(f);
-    if loops.is_empty() || loops.len() > MAX_LOOPS {
-        return false;
-    }
-
-    #[derive(Clone, Copy)]
-    enum Bound {
-        Val(Val),
-        Imm(u64),
-    }
-
-    let extract_cmp = |f: &SsaFn, bb: BlockId| -> Option<(Ty, ICmpOp, Val, Bound, BlockId, BlockId, Option<Val>)> {
-        let blk = &f.blocks[bb.index()];
-        match blk.term {
-            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
-                Some((ty, op, lhs, Bound::Val(rhs), then_bb, else_bb, None))
-            }
-            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-                Some((ty, op, lhs, Bound::Imm(imm), then_bb, else_bb, None))
-            }
-            Terminator::BrIf { cond, then_bb, else_bb } => {
-                let (ty, op, lhs, rhs) = blk.insts.iter().rev().find_map(|i| match *i {
-                    Inst::ICmp { dst, ty, op, lhs, rhs } if dst == cond => Some((ty, op, lhs, Bound::Val(rhs))),
-                    Inst::ICmpImm { dst, ty, op, lhs, imm } if dst == cond => Some((ty, op, lhs, Bound::Imm(imm))),
-                    _ => None,
-                })?;
-                Some((ty, op, lhs, rhs, then_bb, else_bb, Some(cond)))
-            }
-            _ => None,
-        }
-    };
-
-    // Proves `init <u bound` (`!is_down`) or `init >u bound` (`is_down`) on entry to `hdr` from sole outside `pre`.
-    let proven_ordered =
-        |f: &SsaFn, pre: BlockId, hdr: BlockId, ty: Ty, is_down: bool, init: Val, bound: Bound| -> bool {
-            let mask = ty.mask_u64();
-            let init_c = find_const_val(f, init).map(|c| c & mask);
-            let lim_c = match bound {
-                Bound::Imm(c) => Some(c & mask),
-                Bound::Val(lv) => find_const_val(f, lv).map(|c| c & mask),
-            };
-            if let (Some(ic), Some(lc)) = (init_c, lim_c) {
-                return if is_down { ic > lc } else { ic < lc };
-            }
-            // Check direct branch in `pre -> hdr`, or `guard -> pre -> hdr` when `pre` has 1 pred & unconditional jump.
-            let mut check_edges: Vec<(BlockId, BlockId)> = vec![(pre, hdr)];
-            if matches!(f.blocks[pre.index()].term, Terminator::Jump(t) if t == hdr)
-                && preds[pre.index()].len() == 1
-            {
-                check_edges.push((preds[pre.index()][0], pre));
-            }
-            for (gbb, target) in check_edges {
-                let Some((gty, gop, glhs, grhs, tbb, ebb, _)) = extract_cmp(f, gbb) else {
-                    continue;
-                };
-                if gty != ty || tbb == ebb {
-                    continue;
-                }
-                let eff_op = if tbb == target {
-                    gop
-                } else if ebb == target {
-                    gop.invert()
-                } else {
-                    continue;
-                };
-                let rhs_is = |want: Bound| -> bool {
-                    match (grhs, want) {
-                        (Bound::Val(a), Bound::Val(b)) => a == b,
-                        (Bound::Imm(a), Bound::Imm(b)) => (a & mask) == (b & mask),
-                        (Bound::Val(a), Bound::Imm(b)) => find_const_val(f, a).map(|c| c & mask) == Some(b & mask),
-                        (Bound::Imm(a), Bound::Val(b)) => find_const_val(f, b).map(|c| c & mask) == Some(a & mask),
-                    }
-                };
-                let grhs_const = match grhs {
-                    Bound::Imm(c) => Some(c & mask),
-                    Bound::Val(v) => find_const_val(f, v).map(|c| c & mask),
-                };
-                if !is_down {
-                    // Want `init <u bound`.
-                    if eff_op == ICmpOp::ULt && glhs == init && rhs_is(bound) {
-                        return true;
-                    }
-                    if eff_op == ICmpOp::UGt
-                        && let Bound::Val(lv) = bound
-                        && glhs == lv
-                        && rhs_is(Bound::Val(init))
-                    {
-                        return true;
-                    }
-                    if init_c == Some(0)
-                        && let Bound::Val(lv) = bound
-                        && glhs == lv
-                    {
-                        match (eff_op, grhs_const) {
-                            (ICmpOp::Ne | ICmpOp::UGt, Some(0)) => return true,
-                            (ICmpOp::UGe, Some(c)) if c >= 1 => return true,
-                            _ => {}
-                        }
-                    }
-                } else {
-                    // Want `init >u bound`.
-                    if eff_op == ICmpOp::UGt && glhs == init && rhs_is(bound) {
-                        return true;
-                    }
-                    if eff_op == ICmpOp::ULt
-                        && let Bound::Val(lv) = bound
-                        && glhs == lv
-                        && rhs_is(Bound::Val(init))
-                    {
-                        return true;
-                    }
-                    if lim_c == Some(0) && glhs == init {
-                        match (eff_op, grhs_const) {
-                            (ICmpOp::Ne | ICmpOp::UGt, Some(0)) => return true,
-                            (ICmpOp::UGe, Some(c)) if c >= 1 => return true,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            false
-        };
-
-    let mut changed = false;
-
-    for lp in &loops {
-        if lp.latches.len() != 1 {
-            continue;
-        }
-        let hdr = lp.header;
-        let latch = lp.latches[0];
-        if !dom.is_reachable(hdr) || !dom.is_reachable(latch) {
-            continue;
-        }
-        let Some((ty, op, lhs, rhs, then_bb, else_bb, br_cond_val)) = extract_cmp(f, latch) else {
-            continue;
-        };
-        if !matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr) {
-            continue;
-        }
-        let (cont_op, exit_bb) = if then_bb == hdr && !lp.body.contains(&else_bb.0) {
-            (op, else_bb)
-        } else if else_bb == hdr && !lp.body.contains(&then_bb.0) {
-            (op.invert(), then_bb)
-        } else {
-            continue;
-        };
-
-        let mut cands: Vec<(Val, Bound, Option<bool>)> = Vec::new();
-        match (cont_op, rhs) {
-            (ICmpOp::ULt, b) => cands.push((lhs, b, Some(false))),
-            (ICmpOp::UGt, Bound::Val(rv)) => {
-                cands.push((rv, Bound::Val(lhs), Some(false)));
-                cands.push((lhs, Bound::Val(rv), Some(true)));
-            }
-            (ICmpOp::UGt, Bound::Imm(c)) => cands.push((lhs, Bound::Imm(c), Some(true))),
-            (ICmpOp::Ne, Bound::Val(rv)) => {
-                cands.push((lhs, Bound::Val(rv), None));
-                cands.push((rv, Bound::Val(lhs), None));
-            }
-            (ICmpOp::Ne, Bound::Imm(c)) => cands.push((lhs, Bound::Imm(c), None)),
-            _ => continue,
-        }
-
-        let mask = ty.mask_u64();
-        let neg_one = u64::MAX & mask;
-
-        // Build `def_block` snapshot for dominance / invariance checks.
-        let nv = f.val_ty.len();
-        let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
-        for (bi, blk) in f.blocks.iter().enumerate() {
-            let bid = BlockId(bi as u32);
-            for phi in &blk.phis {
-                def_block[phi.dst.index()] = Some(bid);
-            }
-            for inst in &blk.insts {
-                inst.for_each_def(|d| def_block[d.index()] = Some(bid));
-            }
-        }
-
-        for (iv_next, bound, dir_hint) in cands {
-            // Check `bound` (if SSA `Val`) is loop-invariant and dominates `hdr`.
-            let bound_def_bb = match bound {
-                Bound::Val(lv) => {
-                    let Some(db) = def_block[lv.index()] else { continue };
-                    if lp.body.contains(&db.0) || !dom.dominates(db, hdr) {
-                        continue;
-                    }
-                    Some(db)
-                }
-                Bound::Imm(_) => None,
-            };
-
-            // Find matching 2-arg header Phi `(pre: init, latch: iv_next)`.
-            let Some((phi_idx, iv, pre, init)) = f.blocks[hdr.index()].phis.iter().enumerate().find_map(|(pi, p)| {
-                if p.ty != ty || p.args.len() != 2 {
-                    return None;
-                }
-                if p.args[0] == (latch, iv_next) && !lp.body.contains(&p.args[1].0.0) {
-                    Some((pi, p.dst, p.args[1].0, p.args[1].1))
-                } else if p.args[1] == (latch, iv_next) && !lp.body.contains(&p.args[0].0.0) {
-                    Some((pi, p.dst, p.args[0].0, p.args[0].1))
-                } else {
-                    None
-                }
-            }) else {
-                continue;
-            };
-            if !dom.dominates(pre, hdr) {
-                continue;
-            }
-
-            // Locate `iv_next = iv +/- 1` inside `lp.body` dominating `latch`.
-            let Some(nb) = def_block[iv_next.index()] else { continue };
-            if !lp.body.contains(&nb.0) || !dom.dominates(nb, latch) {
-                continue;
-            }
-            let Some((step_ii, is_down)) =
-                f.blocks[nb.index()].insts.iter().enumerate().find_map(|(ii, inst)| {
-                    if let Inst::IntBinImm { dst, ty: ity, op: sop, lhs: a, imm } = *inst
-                        && dst == iv_next
-                        && ity == ty
-                        && a == iv
-                    {
-                        let m = imm & mask;
-                        match sop {
-                            IntBinOp::Add if m == 1 => Some((ii, false)),
-                            IntBinOp::Sub if m == 1 => Some((ii, true)),
-                            IntBinOp::Add if m == neg_one => Some((ii, true)),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })
-            else {
-                continue;
-            };
-
-            if let Some(expected) = dir_hint
-                && expected != is_down
-            {
-                continue;
-            }
-            // Skip loops already in canonical countdown form `cnt - 1 != 0`.
-            if is_down && cont_op == ICmpOp::Ne && matches!(bound, Bound::Imm(c) if (c & mask) == 0) {
-                continue;
-            }
-
-            // Require `iv` to have ONLY 1 use in the entire function (`iv_next = iv +/- 1`).
-            let mut iv_uses = 0usize;
-            let mut iv_next_bad_use = false;
-            let mut iv_next_has_outside_use = false;
-            for (bi, blk) in f.blocks.iter().enumerate() {
-                let bid = BlockId(bi as u32);
-                let in_loop = lp.body.contains(&(bi as u32));
-                for (pi, phi) in blk.phis.iter().enumerate() {
-                    for &(pred, v) in &phi.args {
-                        if v == iv {
-                            iv_uses += 1;
-                        }
-                        if v == iv_next {
-                            if in_loop {
-                                if !(bid == hdr && pi == phi_idx && pred == latch) {
-                                    iv_next_bad_use = true;
-                                }
-                            } else if pred == latch {
-                                iv_next_has_outside_use = true;
-                            } else {
-                                iv_next_bad_use = true;
-                            }
-                        }
-                    }
-                }
-                for inst in &blk.insts {
-                    let is_latch_cmp = bid == latch && br_cond_val.is_some() && inst.dst() == br_cond_val;
-                    inst.for_each_use(|v| {
-                        if v == iv {
-                            iv_uses += 1;
-                        }
-                        if v == iv_next {
-                            if in_loop {
-                                if !is_latch_cmp {
-                                    iv_next_bad_use = true;
-                                }
-                            } else if bound_def_bb.is_none_or(|db| dom.dominates(db, bid)) {
-                                iv_next_has_outside_use = true;
-                            } else {
-                                iv_next_bad_use = true;
-                            }
-                        }
-                    });
-                }
-                blk.term.for_each_use(|v| {
-                    if v == iv {
-                        iv_uses += 1;
-                    }
-                    if v == iv_next {
-                        if in_loop {
-                            if bid != latch || br_cond_val.is_some() {
-                                iv_next_bad_use = true;
-                            }
-                        } else if bound_def_bb.is_none_or(|db| dom.dominates(db, bid)) {
-                            iv_next_has_outside_use = true;
-                        } else {
-                            iv_next_bad_use = true;
-                        }
-                    }
-                });
-            }
-            if iv_uses != 1 || iv_next_bad_use {
-                continue;
-            }
-            // If `br_cond_val` is also used elsewhere, don't leave a stale `ICmp` on overwritten `iv_next`.
-            if let Some(cv) = br_cond_val {
-                let mut cv_uses = 0usize;
-                for blk in &f.blocks {
-                    for phi in &blk.phis {
-                        for &(_, v) in &phi.args {
-                            if v == cv {
-                                cv_uses += 1;
-                            }
-                        }
-                    }
-                    for inst in &blk.insts {
-                        inst.for_each_use(|v| {
-                            if v == cv {
-                                cv_uses += 1;
-                            }
-                        });
-                    }
-                    blk.term.for_each_use(|v| {
-                        if v == cv {
-                            cv_uses += 1;
-                        }
-                    });
-                }
-                if cv_uses != 1 {
-                    continue;
-                }
-            }
-
-            // Prove exact trip count: `Ne` is unconditionally modular-exact; `ULt`/`UGt` require `init <u/>u bound`.
-            if cont_op != ICmpOp::Ne && !proven_ordered(f, pre, hdr, ty, is_down, init, bound) {
-                continue;
-            }
-
-            // Materialize `trips` (and `limit_val` if needed for outside uses) at the end of `pre`!
-            let init_c = find_const_val(f, init).map(|c| c & mask);
-            let lim_c = match bound {
-                Bound::Imm(c) => Some(c & mask),
-                Bound::Val(lv) => find_const_val(f, lv).map(|c| c & mask),
-            };
-            let limit_val_opt = match bound {
-                Bound::Val(lv) => Some(lv),
-                Bound::Imm(c) if iv_next_has_outside_use || init_c.is_none() => {
-                    let cv = f.new_val(ty);
-                    f.blocks[pre.index()].insts.push(Inst::Const { dst: cv, ty, val: c & mask });
-                    Some(cv)
-                }
-                Bound::Imm(_) => None,
-            };
-            let trips = if !is_down && init_c == Some(0) && let Bound::Val(lv) = bound {
-                lv
-            } else if is_down && lim_c == Some(0) {
-                init
-            } else if let (Some(ic), Some(lc)) = (init_c, lim_c) {
-                let tc = if is_down { ic.wrapping_sub(lc) } else { lc.wrapping_sub(ic) } & mask;
-                let tv = f.new_val(ty);
-                f.blocks[pre.index()].insts.push(Inst::Const { dst: tv, ty, val: tc });
-                tv
-            } else {
-                let lv = limit_val_opt.unwrap();
-                let tv = f.new_val(ty);
-                let (s_lhs, s_rhs) = if is_down { (init, lv) } else { (lv, init) };
-                f.blocks[pre.index()].insts.push(Inst::IntBin {
-                    dst: tv,
-                    ty,
-                    op: IntBinOp::Sub,
-                    lhs: s_lhs,
-                    rhs: s_rhs,
-                });
-                tv
-            };
-
-            // Rewrite `hdr` Phi entry edge `(pre, init)` -> `(pre, trips)`, step -> `cnt - 1`, and latch -> `Ne 0`!
-            for (p, v) in &mut f.blocks[hdr.index()].phis[phi_idx].args {
-                if *p == pre {
-                    *v = trips;
-                }
-            }
-            f.blocks[nb.index()].insts[step_ii] = Inst::IntBinImm {
-                dst: iv_next,
-                ty,
-                op: IntBinOp::Sub,
-                lhs: iv,
-                imm: 1,
-            };
-            f.blocks[latch.index()].term = Terminator::BrICmpImm {
-                ty,
-                op: ICmpOp::Ne,
-                lhs: iv_next,
-                imm: 0,
-                then_bb: hdr,
-                else_bb: exit_bb,
-            };
-
-            // Replace any outside uses of `iv_next` with `limit_val` (proven equal upon loop exit).
-            if iv_next_has_outside_use {
-                let repl_v = limit_val_opt.unwrap();
-                for (bi, blk) in f.blocks.iter_mut().enumerate() {
-                    if lp.body.contains(&(bi as u32)) {
-                        continue;
-                    }
-                    for phi in &mut blk.phis {
-                        for (_, v) in &mut phi.args {
-                            if *v == iv_next {
-                                *v = repl_v;
-                            }
-                        }
-                    }
-                    for inst in &mut blk.insts {
-                        inst.remap_uses(|v| {
-                            if *v == iv_next {
-                                *v = repl_v;
-                            }
-                        });
-                    }
-                    blk.term.remap_uses(|v| {
-                        if *v == iv_next {
-                            *v = repl_v;
-                        }
-                    });
-                }
-            }
-
-            changed = true;
-            break;
-        }
-    }
-
-    changed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::ICmpOp;
     use crate::ir::{IntUnOp, OvfOp, VecBinOp, VecElem, VecUnOp};
     use crate::ir::AbiReg;
 

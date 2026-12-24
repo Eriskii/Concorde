@@ -38,6 +38,7 @@ impl<T> DisjointMut<T> {
 }
 
 pub mod attrs;
+pub mod classes;
 pub mod clone;
 pub mod cond;
 pub mod dump;
@@ -46,6 +47,7 @@ mod interp;
 #[cfg(test)]
 mod testgen;
 pub mod loops;
+pub mod lsr;
 pub mod ranges;
 pub mod rotate;
 pub mod scev;
@@ -71,10 +73,13 @@ pub mod sccp;
 pub mod sched_a64;
 pub mod sink;
 pub mod sroa;
+pub mod states;
+pub mod sums;
 pub mod timing;
+pub mod ub;
+mod verify;
 pub mod unroll;
 pub mod vectorize;
-mod verify;
 pub mod x64;
 
 pub use ir::{Block, BlockId, DomTree, Inst, Phi, SlotId, SsaFn, StackSlot, Terminator, Ty, Val};
@@ -578,7 +583,9 @@ where
         for r in 0..rounds {
             let mut ch = false;
             let skip_redundant_r0 = r == 0 && !modified_after_mid && s_tot == 0 && p_tot == 0;
-            if !skip_redundant_r0 {
+            let ub_ch = cfg.opt_mode >= 2 && check::pass(f, "ub", |f| ub::run(f, false));
+            ch |= ub_ch;
+            if !skip_redundant_r0 || ub_ch {
                 if !bisect.skip_sccp {
                     ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
                 }
@@ -606,6 +613,10 @@ where
                     post_mem_ch |= gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
                 }
             }
+            // `ranges` (in `gvn`) has used what unreachable arms say about their conditions.
+            if cfg.opt_mode >= 2 && check::pass(f, "ub.arms", |f| ub::run(f, true)) {
+                post_mem_ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
+            }
             dump::stage(f, "before loop_opt");
             let mut ls_changed = false;
             if !bisect.skip_loop_opt && cfg.opt_mode >= 2 {
@@ -615,6 +626,15 @@ where
                 bce_cnt.fetch_add(ls.bce_removed, Ordering::Relaxed);
                 tce_cnt.fetch_add(ls.tce_applied, Ordering::Relaxed);
                 dump::stage(f, "after loop_opt");
+                // An array on the stack that a loop went through may be read and written at known places now.
+                if ls.unrolled > 0 && !bisect.skip_sroa && !bisect.skip_mem2reg && f.slots.iter().any(|s| !s.dead) {
+                    if !bisect.skip_gvn {
+                        gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+                    }
+                    if sroa::run_with_attrs(f, fn_attrs_opt) > 0 {
+                        mem2reg::run(f);
+                    }
+                }
             }
             let post_gvn_ch = mem_ch || post_mem_ch || ls_changed;
             ch |= post_gvn_ch;
@@ -622,6 +642,9 @@ where
             if !ch || (!ls_changed && !post_mem_ch) || (!post_gvn_ch && f.blocks.len() == 1) {
                 break;
             }
+        }
+        if !bisect.skip_loop_opt {
+            need_final_cleanup |= loop_opt::finish(f, &cfg);
         }
         if cfg.opt_mode >= 2 && need_final_cleanup {
             if !bisect.skip_sccp {
@@ -633,6 +656,10 @@ where
         }
         if cfg.vectorize && cfg.opt_mode >= 2 && !f.is_cold {
             vectorize::run_straight(f, cfg.target);
+        }
+        // Last of all: nothing below reads what a comparison is about.
+        if cfg.opt_mode >= 2 && !f.is_cold {
+            classes::finish(f);
         }
         if !bisect.skip_layout {
             layout::order_blocks_with_cold(f, cold_fns_ref, imports_ref);

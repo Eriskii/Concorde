@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use concorde_bench::*;
 
 /// The programs of `kernels/`.
-const FILES: &str = "numeric,bytes,heap,vector";
+const FILES: &str = "numeric,bytes,heap,vector,loops";
 
 /// Per kernel: nanoseconds, cycles, instructions of one call.
 type Times = BTreeMap<String, [f64; 3]>;

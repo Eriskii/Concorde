@@ -1407,7 +1407,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// Whether scalar type `t` (peeling `#[repr(transparent)]` single non-ZST newtypes) is a signed integer.
-    fn is_signed_int_ty(&mut self, mut t: u32) -> bool {
+    pub(crate) fn is_signed_int_ty(&mut self, mut t: u32) -> bool {
         for _ in 0..8 {
             match self.cx.tkind(t) {
                 tk::INT => return true,

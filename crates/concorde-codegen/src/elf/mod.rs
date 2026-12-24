@@ -82,6 +82,7 @@ pub(super) const R_X86_64_TLSDESC: u64 = 36;
 
 pub(super) const STB_LOCAL: u8 = 0;
 pub(super) const STB_GLOBAL: u8 = 1;
+pub(super) const STB_WEAK: u8 = 2;
 pub(super) const STT_NOTYPE: u8 = 0;
 pub(super) const STT_OBJECT: u8 = 1;
 pub(super) const STT_FUNC: u8 = 2;
@@ -227,12 +228,11 @@ pub(super) fn gnu_hash(name: &[u8]) -> u32 {
     h
 }
 
-/// RAII guard restoring `OP_TLSADDR` ops rewritten for ELF TLS (Local-Exec or `.so` TLSDESC) back to their original `ModuleBuf` form,
-/// and optionally restoring any `.so`-incompatible Local-Exec `NativeFn` slots temporarily masked to stencil fallback.
+/// RAII guard restoring `OP_TLSADDR` ops rewritten for ELF TLS (Local-Exec or `.so` TLSDESC) back to their original `ModuleBuf` form.
+/// Optimized functions are left alone: `concorde-opt` emits the form the output needs (`OptConfig::elf_lib`).
 pub(super) struct TlsRestoreGuard<'a> {
     pub(super) m: &'a mut ModuleBuf,
     saved: Vec<(usize, Op)>,
-    saved_native: Vec<(usize, crate::ir::NativeFn)>,
     pub(super) tpoffs: Vec<u32>,
     pub(super) tlsdesc_slot_of: Vec<Option<usize>>,
 }
@@ -263,7 +263,7 @@ impl<'a> TlsRestoreGuard<'a> {
                 }
             }
         }
-        TlsRestoreGuard { m, saved, saved_native: Vec::new(), tpoffs, tlsdesc_slot_of: Vec::new() }
+        TlsRestoreGuard { m, saved, tpoffs, tlsdesc_slot_of: Vec::new() }
     }
 
     /// Lower Darwin `OP_TLSADDR` (`flags&7==0`, `a=tlv_idx`) to ELF `.so` TLSDESC (`flags&7==3`, `a=got_slot`),
@@ -331,29 +331,6 @@ impl<'a> TlsRestoreGuard<'a> {
             next_slot += 2;
         }
 
-        // In SharedLib (`.so`), any `NativeFn` that emitted 4-word Local-Exec/Darwin TLS instead of TLSDESC
-        // cleanly falls back to its 6-word TLSDESC stencil (if IR ops exist) while all non-TLS `NativeFn`s stay native!
-        let mut saved_native = Vec::new();
-        if n > 0 && !m.native_fns.is_empty() {
-            for (fi, slot) in m.native_fns.iter_mut().enumerate() {
-                if let Some(nf) = slot.as_ref() {
-                    let has_non_tlsdesc = nf.relocs.iter().any(|r| {
-                        matches!(
-                            r,
-                            crate::ir::NativeReloc::TlsAddr { .. }
-                                | crate::ir::NativeReloc::Arm64TlsLocalExec { .. }
-                                | crate::ir::NativeReloc::X64TlsLocalExec { .. }
-                        )
-                    });
-                    if has_non_tlsdesc {
-                        if let Some(taken) = slot.take() {
-                            saved_native.push((fi, taken));
-                        }
-                    }
-                }
-            }
-        }
-
         let mut saved = Vec::new();
         if !descs.is_empty() {
             let ops = &mut m.ops.as_mut_slice()[..n];
@@ -367,7 +344,7 @@ impl<'a> TlsRestoreGuard<'a> {
                 }
             }
         }
-        (TlsRestoreGuard { m, saved, saved_native, tpoffs: Vec::new(), tlsdesc_slot_of: slot_of }, descs)
+        (TlsRestoreGuard { m, saved, tpoffs: Vec::new(), tlsdesc_slot_of: slot_of }, descs)
     }
 }
 
@@ -378,11 +355,6 @@ impl Drop for TlsRestoreGuard<'_> {
         for &(i, orig) in &self.saved {
             if i < ops.len() {
                 ops[i] = orig;
-            }
-        }
-        for (fi, nf) in self.saved_native.drain(..) {
-            if fi < self.m.native_fns.len() {
-                self.m.native_fns[fi] = Some(nf);
             }
         }
     }
@@ -1016,10 +988,10 @@ mod tests {
                 Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
                 Op { code: OP_RET, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 },
                 // f1 (stencil_bridge, ops 2..6): stays stencil, calls f2 (ICF alias -> f3 NativeFn) & f3 (NativeFn)
-                Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
+                Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 16, b: 0 },
                 Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 2, b: 0 },
                 Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 3, b: 0 },
-                Op { code: OP_RET, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 },
+                Op { code: OP_RET, ty: 0, flags: 0, d: 0, a: 0, b: 0 },
                 // f3 (native_leaf, ops 6..8): canonical NativeFn; f2 shares ffo = 6 (pre-opt ICF alias!)
                 Op { code: OP_PROLOGUE, ty: 0, flags: 0, d: 0, a: 16, b: 0 },
                 Op { code: OP_RET, ty: TY_I64, flags: 0, d: 0, a: 0, b: 0 },

@@ -1,7 +1,8 @@
 //! optfuzz: random programs, built by rustc and by Concorde's optimizer: do both behave the same?
 //!
 //!     cargo run --release -p concorde-bench --bin optfuzz -- [--seeds 0:100] [--modes O1,O2,O3,Os,Oz]
-//!         [--targets arm64,x64] [--functions 30] [--runs 4] [--jobs 3] [--concorde PATH] [--out DIR] [--no-reduce]
+//!         [--targets arm64,x64,linux-arm64,linux-x64] [--functions 30] [--runs 4] [--jobs 3] [--concorde PATH] [--out DIR]
+//!         [--no-reduce]
 //!     ... --bin optfuzz -- --file F.rs [--modes O3] [--targets arm64] [--runs 30]     (check one program, find the pass)
 //!     ... --bin optfuzz -- --passes [--seeds 0:100] [--modes ..]     (every pass on made-up inputs, nothing is run)
 //!     ... --bin optfuzz -- --show SEED
@@ -42,7 +43,7 @@ const SEARCH_TIME: Duration = Duration::from_secs(4);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Way {
     mode: String,
-    target: String,
+    target: Target,
 }
 
 pub struct Tools {
@@ -140,15 +141,12 @@ impl Tools {
         if rc == Some(0) { Ok(read(&out)) } else { Err(format!("the reference ended with {rc:?}")) }
     }
 
-    /// The compiler on `dir/p.rs`. At -O4 always without the GPU: the superoptimizer's kernels have no bound on how
-    /// long they run (docs/GPU-SAFETY.md).
+    /// The compiler on `dir/p.rs`, at -O4 without the GPU.
     fn concorde(&self, dir: &Path, way: &Way) -> Command {
         let mut c = Command::new(&self.concorde);
-        c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target]);
+        c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target.triple]);
         c.arg(format!("-{}", way.mode)).env("CONCORDE_OPT_VERIFY", "1").env("CONCORDE_X64_CHECK", "1");
-        if way.mode == "O4" {
-            c.env("CONCORDE_UNITS", "no-gpu");
-        }
+        concorde_bench::no_gpu_for_superopt(&mut c, &way.mode);
         c
     }
 
@@ -176,12 +174,24 @@ impl Tools {
             let mut first: Option<(Option<i32>, String)> = None;
             let mut result = Ok(());
             for k in 0..runs {
-                let mut c = Command::new(&exe);
-                c.current_dir(dir).arg([0, 165, 255, 1][k % 4].to_string());
-                if k % 2 == 1 {
-                    c.env("MallocPreScribble", "1").env("MallocScribble", "1");
+                let stack = [0, 165, 255, 1][k % 4].to_string();
+                // (macOS's malloc, and glibc's.)
+                let heap = [("MallocPreScribble", "1"), ("MallocScribble", "1"), ("MALLOC_PERTURB_", "165")];
+                let env = if k % 2 == 1 { &heap[..] } else { &[] };
+                let mut c = way.target.command(&exe, dir, &[&stack], env, limit);
+                // (On another machine the program is stopped there; this is for ssh.)
+                let wait = if way.target.ssh.is_some() { limit + Duration::from_secs(10) } else { limit };
+                let mut rc = timed(&mut c, &out, wait);
+                if way.target.ssh.is_some() {
+                    // -1: ssh itself was killed (a launch crash of this Mac's); 128 + 9: the program's time was up.
+                    for _ in 0..4 {
+                        if rc == Some(-1) {
+                            rc = timed(&mut c, &out, wait);
+                        }
+                    }
+                    rc = rc.filter(|&rc| rc != 128 + 9);
                 }
-                let got = (timed(&mut c, &out, limit), read(&out));
+                let got = (rc, read(&out));
                 if let Some(first) = &first
                     && *first != got
                 {
@@ -227,7 +237,7 @@ impl Tools {
         let bad = |env: &Env| self.check(dir, way, env, want, runs).is_err_and(|f| same(&f));
         let one = |k: &'static str, v: String| vec![(k, v)];
         const NONE: &str = "4294967290";
-        let arch = if way.target.starts_with("x86") { "x64" } else { "arm64" };
+        let arch = if way.target.triple.starts_with("x86") { "x64" } else { "arm64" };
         if !bad(&vec![]) {
             return ("not again".into(), "the failure did not show again".into());
         }
@@ -296,14 +306,6 @@ fn search(most: usize, bad: impl Fn(usize) -> bool) -> usize {
     n
 }
 
-fn triple(t: &str) -> String {
-    match t {
-        "arm64" => HOST.into(),
-        "x64" => "x86_64-apple-darwin".into(),
-        t => t.into(),
-    }
-}
-
 fn main() {
     let functions: usize = arg("--functions", "30").parse().expect("--functions N");
     if has("--show") {
@@ -326,7 +328,7 @@ fn main() {
     let modes = arg("--modes", if file.is_empty() { "O1,O2,O3,Os,Oz" } else { "O3" });
     let ways: Vec<Way> = arg("--targets", "arm64")
         .split(',')
-        .flat_map(|t| modes.split(',').map(move |m| Way { mode: m.into(), target: triple(t) }))
+        .flat_map(|t| modes.split(',').map(move |m| Way { mode: m.into(), target: Target::new(t) }))
         .collect();
     if !file.is_empty() {
         exit(one_file(&tools, &out, Path::new(&file), &ways) as i32);
@@ -358,7 +360,7 @@ fn main() {
                     fails.clear();
                 }
                 for (way, f) in &fails {
-                    let name = format!("{seed}-{}-{}", way.target.split('-').next().unwrap(), way.mode);
+                    let name = format!("{seed}-{}-{}", way.target.name, way.mode);
                     let case = out.join(&name);
                     std::fs::create_dir_all(&case).expect("a case directory");
                     std::fs::write(case.join("p.rs"), program.text()).expect("a case");
@@ -377,7 +379,7 @@ fn main() {
     });
     let mut groups: BTreeMap<String, Vec<(u64, Way, Failure)>> = BTreeMap::new();
     for (seed, way, f) in found.into_iter().flatten() {
-        let case = out.join(format!("{seed}-{}-{}", way.target.split('-').next().unwrap(), way.mode));
+        let case = out.join(format!("{seed}-{}-{}", way.target.name, way.mode));
         groups.entry(read(&case.join("pass.txt"))).or_default().push((seed, way, f));
     }
     let bad: usize = groups.values().map(Vec::len).sum();
@@ -387,7 +389,7 @@ fn main() {
         println!("  {pass}: {}", cases.len());
         if !has("--no-reduce") {
             let (seed, way, _) = &cases[0];
-            let case = out.join(format!("{seed}-{}-{}", way.target.split('-').next().unwrap(), way.mode));
+            let case = out.join(format!("{seed}-{}-{}", way.target.name, way.mode));
             let small = reduce::reduce(&tools, generate::program(*seed, functions), way, &case);
             println!("    {} ({} lines)", case.join("reduced.rs").display(), small.lines().count());
         }
@@ -410,7 +412,7 @@ fn passes(tools: &Tools, out: &Path, seeds: &[u64], functions: usize, ways: &[Wa
                 println!("optfuzz: the GPU watchdog's file is set: stopped");
                 exit(1);
             }
-            let log = case.join(format!("{}-{}.txt", way.target.split('-').next().unwrap(), way.mode));
+            let log = case.join(format!("{}-{}.txt", way.target.name, way.mode));
             let inputs = format!("{}..{}", seed * INPUTS, (seed + 1) * INPUTS);
             let mut c = tools.concorde(&case, way);
             c.args(["-o", "built"]).env("CONCORDE_OPT_RUN", &inputs);
@@ -484,11 +486,11 @@ fn one_file(tools: &Tools, out: &Path, file: &Path, ways: &[Way]) -> bool {
     let mut any = false;
     for way in ways {
         match tools.check(&dir, way, &vec![], &want, tools.runs) {
-            Ok(()) => println!("ok {} {}", way.target, way.mode),
+            Ok(()) => println!("ok {} {}", way.target.name, way.mode),
             Err(f) => {
                 any = true;
                 let (pass, how) = tools.blame(&dir, way, &want, &f);
-                println!("{} {}: {} [{pass}] {how}\n  {}", way.target, way.mode, f.kind, f.what);
+                println!("{} {}: {} [{pass}] {how}\n  {}", way.target.name, way.mode, f.kind, f.what);
             }
         }
     }

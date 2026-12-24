@@ -1165,6 +1165,8 @@ enum DefInfo {
 fn record_def(inst: &Inst, defs: &mut [DefInfo]) {
     match *inst {
         Inst::Const { dst, ty, val } => defs[dst.index()] = DefInfo::Const(val & ty.mask_u64()),
+        // (The address of a weak import is null when the symbol is missing.)
+        Inst::GlobalAddr { kind: GlobalKind::ExtDataGot(_), .. } => {}
         Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
             defs[dst.index()] = DefInfo::NonZero;
         }
@@ -1773,6 +1775,7 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
 
         for inst in &f.blocks[bi].insts {
             match *inst {
+                Inst::GlobalAddr { kind: GlobalKind::ExtDataGot(_), .. } => {}
                 Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
                     global[dst.index()] = true;
                 }
@@ -10099,7 +10102,7 @@ mod tests {
         );
 
         // 2. x86_64 full backend (`x64::isel -> x64::regalloc -> x64::peep`):
-        let mut xf = crate::x64::isel::select_fn(&f).expect("x64 isel");
+        let mut xf = crate::x64::isel::select_fn(&f, &crate::x64::X64Target::LINUX).expect("x64 isel");
         crate::x64::regalloc::allocate(&mut xf);
         crate::x64::peep::run(&mut xf);
         let lp_x64 = &xf.blocks[b_lp.index()].insts;

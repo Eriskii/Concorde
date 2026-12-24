@@ -17,11 +17,12 @@ use crate::ir::{
     VecUnOp,
 };
 
+use super::X64Target;
 use super::mir::*;
 
 /// Selects `SsaFn` into x86_64 [`X64Func`]. Returns `None` cleanly on any unsupported ABI/construct so the
 /// driver falls back seamlessly to `concorde-codegen`'s x86_64 stencil emitter for that function.
-pub fn select_fn(f: &SsaFn) -> Option<X64Func> {
+pub fn select_fn(f: &SsaFn, target: &X64Target) -> Option<X64Func> {
     if f.blocks.is_empty() {
         return None;
     }
@@ -173,6 +174,7 @@ pub fn select_fn(f: &SsaFn) -> Option<X64Func> {
         entry_big_consts: FxMap::default(),
         hoisted_consts: Vec::new(),
         cur_bi: 0,
+        target: *target,
     };
 
     for bi in 0..n_blocks {
@@ -210,6 +212,7 @@ struct SelCx<'a> {
     entry_big_consts: FxMap<u64, X64Reg>,
     hoisted_consts: Vec<X64Inst>,
     cur_bi: usize,
+    target: X64Target,
 }
 
 impl<'a> SelCx<'a> {
@@ -290,6 +293,12 @@ impl<'a> SelCx<'a> {
             }
             _ => src,
         }
+    }
+
+    /// The register to pass `val` in. Functions of this program ignore what is above an `I8` or `I16`; C functions,
+    /// which an import or a function pointer may be, count on zeros there.
+    fn arg_reg(&mut self, out: &mut Vec<X64Inst>, target: &CallTarget, val: Val, ty: Ty) -> X64Reg {
+        if matches!(target, CallTarget::Direct(_)) { self.vreg(val) } else { self.clean_narrow(out, val, ty, false) }
     }
 
     /// Materializes a 64-bit/32-bit constant into a GPR, hoisting loop-invariant >32-bit 64-bit constants to the
@@ -1021,6 +1030,15 @@ impl<'a> SelCx<'a> {
         imm: u64,
     ) -> X64Cc {
         let masked = imm & ty.mask_u64();
+        if let Some(mem) = self.resolve_fused_load_mem(bi, lhs) {
+            // `fusible_mem_load` folds loads of these types only.
+            let size = if ty.is_64() { X64MemSize::U64 } else { X64MemSize::U32 };
+            if let Some(imm) = fit_i32(masked, ty.is_64()) {
+                out.push(X64Inst::CmpMemImm { size, mem, imm });
+                return X64Cc::from_icmp(op);
+            }
+            out.push(X64Inst::Load { dst: self.vreg(lhs), size, mem });
+        }
         if masked == 0 && matches!(op, ICmpOp::Eq | ICmpOp::Ne) {
             if let Some((db, di)) = self.def_loc[lhs.index()]
                 && db == bi
@@ -1130,7 +1148,27 @@ impl<'a> SelCx<'a> {
             }
             Inst::GlobalAddr { dst, kind } => {
                 if let GlobalKind::Tls(tlv) = kind {
-                    out.push(X64Inst::TlsAddr { dst: self.vreg(dst), tlv });
+                    let d = self.vreg(dst);
+                    if self.target.macos || self.target.lib {
+                        self.mf.has_calls = true;
+                        self.mf.set_hint(d, RAX);
+                        out.push(X64Inst::Call {
+                            target: if self.target.macos {
+                                X64CallTarget::Tlv(tlv)
+                            } else {
+                                X64CallTarget::TlsDesc(tlv)
+                            },
+                            arg_gpr_mask: 0,
+                            arg_xmm_mask: 0,
+                            ret_gpr_mask: 1 << RAX,
+                            ret_xmm_mask: 0,
+                            lpad: None,
+                            lpad_catch: false,
+                        });
+                        out.push(X64Inst::Mov { dst: d, src: X64Reg::phys(RAX), class: X64RegClass::Gpr });
+                    } else {
+                        out.push(X64Inst::TlsAddr { dst: d, tlv });
+                    }
                 } else {
                     out.push(X64Inst::GlobalAddr { dst: self.vreg(dst), kind });
                 }
@@ -2284,12 +2322,9 @@ impl<'a> SelCx<'a> {
                                 arg_gpr_mask |= (1u16 << r0) | (1u16 << r1);
                             } else {
                                 let &r = SYSV_ARG_GPRS.get(k as usize)?;
-                                self.mf.set_hint(self.vreg(val), r);
-                                arg_moves.push(X64CopyMove {
-                                    dst: X64Reg::phys(r),
-                                    src: self.vreg(val),
-                                    class: X64RegClass::Gpr,
-                                });
+                                let src = self.arg_reg(out, &ci.target, val, ty);
+                                self.mf.set_hint(src, r);
+                                arg_moves.push(X64CopyMove { dst: X64Reg::phys(r), src, class: X64RegClass::Gpr });
                                 arg_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -2961,12 +2996,10 @@ impl<'a> SelCx<'a> {
                                 ret_gpr_mask |= (1u16 << RAX) | (1u16 << RDX);
                             } else {
                                 let &r = SYSV_RET_GPRS.get(k as usize)?;
-                                self.mf.set_hint(self.vreg(val), r);
-                                ret_moves.push(X64CopyMove {
-                                    dst: X64Reg::phys(r),
-                                    src: self.vreg(val),
-                                    class: X64RegClass::Gpr,
-                                });
+                                // C callers count on zeros above an `I8` or `I16`.
+                                let src = self.clean_narrow(out, val, ty, false);
+                                self.mf.set_hint(src, r);
+                                ret_moves.push(X64CopyMove { dst: X64Reg::phys(r), src, class: X64RegClass::Gpr });
                                 ret_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -3018,11 +3051,8 @@ impl<'a> SelCx<'a> {
                                 arg_gpr_mask |= (1u16 << r0) | (1u16 << r1);
                             } else {
                                 let &r = SYSV_ARG_GPRS.get(k as usize)?;
-                                arg_moves.push(X64CopyMove {
-                                    dst: X64Reg::phys(r),
-                                    src: self.vreg(val),
-                                    class: X64RegClass::Gpr,
-                                });
+                                let src = self.arg_reg(out, &target, val, ty);
+                                arg_moves.push(X64CopyMove { dst: X64Reg::phys(r), src, class: X64RegClass::Gpr });
                                 arg_gpr_mask |= 1u16 << r;
                             }
                         }
@@ -3134,7 +3164,7 @@ mod tests {
         f.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, b1_res)]);
         f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sel)]);
 
-        let mf = select_fn(&f).expect("x64 isel must succeed");
+        let mf = select_fn(&f, &X64Target::MACOS).expect("x64 isel must succeed");
         let b0_insts = &mf.blocks[0].insts;
         // Verify SysV entry params map to `RDI, RSI, RDX`.
         assert!(matches!(
@@ -3207,7 +3237,7 @@ mod tests {
         ];
         f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
 
-        let mf = select_fn(&f).expect("x64 isel must succeed");
+        let mf = select_fn(&f, &X64Target::MACOS).expect("x64 isel must succeed");
         assert!(
             mf.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::JmpTable { targets, .. } if targets.len() == 6)),
             "6 dense cases must emit JmpTable"
@@ -3253,7 +3283,7 @@ mod tests {
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
 
-        let mf = select_fn(&f).expect("x64 isel");
+        let mf = select_fn(&f, &X64Target::MACOS).expect("x64 isel");
         let ins = &mf.blocks[0].insts;
         assert!(
             !ins.iter().any(|i| matches!(i, X64Inst::Extend { .. })),

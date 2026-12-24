@@ -18,8 +18,8 @@
 use concorde_cpu::FxMap;
 
 use super::mir::{
-    CALLEE_SAVED_GPR_MASK, CALLER_SAVED_GPR_MASK, RBP, RCX, RSP, SCRATCH_GPR, X64AluOp, X64CallTarget, X64Cc, X64Func,
-    X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64ShiftOp, X64UnaryOp,
+    CALLEE_SAVED_GPR_MASK, CALLER_SAVED_GPR_MASK, RBP, RCX, RSP, SCRATCH_GPR, SCRATCH_XMM, X64AluOp, X64CallTarget, X64Cc,
+    X64Func, X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64ShiftOp, X64UnaryOp,
 };
 
 /// True if `inst` consumes EFLAGS set by an earlier instruction.
@@ -34,6 +34,50 @@ fn reads_flags(inst: &X64Inst) -> bool {
             | X64Inst::CMov { .. }
             | X64Inst::AdcSbb { .. }
     )
+}
+
+/// Whether the flags as they are before `rest` are read. Instructions that move values can stand between the one that
+/// sets the flags and the one that reads them (`add`, `mov`, `adc`), so this looks as far as the next one that
+/// certainly sets all of them. No flag lives across blocks.
+fn flags_read(rest: &[X64Inst]) -> bool {
+    for inst in rest {
+        if reads_flags(inst) {
+            return true;
+        }
+        if inst.is_terminator()
+            || matches!(
+                inst,
+                X64Inst::Alu { .. }
+                    | X64Inst::AluImm { .. }
+                    | X64Inst::AluMem { .. }
+                    | X64Inst::Cmp { .. }
+                    | X64Inst::CmpImm { .. }
+                    | X64Inst::CmpMem { .. }
+                    | X64Inst::CmpMemImm { .. }
+                    | X64Inst::Test { .. }
+                    | X64Inst::TestImm { .. }
+                    | X64Inst::UComi { .. }
+                    | X64Inst::Call { .. }
+            )
+        {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether everything that reads the flags as they are before `rest` asks for a condition `ok` accepts.
+fn flag_readers_all(rest: &[X64Inst], ok: impl Fn(X64Cc) -> bool) -> bool {
+    for (i, inst) in rest.iter().enumerate() {
+        if reads_flags(inst) {
+            if !consumed_cc(inst).is_some_and(&ok) {
+                return false;
+            }
+        } else if !flags_read(&rest[i..]) {
+            return true;
+        }
+    }
+    true
 }
 
 /// True if `Alu`/`AluImm` with `op` sets every flag needed by `cc` identically to `test dst, dst` (`ZF, SF, OF=0, CF=0`).
@@ -63,8 +107,9 @@ fn invalidate_state(
     zext32_gprs: &mut u16,
     spill_cache: &mut FxMap<i32, (X64Reg, X64MemSize)>,
 ) {
-    let mut gpr_mask = inst.clobber_gpr_mask();
-    let mut xmm_mask = inst.clobber_xmm_mask();
+    let scratch = inst.scratch_use();
+    let mut gpr_mask = inst.clobber_gpr_mask() | (scratch.0 as u16) << SCRATCH_GPR;
+    let mut xmm_mask = inst.clobber_xmm_mask() | (scratch.1 as u16) << SCRATCH_XMM;
 
     let is_xmm_def = matches!(
         inst,
@@ -191,7 +236,7 @@ fn preserves_flags(inst: &X64Inst) -> bool {
 
 /// True if `inst` reads or writes physical GPR `r` (either explicitly or via implicit clobbers).
 fn inst_touches_gpr(inst: &X64Inst, r: u8) -> bool {
-    if (inst.clobber_gpr_mask() & (1u16 << r)) != 0 {
+    if (inst.clobber_gpr_mask() & (1u16 << r)) != 0 || (r == SCRATCH_GPR && inst.scratch_use().0) {
         return true;
     }
     let mut hit = false;
@@ -284,7 +329,7 @@ fn x64_is_xmm_def(inst: &X64Inst) -> bool {
 
 #[inline]
 fn x64_gpr_def_mask(inst: &X64Inst) -> u16 {
-    let mut mask = inst.clobber_gpr_mask();
+    let mut mask = inst.clobber_gpr_mask() | (inst.scratch_use().0 as u16) << SCRATCH_GPR;
     if let X64Inst::Call { ret_gpr_mask, .. } = *inst {
         mask |= ret_gpr_mask;
     } else if !x64_is_xmm_def(inst) {
@@ -531,6 +576,7 @@ fn rewrite_safe_gpr_uses_x64(inst: &mut X64Inst, copy_src: &[u8; 16]) {
             sub(lhs);
             sub_mem(mem);
         }
+        X64Inst::CmpMemImm { mem, .. } => sub_mem(mem),
         X64Inst::Cmp { lhs, rhs, .. }
         | X64Inst::Test { lhs, rhs, .. }
         | X64Inst::MemCpy { dst: lhs, src: rhs, .. }
@@ -779,7 +825,7 @@ fn run_backward_mov_pass_x64(insts: &mut [X64Inst], bi: usize, live_in_gpr: &[u1
                     && (live_gpr & (1u16 << r.phys_num())) == 0
                     && let X64Inst::SetCc { dst, cc: set_cc } = insts[i - 2]
                     && dst == r
-                    && insts[i + 1..].iter().find(|x| !matches!(x, X64Inst::Nop)).is_none_or(|nx| !reads_flags(nx))
+                    && !flags_read(&insts[i + 1..])
                 {
                     let new_cc = if cc == X64Cc::Ne { set_cc } else { set_cc.invert() };
                     insts[i - 2] = X64Inst::Nop;
@@ -868,7 +914,7 @@ fn run_backward_mov_pass_x64(insts: &mut [X64Inst], bi: usize, live_in_gpr: &[u1
                     && dst != X64Reg::phys(RCX)
                     && lhs != X64Reg::phys(RCX)
                     && (live_gpr & (1u16 << RCX)) == 0
-                    && insts[i + 1..].iter().find(|x| !matches!(x, X64Inst::Nop)).is_none_or(|nx| !reads_flags(nx)) =>
+                    && !flags_read(&insts[i + 1..]) =>
             {
                 // x86_64 `shl/shr/sar/rol/ror r, cl` hardware-masks `cl` to 5 bits (32-bit) or 6 bits (64-bit).
                 // When `rcx` and EFLAGS are dead after `ShiftCl`, delete a redundant `and ecx, 0x1f/0x3f`
@@ -1247,7 +1293,7 @@ pub fn run(mf: &mut X64Func) {
 
         for idx in 0..n_old {
             let mut inst = old[idx].clone();
-            let next_reads_flags = old.get(idx + 1).is_some_and(reads_flags);
+            let next_reads_flags = flags_read(&old[idx + 1..]);
 
             // 1. Delete `Nop`, self-moves (`Mov(r, r)`), and no-op `Lea(r, [r + 0])`.
             if matches!(inst, X64Inst::Nop) {
@@ -1494,8 +1540,8 @@ pub fn run(mf: &mut X64Func) {
             if let X64Inst::TestImm { is64: true, lhs, imm } = inst
                 && imm >= 0
                 && let Some(next_inst) = old.get(idx + 1)
-                && matches!(consumed_cc(next_inst), Some(X64Cc::E | X64Cc::Ne))
-                && !old.get(idx + 2).is_some_and(reads_flags)
+                && consumed_cc(next_inst).is_some()
+                && flag_readers_all(&old[idx + 1..], |cc| matches!(cc, X64Cc::E | X64Cc::Ne))
             {
                 inst = X64Inst::TestImm { is64: false, lhs, imm };
             } else if let X64Inst::CmpImm { is64: true, lhs, imm } = inst
@@ -1503,11 +1549,10 @@ pub fn run(mf: &mut X64Func) {
                 && lhs.is_phys()
                 && (zext32_gprs & (1 << lhs.phys_num())) != 0
                 && let Some(next_inst) = old.get(idx + 1)
-                && matches!(
-                    consumed_cc(next_inst),
-                    Some(X64Cc::E | X64Cc::Ne | X64Cc::B | X64Cc::Be | X64Cc::A | X64Cc::Ae)
-                )
-                && !old.get(idx + 2).is_some_and(reads_flags)
+                && consumed_cc(next_inst).is_some()
+                && flag_readers_all(&old[idx + 1..], |cc| {
+                    matches!(cc, X64Cc::E | X64Cc::Ne | X64Cc::B | X64Cc::Be | X64Cc::A | X64Cc::Ae)
+                })
             {
                 inst = X64Inst::CmpImm { is64: false, lhs, imm };
             }
@@ -1517,13 +1562,14 @@ pub fn run(mf: &mut X64Func) {
             if let X64Inst::Test { is64, lhs, rhs } = inst
                 && lhs == rhs
                 && let Some(next_inst) = old.get(idx + 1)
-                && let Some(cc) = consumed_cc(next_inst)
-                && !old.get(idx + 2).is_some_and(reads_flags)
+                && consumed_cc(next_inst).is_some()
             {
                 let redundant = match out.last() {
                     Some(&X64Inst::Alu { dst, is64: a64, op, .. })
                     | Some(&X64Inst::AluImm { dst, is64: a64, op, .. }) => {
-                        dst == lhs && a64 == is64 && alu_flags_cover_cc(op, cc)
+                        dst == lhs
+                            && a64 == is64
+                            && flag_readers_all(&old[idx + 1..], |cc| alu_flags_cover_cc(op, cc))
                     }
                     _ => false,
                 };
@@ -2157,6 +2203,7 @@ fn prep_entry_shrink_wrap_x64(mf: &mut X64Func) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::SlotId;
     use crate::x64::mir::{RAX, RCX, RDX, X64Block};
 
     fn make_func(blocks: Vec<X64Block>) -> X64Func {
@@ -2176,6 +2223,77 @@ mod tests {
             has_fp: false,
             frameless: true,
         }
+    }
+
+    #[test]
+    fn constant_is_reloaded_after_an_expansion_that_uses_the_scratch_register() {
+        let five = X64Inst::MovImm { dst: X64Reg::phys(SCRATCH_GPR), is64: true, val: 5 };
+        let store = |off| X64Inst::Store {
+            src: X64Reg::phys(SCRATCH_GPR),
+            size: X64MemSize::U64,
+            mem: X64Mem::BaseDisp { base: X64Reg::phys(RDX), disp: off },
+        };
+        let run_with = |middle: X64Inst| {
+            let mut mf = make_func(vec![X64Block {
+                insts: vec![five.clone(), store(0), middle, five.clone(), store(8), X64Inst::Ret { ret_gpr_mask: 0, ret_xmm_mask: 0 }],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: false,
+            }]);
+            run(&mut mf);
+            mf.blocks[0].insts.iter().filter(|i| matches!(i, X64Inst::MovImm { val: 5, .. })).count()
+        };
+        let copy = X64Inst::MemCpy { dst: X64Reg::phys(RAX), src: X64Reg::phys(RCX), len: 5 };
+        assert_eq!(run_with(copy), 2);
+        assert_eq!(run_with(X64Inst::SlotCopy { dst_slot: SlotId(0), dst_off: 0, src_slot: SlotId(1), src_off: 0, len: 5 }), 2);
+        assert_eq!(run_with(X64Inst::Test { is64: true, lhs: X64Reg::phys(RAX), rhs: X64Reg::phys(RAX) }), 1);
+    }
+
+    /// `lea` sets no flags: the carry of a 128-bit addition was lost when a copy stood between `add` and `adc`.
+    #[test]
+    fn an_addition_whose_carry_is_read_later_stays_an_addition() {
+        use crate::x64::mir::{R8, RDI, RSI};
+        let r = |n| X64Reg::phys(n);
+        let mov = |dst, src| X64Inst::Mov { dst, src, class: X64RegClass::Gpr };
+        let sum = |carry_read: bool| {
+            let mut insts = vec![
+                mov(r(RAX), r(RDI)),
+                X64Inst::Alu { dst: r(RAX), is64: true, op: X64AluOp::Add, lhs: r(RAX), rhs: r(RDX) },
+                mov(r(R8), r(RSI)),
+            ];
+            insts.push(if carry_read {
+                X64Inst::AdcSbb { dst: r(R8), is64: true, is_sub: false, lhs: r(R8), rhs: r(RCX) }
+            } else {
+                X64Inst::Alu { dst: r(R8), is64: true, op: X64AluOp::Xor, lhs: r(R8), rhs: r(RCX) }
+            });
+            insts.push(mov(r(RDX), r(R8)));
+            insts.push(X64Inst::Ret { ret_gpr_mask: 1 << RAX | 1 << RDX, ret_xmm_mask: 0 });
+            let mut mf = make_func(vec![X64Block { insts, succs: vec![], loop_depth: 0, is_cold: false }]);
+            run(&mut mf);
+            mf.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::Lea { .. }))
+        };
+        assert!(!sum(true));
+        assert!(sum(false));
+    }
+
+    /// `sub` and `test` agree on zero and sign but not on the other conditions, whichever reader asks for them.
+    #[test]
+    fn a_test_stays_if_any_reader_needs_more_than_the_subtraction_sets() {
+        let r = |n| X64Reg::phys(n);
+        let tests_left = |second: X64Cc| {
+            let insts = vec![
+                X64Inst::AluImm { dst: r(RCX), is64: true, op: X64AluOp::Sub, lhs: r(RCX), imm: 1 },
+                X64Inst::Test { is64: true, lhs: r(RCX), rhs: r(RCX) },
+                X64Inst::SetCc { dst: r(RAX), cc: X64Cc::E },
+                X64Inst::SetCc { dst: r(RDX), cc: second },
+                X64Inst::Ret { ret_gpr_mask: 1 << RAX | 1 << RCX | 1 << RDX, ret_xmm_mask: 0 },
+            ];
+            let mut mf = make_func(vec![X64Block { insts, succs: vec![], loop_depth: 0, is_cold: false }]);
+            run(&mut mf);
+            mf.blocks[0].insts.iter().filter(|i| matches!(i, X64Inst::Test { .. })).count()
+        };
+        assert_eq!(tests_left(X64Cc::S), 0);
+        assert_eq!(tests_left(X64Cc::Le), 1);
     }
 
     #[test]
@@ -2581,7 +2699,7 @@ mod tests {
             default: def,
             cases,
         };
-        let mf_sw = super::super::isel::select_fn(&s).expect("x64 isel sparse switch");
+        let mf_sw = super::super::isel::select_fn(&s, &super::super::X64Target::MACOS).expect("x64 isel sparse switch");
         assert!(
             mf_sw.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::Jcc { cc: X64Cc::B, .. })),
             "8-case sparse x64 switch must lower via O(log N) binary search (jb): {:?}",

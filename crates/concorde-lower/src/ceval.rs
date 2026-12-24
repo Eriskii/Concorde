@@ -178,6 +178,7 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
     m.rodata_items.clear();
     m.data.clear();
     m.imports.clear();
+    m.weak_imports.clear();
     m.dylibs.clear();
     m.import_lib.clear();
     m.relocs.clear();

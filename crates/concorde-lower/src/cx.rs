@@ -201,6 +201,9 @@ pub struct Cx<'a> {
     pub dirty_locs: Option<Box<DirtyLocs>>,
 }
 
+/// The attribute of std's functions and closures that take the overflow checks of the crate that instantiates them.
+pub(crate) const INHERIT_OVF: &str = "rustc_inherit_overflow_checks";
+
 /// Precomputed O(1) per-crate table built once per build from `(user_krate, user_ovf, libs)`.
 pub struct KrateTable {
     /// `0` = external/std crate; `1` = user/lib crate with `overflow_checks = false`;
@@ -858,11 +861,9 @@ impl<'a> Cx<'a> {
     /// crate does (`-C overflow-checks`) or the body carries `#[rustc_inherit_overflow_checks]` (std's `Add::add` of
     /// the integers, `Step::forward`, the closures of `Sum` and `Product`: the crate that generates them, the user's
     /// here, keeps or drops those checks), and always in consts and statics. Without `-C overflow-checks`, the user
-    /// crate's functions and closures and std's inheriting ones wrap; std's others check as in a debug build (built
-    /// without overflow checks, rustc's std wraps there too: a difference only for std code that overflows).
+    /// crate's functions and closures and std's inheriting ones wrap; std's others follow `Cx::std_ovf`.
     pub fn overflow_checks(&mut self, key: &Key) -> bool {
         use crate::inst::kind;
-        const INHERIT: &str = "rustc_inherit_overflow_checks";
         // The user crate's `-C overflow-checks`, or a library's own (`Env::libs`); `None` for std's crates.
         let own = |cx: &Self, def: u32| cx.user_crate_ovf(cx.f.krate.get(def as usize).copied().unwrap_or(u32::MAX));
         // The instantiating crate's (`Key::inh`: a library whose setting is not the user crate's).
@@ -874,7 +875,7 @@ impl<'a> Cx<'a> {
                 }
                 match own(self, key.def) {
                     Some(o) => o,
-                    None => ctx || !self.has_attr(key.def, INHERIT),
+                    None => self.std_ovf(ctx, |cx| Some(cx.has_attr(key.def, INHERIT_OVF))),
                 }
             }
             kind::CLOSURE | kind::CORO | kind::CORO_MOVE => {
@@ -882,34 +883,45 @@ impl<'a> Cx<'a> {
                 if let Some(o) = own(self, owner) {
                     return o;
                 }
-                if ctx {
-                    return true;
-                }
-                // The attribute on the closure expression (`#[rustc_inherit_overflow_checks] |a, b| a + b`): the
-                // parser makes an expression's outer attributes the leaves right before it in its parent.
-                let Ok(tb) = self.body_of(owner) else { return true };
-                let Some(&old) = tb.body.old.get(node as usize) else { return true };
-                let Some(prov) = self.prov.as_ref() else { return true };
-                let a = &prov.ex.arena;
-                let Some(&p) = a.parent.get(old as usize) else { return true };
-                if p as usize >= a.len() {
-                    return true;
-                }
-                let mut attrs = false;
-                for c in a.children(p as usize) {
-                    if c == old as usize {
-                        return !attrs;
-                    }
-                    if a.kind(c) != concorde_syntax::ast::ATTR {
-                        attrs = false;
-                    } else if self.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == INHERIT) {
-                        attrs = true;
-                    }
-                }
-                true
+                self.std_ovf(ctx, |cx| cx.closure_inherits_ovf(owner, node))
             }
             _ => true,
         }
+    }
+
+    /// Whether a function or closure of std's crates checks its arithmetic, where the crate that instantiates it has
+    /// the overflow checks `ctx`. One that carries `#[rustc_inherit_overflow_checks]` (`inherits`) follows that crate.
+    /// The others wrap in an optimized build, as in the std rustc ships (built without overflow checks), and check in a
+    /// debug build (where rustc's still wrap: a difference only for std code that overflows). It checks if `inherits`
+    /// cannot tell.
+    pub(crate) fn std_ovf(&mut self, ctx: bool, inherits: impl FnOnce(&mut Self) -> Option<bool>) -> bool {
+        // The attribute matters only where the two rules differ: looked up only there.
+        if ctx != self.optimize() { ctx } else { inherits(self).is_none_or(|i| i == ctx) }
+    }
+
+    /// Whether the closure expression `node` of `owner`'s body carries `#[rustc_inherit_overflow_checks]`, if known
+    /// (`#[rustc_inherit_overflow_checks] |a, b| a + b`): the parser makes an expression's outer attributes the leaves
+    /// right before it in its parent.
+    fn closure_inherits_ovf(&mut self, owner: u32, node: u32) -> Option<bool> {
+        let tb = self.body_of(owner).ok()?;
+        let old = *tb.body.old.get(node as usize)?;
+        let a = &self.prov.as_ref()?.ex.arena;
+        let p = *a.parent.get(old as usize)?;
+        if p as usize >= a.len() {
+            return None;
+        }
+        let mut attrs = false;
+        for c in a.children(p as usize) {
+            if c == old as usize {
+                return Some(attrs);
+            }
+            if a.kind(c) != concorde_syntax::ast::ATTR {
+                attrs = false;
+            } else if self.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == INHERIT_OVF) {
+                attrs = true;
+            }
+        }
+        None
     }
 
     /// Whether instance `key` is lowered for a crate whose overflow checks are not the user crate's (rustc's
@@ -936,7 +948,7 @@ impl<'a> Cx<'a> {
         match key.kind {
             kind::ITEM if key.args.is_empty() => {
                 let k = self.f.krate.get(key.def as usize).copied().unwrap_or(u32::MAX);
-                self.user_crate_ovf(k).is_none() && self.has_attr(key.def, "rustc_inherit_overflow_checks")
+                self.user_crate_ovf(k).is_none() && self.has_attr(key.def, INHERIT_OVF)
             }
             kind::ITEM | kind::CLOSURE | kind::CORO | kind::CORO_MOVE | kind::CORO_SHIM | kind::CORO_MOVE_SHIM => true,
             _ => false,
@@ -1014,6 +1026,11 @@ impl<'a> Cx<'a> {
     /// The `#[link_name = ".."]` of the fn `def` (a `cfg_attr` whose predicate holds counts), if any.
     pub fn link_name(&self, def: u32) -> Option<String> {
         self.attr_str(def, "link_name")
+    }
+
+    /// The `#[linkage = ".."]` of the extern static `def`, if any.
+    pub fn import_linkage(&self, def: u32) -> Option<String> {
+        self.attr_str(def, "linkage")
     }
 
     /// The fn of the user crate exported under the symbol the foreign fn `def` imports (`#[no_mangle]` under its

@@ -37,7 +37,7 @@ execute. A reference that times out fails the program instead of comparing two t
 import os, re, shlex, sys, tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
-from harness import CONCORDE, TESTS as HERE, died_at_launch, first_diff, launch_noise, norm_err, opt_args, run
+from harness import CONCORDE, TESTS as HERE, died_at_launch, first_diff, launch_noise, norm_err, opt_args, run, run_built
 
 OPT, REF_OPT = opt_args()
 
@@ -198,11 +198,12 @@ def main():
         if isinstance(caux, str):
             fails.append((name, "BUILD: " + caux)); continue
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
-        # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
+        # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry. One
+        # killed by a signal too, whatever it printed before: the injector also hits later, in the middle of its warnings.
         for _ in range(3):
             rc, _, err, _ = run(["rustc", "--edition", edition] + REF_OPT + flags + extra + raux + [src, "-o", ref], 120,
                                 dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
-            if rc == 0 or err.strip():
+            if rc == 0 or err.strip() and not (isinstance(rc, int) and rc < 0):
                 break
         if rc != 0:
             fails.append((name, "rustc failed (%s): " % rc + err.decode()[-300:])); continue
@@ -232,7 +233,7 @@ def main():
             first = [l for l in cerr.splitlines() if "error" in l]
             how = "signal %d" % -crc if crc < 0 else "exit %d" % crc
             fails.append((name, "BUILD (%s): %s" % (how, first[0] if first else cerr[-300:]))); continue
-        mrc, mout, merr, _ = run([mine] + run_args, 20, env=penv)
+        mrc, mout, merr, _ = run_built(mine, run_args, 20, env=penv)
         if pset == "m11":
             rout, mout = norm_test(rout), norm_test(mout)
         stages = {}

@@ -3,7 +3,7 @@ program's output with rustc's build of it.
 
 Imported by `tests/run_m1.py` and the tools beside this file (`sys.path` gets this directory).
 """
-import glob, hashlib, os, re, shutil, statistics, subprocess, time
+import glob, hashlib, os, re, shlex, shutil, statistics, subprocess, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -30,9 +30,12 @@ def text(b):
 
 
 def launch_noise(err):
-    """Whether stderr holds nothing but what the OS prints when a process fails at launch under load (macOS's objc
-    runtime: `task_restartable_ranges_register failed ... service not supported`)."""
-    return all("task_restartable_ranges_register" in l for l in text(err).strip().splitlines())
+    """Whether stderr holds nothing but what a process that dies at launch may print: macOS's objc runtime under load
+    (`task_restartable_ranges_register failed ... service not supported`), and Concorde's note that it waits for the GPU
+    lock (a program on this machine injects threads into new processes, which now and then crash in their first
+    milliseconds: `extMods` in the crash report)."""
+    noise = ("task_restartable_ranges_register", "another process holds the GPU lock")
+    return all(any(n in l for n in noise) for l in text(err).strip().splitlines())
 
 
 def died_at_launch(rc, err):
@@ -256,3 +259,34 @@ def opt_args():
     if target:
         mine += ["--target", target]
     return mine, ref
+
+
+def run_built(exe, args=(), timeout=20, env=None, cwd=None):
+    """Runs a program Concorde built. With `CONCORDE_TEST_SSH=<ssh_config>:<host>[:<container>]` it runs on that host (or
+    in its docker container), which sees this machine's files under the same paths: colima's Linux VM, for Linux
+    `CONCORDE_TEST_TARGET`s. `env` is then passed by its differences from ours, a death by a signal is reported as
+    subprocess does (`-N`, the shell says 128+N), and a program that runs too long is stopped there."""
+    ssh = os.environ.get("CONCORDE_TEST_SSH")
+    if not ssh:
+        return run([exe] + list(args), timeout, env=env, cwd=cwd)
+    config, host, container = (ssh.split(":") + [""])[:3]
+    extra = ["%s=%s" % kv for kv in (env or {}).items() if os.environ.get(kv[0]) != kv[1]]
+    prog = shlex.join(["env"] + extra + [os.path.abspath(exe)] + list(args))
+    # No core files (qemu writes them into the current folder). `timeout` and the shells say on their stderr when a child
+    # was killed; only the program gets the real one.
+    cmd = "ulimit -c 0; cd %s || exit; exec 3>&2 2>/dev/null; %stimeout -s KILL %s sh -c %s" % (
+        shlex.quote(cwd or os.getcwd()), "exec " if container else "", timeout, shlex.quote("exec %s 2>&3 3>&-" % prog))
+    if container:
+        cmd = shlex.join(["docker", "exec", container, "sh", "-c", cmd])
+    cmd += "; exit $?"
+    for _ in range(5):
+        rc, out, err, ms = run(["ssh", "-n", "-F", config, host, cmd], timeout + 20)
+        # A signal here killed ssh, not the program: a launch crash (`launch_noise`).
+        if not (isinstance(rc, int) and rc < 0):
+            break
+    if rc == 137 and ms >= timeout * 1e3:
+        return "timeout", b"", b"", ms
+    if container:
+        # The emulator's note about a program killed by a signal.
+        err = re.sub(rb"(?m)^qemu: uncaught target signal .*\n?", b"", err)
+    return (128 - rc if isinstance(rc, int) and 128 < rc < 160 else rc), out, err, ms

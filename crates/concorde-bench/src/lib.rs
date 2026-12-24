@@ -1,8 +1,11 @@
 //! What the `perf`, `optcheck` and `optfuzz` tools share: paths, arguments, running programs.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+pub mod libs;
 
 pub const HOST: &str = "aarch64-apple-darwin";
 
@@ -33,6 +36,18 @@ pub fn arg(name: &str, default: &str) -> String {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned()).unwrap_or_else(|| default.to_string())
 }
 
+/// Ends the program unless the command line holds only `--name value` pairs with these names: a slip (or `--help`) must
+/// not start a long run with the defaults.
+pub fn only_args(names: &[&str]) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let bad = args.chunks(2).find(|c| c.len() < 2 || !names.contains(&c[0].as_str()));
+    if let Some(c) = bad {
+        let what = if c[0] == "--help" { String::new() } else { format!("cannot use `{}`\n", c.join(" ")) };
+        eprintln!("{what}options, each with a value: {}", names.join(" "));
+        std::process::exit(2);
+    }
+}
+
 pub fn has(name: &str) -> bool {
     std::env::args().any(|a| a == name)
 }
@@ -46,6 +61,63 @@ pub fn run(cmd: &mut Command) -> (i32, String, String) {
             String::from_utf8_lossy(&o.stderr).into_owned(),
         ),
         Err(e) => (-1, String::new(), e.to_string()),
+    }
+}
+
+/// A target by the tools' name for it (or its triple), and where its programs run: here (x86-64 macOS under Rosetta),
+/// or with `ssh`, `<ssh_config>:<host>[:<container>]`, on a machine that sees our files under the same paths.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Target {
+    pub name: String,
+    pub triple: String,
+    pub ssh: Option<String>,
+}
+
+impl Target {
+    /// `linux-arm64` is colima's Linux VM, which must be started, and `linux-x64` a container there (`docker run -d --rm
+    /// --platform linux/amd64 --name concorde-x64 --network none -v $PWD:$PWD debian:stable-slim sleep infinity`).
+    pub fn new(name: &str) -> Target {
+        let vm = || format!("{}/.colima/ssh_config:colima", std::env::var("HOME").expect("HOME"));
+        let (name, triple, ssh) = match name {
+            "arm64" | HOST => ("arm64", HOST, None),
+            "x64" | "x86_64-apple-darwin" => ("x64", "x86_64-apple-darwin", None),
+            "linux-arm64" | "aarch64-unknown-linux-gnu" => ("linux-arm64", "aarch64-unknown-linux-gnu", Some(vm())),
+            "linux-x64" | "x86_64-unknown-linux-gnu" => {
+                ("linux-x64", "x86_64-unknown-linux-gnu", Some(vm() + ":concorde-x64"))
+            }
+            t => (t, t, None),
+        };
+        Target { name: name.into(), triple: triple.into(), ssh }
+    }
+
+    /// The command that runs `exe`, a program built for this target, in `dir`. On another machine it is stopped there
+    /// after `limit`, and a death by signal N is exit code 128 + N.
+    pub fn command(&self, exe: &Path, dir: &Path, args: &[&str], env: &[(&str, &str)], limit: Duration) -> Command {
+        let Some(ssh) = &self.ssh else {
+            let mut c = Command::new(exe);
+            c.current_dir(dir).args(args).envs(env.iter().copied());
+            return c;
+        };
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let mut words: Vec<String> = env.iter().map(|(k, v)| quote(&format!("{k}={v}"))).collect();
+        words.push(quote(&exe.display().to_string()));
+        words.extend(args.iter().map(|a| quote(a)));
+        let (dir, secs) = (quote(&dir.display().to_string()), limit.as_secs().max(1));
+        // No core files (qemu writes them into the current folder). `timeout` and the shells say on their stderr when a
+        // child was killed; only the program gets the real one.
+        let run = quote(&format!("exec env {} 2>&3 3>&-", words.join(" ")));
+        let script = |exec| {
+            format!("ulimit -c 0; cd {dir} || exit; exec 3>&2 2>/dev/null; {exec}timeout -s KILL {secs} sh -c {run}")
+        };
+        let mut at = ssh.split(':');
+        let mut c = Command::new("ssh");
+        c.args(["-n", "-F", at.next().expect("an ssh configuration"), at.next().expect("a host")]);
+        let run = match at.next() {
+            Some(container) => format!("docker exec {container} sh -c {}", quote(&script("exec "))),
+            None => script(""),
+        };
+        c.arg(run + "; exit $?");
+        c
     }
 }
 
@@ -71,4 +143,12 @@ pub fn parallel<T: Sync, R: Send>(jobs: usize, items: &[T], f: impl Fn(&T) -> R 
         }
     });
     done.into_iter().map(|m| m.into_inner().unwrap().expect("every item ran")).collect()
+}
+
+/// Keeps a build at -O4 and above off the GPU: the superoptimizer's kernels have no bound on how long they run yet
+/// (docs/GPU-SAFETY.md). `mode` is an -O level without the dash (`O3`).
+pub fn no_gpu_for_superopt(c: &mut std::process::Command, mode: &str) {
+    if mode.strip_prefix('O').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 4) {
+        c.env("CONCORDE_UNITS", "no-gpu");
+    }
 }

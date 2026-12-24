@@ -506,7 +506,8 @@ fn walk(m: &ModuleBuf, f: &Funcs) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<u32>,
                         | crate::ir::NativeReloc::Arm64TlsLocalExec { tlv, .. }
                         | crate::ir::NativeReloc::Arm64TlsDescGot { tlv, .. }
                         | crate::ir::NativeReloc::X64TlsLocalExec { tlv, .. }
-                        | crate::ir::NativeReloc::X64TlsDescGot { tlv, .. } => w.tlv(tlv),
+                        | crate::ir::NativeReloc::X64TlsDescGot { tlv, .. }
+                        | crate::ir::NativeReloc::X64TlvDesc { tlv, .. } => w.tlv(tlv),
                         _ => {}
                     }
                 }

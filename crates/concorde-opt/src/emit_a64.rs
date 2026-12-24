@@ -8,6 +8,7 @@ use crate::ir::{
 };
 use crate::isel::{AluOp, Cond, CsOp, MCallTarget, MFunc, MInst, MemSize, RegClass, VReg};
 use crate::regalloc::{SCRATCH_FPR, SCRATCH_GPR};
+use crate::timing::scope;
 
 /// Top-level native ARM64 backend entrypoint: `isel -> regalloc -> peep_a64 -> emit_a64`.
 /// Returns `None` cleanly on any unsupported construct so `concorde-opt` falls back seamlessly to stencil emission.
@@ -27,11 +28,17 @@ pub(crate) fn compile_fn_for_target_with_opts(
     run_peep: bool,
     run_sched: bool,
 ) -> Option<NativeFn> {
+    let t = scope("a64.isel");
     let mut mf = crate::isel::select_fn(f)?;
+    drop(t);
+    let t = scope("a64.regalloc");
     crate::regalloc::allocate(&mut mf)?;
+    drop(t);
     if run_peep {
+        let _t = scope("a64.peep");
         crate::peep_a64::run_with_opts(&mut mf, run_sched);
     }
+    let _t = scope("a64.emit");
     emit_mfunc_for_target(&mf, target)
 }
 
@@ -78,6 +85,9 @@ pub enum A64Target {
     /// Generic ARM64 Linux ELF (`aarch64-unknown-linux-{gnu,musl}` / `-none`): 4 KiB stack probe pages,
     /// Variant-I ELF Local-Exec TLS (`mrs x0, tpidr_el0` + offset patched at link time).
     Linux,
+    /// `Linux` for code of a library (`.so`, `.a`): where its thread-locals are is known when it is loaded or linked,
+    /// so they go through descriptors (TLSDESC).
+    LinuxLib,
 }
 
 struct Emitter {
@@ -220,7 +230,7 @@ impl Emitter {
         }
         let page: u32 = match self.target {
             A64Target::Macos => 16384,
-            A64Target::Linux => 4096,
+            A64Target::Linux | A64Target::LinuxLib => 4096,
         };
         if sub_bytes < page {
             self.emit_sp_add_sub(SP, SP, true, sub_bytes);
@@ -528,6 +538,16 @@ impl Emitter {
                         self.push(0xD503_201F); // nop
                         self.push(0xD503_201F); // nop
                         self.relocs.push(NativeReloc::Arm64TlsLocalExec { word, tlv });
+                    }
+                    A64Target::LinuxLib => {
+                        // The sequence linkers know (they replace it when the variable's place is fixed after all).
+                        self.push(0x9000_0000); // adrp x0, descriptor
+                        self.push(0xF940_0001); // ldr x1, [x0, #lo]
+                        self.push(0x9100_0000); // add x0, x0, #lo
+                        self.push(0xD63F_0020); // blr x1: x0 = the variable's offset from the thread pointer
+                        self.relocs.push(NativeReloc::Arm64TlsDescGot { word, tlv });
+                        self.push(0xD53B_D041); // mrs x1, tpidr_el0
+                        self.push(0x8B00_0020); // add x0, x1, x0
                     }
                 }
                 let d = r(dst);
@@ -4167,6 +4187,13 @@ mod tests {
         assert_eq!(nf_lin.words.iter().filter(|&&w| w == 0xF900_03FF).count(), 2);
         assert!(nf_lin.words.contains(&0xD53B_D040), "expected `mrs x0, tpidr_el0` on Linux AArch64");
         assert!(nf_lin.relocs.iter().any(|r| matches!(r, NativeReloc::Arm64TlsLocalExec { tlv: 3, .. })));
+
+        // In a library: the same frame, the thread-local through its descriptor.
+        let nf_lib = emit_mfunc_for_target(&mf, A64Target::LinuxLib).expect("emit linux library");
+        assert_eq!(nf_lib.words.iter().filter(|&&w| w == 0xF900_03FF).count(), 2);
+        let [NativeReloc::Arm64TlsDescGot { word, tlv: 3 }] = nf_lib.relocs[..] else { panic!("{:?}", nf_lib.relocs) };
+        let seq = [0x9000_0000, 0xF940_0001, 0x9100_0000, 0xD63F_0020, 0xD53B_D041, 0x8B00_0020];
+        assert_eq!(nf_lib.words[word as usize..][..6], seq);
     }
 
     #[test]

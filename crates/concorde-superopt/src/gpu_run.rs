@@ -145,7 +145,8 @@ static ON_GPU: AtomicU64 = AtomicU64::new(0);
 
 /// The work of a batch on the GPU, taken from what may be there at once. Command buffers that run side by side share the
 /// machine, and each one's time can hold the work of the others: so all of them together, and the delay any can meet,
-/// have the bound of one (`bound::MS`). It is given back when the batch was waited for.
+/// have the bound of one (`bound::MS`). It is given back when the batch was waited for; the one exception is that of
+/// `Place`: a batch dropped while its thread panics is not waited for, and its work is given back all the same.
 struct Beside(u64);
 
 impl Beside {

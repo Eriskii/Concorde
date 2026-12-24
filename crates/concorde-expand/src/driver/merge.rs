@@ -88,14 +88,18 @@ impl Expander {
                 for (d, &s) in tok_hi.slice_mut(lo, hi).iter_mut().zip(&seg.tok_hi[lo..hi]) {
                     *d = s.wrapping_add(tok_base);
                 }
-                for (off, (d, &p)) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]).enumerate() {
-                    if p == NONE {
-                        *d = root_parent;
-                        if collect_roots {
+                if collect_roots {
+                    for (off, (d, &p)) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]).enumerate() {
+                        if p == NONE {
+                            *d = root_parent;
                             local_roots.push((base + lo + off) as u32);
+                        } else {
+                            *d = p.wrapping_add(base32);
                         }
-                    } else {
-                        *d = p.wrapping_add(base32);
+                    }
+                } else {
+                    for (d, &p) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]) {
+                        *d = if p == NONE { root_parent } else { p.wrapping_add(base32) };
                     }
                 }
                 let dp = payload.slice_mut(lo, hi);
@@ -360,6 +364,10 @@ impl Expander {
                             || (self.names.bench != NONE && p == self.names.bench)
                             || p == self.names.cfg_attr
                             || matches!(a.tok_hi[i].saturating_sub(a.tok_lo[i]), 13 | 15))
+                        && {
+                            let par = a.parent[i];
+                            par != NONE && a.kind(par as usize) == k::FN
+                        }
                         && self.test_attr_strips(i, crate_of_cached(i))
                     {
                         // Outside `cfg(test)`, `#[test]` and `#[bench]` remove their fn (rustc's `expand_test_or_bench`

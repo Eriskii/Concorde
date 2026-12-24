@@ -113,6 +113,8 @@ pub(crate) fn op_accesses(op: &Op) -> ([Access; 3], usize) {
         OP_MADD | OP_MSUB => a3(o(0, t), Access { field: 1, input: true, size: 2 * t, lim_k: 4 }, i(2, t)),
         OP_BITOP if sub == 3 => a3(o(0, t), i(1, t), i(2, t)),
         OP_BITOP => a2(o(0, t), i(1, t)),
+        OP_SIMD64 if sub == 0 => a2(o(0, 8), i(1, 1)),
+        OP_SIMD64 => a3(o(0, 8), i(1, 8), i(2, 8)),
         _ => ([z; 3], 0),
     }
 }
@@ -208,6 +210,7 @@ pub(crate) fn is_pure_scalar_def(op: &Op) -> bool {
                 | OP_MADD
                 | OP_MSUB
                 | OP_BITOP
+                | OP_SIMD64
         )
 }
 
@@ -734,6 +737,7 @@ pub(super) fn classify_slots_fused(sc: &mut Scratch, ops: &[Op]) -> PassAInfo {
                             | OP_MSUB
                             | OP_RAW_A64
                             | OP_BITOP
+                            | OP_SIMD64
                     ))
             {
                 can_be_frameless = false;

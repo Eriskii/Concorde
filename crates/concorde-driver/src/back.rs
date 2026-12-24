@@ -164,12 +164,24 @@ pub(crate) fn back(
             pick_body_defs(f, sw, ast_head, ast_size, &linked, own_ref, eager_own, host_typed.is_some());
         let defs = match host_typed {
             Some(h) => {
+                let own_mask: Vec<bool> = if eager_own {
+                    let max_k = own_ref.iter().copied().max().map_or(0, |k| k as usize + 1);
+                    let mut m = vec![false; max_k];
+                    for &k in own_ref {
+                        m[k as usize] = true;
+                    }
+                    m
+                } else {
+                    Vec::new()
+                };
                 let mut defs = Vec::with_capacity(all.len() / 8 + 64);
                 let mut hdefs = Vec::with_capacity(all.len());
                 for d in all {
                     if h.contains_key(&d) {
                         hdefs.push(d);
-                    } else if !eager_own || f.krate.get(d as usize).is_some_and(|k| own_ref.contains(k)) {
+                    } else if !eager_own
+                        || f.krate.get(d as usize).is_some_and(|&k| own_mask.get(k as usize).copied().unwrap_or(false))
+                    {
                         defs.push(d);
                     }
                 }
@@ -229,27 +241,39 @@ pub(crate) fn back(
     let beside = world.bodies.is_some();
     let flat = {
         let refs = world_refs!(world, &world.ctx, world.bodies.as_ref());
-        let (br, old) = (world.bodies.as_ref().filter(|_| beside), &world.merged_old);
+        let br = world.bodies.as_ref().filter(|_| beside);
         match (br, flat_ahead.take()) {
             (Some(b), Some(flat)) => {
-                let (ix, ()) = sched.co_run(
-                    || tables.add_body_records(&dump, sw, Some(b)),
-                    move || concorde_check::prep::records::leaf_index(b, old),
-                );
-                src.leaf_rec = ix;
+                if src.leaf_rec.is_empty() && !b.bodies.is_empty() {
+                    let old = &world.merged_old;
+                    let (ix, ()) = sched.co_run(
+                        || tables.add_body_records(&dump, sw, Some(b)),
+                        move || concorde_check::prep::records::leaf_index(b, old),
+                    );
+                    src.leaf_rec = ix;
+                } else {
+                    tables.add_body_records(&dump, sw, Some(b));
+                }
                 Ok(flat)
             }
             (Some(b), None) => {
-                let (ix, flat) = sched.co_run(
-                    || {
-                        tables.add_body_records_beside(&dump, sw, b, || {
-                            prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads)
-                        })
-                    },
-                    move || concorde_check::prep::records::leaf_index(b, old),
-                );
-                src.leaf_rec = ix;
-                flat
+                if src.leaf_rec.is_empty() && !b.bodies.is_empty() {
+                    let old = &world.merged_old;
+                    let (ix, flat) = sched.co_run(
+                        || {
+                            tables.add_body_records_beside(&dump, sw, b, || {
+                                prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads)
+                            })
+                        },
+                        move || concorde_check::prep::records::leaf_index(b, old),
+                    );
+                    src.leaf_rec = ix;
+                    flat
+                } else {
+                    tables.add_body_records_beside(&dump, sw, b, || {
+                        prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads)
+                    })
+                }
             }
             (None, Some(flat)) => Ok(flat),
             (None, None) => prepare_flat(&mut world.ex, &refs, &mut src, sw, defs, cfg.threads),
@@ -305,6 +329,7 @@ pub(crate) fn back(
                 host_defs,
                 &from_host_def,
                 &own,
+                (!keep).then_some(linked.as_slice()),
                 own_only_check,
                 total_body_defs,
                 host.is_some_and(|h| h.lowering),
@@ -607,7 +632,7 @@ pub(crate) fn back(
             Some(m) => (m, None),
             None => {
                 let cap_roots = if host.is_some_and(|h| h.lowering) { roots.len().max(1) } else { roots.len() };
-                (ModuleBuf::new(&world.ctx, lower_caps_for(cap_roots, total_body_defs))?, None)
+                (ModuleBuf::new(&world.ctx, lower_caps_for_build(cap_roots, total_body_defs, cfg.build_script))?, None)
             }
         },
     };
@@ -661,7 +686,15 @@ pub(crate) fn back(
         let missing = lsa.missing_imports.take();
         let prior_a = lsa.prior.take();
         let mut undo = prior_a.as_ref().map(|_| crate::codegen::Undo::default());
-        let mut a = Lowered { m: ma, ls: lsa, root_const: vec![], missing, link_frameworks, use_patch_map: false };
+        let mut a = Lowered {
+            m: ma,
+            ls: lsa,
+            root_const: vec![],
+            missing,
+            link_frameworks,
+            pre_native: None,
+            use_patch_map: false,
+        };
         crate::generate::codegen(cfg, sc, cr, &mut a, &p.facts.paths, &mut world.ctx, undo.as_mut(), awake.take())?;
         crate::codegen::join_unlinks();
         let Lowered { m: mut ma, .. } = a;
@@ -736,6 +769,7 @@ pub(crate) fn back(
     };
     let lo = lw.opts(roots, shards, keep || capture_inc);
     crate::devaids::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
+    let pre_native = crate::generate::start_pre_native(cfg, cr, &link_frameworks);
     let span = trace::span("lower");
     let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
     if let Some(b) = bck.as_ref() {
@@ -788,7 +822,7 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
-    let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks, use_patch_map: capture_inc };
+    let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks, pre_native, use_patch_map: capture_inc };
     let overlapped = !capture_inc && bck.as_ref().is_some_and(|b| !b.is_finished());
     let cg_res = overlapped.then(|| {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).

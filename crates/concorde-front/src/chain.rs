@@ -178,63 +178,68 @@ pub fn resolve_and_collect(
         });
     }
     // All GPU work of the front is committed: stop the keep-awake lease on a helper thread beside header-paths/collect
-    // so its final lease drains in parallel with zero critical-path overhead.
-    let lowered = std::thread::scope(|sc| {
-        let stop_awake = sc.spawn(move || drop(awake));
-        let res: Result<Lowered, String> = (|| {
-            if cpu_all && !paths.is_empty() {
-                // Resolver tables (d0/d1/entries/imports/globs) are final right after `resolve.finish()` (`body_paths`
-                // never reads `pres`/`pflags`), so resolve all body paths on the CPU twin now while the GPU runs both
-                // `body_heads` and `collect`.
-                let span = trace::span("front: body paths, CPU twin (beside heads + collect)");
-                f.bodies = Some(resolved.body_paths_cpu(&arena, rin.hygiene, paths, twin_threads())?);
-                drop(span);
-            }
-            let span = trace::span("front: header paths");
-            let all_ready = path_leaves.is_none() && f.bodies.as_ref().and_then(|b| b.ready_ref()).is_some();
-            let heads = f.heads.take().unwrap().finish_or_reused(&resolved, &arena, rin.hygiene, flags, all_ready)?;
+    // so its final lease drains in parallel with zero critical-path overhead (zero thread spawn when `awake` is None).
+    let mut run_tail = || -> Result<Lowered, String> {
+        if cpu_all && !paths.is_empty() {
+            // Resolver tables (d0/d1/entries/imports/globs) are final right after `resolve.finish()` (`body_paths`
+            // never reads `pres`/`pflags`), so resolve all body paths on the CPU twin now while the GPU runs both
+            // `body_heads` and `collect`.
+            let span = trace::span("front: body paths, CPU twin (beside heads + collect)");
+            f.bodies = Some(resolved.body_paths_cpu(&arena, rin.hygiene, paths, twin_threads())?);
             drop(span);
-            if !cpu_all
-                && let Some(s) = f.bodies.as_mut().and_then(|b| b.split_mut())
-            {
-                let _span = trace::span("front: body paths, the CPU share (beside collect)");
-                s.run_twin(&resolved, &arena, rin.hygiene, twin_threads());
+        }
+        let span = trace::span("front: header paths");
+        let all_ready = path_leaves.is_none() && f.bodies.as_ref().and_then(|b| b.ready_ref()).is_some();
+        let heads = f.heads.take().unwrap().finish_or_reused(&resolved, &arena, rin.hygiene, flags, all_ready)?;
+        drop(span);
+        if !cpu_all
+            && let Some(s) = f.bodies.as_mut().and_then(|b| b.split_mut())
+        {
+            let _span = trace::span("front: body paths, the CPU share (beside collect)");
+            s.run_twin(&resolved, &arena, rin.hygiene, twin_threads());
+        }
+        if heads.as_ref().is_none_or(|h| h.redone) {
+            // The header pass's kernels ran out of fuel: collect read the header path table before body-header
+            // paths were merged, so abandon it, merge the CPU records, and run collect again.
+            if let Some(l) = f.lowering.take() {
+                l.abandon();
             }
-            if heads.as_ref().is_none_or(|h| h.redone) {
-                // The header pass's kernels ran out of fuel: collect read the header path table before body-header
-                // paths were merged, so abandon it, merge the CPU records, and run collect again.
-                if let Some(l) = f.lowering.take() {
-                    l.abandon();
+            match heads {
+                Some(h) => {
+                    resolved.merge_body_paths(ctx, &arena, &h)?;
                 }
-                match heads {
-                    Some(h) => {
-                        resolved.merge_body_paths(ctx, &arena, &h)?;
-                    }
-                    None => {
-                        let b = f.bodies.as_ref().and_then(|b| b.ready_ref()).expect("all_ready");
-                        resolved.merge_body_paths_cpu(&arena, b);
-                    }
+                None => {
+                    let b = f.bodies.as_ref().and_then(|b| b.ready_ref()).expect("all_ready");
+                    resolved.merge_body_paths_cpu(&arena, b);
                 }
-                tm.head_resolve = ms(t);
-                let t = Instant::now();
-                let _span = trace::span("front: collect (again)");
-                let lowered = concorde_ty::lower_headers(ctx, &staged.ty_input(&resolved))?;
-                tm.collect = ms(t);
-                return Ok(lowered);
             }
             tm.head_resolve = ms(t);
             let t = Instant::now();
-            let span = trace::span("front: collect");
-            let lowered = f.lowering.take().unwrap().finish(ctx, &staged.ty_input(&resolved))?;
-            drop(span);
-            if defer_gpu_lock && f.bodies.as_ref().is_none_or(|b| b.ready_ref().is_some()) {
-                concorde_gpu::release_lock_when_idle();
-            }
+            let _span = trace::span("front: collect (again)");
+            let lowered = concorde_ty::lower_headers(ctx, &staged.ty_input(&resolved))?;
             tm.collect = ms(t);
-            Ok(lowered)
-        })();
-        let _ = stop_awake.join();
-        res
-    })?;
+            return Ok(lowered);
+        }
+        tm.head_resolve = ms(t);
+        let t = Instant::now();
+        let span = trace::span("front: collect");
+        let lowered = f.lowering.take().unwrap().finish(ctx, &staged.ty_input(&resolved))?;
+        drop(span);
+        if defer_gpu_lock && f.bodies.as_ref().is_none_or(|b| b.ready_ref().is_some()) {
+            concorde_gpu::release_lock_when_idle();
+        }
+        tm.collect = ms(t);
+        Ok(lowered)
+    };
+    let lowered = if let Some(awake) = awake {
+        std::thread::scope(|sc| {
+            let stop_awake = sc.spawn(move || drop(awake));
+            let res = run_tail();
+            let _ = stop_awake.join();
+            res
+        })?
+    } else {
+        run_tail()?
+    };
     Ok(Chained { resolved, lowered, bodies: f.bodies.take() })
 }

@@ -162,14 +162,14 @@ pub(crate) fn apply_with_buf(
     recs: &[[u32; 3]],
     blocks: &[(u32, u32)],
     merged_old: &[u32],
-    defs: &[DefInfo],
+    defs: &[impl super::flat::DefMeta],
     buf: &mut Vec<(u32, u32)>,
 ) -> usize {
     if recs.is_empty() && blocks.is_empty() {
         return 0;
     }
-    let kind = |d: u32| defs.get(d as usize).map_or(0, |x| x.kind);
-    let parent = |d: u32| defs.get(d as usize).map_or(NONE, |x| x.parent);
+    let kind = |d: u32| defs.get(d as usize).map_or(0, super::flat::DefMeta::def_kind);
+    let parent = |d: u32| defs.get(d as usize).map_or(NONE, super::flat::DefMeta::def_parent);
     let unique = fill_by_old(b, buf);
     let by_old = buf.as_slice();
     let flat = |arena_node: u32| flat_of(by_old, merged_old, arena_node);
@@ -334,7 +334,7 @@ mod tests {
             [15, res::make(res::LOCAL, 2), 0],
         ];
         let mut buf = Vec::new();
-        let unres = apply_with_buf(&mut b, &recs, &[], &merged_old, &[], &mut buf);
+        let unres = apply_with_buf(&mut b, &recs, &[], &merged_old, &[] as &[DefInfo], &mut buf);
         assert_eq!(unres, 0);
         assert_eq!(b.res[10], res::make(res::LOCAL, 1));
         assert_eq!(b.res[11], res::make(res::LOCAL, 1));

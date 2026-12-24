@@ -2462,15 +2462,202 @@ impl<'a> Emitter<'a> {
     }
 }
 
+/// True if `inst` touches ZERO callee-saved GPRs (`rbx, rbp, r12..r15`), ZERO stack/RSP/RBP memory,
+/// and CANNOT call, trap, or unwind — safe to execute BEFORE the function prologue (x86_64 entry shrink-wrapping!).
+fn inst_is_prologue_free_x64(inst: &X64Inst) -> bool {
+    let gpr_ok = |r: X64Reg| r.is_phys() && !matches!(r.phys_num(), 3 | 4 | 5 | 12..=15);
+    let mem_ok = |m: &X64Mem| match *m {
+        X64Mem::BaseDisp { base, .. } => gpr_ok(base),
+        X64Mem::Sib { base, idx, .. } => gpr_ok(base) && gpr_ok(idx),
+        X64Mem::Slot { .. } | X64Mem::Spill { .. } | X64Mem::StackParam { .. } | X64Mem::StackArg { .. } => false,
+    };
+    match inst {
+        X64Inst::Nop | X64Inst::Jmp(_) | X64Inst::Jcc { .. } | X64Inst::JmpFcc { .. } | X64Inst::Ret { .. } => true,
+        X64Inst::Mov { dst, src, class } => match class {
+            X64RegClass::Gpr => gpr_ok(*dst) && gpr_ok(*src),
+            X64RegClass::Xmm => dst.is_phys() && src.is_phys(),
+        },
+        X64Inst::MovImm { dst, .. }
+        | X64Inst::GlobalAddr { dst, .. }
+        | X64Inst::SetCc { dst, .. }
+        | X64Inst::SetFcc { dst, .. } => gpr_ok(*dst),
+        X64Inst::Lea { dst, mem } => gpr_ok(*dst) && mem_ok(mem),
+        X64Inst::Alu { dst, lhs, rhs, .. } | X64Inst::AdcSbb { dst, lhs, rhs, .. } => {
+            gpr_ok(*dst) && gpr_ok(*lhs) && gpr_ok(*rhs)
+        }
+        X64Inst::AluImm { dst, lhs, .. }
+        | X64Inst::ShiftImm { dst, lhs, .. }
+        | X64Inst::ShiftCl { dst, lhs, .. } => gpr_ok(*dst) && gpr_ok(*lhs),
+        X64Inst::AluMem { dst, lhs, mem, .. } => gpr_ok(*dst) && gpr_ok(*lhs) && mem_ok(mem),
+        X64Inst::Imul { dst, lhs, rhs, .. } => gpr_ok(*dst) && gpr_ok(*lhs) && gpr_ok(*rhs),
+        X64Inst::ImulImm { dst, src, .. }
+        | X64Inst::Unary { dst, src, .. }
+        | X64Inst::Extend { dst, src, .. } => gpr_ok(*dst) && gpr_ok(*src),
+        X64Inst::Cmp { lhs, rhs, .. } | X64Inst::Test { lhs, rhs, .. } => gpr_ok(*lhs) && gpr_ok(*rhs),
+        X64Inst::CmpImm { lhs, .. } | X64Inst::TestImm { lhs, .. } => gpr_ok(*lhs),
+        X64Inst::CmpMem { lhs, mem, .. } => gpr_ok(*lhs) && mem_ok(mem),
+        X64Inst::CMov { dst, fval, tval, .. } => gpr_ok(*dst) && gpr_ok(*fval) && gpr_ok(*tval),
+        X64Inst::Load { dst, size, mem } => {
+            mem_ok(mem) && (size.class() == X64RegClass::Xmm || gpr_ok(*dst))
+        }
+        X64Inst::Store { src, size, mem } => {
+            mem_ok(mem) && (size.class() == X64RegClass::Xmm || gpr_ok(*src))
+        }
+        _ => false,
+    }
+}
+
+/// Detects entry fast-path shrink-wrapping on x86_64: returns `Some((main_bb, bare_ret_bb))` when block `0`
+/// (and its early-return fast path) touch ZERO callee-saved regs, ZERO stack/RSP/RBP, and ZERO calls/traps,
+/// and `main_bb` has `pred_count == 1` (never a loop header) so the prologue can be deferred safely to `main_bb`!
+fn detect_entry_shrink_wrap_x64(mf: &X64Func) -> Option<(usize, usize)> {
+    let has_prologue = mf.has_fp || mf.saved_gpr_mask != 0 || mf.frame_bytes > 0;
+    let nb = mf.blocks.len();
+    if !has_prologue || nb < 2 || mf.blocks[0].is_cold || mf.blocks[0].insts.is_empty() {
+        return None;
+    }
+    let mut pred_count = vec![0u32; nb];
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        if blk.insts.is_empty() {
+            continue;
+        }
+        let mut falls_through = true;
+        for inst in &blk.insts {
+            match inst {
+                X64Inst::Jmp(t) => {
+                    if (*t as usize) < nb {
+                        pred_count[*t as usize] += 1;
+                    }
+                    falls_through = false;
+                }
+                X64Inst::Jcc { target: t, .. } | X64Inst::JmpFcc { target: t, .. } => {
+                    if (*t as usize) < nb {
+                        pred_count[*t as usize] += 1;
+                    }
+                }
+                X64Inst::JmpTable { targets, .. } => {
+                    for &t in targets {
+                        if (t as usize) < nb {
+                            pred_count[t as usize] += 1;
+                        }
+                    }
+                    falls_through = false;
+                }
+                X64Inst::Call { lpad: Some(lp), .. } => {
+                    if (*lp as usize) < nb {
+                        pred_count[*lp as usize] += 1;
+                    }
+                }
+                X64Inst::Ret { .. } | X64Inst::TailCall { .. } | X64Inst::Trap => {
+                    falls_through = false;
+                }
+                _ => {}
+            }
+        }
+        if falls_through
+            && let Some(nxt) = ((bi + 1)..nb).find(|&k| !mf.blocks[k].insts.is_empty())
+        {
+            pred_count[nxt] += 1;
+        }
+    }
+    if pred_count[0] != 0 {
+        return None;
+    }
+    let b0 = &mf.blocks[0];
+    if !b0.insts.iter().all(inst_is_prologue_free_x64) {
+        return None;
+    }
+    let mut cond_target: Option<usize> = None;
+    let mut cond_idx = 0usize;
+    let mut jmp_target: Option<usize> = None;
+    let mut has_ret = false;
+    for (idx, inst) in b0.insts.iter().enumerate() {
+        match *inst {
+            X64Inst::Jcc { target: t, .. } | X64Inst::JmpFcc { target: t, .. } => {
+                if cond_target.is_some() {
+                    return None;
+                }
+                cond_target = Some(t as usize);
+                cond_idx = idx;
+            }
+            X64Inst::Jmp(t) => {
+                if idx + 1 != b0.insts.len() {
+                    return None;
+                }
+                jmp_target = Some(t as usize);
+            }
+            X64Inst::Ret { .. } => {
+                if idx + 1 != b0.insts.len() {
+                    return None;
+                }
+                has_ret = true;
+            }
+            _ => {}
+        }
+    }
+    let t_cond = cond_target?;
+    if t_cond == 0 || t_cond >= nb {
+        return None;
+    }
+    if has_ret {
+        if cond_idx + 1 >= b0.insts.len() || pred_count[t_cond] != 1 {
+            return None;
+        }
+        return Some((t_cond, 0));
+    }
+    let t_fall = if let Some(jt) = jmp_target {
+        if cond_idx + 2 != b0.insts.len() {
+            return None;
+        }
+        jt
+    } else {
+        if cond_idx + 1 != b0.insts.len() {
+            return None;
+        }
+        (1..nb).find(|&k| !mf.blocks[k].insts.is_empty())?
+    };
+    if t_fall == 0 || t_fall >= nb || t_fall == t_cond {
+        return None;
+    }
+    let is_fast_ret_block = |bi: usize| -> bool {
+        if pred_count[bi] != 1 {
+            return false;
+        }
+        let blk = &mf.blocks[bi];
+        if blk.insts.is_empty() || !matches!(blk.insts.last(), Some(X64Inst::Ret { .. })) {
+            return false;
+        }
+        blk.insts[..blk.insts.len() - 1].iter().all(|inst| {
+            inst_is_prologue_free_x64(inst)
+                && !matches!(
+                    inst,
+                    X64Inst::Jmp(_) | X64Inst::Jcc { .. } | X64Inst::JmpFcc { .. } | X64Inst::Ret { .. }
+                )
+        })
+    };
+    if is_fast_ret_block(t_cond) && pred_count[t_fall] == 1 {
+        Some((t_fall, t_cond))
+    } else if is_fast_ret_block(t_fall) && pred_count[t_cond] == 1 {
+        Some((t_cond, t_fall))
+    } else {
+        None
+    }
+}
+
 /// Emits a register-allocated, peepholed [`X64Func`] into raw x86_64 machine code + relocs + unwind metadata.
 pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
     if mf.blocks.is_empty() {
         return None;
     }
 
-    // Identify true hot loop headers from actual backward branches in `b.insts` (stays exact after `peep::run`!).
+    let shrink_wrap = detect_entry_shrink_wrap_x64(mf);
+
+    // Identify true hot loop headers from NON-COLD backward branches in `b.insts` (skipping cold-only retry loops!).
     let mut is_loop_header = vec![false; mf.blocks.len()];
     for (src_bi, b) in mf.blocks.iter().enumerate() {
+        if b.is_cold {
+            continue;
+        }
         for inst in &b.insts {
             let target = match *inst {
                 X64Inst::Jmp(t) | X64Inst::Jcc { target: t, .. } | X64Inst::JmpFcc { target: t, .. } => {
@@ -2500,7 +2687,9 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
     // padding ever pushes a borderline branch outside `[-128, 127]`).
     let (final_bytes, final_relocs, final_fixups, final_jts, final_cs) = loop {
         let mut em = Emitter::new(est_bytes, &short_br);
-        em.emit_prologue(mf)?;
+        if shrink_wrap.is_none() {
+            em.emit_prologue(mf)?;
+        }
         for (bi, blk) in mf.blocks.iter().enumerate() {
             if is_loop_header[bi] {
                 let rem = em.pc() & 15;
@@ -2509,6 +2698,10 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
                 }
             }
             bb_pc[bi] = em.pc();
+            if shrink_wrap.is_some_and(|(main_bb, _)| bi == main_bb) {
+                em.emit_prologue(mf)?;
+            }
+            let is_bare_ret_bb = shrink_wrap.is_some_and(|(_, bare_bb)| bi == bare_bb);
             let mut ii = 0usize;
             while ii < blk.insts.len() {
                 if ii + 2 < blk.insts.len()
@@ -2538,6 +2731,11 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
                         ii += 3;
                         continue;
                     }
+                }
+                if is_bare_ret_bb && matches!(blk.insts[ii], X64Inst::Ret { .. }) {
+                    em.b(0xC3); // bare `ret` (no prologue was executed!)
+                    ii += 1;
+                    continue;
                 }
                 em.emit_inst(&blk.insts[ii], mf)?;
                 ii += 1;

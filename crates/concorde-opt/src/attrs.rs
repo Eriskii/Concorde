@@ -98,6 +98,10 @@ impl FnAttrs {
     pub const NO_MEM: u8 = 1 << 2;
     /// Pure deterministic function (`NO_UNWIND | NO_MEM`, no non-constant traps/div-by-zero; safe for GVN CSE).
     pub const PURE: u8 = 1 << 3;
+    /// On every normal return path, callee ONLY writes caller-visible memory through its `no_capture` `Gpr(0)` and/or
+    /// `Gpr(8)` pointer arguments (plus its own local stack and freshly allocated heap memory — NEVER globals, other
+    /// arguments, or pointers loaded from memory!). Safe for disjoint-base Load CSE / LICM at non-unwinding call sites!
+    pub const WRITES_G0_G8_ONLY: u8 = 1 << 4;
 
     pub const ALL: u8 = Self::NO_UNWIND | Self::READ_ONLY | Self::NO_MEM | Self::PURE;
     /// Mask covering entry ABI pointer registers `Gpr(0..=8)` (including ARM64 `x8` sret!).
@@ -142,6 +146,11 @@ impl FnAttrs {
     #[inline]
     pub const fn is_pure(self) -> bool {
         (self.bits & Self::PURE) != 0
+    }
+
+    #[inline]
+    pub const fn writes_g0_g8_only(self) -> bool {
+        (self.bits & Self::WRITES_G0_G8_ONLY) != 0
     }
 
     #[inline]
@@ -306,16 +315,24 @@ fn classify_ext_import(sym: &str) -> FnAttrs {
 const VAL_RODATA: u8 = 1 << 0;
 const VAL_NONZERO: u8 = 1 << 1;
 
-fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8], out_edges: &mut Vec<u32>) -> u8 {
+fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8], out_edges: &mut Vec<u32>) -> (u8, bool) {
     let n = fns.len();
     out_edges.clear();
     let mut bits = FnAttrs::ALL;
-    let rpo = f.rpo();
+    let mut has_direct_lpad = false;
+    let single = [BlockId::ENTRY];
+    let rpo_vec;
+    let rpo: &[BlockId] = if f.blocks.len() == 1 {
+        &single
+    } else {
+        rpo_vec = f.rpo();
+        &rpo_vec
+    };
 
     // Quick 1-pass tracking of immutable rodata pointers and non-zero constants (for safe div-by-zero check).
     let mut val_flags = vec![0u8; f.val_ty.len()];
 
-    for &bb in &rpo {
+    for &bb in rpo {
         let blk = &f.blocks[bb.index()];
         for inst in &blk.insts {
             match *inst {
@@ -385,6 +402,9 @@ fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8],
                 }
                 Inst::Call(ref ci) => match ci.target {
                     CallTarget::Direct(callee) => {
+                        if ci.lpad.is_some() {
+                            has_direct_lpad = true;
+                        }
                         let c = callee as usize;
                         if c < n && fns[c].is_some() {
                             if c != fid {
@@ -440,10 +460,29 @@ fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8],
         out_edges.sort_unstable();
         out_edges.dedup();
     }
-    bits
+    (bits, has_direct_lpad)
 }
 
-fn solve_tarjan_sccs(n: usize, local_bits: &[u8], fn_edges: &[Vec<u32>]) -> (Vec<FnAttrs>, Vec<Vec<u32>>) {
+/// Flat CSR storage for Tarjan SCCs in bottom-up reverse topological order (2 allocations total instead of `O(V)`!).
+#[derive(Default)]
+struct SccList {
+    nodes: Vec<u32>,
+    starts: Vec<u32>,
+}
+
+impl SccList {
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &[u32]> {
+        self.starts.windows(2).map(|w| &self.nodes[w[0] as usize..w[1] as usize])
+    }
+}
+
+fn solve_tarjan_sccs(
+    n: usize,
+    local_bits: &[u8],
+    fn_edges: &[Vec<u32>],
+    need_sccs: bool,
+) -> (Vec<FnAttrs>, SccList) {
     // Iterative Tarjan SCC in exact bottom-up reverse topological order (callees finalized BEFORE callers!).
     let mut index = vec![u32::MAX; n];
     let mut lowlink = vec![0u32; n];
@@ -453,7 +492,13 @@ fn solve_tarjan_sccs(n: usize, local_bits: &[u8], fn_edges: &[Vec<u32>]) -> (Vec
     let mut scc_members: Vec<u32> = Vec::with_capacity(32);
     let mut scc_id = vec![u32::MAX; n];
     let mut final_bits = vec![0u8; n];
-    let mut scc_order: Vec<Vec<u32>> = Vec::new();
+    let mut sccs = if need_sccs {
+        let mut starts = Vec::with_capacity(n + 1);
+        starts.push(0);
+        SccList { nodes: Vec::with_capacity(n), starts }
+    } else {
+        SccList::default()
+    };
     let mut next_index = 0u32;
     let mut next_scc = 0u32;
 
@@ -528,13 +573,16 @@ fn solve_tarjan_sccs(n: usize, local_bits: &[u8], fn_edges: &[Vec<u32>]) -> (Vec
                     for &member in &scc_members {
                         final_bits[member as usize] = bits;
                     }
-                    scc_order.push(scc_members.clone());
+                    if need_sccs {
+                        sccs.nodes.extend_from_slice(&scc_members);
+                        sccs.starts.push(sccs.nodes.len() as u32);
+                    }
                 }
             }
         }
     }
 
-    (final_bits.into_iter().map(FnAttrs::from_bits).collect(), scc_order)
+    (final_bits.into_iter().map(FnAttrs::from_bits).collect(), sccs)
 }
 
 /// Classifies external import for `g0_write_words`:
@@ -612,6 +660,9 @@ fn shift_word_mask(mask: u8, shift: u8) -> u8 {
 /// Computes blocks that can reach at least one normal `Ret` or `TailCall` terminator (excludes cold panic/unwind blocks).
 fn blocks_reaching_normal_exit(f: &SsaFn, rpo: &[BlockId]) -> Vec<bool> {
     let nb = f.blocks.len();
+    if nb == 1 {
+        return vec![matches!(f.blocks[0].term, Terminator::Ret(_) | Terminator::TailCall { .. })];
+    }
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
     let mut reach = vec![false; nb];
     let mut stack = Vec::new();
@@ -1455,7 +1506,7 @@ fn scan_no_capture_local(
                         let enc = ext_nc.get(imp as usize).copied().unwrap_or(0);
                         let ero = ext_ro.get(imp as usize).copied().unwrap_or(0);
                         let enm = ext_nomem.get(imp as usize).copied().unwrap_or(false);
-                        let (_, safe_no_g0, is_mem_write_dst, _) =
+                        let (_, safe_no_g0, is_mem_write_dst, is_pm) =
                             ext_g0.get(imp as usize).copied().unwrap_or((false, false, false, false));
                         let mut any_g0 = false;
                         let mut dst_safe = false;
@@ -1498,8 +1549,8 @@ fn scan_no_capture_local(
                             }
                         }
                         if live_exit && local_g0_words != 0xFF {
-                            if !any_g0 && safe_no_g0 {
-                                // Safe allocator / deallocator / pure read-only ext call.
+                            if !any_g0 && safe_no_g0 && (!is_pm || dst_safe) {
+                                // Safe allocator / deallocator / pure read-only ext call (and `posix_memalign` into local stack).
                             } else if !any_g0 && is_mem_write_dst && dst_safe {
                                 // `_memcpy`/`_memset` into proven local stack or fresh alloc.
                             } else if !any_g0 && is_mem_write_dst && let Some(fc) = dst_fresh_callee {
@@ -2981,7 +3032,7 @@ fn analyze_sret_copy(f: &SsaFn, attrs: &[FnAttrs], g0_words: &[u8]) -> (u8, u8, 
     (zero_flag, 0, zero_words, SretCopy::NONE)
 }
 
-fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &[Vec<u32>], attrs: &mut [FnAttrs]) {
+fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &SccList, attrs: &mut [FnAttrs]) {
     let n = fns.len();
     if n == 0 {
         return;
@@ -3108,7 +3159,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &[Ve
 
     // Solve `no_capture`, `arg_readonly`, `ret_fresh`, `g0_words`, `g0/g8_direct`, `g0/g8_access` & `sret_copy`
     // in exact bottom-up Tarjan SCC order!
-    for scc in sccs {
+    for scc in sccs.iter() {
         for &u in scc {
             let ui = u as usize;
             attrs[ui].no_capture = local_nc[ui];
@@ -3322,7 +3373,18 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &[Ve
             let a0 = if attrs[ui].arg_no_capture(0) { encode_write_bound(g0_access[ui]) } else { 0 };
             let a8 = if attrs[ui].arg_no_capture(8) { encode_write_bound(g8_access[ui]) } else { 0 };
             attrs[ui].arg_access_bounds = (a0 & 0x0F) | ((a8 & 0x0F) << 4);
+            if g0_words[ui] != 0xFF
+                && !attrs[ui].is_readonly()
+                && !attrs[ui].is_nomem()
+                && attrs[ui].arg_no_capture(0)
+                && attrs[ui].arg_no_capture(8)
+            {
+                attrs[ui].bits |= FnAttrs::WRITES_G0_G8_ONLY;
+            }
             if sret_cand[ui]
+                && !attrs[ui].is_readonly()
+                && !attrs[ui].is_nomem()
+                && (g0_direct[ui] != 0 || g8_direct[ui] != 0)
                 && let Some(f) = fns[ui].as_ref()
             {
                 let (op, pw, zw, sc) = analyze_sret_copy(f, attrs, &g0_words);
@@ -3349,7 +3411,7 @@ pub fn analyze(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<FnAttrs> {
     if n < 64 {
         for (fid, opt_f) in fns.iter().enumerate() {
             if let Some(f) = opt_f.as_ref() {
-                local_bits[fid] = scan_fn_local(fid, f, fns, &ext_attrs, &mut fn_edges[fid]);
+                local_bits[fid] = scan_fn_local(fid, f, fns, &ext_attrs, &mut fn_edges[fid]).0;
             }
         }
     } else {
@@ -3359,7 +3421,7 @@ pub fn analyze(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<FnAttrs> {
         shared_pool().for_each_claimed(n, 64, |fid| {
             if let Some(f) = fns[fid].as_ref() {
                 let mut edges = Vec::new();
-                let b = scan_fn_local(fid, f, fns, ext_ref, &mut edges);
+                let (b, _) = scan_fn_local(fid, f, fns, ext_ref, &mut edges);
                 // SAFETY: disjoint `fid` per worker.
                 unsafe {
                     *bits_raw.get_mut(fid) = b;
@@ -3369,7 +3431,7 @@ pub fn analyze(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<FnAttrs> {
         });
     }
 
-    let (mut attrs, sccs) = solve_tarjan_sccs(n, &local_bits, &fn_edges);
+    let (mut attrs, sccs) = solve_tarjan_sccs(n, &local_bits, &fn_edges, true);
     populate_no_capture_and_sret(fns, m, &sccs, &mut attrs);
     attrs
 }
@@ -3466,104 +3528,124 @@ pub(crate) fn analyze_and_prune_tracking_opts(
     }
     let ext_attrs: Vec<u8> = m.imports.iter().map(|s| classify_ext_import(s).bits).collect();
     let mut local_bits = vec![0u8; n];
+    let mut has_lpad = vec![false; n];
     let mut fn_edges: Vec<Vec<u32>> = vec![Vec::new(); n];
     if n < 64 {
         for (fid, opt_f) in fns.iter().enumerate() {
             if let Some(f) = opt_f.as_ref() {
-                local_bits[fid] = scan_fn_local(fid, f, fns, &ext_attrs, &mut fn_edges[fid]);
+                let (b, lp) = scan_fn_local(fid, f, fns, &ext_attrs, &mut fn_edges[fid]);
+                local_bits[fid] = b;
+                has_lpad[fid] = lp;
             }
         }
     } else {
         let bits_raw = DisjointMut::new(&mut local_bits);
+        let lpad_raw = DisjointMut::new(&mut has_lpad);
         let edges_raw = DisjointMut::new(&mut fn_edges);
         let fns_ref: &[Option<SsaFn>] = fns;
         let ext_ref: &[u8] = &ext_attrs;
         shared_pool().for_each_claimed(n, 64, |fid| {
             if let Some(f) = fns_ref[fid].as_ref() {
                 let mut edges = Vec::new();
-                let b = scan_fn_local(fid, f, fns_ref, ext_ref, &mut edges);
+                let (b, lp) = scan_fn_local(fid, f, fns_ref, ext_ref, &mut edges);
                 // SAFETY: disjoint `fid` per worker.
                 unsafe {
                     *bits_raw.get_mut(fid) = b;
+                    *lpad_raw.get_mut(fid) = lp;
                     *edges_raw.get_mut(fid) = edges;
                 }
             }
         });
     }
 
-    let (mut attrs, mut sccs) = solve_tarjan_sccs(n, &local_bits, &fn_edges);
+    let (mut attrs, mut sccs) = solve_tarjan_sccs(n, &local_bits, &fn_edges, compute_alias_summaries);
     let mut total_pruned = 0usize;
     let mut ever_pruned = vec![false; n];
-    let round_pruned: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
-    let mut changed_fids: Vec<usize> = Vec::new();
+    let mut lpad_fids: Vec<usize> =
+        has_lpad.iter().enumerate().filter_map(|(fid, &lp)| lp.then_some(fid)).collect();
+    if !lpad_fids.is_empty() {
+        let round_pruned: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+        let mut changed_fids: Vec<usize> = Vec::new();
 
-    for _ in 0..4 {
-        let round_cnt = AtomicUsize::new(0);
-        if n < 64 {
-            for (fid, opt_f) in fns.iter_mut().enumerate() {
-                if let Some(f) = opt_f.as_mut() {
-                    let p = prune_nounwind_lpads_fn(f, &attrs);
-                    if p > 0 {
-                        round_cnt.fetch_add(p, Ordering::Relaxed);
-                        round_pruned[fid].store(true, Ordering::Relaxed);
+        for _ in 0..4 {
+            if lpad_fids.is_empty() {
+                break;
+            }
+            let round_cnt = AtomicUsize::new(0);
+            if lpad_fids.len() < 64 {
+                for &fid in &lpad_fids {
+                    if let Some(f) = fns[fid].as_mut() {
+                        let p = prune_nounwind_lpads_fn(f, &attrs);
+                        if p > 0 {
+                            round_cnt.fetch_add(p, Ordering::Relaxed);
+                            round_pruned[fid].store(true, Ordering::Relaxed);
+                        }
                     }
                 }
+            } else {
+                let fns_raw = DisjointMut::new(fns);
+                let attrs_ref: &[FnAttrs] = &attrs;
+                let rp_ref: &[AtomicBool] = &round_pruned;
+                let lf_ref: &[usize] = &lpad_fids;
+                shared_pool().for_each_claimed(lf_ref.len(), 32, |idx| {
+                    let fid = lf_ref[idx];
+                    // SAFETY: `lpad_fids` contains strictly distinct `fid`s.
+                    if let Some(f) = unsafe { fns_raw.get_mut(fid) }.as_mut() {
+                        let p = prune_nounwind_lpads_fn(f, attrs_ref);
+                        if p > 0 {
+                            round_cnt.fetch_add(p, Ordering::Relaxed);
+                            rp_ref[fid].store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
             }
-        } else {
-            let fns_raw = DisjointMut::new(fns);
-            let attrs_ref: &[FnAttrs] = &attrs;
-            let rp_ref: &[AtomicBool] = &round_pruned;
-            shared_pool().for_each_claimed(n, 64, |fid| {
-                // SAFETY: disjoint `fid` per worker.
-                if let Some(f) = unsafe { fns_raw.get_mut(fid) }.as_mut() {
-                    let p = prune_nounwind_lpads_fn(f, attrs_ref);
-                    if p > 0 {
-                        round_cnt.fetch_add(p, Ordering::Relaxed);
-                        rp_ref[fid].store(true, Ordering::Relaxed);
+            let p = round_cnt.load(Ordering::Relaxed);
+            if p == 0 {
+                break;
+            }
+            total_pruned += p;
+            changed_fids.clear();
+            for &fid in &lpad_fids {
+                if round_pruned[fid].swap(false, Ordering::Relaxed) {
+                    ever_pruned[fid] = true;
+                    changed_fids.push(fid);
+                }
+            }
+            if changed_fids.len() < 32 {
+                for &fid in &changed_fids {
+                    if let Some(f) = fns[fid].as_ref() {
+                        let (b, lp) = scan_fn_local(fid, f, fns, &ext_attrs, &mut fn_edges[fid]);
+                        local_bits[fid] = b;
+                        has_lpad[fid] = lp;
                     }
                 }
-            });
-        }
-        let p = round_cnt.load(Ordering::Relaxed);
-        if p == 0 {
-            break;
-        }
-        total_pruned += p;
-        changed_fids.clear();
-        for fid in 0..n {
-            if round_pruned[fid].swap(false, Ordering::Relaxed) {
-                ever_pruned[fid] = true;
-                changed_fids.push(fid);
-            }
-        }
-        if changed_fids.len() < 32 {
-            for &fid in &changed_fids {
-                if let Some(f) = fns[fid].as_ref() {
-                    local_bits[fid] = scan_fn_local(fid, f, fns, &ext_attrs, &mut fn_edges[fid]);
-                }
-            }
-        } else {
-            let bits_raw = DisjointMut::new(&mut local_bits);
-            let edges_raw = DisjointMut::new(&mut fn_edges);
-            let fns_ref: &[Option<SsaFn>] = fns;
-            let ext_ref: &[u8] = &ext_attrs;
-            let cf_ref: &[usize] = &changed_fids;
-            shared_pool().for_each_claimed(cf_ref.len(), 16, |idx| {
-                let fid = cf_ref[idx];
-                if let Some(f) = fns_ref[fid].as_ref() {
-                    let mut edges = Vec::new();
-                    let b = scan_fn_local(fid, f, fns_ref, ext_ref, &mut edges);
-                    // SAFETY: `changed_fids` contains strictly distinct `fid`s.
-                    unsafe {
-                        *bits_raw.get_mut(fid) = b;
-                        *edges_raw.get_mut(fid) = edges;
+            } else {
+                let bits_raw = DisjointMut::new(&mut local_bits);
+                let lpad_raw = DisjointMut::new(&mut has_lpad);
+                let edges_raw = DisjointMut::new(&mut fn_edges);
+                let fns_ref: &[Option<SsaFn>] = fns;
+                let ext_ref: &[u8] = &ext_attrs;
+                let cf_ref: &[usize] = &changed_fids;
+                shared_pool().for_each_claimed(cf_ref.len(), 16, |idx| {
+                    let fid = cf_ref[idx];
+                    if let Some(f) = fns_ref[fid].as_ref() {
+                        let mut edges = Vec::new();
+                        let (b, lp) = scan_fn_local(fid, f, fns_ref, ext_ref, &mut edges);
+                        // SAFETY: `changed_fids` contains strictly distinct `fid`s.
+                        unsafe {
+                            *bits_raw.get_mut(fid) = b;
+                            *lpad_raw.get_mut(fid) = lp;
+                            *edges_raw.get_mut(fid) = edges;
+                        }
                     }
-                }
-            });
+                });
+            }
+            lpad_fids.retain(|&fid| has_lpad[fid]);
+            let (next_attrs, next_sccs) =
+                solve_tarjan_sccs(n, &local_bits, &fn_edges, compute_alias_summaries);
+            attrs = next_attrs;
+            sccs = next_sccs;
         }
-        let (next_attrs, next_sccs) = solve_tarjan_sccs(n, &local_bits, &fn_edges);
-        attrs = next_attrs;
-        sccs = next_sccs;
     }
 
     if compute_alias_summaries {
@@ -5457,5 +5539,73 @@ mod tests {
             "DSE MUST NOT delete live SlotStore(s_val, 0, 42) read indirectly through READ_ONLY closure s_cl: {:?}",
             f_dse.blocks
         );
+    }
+
+    #[test]
+    fn wave89_attrs_infers_writes_g0_g8_only_and_rejects_non_g0_writes() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 4, blocks: 16 }).unwrap();
+        // f0(g0): writes ONLY [g0+0] = 0, [g0+8] = 0 -> WRITES_G0_G8_ONLY == true
+        let mut f0 = SsaFn::new(0, "vec_init".into());
+        let b0 = f0.new_block();
+        let g0 = f0.new_val(Ty::Ptr);
+        let z0 = f0.new_val(Ty::I64);
+        f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, g0)];
+        f0.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: g0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+            Inst::Store { ty: Ty::I64, ptr: g0, off: 0, val: z0 },
+            Inst::Store { ty: Ty::I64, ptr: g0, off: 8, val: z0 },
+        ];
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
+
+        // f1(g0, g1): writes [g1+0] = 1 -> WRITES_G0_G8_ONLY == false
+        let mut f1 = SsaFn::new(1, "writes_g1".into());
+        let b1 = f1.new_block();
+        let p0 = f1.new_val(Ty::Ptr);
+        let p1 = f1.new_val(Ty::Ptr);
+        let c1 = f1.new_val(Ty::I64);
+        f1.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p0), (AbiReg::Gpr(1), Ty::Ptr, p1)];
+        f1.blocks[b1.index()].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p1, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::Store { ty: Ty::I64, ptr: p1, off: 0, val: c1 },
+        ];
+        f1.blocks[b1.index()].term = Terminator::Ret(vec![]);
+
+        // f2(g0): loads buf = [g0+0], writes [buf+0] = 1 (like Vec::push) -> WRITES_G0_G8_ONLY == false
+        let mut f2 = SsaFn::new(2, "writes_loaded_buf".into());
+        let b2 = f2.new_block();
+        let q0 = f2.new_val(Ty::Ptr);
+        let buf = f2.new_val(Ty::Ptr);
+        let c2 = f2.new_val(Ty::I64);
+        f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, q0)];
+        f2.blocks[b2.index()].insts = vec![
+            Inst::Param { dst: q0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: c2, ty: Ty::I64, val: 1 },
+            Inst::Load { dst: buf, ty: Ty::Ptr, ptr: q0, off: 0 },
+            Inst::Store { ty: Ty::I64, ptr: buf, off: 0, val: c2 },
+        ];
+        f2.blocks[b2.index()].term = Terminator::Ret(vec![]);
+
+        // f3(g0): read-only -> is_readonly() == true, writes_g0_g8_only() == false
+        let mut f3 = SsaFn::new(3, "readonly_fn".into());
+        let b3 = f3.new_block();
+        let r0 = f3.new_val(Ty::Ptr);
+        let v3 = f3.new_val(Ty::I64);
+        f3.params = vec![(AbiReg::Gpr(0), Ty::Ptr, r0)];
+        f3.blocks[b3.index()].insts = vec![
+            Inst::Param { dst: r0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: v3, ty: Ty::I64, ptr: r0, off: 0 },
+        ];
+        f3.blocks[b3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v3)]);
+
+        let attrs = analyze(&[Some(f0), Some(f1), Some(f2), Some(f3)], &m);
+        assert!(attrs[0].writes_g0_g8_only(), "vec_init must infer WRITES_G0_G8_ONLY");
+        assert_eq!(attrs[0].arg_write_max_bytes(0), Some(16));
+        assert!(!attrs[1].writes_g0_g8_only(), "writes_g1 must NOT infer WRITES_G0_G8_ONLY");
+        assert!(!attrs[2].writes_g0_g8_only(), "writes_loaded_buf (Vec::push) must NOT infer WRITES_G0_G8_ONLY");
+        assert!(attrs[3].is_readonly() && !attrs[3].writes_g0_g8_only());
     }
 }

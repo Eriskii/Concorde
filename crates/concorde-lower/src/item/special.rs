@@ -352,7 +352,14 @@ impl Fx<'_, '_, '_> {
                         return Ok(Some(V::Sc(m, TY_I64)));
                     }
                 }
-                "read" if path == "core::ptr::read" => return self.fast_ptr_load(v0, t0, ret, 0),
+                "read"
+                    if path == "core::ptr::read"
+                        || path.starts_with("core::ptr::const_ptr::")
+                        || path.starts_with("core::ptr::mut_ptr::")
+                        || path.starts_with("core::ptr::non_null::") =>
+                {
+                    return self.fast_ptr_load(v0, t0, ret, (crate::place::HUGE - 1) as u64);
+                }
                 "clone"
                     if path.starts_with("core::clone::")
                         && self.cx.pointee(t0) == Some(ret)
@@ -361,16 +368,7 @@ impl Fx<'_, '_, '_> {
                     return self.fast_ptr_load(v0, t0, ret, 0);
                 }
                 "into_iter" if t0 == ret && path.starts_with("core::iter::traits::collect::") => {
-                    let vtl = self.tl(t0)?;
-                    if vtl.size == 0 {
-                        return Ok(Some(V::Zst));
-                    } else if let Some(ty) = vtl.sc {
-                        return Ok(Some(V::Sc(self.sc(v0, ty)?, ty)));
-                    } else if vtl.size <= 32 {
-                        let p = self.obj(vtl.size, vtl.align);
-                        self.store_v(p, v0, &vtl);
-                        return Ok(Some(V::Mem(p)));
-                    }
+                    return self.fast_transparent_id(v0, t0, ret);
                 }
                 "new" | "into_inner" | "assume_init"
                     if path.starts_with("core::mem::manually_drop::")
@@ -530,7 +528,6 @@ impl Fx<'_, '_, '_> {
                 }
                 "replace"
                     if t1 == ret
-                        && !self.cx.needs_drop(ret)
                         && (path == "core::mem::replace"
                             || path == "core::ptr::replace"
                             || (path.starts_with("core::cell::") && self.is_cell_ref(t0, ret)?))
@@ -538,6 +535,7 @@ impl Fx<'_, '_, '_> {
                 {
                     let rtl = self.tl(ret)?;
                     if rtl.l.size == 0 {
+                        self.consume_built_arg(v1);
                         return Ok(Some(V::Zst));
                     }
                     let pl = Pl::ptr(self.sc(v0, TY_PTR)?);
@@ -546,18 +544,37 @@ impl Fx<'_, '_, '_> {
                         let old = self.ld(pl, rty);
                         self.st(pl, rty, new_v);
                         return Ok(Some(V::Sc(old, rty)));
-                    } else if rtl.sc.is_none() && rtl.l.size <= 32 {
-                        let old_obj = self.obj(rtl.size, rtl.align);
+                    }
+                    let max_sz = if path != "core::ptr::replace" || self.cx.needs_drop(ret) || self.is_built_arg(v1) {
+                        (crate::place::HUGE - 1) as u64
+                    } else {
+                        32
+                    };
+                    if rtl.l.size <= max_sz {
+                        let old_obj = self.take_sret_dst(ret).unwrap_or_else(|| self.obj(rtl.size, rtl.align));
+                        self.consume_built_arg(v1);
                         self.copy(old_obj, pl, rtl.size);
                         self.store_v(pl, v1, &rtl);
-                        return Ok(Some(V::Mem(old_obj)));
+                        return Ok(Some(self.load_v(old_obj, &rtl)));
                     }
                 }
                 "set" if path.starts_with("core::cell::") && !self.cx.needs_drop(t1) && self.is_cell_ref(t0, t1)? => {
                     return self.fast_ptr_store(v0, t0, v1, t1, ret, 32);
                 }
-                "write" if path == "core::ptr::write" && !self.cx.needs_drop(t1) => {
-                    return self.fast_ptr_store(v0, t0, v1, t1, ret, 16);
+                "write"
+                    if path == "core::ptr::write"
+                        || path.starts_with("core::ptr::mut_ptr::")
+                        || path.starts_with("core::ptr::non_null::") =>
+                {
+                    // `ptr::write` never drops `*dst` or `src`; `!Copy` (`needs_drop`) or freshly constructed
+                    // `built_args` cannot overlap `dst`, eliminating monomorphizations and double-memcpy chains
+                    // (`TypedArena::alloc` -> `ptr::write`).
+                    let max_copy = if self.cx.needs_drop(t1) || self.is_built_arg(v1) {
+                        (crate::place::HUGE - 1) as u64
+                    } else {
+                        16
+                    };
+                    return self.fast_ptr_store(v0, t0, v1, t1, ret, max_copy);
                 }
                 "unwrap_or" if path.starts_with("core::option::") && t1 == ret && !self.cx.needs_drop(ret) => {
                     let (v0tl, rtl) = (self.tl(t0)?, self.tl(ret)?);
@@ -580,8 +597,7 @@ impl Fx<'_, '_, '_> {
                 "swap" if t0 == t1 && path == "core::mem::swap"
                     && self.tl(ret)?.l.size == 0
                     && self.is_thin_ptr_ty(t0)?
-                    && let Some(elem) = self.cx.pointee(t0)
-                    && !self.cx.needs_drop(elem) =>
+                    && let Some(elem) = self.cx.pointee(t0) =>
                 {
                     let etl = self.tl(elem)?;
                     if etl.l.size == 0 {

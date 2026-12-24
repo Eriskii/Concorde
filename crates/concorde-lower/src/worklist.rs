@@ -25,7 +25,7 @@ mod entry;
 mod names;
 
 pub(crate) use drain::Drain;
-use entry::{imported_main, is_rustc_main_fn};
+use entry::{fn_entry_and_panic_attrs, imported_main};
 use names::symbols;
 
 /// Whole-world optimization mode (`Opts::opt_mode`, mapped to [`OptPolicy`] via [`OptPolicy::for_mode`]).
@@ -373,6 +373,7 @@ pub fn lower_all<'a>(
         ua: Vec<u32>,
         uco: Vec<u32>,
         ph: Option<u32>,
+        ga: Option<u32>,
         rustc_main: Option<u32>,
         root_main: Option<u32>,
         root_start: Option<u32>,
@@ -380,13 +381,26 @@ pub fn lower_all<'a>(
     }
     let n_defs = cx.w.defs.len();
     let scan_range = |cx: &Cx<'_>, lo: usize, hi: usize| {
+        use crate::shared::ab;
+        const EXPORT_MASK: u32 = ab::H_NO_MANGLE | ab::H_EXPORT_NAME | ab::H_UNSAFE;
+        const USED_MASK: u32 = ab::H_USED | ab::H_UNSAFE;
         let mut p = ScanPart::default();
         for d in lo as u32..hi as u32 {
             let kd = cx.w.kind(d);
-            let is_tls = kd == dk::STATIC && cx.item_attr(d, "thread_local");
-            if is_tls {
-                p.td.push(d);
-            }
+            let mut static_hb = 0u32;
+            let is_tls = if kd == dk::STATIC {
+                static_hb = cx.header_bits(d);
+                let tls = (static_hb & ab::H_THREAD_LOCAL) != 0;
+                if tls {
+                    p.td.push(d);
+                }
+                if p.ga.is_none() && (static_hb & ab::H_GLOBAL_ALLOC) != 0 {
+                    p.ga = Some(d);
+                }
+                tls
+            } else {
+                false
+            };
             if !cx.in_user_crates(d) {
                 continue;
             }
@@ -405,13 +419,18 @@ pub fn lower_all<'a>(
                 }
                 dk::FN | dk::ASSOC_FN | dk::STATIC => {
                     if kd == dk::FN {
-                        if p.ph.is_none() && cx.has_attr(d, "panic_handler") {
-                            p.ph = Some(d);
-                        }
-                        if !is_lib && in_user_krate {
-                            if p.rustc_main.is_none() && is_rustc_main_fn(cx, d) {
+                        let want_ph = p.ph.is_none() && cx.w.gen_total[d as usize] == 0;
+                        let want_rm = !is_lib && in_user_krate && p.rustc_main.is_none();
+                        if want_ph || want_rm {
+                            let (is_ph, is_rm) = fn_entry_and_panic_attrs(cx, d, want_ph, want_rm);
+                            if is_ph {
+                                p.ph = Some(d);
+                            }
+                            if is_rm {
                                 p.rustc_main = Some(d);
                             }
+                        }
+                        if !is_lib && in_user_krate {
                             let parent = cx.w.parent(d);
                             if parent != u32::MAX && cx.w.kind(parent) == dk::MOD && cx.w.parent(parent) == u32::MAX {
                                 let nm = cx.name_str(d);
@@ -424,10 +443,8 @@ pub fn lower_all<'a>(
                         }
                     }
                     if !cx.is_foreign(d) {
-                        if cx.item_attr(d, "no_mangle")
-                            || cx.item_attr(d, "export_name")
-                            || cx.item_attr(d, "unsafe")
-                        {
+                        let hb = if kd == dk::STATIC { static_hb } else { cx.header_bits(d) };
+                        if (hb & EXPORT_MASK) != 0 {
                             p.ec.push(d);
                         }
                         if is_lib
@@ -441,9 +458,7 @@ pub fn lower_all<'a>(
                         }
                         if kd == dk::STATIC
                             && !is_tls
-                            && (cx.item_attr(d, "used")
-                                || cx.item_attr(d, "unsafe")
-                                || cx.item_attr(d, "link_section"))
+                            && ((hb & USED_MASK) != 0 || cx.item_attr(d, "link_section"))
                         {
                             p.uc.push(d);
                         }
@@ -483,6 +498,9 @@ pub fn lower_all<'a>(
             if merged.ph.is_none() {
                 merged.ph = part.ph;
             }
+            if merged.ga.is_none() {
+                merged.ga = part.ga;
+            }
             if merged.rustc_main.is_none() {
                 merged.rustc_main = part.rustc_main;
             }
@@ -509,11 +527,13 @@ pub fn lower_all<'a>(
         ua: user_adts,
         uco: user_consts,
         ph: user_ph,
+        ga: global_alloc,
         rustc_main: user_rustc_main,
         root_main: user_root_main,
         root_start: user_root_start,
         root_mod: user_root_mod,
     } = scanned;
+    cx.global_alloc = Some(global_alloc);
     st.link_libs = cx.link_libs_of(&foreign_mods);
     cx.init_exports(&export_cands);
     validate_user_adts_and_consts(&mut cx, &user_adts, &user_consts)?;
@@ -712,9 +732,40 @@ pub fn lower_all<'a>(
         what[f.0 as usize] = what_of(&cx, k);
         user[f.0 as usize] = is_user(&cx, k);
     }
-    for (f, w, u) in shard_names {
-        what[f as usize] = w;
-        user[f as usize] = u;
+    let total_shard_names: usize = shard_names.iter().map(|(n, _)| n.len()).sum();
+    if shard_names.len() >= 2 && total_shard_names >= 8192 {
+        #[derive(Clone, Copy)]
+        struct ScatterPtr(*mut What, *mut bool);
+        // SAFETY: every shard lowered strictly disjoint merged function IDs `mf = sh.func(f) < m.n_funcs`.
+        unsafe impl Send for ScatterPtr {}
+        unsafe impl Sync for ScatterPtr {}
+        impl ScatterPtr {
+            #[inline]
+            unsafe fn set(self, mf: usize, w: What, u: bool) {
+                // SAFETY: `mf < m.n_funcs` and disjoint across shards.
+                unsafe {
+                    *self.0.add(mf) = w;
+                    *self.1.add(mf) = u;
+                }
+            }
+        }
+        let sp = ScatterPtr(what.as_mut_ptr(), user.as_mut_ptr());
+        let sn_ref = &shard_names;
+        concorde_cpu::shared_pool().for_each_claimed(sn_ref.len(), 1, |i| {
+            let (ns, sh) = &sn_ref[i];
+            for &(f, w, u) in ns {
+                // SAFETY: `sh.func(f) < m.n_funcs` and disjoint across shards.
+                unsafe { sp.set(sh.func(f) as usize, w, u) };
+            }
+        });
+    } else {
+        for (ns, sh) in shard_names {
+            for (f, w, u) in ns {
+                let mf = sh.func(f) as usize;
+                what[mf] = w;
+                user[mf] = u;
+            }
+        }
     }
     st.what = what;
     st.user = user;
@@ -740,9 +791,9 @@ pub fn lower_all<'a>(
         st.prior = Some(Box::new(crate::prior::Prior::of(k, tcx, &st, m.n_funcs, settings, adts, attr_bits)));
     }
     // Free heavy owned `Cx` tables (`Arc<Shared>`, `Tcx`, `LayoutCx` cache, `BaseMap`s, `ceval` scratch):
-    // synchronously on large graphs (`> 120k` defs) so memory is reclaimed before `concorde-opt` + `concorde-codegen`,
-    // and on a `Qos::Utility` thread on small builds so `lower_all` never stalls 2–3 ms on the critical path.
-    let sync_drop = cx.w.defs.len() > crate::shards::SYNC_DROP_MIN_DEFS;
+    // synchronously on large `-O1+` builds or `<= 24 GiB` hosts so memory is reclaimed before `concorde-opt` +
+    // `concorde-codegen`, and on a `Qos::Utility` thread on `-O0` (`> 24 GiB`) / small builds off the critical path.
+    let sync_drop = crate::shards::need_sync_drop(cx.opt_policy().mid_opt.any(), cx.w.defs.len(), 0);
     let garbage = cx.take_garbage();
     if sync_drop {
         let _s = concorde_cpu::trace::span("lower: free main cx (sync)");

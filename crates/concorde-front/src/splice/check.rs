@@ -16,20 +16,27 @@ pub(super) fn nested(parent: &[u32], size: &[u32], b: u32) -> Result<(), usize> 
     }
     // Open subtrees `(global_parent, end_idx)`, stack-allocated for nesting depth <= 64 (zero heap allocs per file)
     // with the top cached in registers so the ~60% leaf nodes (`size == 1`) verify in one comparison.
+    let parent = &parent[..n];
+    let size = &size[..n];
     let mut stack = [(0u32, 0usize); 64];
     let mut overflow: Vec<(u32, usize)> = Vec::new();
     let mut len = 1usize;
     let mut top_p = b;
     let mut top_e = n;
     stack[0] = (top_p, top_e);
-    for j in 1..n {
-        let s = size[j] as usize;
-        if s == 1 && j < top_e {
+    let mut j = 1usize;
+    while j < n {
+        // Fast leaf-run inner loop (~60% of nodes have `size == 1` inside the current open parent).
+        while j < top_e && size[j] == 1 {
             if parent[j] != top_p {
                 return Err(j);
             }
-            continue;
+            j += 1;
         }
+        if j >= n {
+            break;
+        }
+        let s = size[j] as usize;
         if s == 0 {
             return Err(j);
         }
@@ -58,6 +65,7 @@ pub(super) fn nested(parent: &[u32], size: &[u32], b: u32) -> Result<(), usize> 
             }
             len += 1;
         }
+        j += 1;
     }
     Ok(())
 }

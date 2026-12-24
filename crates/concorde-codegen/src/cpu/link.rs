@@ -33,7 +33,7 @@ pub fn file_bound(l0: &[u64; N_LAYOUT], le_bound: u64) -> usize {
     (sig_off + align_up(20 + cd_len, 16)) as usize
 }
 
-fn layout_of(
+pub(crate) fn layout_of(
     total_words: u64,
     entry_op_off: u32,
     img: &Shape,

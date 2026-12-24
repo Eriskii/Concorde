@@ -46,6 +46,33 @@ impl Fx<'_, '_, '_> {
         Ok(Some(self.fat_v(ptr, len)))
     }
 
+    #[inline]
+    pub(super) fn take_sret_dst(&mut self, ret: u32) -> Option<Pl> {
+        match self.sret_dst {
+            Some((t, d)) if t == ret => {
+                self.sret_dst = None;
+                Some(d)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_built_arg(&self, v: V) -> bool {
+        matches!(v, V::Mem(q) if self.built_args.iter().any(|&b| crate::expr::same_pl(b, q)))
+    }
+
+    #[inline]
+    pub(super) fn consume_built_arg(&mut self, v: V) -> bool {
+        if let V::Mem(q) = v
+            && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q))
+        {
+            self.built_args.swap_remove(i);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn fast_ptr_load(&mut self, v: V, t0: u32, ret: u32, max_copy: u64) -> R<Option<V>> {
         if !self.is_thin_ptr_ty(t0)? {
             return Ok(None);
@@ -59,11 +86,12 @@ impl Fx<'_, '_, '_> {
                 let p = self.sc(v, TY_PTR)?;
                 return Ok(Some(V::Sc(self.ld(Pl::ptr(p), rty), rty)));
             }
-        } else if max_copy > 0 && rtl.l.size <= max_copy {
+        }
+        if max_copy > 0 && rtl.l.size <= max_copy && rtl.l.size < crate::place::HUGE as u64 {
             let p = self.sc(v, TY_PTR)?;
-            let dst = self.obj(rtl.size, rtl.align);
+            let dst = self.take_sret_dst(ret).unwrap_or_else(|| self.obj(rtl.size, rtl.align));
             self.copy(dst, Pl::ptr(p), rtl.size);
-            return Ok(Some(V::Mem(dst)));
+            return Ok(Some(self.load_v(dst, &rtl)));
         }
         Ok(None)
     }
@@ -74,6 +102,7 @@ impl Fx<'_, '_, '_> {
         }
         let vtl = self.tl(tv)?;
         if vtl.l.size == 0 {
+            self.consume_built_arg(vv);
             return Ok(Some(V::Zst));
         }
         if let Some(vty) = vtl.sc {
@@ -83,8 +112,10 @@ impl Fx<'_, '_, '_> {
                 self.st(Pl::ptr(p), vty, val);
                 return Ok(Some(V::Zst));
             }
-        } else if vtl.l.size <= max_copy {
+        }
+        if vtl.l.size <= max_copy && vtl.l.size < crate::place::HUGE as u64 {
             let p = self.sc(vp, TY_PTR)?;
+            self.consume_built_arg(vv);
             self.store_v(Pl::ptr(p), vv, &vtl);
             return Ok(Some(V::Zst));
         }
@@ -131,10 +162,11 @@ impl Fx<'_, '_, '_> {
 
     pub(super) fn fast_transparent_id(&mut self, v: V, t0: u32, ret: u32) -> R<Option<V>> {
         let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
-        if vtl.l.size != rtl.l.size {
+        if vtl.l.size != rtl.l.size || vtl.l.size >= crate::place::HUGE as u64 {
             return Ok(None);
         }
         if vtl.size == 0 {
+            self.consume_built_arg(v);
             return Ok(Some(V::Zst));
         }
         match (vtl.sc, rtl.sc) {
@@ -143,17 +175,26 @@ impl Fx<'_, '_, '_> {
             {
                 return Ok(Some(V::Sc(self.sc(v, vty)?, rty)));
             }
-            (Some(vty), None) if vtl.size <= 32 => {
+            (Some(vty), None) => {
                 let s = self.sc(v, vty)?;
-                let dst = self.obj(rtl.size, rtl.align.max(vtl.align));
+                let dst = self.take_sret_dst(ret).unwrap_or_else(|| self.obj(rtl.size, rtl.align.max(vtl.align)));
                 self.st(dst, vty, s);
                 return Ok(Some(V::Mem(dst)));
             }
-            (None, Some(rty)) if vtl.size <= 32 => {
+            (None, Some(rty)) => {
+                self.consume_built_arg(v);
                 let p = self.v_place(v, &vtl);
                 return Ok(Some(V::Sc(self.ld(p, rty), rty)));
             }
-            (None, None) if vtl.size <= 32 => {
+            (None, None) => {
+                let was_built = self.consume_built_arg(v);
+                if let Some(dst) = self.take_sret_dst(ret) {
+                    self.store_v(dst, v, &vtl);
+                    return Ok(Some(V::Mem(dst)));
+                }
+                if was_built && !self.colouring() && vtl.align >= rtl.align && let V::Mem(src) = v {
+                    return Ok(Some(V::Mem(src)));
+                }
                 let dst = self.obj(rtl.size, rtl.align.max(vtl.align));
                 self.store_v(dst, v, &vtl);
                 return Ok(Some(V::Mem(dst)));

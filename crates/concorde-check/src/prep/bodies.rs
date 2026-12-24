@@ -70,6 +70,9 @@ impl BodySrc {
 }
 
 /// Compile-time 256-bit kind mask for `items_by_tok` (skipping ~97% of 2M–10M arena nodes in 2 instructions).
+/// Matches `k::CONST_INIT` instead of `k::FIELD` so struct/variant fields with default initializers
+/// (`#![feature(default_field_values)]`) are resolved in O(1) via `parent[i]` without walking children of all
+/// ~80k–400k non-default `k::FIELD` nodes.
 const ITEM_KIND_MASK: [u64; 4] = {
     const KINDS: [u16; 10] = [
         k::FN,
@@ -81,7 +84,7 @@ const ITEM_KIND_MASK: [u64; 4] = {
         k::TYPE_ALIAS,
         k::REUSE,
         k::REUSE_ITEM,
-        k::FIELD,
+        k::CONST_INIT,
     ];
     let mut m = [0u64; 4];
     let mut i = 0;
@@ -97,30 +100,62 @@ const ITEM_KIND_MASK: [u64; 4] = {
 /// The fn, const, static, struct, union, enum and type alias nodes of the expander's arena by their first token (the
 /// last such node for a token): how a def's header node finds its arena node.
 pub fn items_by_tok(ex: &Expander) -> FxMap<u32, u32> {
-    let n = ex.arena.len();
-    let head = ex.arena.head.as_slice();
-    let tok_lo = ex.arena.tok_lo.as_slice();
+    items_by_tok_arena(&ex.arena)
+}
+
+fn items_by_tok_arena(arena: &concorde_expand::arena::Arena) -> FxMap<u32, u32> {
+    let n = arena.len();
+    let head = arena.head.as_slice();
+    let parent = arena.parent.as_slice();
+    let tok_lo = arena.tok_lo.as_slice();
     let scan = |lo: usize, hi: usize| -> Vec<(u32, u32)> {
         let mut out = Vec::with_capacity((hi - lo) / 32);
         for i in lo..hi {
             // A delegated fn's node is its `REUSE` or `REUSE_ITEM` (`prep/deleg.rs`); a struct/variant field with a
-            // default initializer (`#![feature(default_field_values)]`) has a `CONST_INIT` child.
+            // default initializer (`#![feature(default_field_values)]`) is the direct parent of a `CONST_INIT` child.
             let kd = concorde_syntax::ast::kind_of(head[i]);
             let kdu = kd as usize;
             if kdu >= 256 || (ITEM_KIND_MASK[kdu >> 6] >> (kdu & 63)) & 1 == 0 {
                 continue;
             }
-            if kd != k::FIELD || ex.arena.children(i).any(|c| ex.arena.kind(c) == k::CONST_INIT) {
+            if kd == k::CONST_INIT {
+                let p = parent[i];
+                if (p as usize) < n && concorde_syntax::ast::kind_of(head[p as usize]) == k::FIELD {
+                    out.push((tok_lo[p as usize], p));
+                }
+            } else {
                 out.push((tok_lo[i], i as u32));
             }
         }
         out
     };
-    let pieces = if n < 65_536 { 1 } else { concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4) };
+    let cpu_threads = concorde_cpu::Capabilities::global().cpu_threads;
+    let pieces = if n < 65_536 || cpu_threads <= 2 { 1 } else { cpu_threads.clamp(1, 4) };
+    if pieces == 1 {
+        let mut fn_by_tok: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(n / 32, Default::default());
+        for i in 0..n {
+            let kd = concorde_syntax::ast::kind_of(head[i]);
+            let kdu = kd as usize;
+            if kdu >= 256 || (ITEM_KIND_MASK[kdu >> 6] >> (kdu & 63)) & 1 == 0 {
+                continue;
+            }
+            if kd == k::CONST_INIT {
+                let p = parent[i];
+                if (p as usize) < n && concorde_syntax::ast::kind_of(head[p as usize]) == k::FIELD {
+                    fn_by_tok.insert(tok_lo[p as usize], p);
+                }
+            } else {
+                fn_by_tok.insert(tok_lo[i], i as u32);
+            }
+        }
+        return fn_by_tok;
+    }
     let per = n.div_ceil(pieces);
     let parts = par_index_on(true, pieces, pieces, |p| scan((p * per).min(n), ((p + 1) * per).min(n)));
     let total: usize = parts.iter().map(Vec::len).sum();
-    let mut fn_by_tok: FxMap<u32, u32> = FxMap::with_capacity_and_hasher(total, Default::default());
+    // 1.25x headroom keeps hashbrown's load factor <= ~70% on ~200k item lookups during `pick`.
+    let mut fn_by_tok: FxMap<u32, u32> =
+        FxMap::with_capacity_and_hasher(total.saturating_add(total >> 2), Default::default());
     for part in parts {
         fn_by_tok.extend(part);
     }
@@ -414,9 +449,23 @@ pub fn prepare_sig_consts(
         let (ftl, ltl) = (ast.tok_lo.as_slice()[node as usize], ast.tok_lo.as_slice()[len as usize]);
         let Some(&fnode) = src.fn_by_tok.get(&ftl) else { continue };
         let a = &ex.arena;
-        let Some(leaf) = (fnode as usize..a.end(fnode as usize))
-            .find(|&i| matches!(a.kind(i), k::ARRAY_LEN | k::CONST_ARG | k::DISCR) && a.tok_lo[i] == ltl)
-        else {
+        let end = a.end(fnode as usize);
+        let mut i = fnode as usize;
+        let mut leaf = None;
+        while i < end {
+            let kd = a.kind(i);
+            if matches!(kd, k::ARRAY_LEN | k::CONST_ARG | k::DISCR) && a.tok_lo[i] == ltl {
+                leaf = Some(i);
+                break;
+            }
+            // Signature consts live in item/impl headers, never inside a nested function body.
+            if i > fnode as usize && kd == k::FN_BODY {
+                i = a.end(i).max(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+        let Some(leaf) = leaf else {
             continue;
         };
         // A discriminant has the enum's discriminant type (`repr(int)`, else `isize`); an array length is `usize`;
@@ -479,12 +528,28 @@ pub fn prepare_sig_consts(
 /// module only, so a one-segment value path left unresolved there is looked up among the consts and statics of the
 /// bodies that hold the item, the innermost first (rule 462).
 fn block_item_paths(bodies: &mut [Body], facts: &Facts, sworld: &SWorld) {
+    // Fast path: only bodies with an unresolved `E_PATH` need block-item lookup. On >99.9% of builds, zero sig
+    // consts have unresolved paths, avoiding an O(sworld.defs.len()) scan and `DefPaths` string materializations.
+    let mut needs_lookup: Vec<usize> = Vec::new();
+    for (bi, b) in bodies.iter().enumerate() {
+        let has_unres = (0..b.len() as u32).any(|n| {
+            let r = b.res[n as usize];
+            b.kind[n as usize] == k::E_PATH && (r == 0 || res::class(r) == res::ERR)
+        });
+        if has_unres {
+            needs_lookup.push(bi);
+        }
+    }
+    if needs_lookup.is_empty() {
+        return;
+    }
     let holds = |d: u32| matches!(sworld.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD);
     // The holders of each body's item, innermost first (including `b.def` itself for items declared inside its own
     // signature anonymous const, such as `static_assertions::const_assert!`).
-    let holders: Vec<Vec<u32>> = bodies
-        .iter()
-        .map(|b| {
+    let holders: Vec<(usize, Vec<u32>)> = needs_lookup
+        .into_iter()
+        .filter_map(|bi| {
+            let b = &bodies[bi];
             let mut out = vec![];
             let mut d = b.def;
             for _ in 0..64 {
@@ -496,25 +561,29 @@ fn block_item_paths(bodies: &mut [Body], facts: &Facts, sworld: &SWorld) {
                 }
                 d = sworld.parent(d);
             }
-            out
+            (!out.is_empty()).then_some((bi, out))
         })
         .collect();
-    if holders.iter().all(|h| h.is_empty()) {
+    if holders.is_empty() {
         return;
     }
-    let wanted: FxSet<u32> = holders.iter().flatten().copied().collect();
+    let wanted: FxSet<u32> = holders.iter().flat_map(|(_, h)| h.iter().copied()).collect();
     let mut by_name: FxMap<(u32, &str), u32> = FxMap::default();
     for d in 0..sworld.defs.len() as u32 {
         let p = sworld.parent(d);
         if matches!(sworld.kind(d), dk::CONST | dk::STATIC) && wanted.contains(&p) {
-            let name = facts.paths[d as usize].rsplit("::").next().unwrap_or("");
+            let raw = sworld.defs[d as usize].name;
+            let name = if raw != u32::MAX {
+                facts.syms.get((raw & 0x7FFF_FFFF) as usize).map(String::as_str)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| facts.paths[d as usize].rsplit("::").next().unwrap_or(""));
             by_name.entry((p, name)).or_insert(d);
         }
     }
-    for (b, hs) in bodies.iter_mut().zip(&holders) {
-        if hs.is_empty() {
-            continue;
-        }
+    for (bi, hs) in holders {
+        let b = &mut bodies[bi];
         for n in 0..b.len() as u32 {
             let r = b.res[n as usize];
             if b.kind[n as usize] != k::E_PATH || (r != 0 && res::class(r) != res::ERR) {
@@ -752,18 +821,23 @@ fn resolve_bodies(
     }
     tm.push(("resolve: gather item-name patterns [cpu, threads]", ms(t)));
     let t = Instant::now();
-    let r1 = query_chunked(w, &q1)?;
+    let r1 = if q1.is_empty() { vec![] } else { query_chunked(w, &q1)? };
     tm.push(("resolve: query set 1 [gpu]", ms(t)));
     let t = Instant::now();
-    let mut is_path: Vec<FxMap<u32, u32>> = vec![FxMap::default(); bodies.len()];
-    for (i, &(bi, n)) in q1_at.iter().enumerate() {
-        if is_pat_item_def(sworld, facts, r1[i]) {
-            is_path[bi].insert(n, r1[i].res);
-        }
-    }
     // The locals walk is per body: run it on worker threads, then gather the queries in body order.
-    let mut work: Vec<(&mut Body, &FxMap<u32, u32>)> = bodies.iter_mut().zip(is_path.iter()).collect();
-    let walked = par_map_mut(&mut work, threads, |(b, ip)| walk_body_locals(b, ip));
+    let walked = if r1.is_empty() {
+        let empty: FxMap<u32, u32> = FxMap::default();
+        par_map_mut(bodies, threads, |b| walk_body_locals(b, &empty))
+    } else {
+        let mut is_path: Vec<FxMap<u32, u32>> = vec![FxMap::default(); bodies.len()];
+        for (i, &(bi, n)) in q1_at.iter().enumerate() {
+            if is_pat_item_def(sworld, facts, r1[i]) {
+                is_path[bi].insert(n, r1[i].res);
+            }
+        }
+        let mut work: Vec<(&mut Body, &FxMap<u32, u32>)> = bodies.iter_mut().zip(is_path.iter()).collect();
+        par_map_mut(&mut work, threads, |(b, ip)| walk_body_locals(b, ip))
+    };
     let mut q2: Vec<Query> = vec![];
     let mut q2_at: Vec<(usize, u32)> = vec![];
     for (bi, qs) in walked.into_iter().enumerate() {
@@ -775,6 +849,10 @@ fn resolve_bodies(
     }
     tm.push(("resolve: locals walk [cpu, threads]", ms(t)));
     let t = Instant::now();
+    if q2.is_empty() {
+        tm.push(("resolve: query set 2 [gpu]", ms(t)));
+        return Ok((q1.len(), 0));
+    }
     let r2 = query_chunked(w, &q2)?;
     tm.push(("resolve: query set 2 [gpu]", ms(t)));
     let mut unresolved = 0;
@@ -843,4 +921,48 @@ pub fn prepare(
     p.body_paths = body_paths;
     p.stats = st;
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::items_by_tok_arena;
+    use crate::ast::k;
+    use concorde_expand::arena::{Arena, NONE};
+
+    #[test]
+    fn items_by_tok_indexes_default_fields_via_const_init_parent() {
+        let mut a = Arena::default();
+        let push = |a: &mut Arena, kind: u16, parent: u32, size: u32, tok: u32| -> u32 {
+            let id = a.head.len() as u32;
+            a.head.push(kind as u32);
+            a.parent.push(parent);
+            a.size.push(size);
+            a.tok_lo.push(tok);
+            a.tok_hi.push(tok + 1);
+            a.payload.push(0);
+            id
+        };
+        // 0: STRUCT (tok 10)
+        let s = push(&mut a, k::STRUCT, NONE, 5, 10);
+        // 1: FIELD without default (tok 12) -> must NOT be indexed
+        let f_plain = push(&mut a, k::FIELD, s, 2, 12);
+        let _ty1 = push(&mut a, k::TY_PATH, f_plain, 1, 13);
+        // 3: FIELD with default CONST_INIT (tok 15) -> must be indexed under tok 15 -> node 3
+        let f_def = push(&mut a, k::FIELD, s, 2, 15);
+        let _ci = push(&mut a, k::CONST_INIT, f_def, 1, 17);
+        // 5: CONST with CONST_INIT (tok 20) -> CONST indexed at tok 20, CONST_INIT must NOT overwrite
+        let c_item = push(&mut a, k::CONST, NONE, 2, 20);
+        let _c_ci = push(&mut a, k::CONST_INIT, c_item, 1, 22);
+        // 7: FN (tok 30) -> indexed at tok 30
+        let fn_item = push(&mut a, k::FN, NONE, 1, 30);
+
+        let m = items_by_tok_arena(&a);
+        assert_eq!(m.get(&10), Some(&s));
+        assert_eq!(m.get(&12), None, "plain FIELD without CONST_INIT must not be indexed");
+        assert_eq!(m.get(&15), Some(&f_def), "default-value FIELD must be indexed via CONST_INIT parent");
+        assert_eq!(m.get(&17), None, "CONST_INIT token itself must not be indexed");
+        assert_eq!(m.get(&20), Some(&c_item));
+        assert_eq!(m.get(&22), None, "CONST's CONST_INIT must not be indexed");
+        assert_eq!(m.get(&30), Some(&fn_item));
+    }
 }

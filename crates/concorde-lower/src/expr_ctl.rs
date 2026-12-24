@@ -87,6 +87,17 @@ impl Fx<'_, '_, '_> {
         // (What `super let`s hold for the statement around the block comes after this, `stmt`.)
         let held_mark = self.temps.len();
         let last_stmt_idx = kids.iter().rposition(|&c| self.nk(c) != k::LIFETIME);
+        let nrvo = if !labeled
+            && self.coro.is_none()
+            && tl.size > 16
+            && let Some(d) = dst
+            && let Some(li) = last_stmt_idx
+            && !self.parts_in(d, tl.size)
+        {
+            self.find_nrvo_local(&kids, li, t)?.map(|(let_i, pat)| (let_i, pat, d))
+        } else {
+            None
+        };
         // Edition 2024 drops the tail's temporaries before the block's locals; older editions after them (they belong
         // to the enclosing statement or terminating scope).
         let mut tail = None;
@@ -120,6 +131,11 @@ impl Fx<'_, '_, '_> {
                 } else {
                     self.flush_temps(mark)?;
                 }
+            } else if let Some((let_i, pat, d)) = nrvo && i == let_i {
+                let saved_nrvo = self.nrvo_local.replace((pat, d));
+                let r = self.stmt(c);
+                self.nrvo_local = saved_nrvo;
+                r?;
             } else {
                 self.stmt(c)?;
             }
@@ -191,12 +207,76 @@ impl Fx<'_, '_, '_> {
         r
     }
 
+    /// Detects a sound named-local tail return (`let [mut] x = ...; ...; x`) eligible for direct placement into the
+    /// block's uninitialized destination `dst` (NRVO): eliminates both the local stack object and the final `OP_MEMCPY`.
+    fn find_nrvo_local(&mut self, kids: &[u32], last_stmt_idx: usize, block_ty: u32) -> R<Option<(usize, u32)>> {
+        use concorde_resolve::consts::res;
+        let tail_stmt = kids[last_stmt_idx];
+        if self.nk(tail_stmt) != k::STMT_EXPR {
+            return Ok(None);
+        }
+        let tkids = self.kids(tail_stmt);
+        if tkids.len() != 1 {
+            return Ok(None);
+        }
+        let mut e = tkids[0];
+        for _ in 0..8 {
+            if self.tb.adj.get(&e).is_some_and(|a| !a.is_empty()) || self.tb.coerce_to.contains_key(&e) {
+                return Ok(None);
+            }
+            if self.nk(e) == k::E_PAREN {
+                e = self.kids(e)[0];
+                continue;
+            }
+            break;
+        }
+        if self.nk(e) != k::E_PATH {
+            return Ok(None);
+        }
+        let r = self.tb.body.res[e as usize];
+        if res::class(r) != res::LOCAL {
+            return Ok(None);
+        }
+        let pat = res::payload(r);
+        if self.binding_root(pat) != pat {
+            return Ok(None);
+        }
+        let mut found = None;
+        for (i, &c) in kids[..last_stmt_idx].iter().enumerate() {
+            if self.nk(c) != k::STMT_LET || self.fl(c) & (k::F_SUPER | k::F_LET_ELSE) != 0 {
+                continue;
+            }
+            let lkids = self.kids(c);
+            if lkids.first() != Some(&pat) {
+                continue;
+            }
+            if self.nk(pat) != k::PAT_IDENT
+                || self.tb.body.res[pat as usize] != 0
+                || self.fl(pat) & k::F_HAS_SUB != 0
+            {
+                return Ok(None);
+            }
+            let raw_ty = self.tb.pexp[pat as usize];
+            let local_ty = if raw_ty == 0 { self.nty(pat)? } else { self.mono(raw_ty)? };
+            if local_ty != block_ty || self.binding_mode(pat, local_ty)? != 0 {
+                return Ok(None);
+            }
+            found = Some(i);
+            break;
+        }
+        let Some(let_idx) = found else { return Ok(None) };
+        if !nrvo_stmts_safe(&self.tb.body, &kids[let_idx..=last_stmt_idx]) {
+            return Ok(None);
+        }
+        Ok(Some((let_idx, pat)))
+    }
+
     /// `try { stmts; value }`: `<R as Try>::from_output(value)` (a block without a tail: of `()`). A `?` inside
     /// breaks out of it with `<R as FromResidual<_>>::from_residual(residual)` (`try_expr`; the block is on `loops`
     /// with the label `TRY_LABEL`).
     fn try_block_expr(&mut self, n: u32) -> R<V> {
         let r = self.nty(n)?;
-        let (dst, rtl) = self.result_dst(r)?;
+        let (dst, rtl) = self.result_dst_at(n, r)?;
         let end = self.b.new_block();
         let l = self.loop_cx(TRY_LABEL, end, None, dst, self.scopes.len(), n);
         self.loops.push(l);
@@ -222,7 +302,10 @@ impl Fx<'_, '_, '_> {
         let fns = w.trait_fns.get(&tr).map_or(&[][..], |v| &v[..]);
         let from = fns.iter().copied().find(|&d| self.cx.name_str(d) == "from_output").ok_or("no Try::from_output")?;
         self.site = n;
-        let v = self.call_def(from, vec![r], vec![val], r)?;
+        self.sret_dst = dst.filter(|&d| !self.parts_in(d, rtl.size)).map(|d| (r, d));
+        let v = self.call_def(from, vec![r], vec![val], r);
+        self.sret_dst = None;
+        let v = v?;
         // The result must outlive the temporaries of the tail.
         if let Some(d) = dst {
             self.store_v(d, v, &rtl);
@@ -980,24 +1063,36 @@ impl Fx<'_, '_, '_> {
                     self.loops[li].marks,
                 );
                 let bt = self.nty(node)?;
-                let rr = self.call_def(from, vec![bt, res_t], vec![(rv, res_t)], bt)?;
+                let btl = self.tl(bt)?;
+                self.sret_dst = res.filter(|&d| !self.parts_in(d, btl.size)).map(|d| (bt, d));
+                let rr = self.call_def(from, vec![bt, res_t], vec![(rv, res_t)], bt);
+                self.sret_dst = None;
+                let rr = rr?;
                 if let Some(d) = res {
-                    let btl = self.tl(bt)?;
                     self.store_v(d, rr, &btl);
                 }
                 self.drop_exit(depth, marks)?;
                 self.goto(brk);
             }
             None if self.inline_depth > 0 => {
-                let ret = self.inline_frames[self.inline_depth as usize - 1].ret_ty;
-                let rr = self.call_def(from, vec![ret, res_t], vec![(rv, res_t)], ret)?;
+                let frame = self.inline_frames[self.inline_depth as usize - 1];
+                let ret = frame.ret_ty;
+                let rtl = self.tl(ret)?;
+                self.sret_dst = frame.ret_dst.filter(|&d| !self.parts_in(d, rtl.size)).map(|d| (ret, d));
+                let rr = self.call_def(from, vec![ret, res_t], vec![(rv, res_t)], ret);
+                self.sret_dst = None;
+                let rr = rr?;
                 self.emit_inline_return_val(Some(rr))?;
             }
             None => {
                 // Inside a coroutine body, `self.ret_ty` is the state wrapper (`Poll<Ret>` / `CoroutineState<Y, Ret>`),
                 // while `emit_return` (`coro_complete`) takes the coroutine's logical output `c.value_ty` (`Ret`).
                 let ret = if self.in_coro() { self.coro.as_ref().unwrap().value_ty } else { self.ret_ty };
-                let rr = self.call_def(from, vec![ret, res_t], vec![(rv, res_t)], ret)?;
+                let ret_sz = self.tl(ret)?.size;
+                self.sret_dst = self.ret_place()?.filter(|&d| !self.parts_in(d, ret_sz)).map(|d| (ret, d));
+                let rr = self.call_def(from, vec![ret, res_t], vec![(rv, res_t)], ret);
+                self.sret_dst = None;
+                let rr = rr?;
                 self.emit_return(Some((rr, ret)))?;
             }
         }
@@ -1069,7 +1164,17 @@ impl Fx<'_, '_, '_> {
         let rr = if ret_tl.l.size == 0 {
             V::Zst
         } else {
-            let rp = self.obj(ret_tl.size, ret_tl.align);
+            let direct_dst = if ret_tl.sc.is_none() {
+                let cand = if self.inline_depth > 0 {
+                    self.inline_frames[self.inline_depth as usize - 1].ret_dst
+                } else {
+                    self.ret_place()?
+                };
+                cand.filter(|&d| !self.parts_in(d, ret_tl.size) && !crate::expr::same_pl(cp, d))
+            } else {
+                None
+            };
+            let rp = direct_dst.unwrap_or_else(|| self.obj(ret_tl.size, ret_tl.align));
             if let Some(etl) = etl && etl.size > 0 {
                 let src_err = self.field_pl(cp, t, err_var, 0)?;
                 let dst_err = self.field_pl(rp, ret_t, err_var, 0)?;
@@ -1089,6 +1194,69 @@ impl Fx<'_, '_, '_> {
     }
 }
 
+/// Returns whether `stmts` (from the candidate NRVO `let` through the tail `STMT_EXPR`) has no early return, `?`,
+/// `become`, labeled `break`/`continue`, or outer-loop `break`/`continue` that could overwrite or bypass `dst`.
+/// Inner loops (`for`/`while`/`loop`) may use unlabeled `break`/`continue` freely.
+fn nrvo_stmts_safe(body: &concorde_check::ast::Body, stmts: &[u32]) -> bool {
+    let mut stack = [(0u32, 0u16); 512];
+    let mut top = 0usize;
+    for &s in stmts {
+        if top >= stack.len() {
+            return false;
+        }
+        stack[top] = (s, 0);
+        top += 1;
+    }
+    while top > 0 {
+        top -= 1;
+        let (n, loop_depth) = stack[top];
+        let kd = body.kind[n as usize];
+        let fl = body.flags[n as usize];
+        match kd {
+            k::E_RETURN | k::E_TRY | k::E_BECOME => return false,
+            k::E_BREAK | k::E_CONTINUE if (fl & k::F_LABEL) != 0 || loop_depth == 0 => return false,
+            k::E_LOOP => {
+                let nd = loop_depth.saturating_add(1);
+                for c in body.children(n) {
+                    if body.kind[c as usize] == k::ATTR {
+                        continue;
+                    }
+                    if top >= stack.len() {
+                        return false;
+                    }
+                    stack[top] = (c, nd);
+                    top += 1;
+                }
+            }
+            k::E_WHILE | k::E_FOR => {
+                let kids = body.kid_list(n);
+                let last = kids.len().saturating_sub(1);
+                for (idx, &c) in kids.iter().enumerate() {
+                    if top >= stack.len() {
+                        return false;
+                    }
+                    let nd = if idx == last { loop_depth.saturating_add(1) } else { loop_depth };
+                    stack[top] = (c, nd);
+                    top += 1;
+                }
+            }
+            _ => {
+                for c in body.children(n) {
+                    if body.kind[c as usize] == k::ATTR {
+                        continue;
+                    }
+                    if top >= stack.len() {
+                        return false;
+                    }
+                    stack[top] = (c, loop_depth);
+                    top += 1;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether subtree `root` contains a `const { ... }` block (which Rust still requires to be evaluated for
 /// post-monomorphization errors even inside a dead branch).
 #[inline]
@@ -1102,4 +1270,60 @@ fn by_seq(a: &[crate::fx::DropEnt], b: &[crate::fx::DropEnt]) -> Vec<crate::fx::
     let mut v: Vec<_> = a.iter().chain(b).copied().collect();
     v.sort_by_key(|e| e.seq);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nrvo_stmts_safe;
+    use concorde_check::ast::{Body, k};
+
+    fn mk_body(nodes: &[(u16, u32, u32)]) -> Body {
+        let mut b = Body::default();
+        for &(kind, flags, size) in nodes {
+            b.kind.push(kind);
+            b.flags.push(flags);
+            b.size.push(size);
+        }
+        b
+    }
+
+    #[test]
+    fn nrvo_stmts_safe_accepts_inner_loop_breaks_and_rejects_exits() {
+        // 1. Straight-line `let` + `stmt` + tail `expr` -> safe.
+        let b = mk_body(&[(k::STMT_LET, 0, 1), (k::STMT_SEMI, 0, 1), (k::STMT_EXPR, 0, 1)]);
+        assert!(nrvo_stmts_safe(&b, &[0, 1, 2]));
+
+        // 2. Inner `for` / `while` / `loop` body with unlabeled `break` and `continue` -> safe.
+        // E_FOR [pat(1), iter(2), E_BLOCK(3) [E_CONTINUE(4), E_BREAK(5)]]
+        let b_for = mk_body(&[
+            (k::E_FOR, 0, 6),
+            (k::PAT_IDENT, 0, 1),
+            (k::E_PATH, 0, 1),
+            (k::E_BLOCK, 0, 3),
+            (k::E_CONTINUE, 0, 1),
+            (k::E_BREAK, 0, 1),
+        ]);
+        assert!(nrvo_stmts_safe(&b_for, &[0]));
+
+        // E_LOOP [E_BLOCK [E_BREAK]] -> safe.
+        let b_loop = mk_body(&[(k::E_LOOP, 0, 3), (k::E_BLOCK, 0, 2), (k::E_BREAK, 0, 1)]);
+        assert!(nrvo_stmts_safe(&b_loop, &[0]));
+
+        // 3. Rejects early `return`, `?`, `become`.
+        assert!(!nrvo_stmts_safe(&mk_body(&[(k::STMT_SEMI, 0, 2), (k::E_RETURN, 0, 1)]), &[0]));
+        assert!(!nrvo_stmts_safe(&mk_body(&[(k::STMT_SEMI, 0, 2), (k::E_TRY, 0, 1)]), &[0]));
+        assert!(!nrvo_stmts_safe(&mk_body(&[(k::STMT_SEMI, 0, 2), (k::E_BECOME, 0, 1)]), &[0]));
+
+        // 4. Rejects outer `break` / `continue` at `loop_depth == 0`.
+        assert!(!nrvo_stmts_safe(&mk_body(&[(k::STMT_SEMI, 0, 2), (k::E_BREAK, 0, 1)]), &[0]));
+        assert!(!nrvo_stmts_safe(&mk_body(&[(k::STMT_SEMI, 0, 2), (k::E_CONTINUE, 0, 1)]), &[0]));
+
+        // 5. Rejects labeled `break 'lbl` even inside an inner loop.
+        let b_lbl = mk_body(&[(k::E_LOOP, 0, 3), (k::E_BLOCK, 0, 2), (k::E_BREAK, k::F_LABEL, 1)]);
+        assert!(!nrvo_stmts_safe(&b_lbl, &[0]));
+
+        // 6. Rejects `break` inside `while` condition (targets enclosing loop, NOT the `while` itself!).
+        let b_wcond = mk_body(&[(k::E_WHILE, 0, 3), (k::E_BREAK, 0, 1), (k::E_BLOCK, 0, 1)]);
+        assert!(!nrvo_stmts_safe(&b_wcond, &[0]));
+    }
 }

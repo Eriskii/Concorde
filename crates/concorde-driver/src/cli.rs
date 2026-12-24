@@ -261,12 +261,12 @@ pub(crate) fn apply_strip_symbols(args: &[String], build_script: bool) {
     }
 }
 
-/// Whether `args` is an unpinned Cargo build-script compilation (`--crate-name build_script_build` or
-/// `build-script-build` under Cargo, without explicit `CONCORDE_THREADS`, `CONCORDE_UNITS`, or `--units`).
+/// Whether `args` is an unpinned Cargo build-script compilation (`--crate-name build_script_*` or
+/// `build-script-*` under Cargo, without explicit `CONCORDE_THREADS`, `CONCORDE_UNITS`, or `--units`).
 pub(crate) fn is_cargo_build_script(args: &[String]) -> bool {
     let is_bs = long_values(args, "--crate-name")
         .last()
-        .is_some_and(|n| matches!(n.as_str(), "build_script_build" | "build-script-build"));
+        .is_some_and(|n| n.starts_with("build_script_") || n.starts_with("build-script-"));
     if !is_bs {
         return false;
     }
@@ -459,6 +459,10 @@ impl CodegenOpts {
     }
 
     /// The active optimization mode (`concorde_lower::opt_mode::*`, last `-O*` / `--fast` / `-C opt-level=...` wins).
+    pub(crate) fn opt_mode_raw(&self) -> u8 {
+        self.opt_mode()
+    }
+
     fn opt_mode(&self) -> u8 {
         parse_opt_mode(self.last("opt-level").flatten())
     }
@@ -644,13 +648,27 @@ pub(crate) fn cfg_of_with_mode(
         _ => target.panic_abort_default,
     };
     let mut static_pie = false;
+    let mut target_features_on: Vec<String> = Vec::new();
+    let mut target_features_off: Vec<String> = Vec::new();
     for (_, val) in cg.iter().filter(|(k, _)| k == "target-feature") {
         if let Some(feats) = val {
             for feat in feats.split(',').map(str::trim) {
-                if feat == "+crt-static" {
-                    static_pie = true;
-                } else if feat == "-crt-static" {
-                    static_pie = false;
+                if let Some(name) = feat.strip_prefix('+').filter(|s| !s.is_empty()) {
+                    if name == "crt-static" {
+                        static_pie = true;
+                    }
+                    target_features_off.retain(|f| f != name);
+                    if !target_features_on.iter().any(|f| f == name) {
+                        target_features_on.push(name.to_string());
+                    }
+                } else if let Some(name) = feat.strip_prefix('-').filter(|s| !s.is_empty()) {
+                    if name == "crt-static" {
+                        static_pie = false;
+                    }
+                    target_features_on.retain(|f| f != name);
+                    if !target_features_off.iter().any(|f| f == name) {
+                        target_features_off.push(name.to_string());
+                    }
                 }
             }
         }
@@ -734,6 +752,8 @@ pub(crate) fn cfg_of_with_mode(
         in_memory: args.iter().any(|a| a == "--in-memory" || a == "--mem"),
         edition,
         cfgs,
+        target_features_on,
+        target_features_off,
         // `-Z panic-abort-tests` only matters under `-C panic=abort` (the harness then runs each test in a child).
         test: args.iter().any(|a| a == "--test").then(|| z.iter().any(|v| v.replace('_', "-") == "panic-abort-tests")),
         lib_dirs,
@@ -1722,5 +1742,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_target_feature_overrides_into_user_cfgs() {
+        let c = cfg_of(
+            &args(&["-C", "target-feature=+lse,+crt-static,-crc", "-C", "target-feature=-lse,+avx2", "a.rs"]),
+            2021,
+            concorde_load::TargetSpec::HOST,
+        );
+        assert!(c.static_pie);
+        assert_eq!(c.target_features_on, vec!["crt-static".to_string(), "avx2".to_string()]);
+        assert_eq!(c.target_features_off, vec!["crc".to_string(), "lse".to_string()]);
+        let ucfgs = c.user_cfgs();
+        assert!(ucfgs.iter().any(|x| x == "target_feature=crt-static"), "{ucfgs:?}");
+        assert!(ucfgs.iter().any(|x| x == "target_feature=avx2"), "{ucfgs:?}");
+        assert!(!ucfgs.iter().any(|x| x == "target_feature=lse"), "{ucfgs:?}");
     }
 }

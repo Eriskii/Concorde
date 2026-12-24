@@ -64,28 +64,27 @@ pub struct Deleg {
 /// A delegated fn site found in the arena: `(def, its FN node, the REUSE node, the suffix symbol or NONE)`.
 pub(super) type DelegSite = (u32, u32, u32, u32);
 
-/// The delegated fns of the merged arena: `(def, its FN node, the REUSE node, the suffix symbol or NONE)`; a glob's
-/// fns are children of its `REUSE`, named by their payload. One pass over the defs (a lookup of the expander node of
-/// each fn's node), reading only `dump`, `ex` and `merged_old` so it runs beside `SWorld::build`.
-pub(super) fn find_sites(dump: &Dump<'_>, ex: &Expander, merged_old: &[u32]) -> Vec<DelegSite> {
-    let parent = dump.c.parsed.ast.parent.as_slice();
-    let mut out = vec![];
-    for def in &dump.defs {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
-            continue;
+/// Records a delegated fn site if `def_id` (at merged arena node `n`) originated from a `REUSE` / `REUSE_ITEM`
+/// expander node (called per `FN | ASSOC_FN` during the fused single-pass def scan `tail::collect_def_sites`).
+#[inline]
+pub(super) fn check_fn_site(
+    dump: &Dump<'_>,
+    ex: &Expander,
+    merged_old: &[u32],
+    parent: &[u32],
+    def_id: u32,
+    n: u32,
+    out: &mut Vec<DelegSite>,
+) {
+    let Some(&old) = merged_old.get(n as usize) else { return };
+    match ex.arena.kind(old as usize) {
+        k::REUSE if k::flags_of(ex.arena.head[old as usize]) & k::F_REUSE_GLOB != 0 => {
+            out.push((def_id, n, parent[n as usize], dump.payload(n)))
         }
-        let n = def.node;
-        let Some(&old) = merged_old.get(n as usize) else { continue };
-        match ex.arena.kind(old as usize) {
-            k::REUSE if k::flags_of(ex.arena.head[old as usize]) & k::F_REUSE_GLOB != 0 => {
-                out.push((def.id, n, parent[n as usize], dump.payload(n)))
-            }
-            k::REUSE => out.push((def.id, n, n, NONE)),
-            k::REUSE_ITEM => out.push((def.id, n, parent[n as usize], ex.arena.payload[old as usize])),
-            _ => {}
-        }
+        k::REUSE => out.push((def_id, n, n, NONE)),
+        k::REUSE_ITEM => out.push((def_id, n, parent[n as usize], ex.arena.payload[old as usize])),
+        _ => {}
     }
-    out
 }
 
 /// The generic arguments a path segment gives, lowered by the type stage (lifetimes left out; `_` is `UNSET`).

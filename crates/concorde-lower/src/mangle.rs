@@ -30,11 +30,70 @@ pub struct Cache {
     scratch: Scratch,
 }
 
+/// Small-buffer map for per-symbol backreference tables (`Scratch::paths`, `Scratch::types`).
+///
+/// Most mangled symbols insert `< 24` entries; storing them inline in a `Vec` makes `clear()` a zero-memset `len = 0`
+/// store instead of zeroing a previously grown hash table's buckets on every one of ~140k symbols. Spills to `FxMap`
+/// only for oversized symbols and only clears `large` after a spill.
+struct SmallMap<K, V, const N: usize> {
+    small: Vec<(K, V)>,
+    large: FxMap<K, V>,
+    spilled: bool,
+}
+
+impl<K, V, const N: usize> Default for SmallMap<K, V, N> {
+    fn default() -> Self {
+        Self { small: Vec::new(), large: FxMap::default(), spilled: false }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, const N: usize> SmallMap<K, V, N> {
+    #[inline]
+    fn clear(&mut self) {
+        if self.spilled {
+            self.large.clear();
+            self.spilled = false;
+        }
+        self.small.clear();
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        if self.spilled {
+            self.large.get(key)
+        } else {
+            self.small.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: K, val: V) {
+        if self.spilled {
+            self.large.insert(key, val);
+            return;
+        }
+        if let Some((_, v)) = self.small.iter_mut().find(|(k, _)| *k == key) {
+            *v = val;
+            return;
+        }
+        if self.small.len() < N {
+            self.small.push((key, val));
+        } else {
+            self.large.reserve(N + 1);
+            for (k, v) in self.small.drain(..) {
+                self.large.insert(k, v);
+            }
+            self.large.insert(key, val);
+            self.spilled = true;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Scratch {
     out: String,
-    paths: FxMap<(u32, u32, u64), usize>,
-    types: FxMap<u32, usize>,
+    paths: SmallMap<(u32, u32, u64), usize, 24>,
+    types: SmallMap<u32, usize, 24>,
     bufs: Vec<Vec<u32>>,
 }
 
@@ -181,7 +240,7 @@ impl<'a> SymCx<'_, 'a> {
         if m.over {
             // A symbol past the bounds: its def path alone.
             m.reset();
-            m.instance(&Key { args: vec![], ..key.clone() });
+            m.instance(&Key { kind: key.kind, def: key.def, args: Vec::new(), inh: key.inh });
         }
         // A copy for a crate of other overflow checks (`Key::inh`) is a function of its own, as rustc's copy in that
         // crate is (a suffix, as LLVM's `.llvm.N`, which demanglers leave out).
@@ -316,8 +375,9 @@ impl<'a> SymCx<'_, 'a> {
     }
 
     /// The closure-like expressions around closure-like node `node` of `owner`'s body and itself, outermost first, as
-    /// their indices among their siblings (`{closure#N}` per level).
-    fn closure_chain(&mut self, owner: u32, node: u32) -> Vec<u32> {
+    /// their indices among their siblings (`{closure#N}` per level). Returned on the stack (`(buf, len)`) to avoid
+    /// a heap allocation per closure symbol.
+    fn closure_chain(&mut self, owner: u32, node: u32) -> ([u32; 64], usize) {
         let ix = match self.mangle.closures.get(&owner) {
             Some(ix) => ix.clone(),
             None => {
@@ -340,17 +400,22 @@ impl<'a> SymCx<'_, 'a> {
                 ix
             }
         };
-        let mut chain = vec![];
+        let mut chain = [0u32; 64];
+        let mut len = 0usize;
         let mut n = node;
         while let Some(&(p, i)) = ix.get(&n) {
-            chain.push(i);
-            if p == NONE || chain.len() > 64 {
+            if len >= chain.len() {
+                break;
+            }
+            chain[len] = i;
+            len += 1;
+            if p == NONE {
                 break;
             }
             n = p;
         }
-        chain.reverse();
-        chain
+        chain[..len].reverse();
+        (chain, len)
     }
 
     fn impl_rec(&mut self, imp: u32) -> Option<concorde_ty::solve_cpu::world::ImplRec> {
@@ -801,15 +866,16 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
             self.sc.out.push_str("C7closure");
             return;
         };
-        let mut chain = self.cx.closure_chain(owner, node);
-        if chain.is_empty() {
-            chain.push(0);
+        let (mut chain, mut len) = self.cx.closure_chain(owner, node);
+        if len == 0 {
+            chain[0] = 0;
+            len = 1;
         }
-        for _ in &chain {
+        for _ in 0..len {
             self.sc.out.push_str("NC");
         }
         self.path(owner, args);
-        for &i in &chain {
+        for &i in &chain[..len] {
             self.ident(i as u64, "");
         }
     }
@@ -839,11 +905,12 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
         let outer = self.nbound;
         let mut count = 0;
         if matches!(k, tk::FN_PTR | tk::DYN) && e[2] != 0 {
-            let words = self.cx.tcx.list(e[2]).to_vec();
+            let words = self.take_list(e[2]);
             for (v, st) in concorde_ty::binder::entries(&words) {
                 here.push((outer + v, st.to_vec()));
                 count = count.max(v + 1);
             }
+            self.give(words);
         }
         let is_bound = !here.is_empty();
         if !is_bound {
@@ -1097,8 +1164,45 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::build_crate_dis;
+    use super::{SmallMap, build_crate_dis};
     use crate::inst::LibKrate;
+
+    #[test]
+    fn small_map_matches_fxmap_across_spill_and_clear() {
+        let mut sm: SmallMap<u32, usize, 24> = SmallMap::default();
+        // Below spill threshold: insert, overwrite, lookup.
+        for i in 0..24u32 {
+            sm.insert(i, i as usize * 10);
+        }
+        assert!(!sm.spilled);
+        sm.insert(5, 999);
+        assert!(!sm.spilled);
+        assert_eq!(sm.get(&5), Some(&999));
+        assert_eq!(sm.get(&23), Some(&230));
+        assert_eq!(sm.get(&24), None);
+
+        // Spill to FxMap on 25th unique key and verify all entries survive.
+        for i in 24..64u32 {
+            sm.insert(i, i as usize * 10);
+        }
+        assert!(sm.spilled);
+        assert_eq!(sm.get(&5), Some(&999));
+        for i in 0..64u32 {
+            let expected = if i == 5 { 999 } else { i as usize * 10 };
+            assert_eq!(sm.get(&i), Some(&expected));
+        }
+        sm.insert(40, 777);
+        assert_eq!(sm.get(&40), Some(&777));
+
+        // Clear resets back to fast inline mode and forgets spilled entries.
+        sm.clear();
+        assert!(!sm.spilled);
+        assert_eq!(sm.get(&5), None);
+        assert_eq!(sm.get(&40), None);
+        sm.insert(40, 42);
+        assert!(!sm.spilled);
+        assert_eq!(sm.get(&40), Some(&42));
+    }
 
     #[test]
     fn crate_dis_table_indexes_by_krate_id_in_o1() {

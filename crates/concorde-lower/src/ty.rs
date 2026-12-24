@@ -998,6 +998,12 @@ impl Cx<'_> {
         }
     }
 
+    /// Builds the exact set of ADT defs that have an impl of `trait_def` in `w.tseg[trait_def]`. Returns `None` if any
+    /// blanket or unnormalized/alias self-type impl exists (triggering exact fallback to `solver`).
+    fn build_adt_impl_set(&self, trait_def: u32) -> Option<concorde_cpu::FxSet<u32>> {
+        adt_impl_set_in(self.w, &self.lc.tcx.solver.tcx, trait_def)
+    }
+
     /// Whether `t` is `Copy`, cached lock-free across all shards for frozen base types on `Shared` and per-shard in
     /// `self.nd` for shard-local monomorphized types.
     pub fn is_copy(&mut self, t: u32) -> bool {
@@ -1008,6 +1014,8 @@ impl Cx<'_> {
         if is_inert_prim_tk(k) {
             return true;
         }
+        const DROP_KNOWN: u8 = 1 << 0;
+        const DROP_VAL: u8 = 1 << 1;
         const KNOWN: u8 = 1 << 2;
         const VAL: u8 = 1 << 3;
         let sh_idx = self.lc.tcx.shared_index(t);
@@ -1019,8 +1027,39 @@ impl Cx<'_> {
         {
             return r;
         }
+        // Any type already known to need drop cannot be `Copy` (`E0184`).
+        let known_drop =
+            self.shared_flag(sh_idx, DROP_KNOWN, DROP_VAL).or_else(|| sh_idx.is_none().then(|| self.local_flag(t, DROP_KNOWN, DROP_VAL)).flatten());
         let copy = self.w.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1];
-        let r = self.lc.tcx.solver.eval(copy, &[t], 0).ans.status == Status::Ok;
+        let r = if known_drop == Some(true) || copy == u32::MAX {
+            false
+        } else if k == tk::TUPLE {
+            let lid = self.ent(t)[1];
+            let elts = self.list(lid);
+            elts.into_iter().all(|x| self.is_copy(x))
+        } else if k == tk::CLOSURE {
+            if self.tcx().coro_of(t).is_some() {
+                false
+            } else {
+                let lid = self.ent(t)[2];
+                self.tcx().list(lid).last().copied().is_some_and(|up| self.is_copy(up))
+            }
+        } else if k == tk::ADT {
+            let adt_def = self.ent(t)[1];
+            if self
+                .sh
+                .copy_adts
+                .get_or_init(|| self.build_adt_impl_set(copy))
+                .as_ref()
+                .is_some_and(|set| !set.contains(&adt_def))
+            {
+                false
+            } else {
+                self.lc.tcx.solver.eval(copy, &[t], 0).ans.status == Status::Ok
+            }
+        } else {
+            self.lc.tcx.solver.eval(copy, &[t], 0).ans.status == Status::Ok
+        };
         if sh_idx.is_some() {
             self.set_shared_flag(sh_idx, KNOWN, VAL, r);
         } else {
@@ -1040,6 +1079,8 @@ impl Cx<'_> {
         }
         const KNOWN: u8 = 1 << 0;
         const VAL: u8 = 1 << 1;
+        const COPY_KNOWN: u8 = 1 << 2;
+        const COPY_VAL: u8 = 1 << 3;
         let sh_idx = self.lc.tcx.shared_index(t);
         if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
             return r;
@@ -1047,22 +1088,69 @@ impl Cx<'_> {
         if let Some(r) = self.local_flag(t, KNOWN, VAL) {
             return r;
         }
+        // Any type already known to be `Copy` never needs drop (`E0184`).
+        let known_copy =
+            self.shared_flag(sh_idx, COPY_KNOWN, COPY_VAL).or_else(|| sh_idx.is_none().then(|| self.local_flag(t, COPY_KNOWN, COPY_VAL)).flatten());
+        if known_copy == Some(true) {
+            self.set_local_flag(t, KNOWN, VAL, false);
+            self.set_shared_flag(sh_idx, KNOWN, VAL, false);
+            return false;
+        }
         self.set_local_flag(t, KNOWN, VAL, false);
-        let r = match self.kind_of(t) {
-            Kind::Dyn => true,
-            Kind::Array(e, n) => n != Some(0) && self.needs_drop(e),
-            Kind::Slice(e) => self.needs_drop(e),
-            Kind::Tuple(v) | Kind::Closure(v) => v.into_iter().any(|x| self.needs_drop(x)),
-            Kind::Coroutine(..) => true,
-            Kind::Adt(a) => {
-                let e = self.ent(t);
-                if self.f.paths.get(e[1] as usize).is_some_and(|p| p == "core::mem::manually_drop::ManuallyDrop") {
+        let r = match k {
+            tk::CLOSURE if self.tcx().coro_of(t).is_some() => true,
+            tk::SLICE => {
+                let elem = self.ent(t)[1];
+                self.needs_drop(elem)
+            }
+            tk::ARRAY => {
+                let elem = self.ent(t)[1];
+                if !self.needs_drop(elem) {
                     false
+                } else if let Kind::Array(e, n) = self.kind_of(t) {
+                    n != Some(0) && self.needs_drop(e)
                 } else {
-                    self.has_drop_impl(t) || a.variants.iter().flatten().any(|&x| self.needs_drop(x))
+                    false
                 }
             }
-            _ => false,
+            tk::TUPLE => {
+                let lid = self.ent(t)[1];
+                let elts = self.list(lid);
+                elts.into_iter().any(|x| self.needs_drop(x))
+            }
+            tk::ADT => {
+                let adt_def = self.ent(t)[1];
+                let md = *self.sh.manually_drop_def.get_or_init(|| self.f.lookup("core::mem::manually_drop::ManuallyDrop"));
+                if md != u32::MAX && adt_def == md {
+                    false
+                } else if self.has_drop_impl(t) {
+                    true
+                } else if let Kind::Adt(a) = self.kind_of(t) {
+                    a.variants.iter().flatten().any(|&x| self.needs_drop(x))
+                } else {
+                    false
+                }
+            }
+            _ => match self.kind_of(t) {
+                Kind::Dyn => true,
+                Kind::Array(e, n) => n != Some(0) && self.needs_drop(e),
+                Kind::Slice(e) => self.needs_drop(e),
+                Kind::Tuple(v) | Kind::Closure(v) => v.into_iter().any(|x| self.needs_drop(x)),
+                Kind::Coroutine(..) => true,
+                Kind::Adt(a) => {
+                    let e = self.ent(t);
+                    let md = *self
+                        .sh
+                        .manually_drop_def
+                        .get_or_init(|| self.f.lookup("core::mem::manually_drop::ManuallyDrop"));
+                    if md != u32::MAX && e[1] == md {
+                        false
+                    } else {
+                        self.has_drop_impl(t) || a.variants.iter().flatten().any(|&x| self.needs_drop(x))
+                    }
+                }
+                _ => false,
+            },
         };
         self.set_local_flag(t, KNOWN, VAL, r);
         self.set_shared_flag(sh_idx, KNOWN, VAL, r);
@@ -1074,9 +1162,58 @@ impl Cx<'_> {
         if drop_tr == u32::MAX {
             return false;
         }
+        if self.tkind(t) == tk::ADT {
+            let adt_def = self.ent(t)[1];
+            if self
+                .sh
+                .drop_adts
+                .get_or_init(|| self.build_adt_impl_set(drop_tr))
+                .as_ref()
+                .is_some_and(|set| !set.contains(&adt_def))
+            {
+                return false;
+            }
+        }
         let sol = self.lc.tcx.solver.select(drop_tr, &[t], 0);
         sol.ans.status == Status::Ok
     }
+}
+
+/// Exact set of ADT defs implementing `trait_def` in `w.tseg[trait_def]`, or `None` if any blanket/alias/param
+/// self-type impl exists (requiring full trait-solver fallback).
+fn adt_impl_set_in(w: &concorde_ty::solve_cpu::World, tcx: &concorde_ty::solve_cpu::Tcx, trait_def: u32) -> Option<concorde_cpu::FxSet<u32>> {
+    if trait_def == u32::MAX {
+        return Some(Default::default());
+    }
+    let Some(seg) = w.tseg.get(trait_def as usize).copied().filter(|s| s[0] != concorde_ty::consts::NONE) else {
+        return Some(Default::default());
+    };
+    if seg[1] != concorde_ty::consts::NONE {
+        return None;
+    }
+    let n_ents = tcx.n_ents();
+    let mut set = concorde_cpu::FxSet::default();
+    for entry in &w.tent[seg[0] as usize..seg[2] as usize] {
+        let self_ty = w.impls[entry[2] as usize].self_ty;
+        if self_ty == 0 || self_ty as usize >= n_ents {
+            return None;
+        }
+        let e = tcx.ent(self_ty);
+        match e[0] {
+            tk::ADT => {
+                set.insert(e[1]);
+            }
+            tk::PARAM
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_OPAQUE
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE
+            | tk::INFER
+            | tk::ERROR => return None,
+            _ => {}
+        }
+    }
+    Some(set)
 }
 
 #[inline]
@@ -1423,5 +1560,44 @@ mod tests {
         let tb2 =
             TypedBody { body: body2, def: 4, ty: vec![ty::UNIT, take_fn_def, concrete_gen], ret: ty::UNIT, ..Default::default() };
         assert_eq!(opaque_in_body_in(&w, &facts, &mut tcx, 4, &tb2, 5), Some(concrete_gen));
+    }
+
+    #[test]
+    fn adt_impl_set_handles_concrete_blanket_and_alias_impls() {
+        use concorde_ty::solve_cpu::world::ImplRec;
+        let mut tcx = test_tcx();
+        let mut w = empty_world(8);
+        let adt_a = tcx.adt(3, &[]);
+        let ref_u8 = tcx.mk(tk::REF, ty::UINT0, 0);
+        let param_t = tcx.mk(tk::PARAM, 0, 0);
+        let mk_impl = |trait_def: u32, self_ty: u32| ImplRec {
+            def: 0,
+            trait_def,
+            self_ty,
+            tref: 0,
+            flags: 0,
+            reservation: false,
+            simp: 0,
+            node: 0,
+        };
+        w.impls = vec![
+            mk_impl(1, adt_a),   // rec 0: ADT(3)
+            mk_impl(1, ref_u8),  // rec 1: &u8 (non-ADT concrete, safely ignored)
+            mk_impl(2, param_t), // rec 2: blanket param -> must force fallback
+        ];
+        // Trait 1: exact impls `[0..2)`, no blanket (`seg[1] == NONE`).
+        w.tent = vec![[1, 0, 0], [1, 1, 1], [2, 0, 2]];
+        w.tseg[1] = [0, NONE, 2];
+        // Trait 2: has non-ADT param self_ty -> returns None.
+        w.tseg[2] = [2, NONE, 3];
+        // Trait 4: has blanket range (`seg[1] != NONE`) -> returns None.
+        w.tseg[4] = [0, 1, 2];
+
+        let set1 = super::adt_impl_set_in(&w, &tcx, 1).expect("concrete trait 1 must produce ADT set");
+        assert!(set1.contains(&3));
+        assert!(!set1.contains(&5));
+        assert!(super::adt_impl_set_in(&w, &tcx, 2).is_none(), "param self_ty must fall back to solver");
+        assert!(super::adt_impl_set_in(&w, &tcx, 4).is_none(), "blanket segment must fall back to solver");
+        assert!(super::adt_impl_set_in(&w, &tcx, 5).unwrap().is_empty(), "trait with zero impls yields empty set");
     }
 }

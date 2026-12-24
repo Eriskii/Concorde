@@ -39,7 +39,7 @@ use std::time::Instant;
 /// Binary magic for front-end prefix snapshots (`CCPK\x00\x01`).
 pub const SNAPSHOT_MAGIC: [u8; 6] = *b"CCPK\x00\x01";
 /// Current binary schema version.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
 
 const FLAG_BODIES: u32 = 1 << 0;
 const FLAG_LAZY_STD_BODIES: u32 = 1 << 1;
@@ -48,7 +48,7 @@ const FLAG_PROC_MACRO: u32 = 1 << 3;
 const FLAG_LAZY: u32 = 1 << 4;
 const FLAG_HAS_STD: u32 = 1 << 5;
 
-const N_BULK_SECTIONS: usize = 17;
+const N_BULK_SECTIONS: usize = 23;
 
 /// Per-crate fingerprint stored in [`SnapshotHeader::crates`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,11 +86,11 @@ pub struct SnapshotHeader {
     pub crates: Vec<CrateFingerprint>,
 }
 
-/// Backing memory for a [`FrontSnapshot`]: zero-copy read-only `mmap` when loaded from disk, or owned `Arc<[u8]>`
-/// when captured/decoded in memory.
+/// Backing memory for a [`FrontSnapshot`]: zero-copy read-only `mmap` when loaded from disk, or owned `Arc<Vec<u8>>`
+/// when captured/decoded in memory (avoids copying the 150 MiB payload buffer on `Arc::from(Vec<u8>)`).
 #[derive(Clone)]
 enum Backing {
-    Owned(std::sync::Arc<[u8]>),
+    Owned(std::sync::Arc<Vec<u8>>),
     Mmap(std::sync::Arc<concorde_load::MappedFile>),
 }
 
@@ -98,7 +98,7 @@ impl Backing {
     #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
-            Backing::Owned(a) => a,
+            Backing::Owned(a) => a.as_slice(),
             Backing::Mmap(m) => m.as_slice(),
         }
     }
@@ -143,11 +143,15 @@ impl FrontSnapshot {
         let _span = trace::span("front: capture_prefix");
         let threads = opts.threads;
         let syn_thread = std::thread::spawn(move || if threads == 0 { Syn::shared() } else { Syn::new(threads) });
-        if concorde_cpu::Capabilities::global().has_gpu() {
+        let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
+        if concorde_cpu::Capabilities::global().has_gpu() && !defer_gpu_lock {
             concorde_load::prewarm_gpu_lexer();
         }
         let mut ld = load(opts)?;
         load_syntax_errors(&ld)?;
+        if concorde_cpu::boot_done() {
+            concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
+        }
 
         let map = CrateMap::new(&ld);
         let tok_cap = ld.n_tokens * 2 + (1 << 16);
@@ -158,6 +162,11 @@ impl FrontSnapshot {
         ex.start();
 
         let mut syn = syn_thread.join().map_err(|_| "parser thread panicked")??;
+        if concorde_cpu::boot_done() {
+            let q = concorde_cpu::after_boot();
+            concorde_cpu::shared_pool().set_qos_others(q);
+            syn.set_qos(q);
+        }
         let recycling = Recycling::start();
         let rounds = ex.run(&mut syn, opts.max_rounds)?;
         ex.expand_header_types(&mut syn, 8)?;
@@ -182,12 +191,17 @@ impl FrontSnapshot {
                 None
             };
             let gpu = gpu_pair.as_ref().map(|(c, p)| (c, p));
-            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, None, None, &[], None, &lazy, &mut || Ok(()))?;
+            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, None, None, 0, &[], None, &lazy, &mut || Ok(()))?;
             syntax_errors(&ex)?;
         }
         missing_modules(&ld, &ex, None)?;
         drop(recycling);
         ex.join_bg_drops();
+        if concorde_cpu::boot_done() {
+            concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
+        }
+        // Ensure the symbol lookup index is built so `encode_payload` serializes it for O(1) snapshot restore.
+        ex.prepare_syms();
 
         Ok(Self::from_parts(&ld, &map, &ex, opts, opts.libs.len(), rounds))
     }
@@ -229,7 +243,7 @@ impl FrontSnapshot {
         let plen = payload.len();
         FrontSnapshot {
             header,
-            backing: Backing::Owned(std::sync::Arc::from(payload)),
+            backing: Backing::Owned(std::sync::Arc::new(payload)),
             payload_range: 0..plen,
             checksum,
         }
@@ -255,23 +269,23 @@ impl FrontSnapshot {
     /// Decodes a [`FrontSnapshot`] from bytes produced by [`FrontSnapshot::to_bytes`] / [`FrontSnapshot::save`],
     /// validating magic, schema version, and full parallel 64-bit checksum.
     pub fn from_bytes(bytes: &[u8]) -> Result<FrontSnapshot, String> {
-        Self::from_backing(Backing::Owned(std::sync::Arc::from(bytes)), true)
+        Self::from_backing(Backing::Owned(std::sync::Arc::new(bytes.to_vec())), true)
     }
 
     /// Decodes a [`FrontSnapshot`] from trusted bytes (e.g. a `.cpack` section whose container checksum/stamp was
     /// already verified), validating magic, bounds, and header without re-hashing the bulk payload.
     pub fn from_bytes_trusted(bytes: &[u8]) -> Result<FrontSnapshot, String> {
-        Self::from_backing(Backing::Owned(std::sync::Arc::from(bytes)), false)
+        Self::from_backing(Backing::Owned(std::sync::Arc::new(bytes.to_vec())), false)
     }
 
     /// Zero-copy decode from an owned `Vec<u8>` with full parallel checksum verification.
     pub fn from_owned_bytes(bytes: Vec<u8>) -> Result<FrontSnapshot, String> {
-        Self::from_backing(Backing::Owned(std::sync::Arc::from(bytes)), true)
+        Self::from_backing(Backing::Owned(std::sync::Arc::new(bytes)), true)
     }
 
     /// Zero-copy decode from a trusted owned `Vec<u8>` (skips bulk payload re-hashing).
     pub fn from_owned_bytes_trusted(bytes: Vec<u8>) -> Result<FrontSnapshot, String> {
-        Self::from_backing(Backing::Owned(std::sync::Arc::from(bytes)), false)
+        Self::from_backing(Backing::Owned(std::sync::Arc::new(bytes)), false)
     }
 
     fn from_backing(backing: Backing, verify_checksum: bool) -> Result<FrontSnapshot, String> {
@@ -430,7 +444,8 @@ impl FrontSnapshot {
 
     /// Unpacks the flat payload into `(Loaded, CrateMap, Expander)` in parallel without running downstream crates.
     pub fn unpack(&self) -> Result<(Loaded, CrateMap, Expander), String> {
-        let (ld, map, mut ex) = decode_payload(self.payload(), self.header.target, &self.header.library, false)?;
+        let (ld, map, mut ex) =
+            decode_payload(self.payload(), self.header.target, &self.header.library, ExtraHeadroom::None)?;
         ex.mod_resolver = Some(ModResolver::new(adapt::mod_resolver(&ld)));
         Ok((ld, map, ex))
     }
@@ -449,6 +464,13 @@ impl FrontSnapshot {
             ));
         }
         let has_extra = !extra_libs.is_empty() || user_opts.user.is_some();
+        let headroom = if !extra_libs.is_empty() {
+            ExtraHeadroom::Large
+        } else if user_opts.user.is_some() {
+            ExtraHeadroom::Small
+        } else {
+            ExtraHeadroom::None
+        };
         let threads = user_opts.threads;
         let (unpacked, extra_ld, syn_res) = std::thread::scope(|s| {
             let h_syn = s.spawn(|| if threads == 0 { Syn::shared() } else { Syn::new(threads) });
@@ -459,7 +481,7 @@ impl FrontSnapshot {
                     Ok(None)
                 }
             });
-            let unpacked = decode_payload(self.payload(), self.header.target, &self.header.library, has_extra);
+            let unpacked = decode_payload(self.payload(), self.header.target, &self.header.library, headroom);
             let extra_ld = h_extra.join().map_err(|_| "extra loader thread panicked".to_string())?;
             let syn_res = h_syn.join().map_err(|_| "parser thread panicked".to_string())?;
             Ok::<_, String>((unpacked, extra_ld, syn_res))
@@ -496,9 +518,19 @@ impl FrontSnapshot {
             let prefix_bodies_ready =
                 self.header.bodies && (!self.header.lazy_std_bodies || user_opts.lazy_std_bodies);
             let done_before = prefix_bodies_ready.then_some((prefix_arena_len, prefix_done_vec.as_slice()));
-            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, None, None, None, &[], done_before, &lazy, &mut || {
-                Ok(())
-            })?;
+            let start_from = if prefix_bodies_ready { prefix_arena_len } else { 0 };
+            crate::bodies::expand_all_with_hook(
+                &mut ex,
+                &mut syn,
+                None,
+                None,
+                None,
+                start_from,
+                &[],
+                done_before,
+                &lazy,
+                &mut || Ok(()),
+            )?;
             syntax_errors(&ex)?;
         }
         missing_modules(&ld, &ex, None)?;
@@ -539,7 +571,21 @@ pub fn run_from_snapshot_with<R: Send>(
     }
     let mut tm = Timings::default();
     let has_extra = !extra_libs.is_empty() || user_opts.user.is_some();
+    let headroom = if !extra_libs.is_empty() {
+        ExtraHeadroom::Large
+    } else if user_opts.user.is_some() {
+        ExtraHeadroom::Small
+    } else {
+        ExtraHeadroom::None
+    };
     let threads = user_opts.threads;
+
+    // Promote `shared_pool()` onto P-cores BEFORE `decode_payload` & `load_extra_crates` (which otherwise start on
+    // Apple Silicon E-cores in `Qos::Utility` while `boot_done()` is false on every `build.rs` snapshot consumer!).
+    concorde_cpu::note_boot_done();
+    if concorde_cpu::boot_done() {
+        concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
+    }
 
     // Overlap Metal context boot/registration on the main thread with snapshot unpacking, loading ONLY the
     // extra/user crates (`std = false`), and grammar setup on scoped threads!
@@ -554,7 +600,7 @@ pub fn run_from_snapshot_with<R: Send>(
             }
         });
         let h_unpack =
-            s.spawn(|| decode_payload(snapshot.payload(), snapshot.header.target, &snapshot.header.library, has_extra));
+            s.spawn(|| decode_payload(snapshot.payload(), snapshot.header.target, &snapshot.header.library, headroom));
         let w = Instant::now();
         let mut ctx = MetalContext::empty()?;
         concorde_resolve::register(&mut ctx)?;
@@ -568,6 +614,9 @@ pub fn run_from_snapshot_with<R: Send>(
     let (mut ld, mut map, mut ex) = unpacked?;
     let extra_ld = extra_ld?;
     let mut syn = syn_res?;
+    if concorde_cpu::boot_done() {
+        syn.set_qos(concorde_cpu::after_boot());
+    }
     tm.ctx = ctx_ms;
     tm.load = (ms(t_load) - ctx_ms).max(0.0);
 
@@ -591,7 +640,6 @@ pub fn run_from_snapshot_with<R: Send>(
     let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     let awake =
         if caps.has_gpu() && !defer_gpu_lock { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
-    concorde_cpu::note_boot_done();
 
     let prefix_bodies_ready =
         snapshot.header.bodies && (!snapshot.header.lazy_std_bodies || user_opts.lazy_std_bodies);
@@ -599,8 +647,11 @@ pub fn run_from_snapshot_with<R: Send>(
         ex.crates.len() > prefix_ex_crates || user_opts.harness.is_some() || (user_opts.bodies && !prefix_bodies_ready);
     // Overlap Metal buffer allocation, background page prefaulting, and GPU residency wiring with downstream
     // expansion & body parsing (started after `decode_payload` + `merge_extra_into_prefix` so faults never contend
-    // with snapshot unpack on XNU's `vm_map` lock, and bounded against physical RAM like `run.rs`).
-    let (mut pending_tail, mut reserve, mut tail) = if has_expand_work {
+    // with snapshot unpack on XNU's `vm_map` lock, and bounded against physical RAM like `run.rs`). On burst-locked
+    // `<= 2`-thread concurrent builds (`CONCORDE_DEFER_GPU_LOCK=1`, e.g. Cargo `build.rs`), both `prefault_async` and
+    // `make_resident` are skipped — defer allocation to `Tail::fresh(&ctx, &ex)` for tight exact-sized buffers.
+    let defer_tail_alloc = defer_gpu_lock && caps.pinned && caps.cpu_threads <= 2;
+    let (mut pending_tail, mut reserve, mut tail) = if has_expand_work && !defer_tail_alloc {
         let cur_nodes = ex.arena.len();
         let cur_toks = ex.toks.len();
         let cur_src = ex.src.base.len() + ex.src.ext.len();
@@ -660,8 +711,9 @@ pub fn run_from_snapshot_with<R: Send>(
     } else {
         None
     };
+    let start_from = if prefix_bodies_ready { prefix_arena_len } else { 0 };
     let mut early = match &gpu_parser {
-        Some(p) => crate::early::Early::start_filtered(&ex, (&ctx, p), &lazy, done_before)?,
+        Some(p) => crate::early::Early::start_filtered_from(&ex, (&ctx, p), start_from, &lazy, done_before)?,
         None => None,
     };
     if defer_gpu_lock && early.is_some() {
@@ -694,9 +746,18 @@ pub fn run_from_snapshot_with<R: Send>(
         let tb = Instant::now();
         let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
         let room = (extra_toks >= 32_768).then_some((extra_toks / 2, extra_nodes * 2));
-        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], done_before, &lazy, &mut || {
-            finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
-        })?;
+        crate::bodies::expand_all_with_hook(
+            &mut ex,
+            &mut syn,
+            gpu,
+            early,
+            room,
+            start_from,
+            &[],
+            done_before,
+            &lazy,
+            &mut || finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail),
+        )?;
         tm.bodies = ms(tb);
         syntax_errors(&ex)?;
     }
@@ -866,7 +927,7 @@ fn merge_extra_into_prefix(
         let a_payload = &mut ex.arena.payload;
         let dead = &mut ex.dead;
         let sym_map_ref = sym_map.as_slice();
-        let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
+        let jobs: Vec<upload::Task<'_>> = vec![
             Box::new(move || {
                 t_aux.reserve(nt);
                 t_aux.extend(ld_extra.kind().iter().zip(ld_extra.aux()).map(|(&kd, &a)| {
@@ -915,13 +976,7 @@ fn merge_extra_into_prefix(
             Box::new(move || a_size.extend_from_slice(ld_extra.size())),
             Box::new(move || dead.resize(new_node_len, 0)),
         ];
-        let slots: Vec<std::sync::Mutex<Option<Box<dyn FnOnce() + Send + '_>>>> =
-            jobs.into_iter().map(|j| std::sync::Mutex::new(Some(j))).collect();
-        concorde_cpu::shared_pool().for_each_claimed(slots.len(), 1, |i| {
-            if let Some(job) = slots[i].lock().unwrap().take() {
-                job();
-            }
-        });
+        upload::par(jobs);
     } else {
         ex.src.base.extend_from_slice(extra_src);
         ex.toks.reserve(nt);
@@ -1115,11 +1170,27 @@ fn configure_extended(
 // ── Crate fingerprinting ─────────────────────────────────────────────────────────────────────────────────
 
 fn build_crate_fingerprints(ld: &Loaded, map: &CrateMap, ex: &Expander) -> Vec<CrateFingerprint> {
+    let n_files = ld.files.len();
+    let file_hashes: Vec<std::sync::atomic::AtomicU64> =
+        (0..n_files).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    if n_files >= 16 {
+        concorde_cpu::shared_pool().for_each_claimed(n_files, 1, |fi| {
+            let lo = ld.file_start[fi] as usize;
+            let hi = ld.file_start[fi + 1] as usize;
+            let h = if lo <= hi && hi <= ex.src.base.len() { content_hash(&ex.src.base[lo..hi]) } else { 0 };
+            file_hashes[fi].store(h, std::sync::atomic::Ordering::Relaxed);
+        });
+    } else {
+        for fi in 0..n_files {
+            let lo = ld.file_start[fi] as usize;
+            let hi = ld.file_start[fi + 1] as usize;
+            let h = if lo <= hi && hi <= ex.src.base.len() { content_hash(&ex.src.base[lo..hi]) } else { 0 };
+            file_hashes[fi].store(h, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let mut files_by_crate: FxMap<u16, Vec<(PathBuf, u64)>> = FxMap::default();
     for (fi, f) in ld.files.iter().enumerate() {
-        let lo = ld.file_start[fi] as usize;
-        let hi = ld.file_start[fi + 1] as usize;
-        let h = if lo <= hi && hi <= ex.src.base.len() { content_hash(&ex.src.base[lo..hi]) } else { 0 };
+        let h = file_hashes[fi].load(std::sync::atomic::Ordering::Relaxed);
         files_by_crate.entry(f.crate_id).or_default().push((f.path.clone(), h));
     }
     let mut out = Vec::with_capacity(map.to_load.len());
@@ -1193,10 +1264,6 @@ struct BinWriter {
 impl BinWriter {
     fn with_capacity(cap: usize) -> Self {
         Self { buf: Vec::with_capacity(cap) }
-    }
-    #[inline]
-    fn write_raw(&mut self, b: &[u8]) {
-        self.buf.extend_from_slice(b);
     }
     #[inline]
     fn write_u8(&mut self, v: u8) {
@@ -1342,11 +1409,23 @@ impl<'a> BinReader<'a> {
     }
     fn read_u16_vec(&mut self) -> Result<Vec<u16>, String> {
         let n = self.read_u32()? as usize;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(self.read_u16()?);
+        let b = self.take(n.checked_mul(2).ok_or("u16 vec overflow")?)?;
+        let mut out: Vec<u16> = Vec::with_capacity(n);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `out` has capacity `n`, `b.len() == n * 2`, little-endian matches host.
+            unsafe {
+                std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr().cast::<u8>(), b.len());
+                out.set_len(n);
+            }
         }
-        Ok(v)
+        #[cfg(not(target_endian = "little"))]
+        {
+            for c in b.chunks_exact(2) {
+                out.push(u16::from_le_bytes([c[0], c[1]]));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1377,6 +1456,32 @@ fn bytes_to_u32_vec_with_cap(b: &[u8], n: usize, extra: usize) -> Vec<u32> {
         }
     }
     out
+}
+
+fn bytes_to_u64_vec(b: &[u8], n: usize) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::with_capacity(n);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `out` has capacity `>= n`, `b.len() == n * 8`, little-endian matches host.
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr().cast::<u8>(), b.len());
+            out.set_len(n);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for c in b.chunks_exact(8) {
+            out.push(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtraHeadroom {
+    None,
+    Small,
+    Large,
 }
 
 fn encode_header(w: &mut BinWriter, h: &SnapshotHeader) {
@@ -1461,69 +1566,224 @@ fn decode_header(r: &mut BinReader<'_>) -> Result<SnapshotHeader, String> {
     })
 }
 
-/// Encodes `(LoadedMeta, CrateMap, Expander)` into a flat buffer with an explicit bulk-section directory so
-/// `decode_payload` can copy all 17 large columns in parallel across `shared_pool()`.
+/// Encodes `(LoadedMeta, CrateMap, Expander)` into a flat buffer with an explicit bulk-section directory so both
+/// `encode_payload` and `decode_payload` process all 23 large columns and tables in parallel across `shared_pool()`.
 fn encode_payload(ld: &Loaded, map: &CrateMap, ex: &Expander, _library: &Path) -> Vec<u8> {
-    let approx = ex.toks.len() * 18 + ex.arena.len() * 24 + ex.src.base.len() + ex.src.ext.len() + (1 << 20);
-    let mut w = BinWriter::with_capacity(approx);
-    // Reserve directory: N_BULK_SECTIONS entries of `(offset: u64, count: u64)` + `meta_offset: u64`.
+    let mut meta_w = BinWriter::with_capacity(512 << 10);
+    encode_meta_section(&mut meta_w, ld, map, ex);
+
     let dir_bytes = N_BULK_SECTIONS * 16 + 8;
-    w.buf.resize(dir_bytes, 0);
     let mut dir = [(0u64, 0u64); N_BULK_SECTIONS];
+    let mut cursor = dir_bytes;
 
-    macro_rules! push_u8_sec {
-        ($idx:expr, $slice:expr) => {{
-            let off = w.buf.len() as u64;
-            let s: &[u8] = $slice;
-            w.write_raw(s);
-            dir[$idx] = (off, s.len() as u64);
-        }};
-    }
-    macro_rules! push_u32_sec {
-        ($idx:expr, $slice:expr) => {{
-            let off = w.buf.len() as u64;
-            let s: &[u32] = $slice;
-            w.write_u32_raw(s);
-            dir[$idx] = (off, s.len() as u64);
-        }};
+    #[derive(Clone, Copy)]
+    enum BulkSrc<'a> {
+        U8(&'a [u8]),
+        U32(&'a [u32]),
+        U64(&'a [u64]),
+        Ctx(&'a [CtxData]),
+        Expn(&'a [ExpnData]),
+        Exps(&'a [Exp]),
+        U32Map(&'a FxMap<u32, u32>),
     }
 
-    push_u8_sec!(0, &ex.toks.kind);
-    push_u8_sec!(1, &ex.toks.flags);
-    push_u32_sec!(2, &ex.toks.lo);
-    push_u32_sec!(3, &ex.toks.hi);
-    push_u32_sec!(4, &ex.toks.aux);
-    push_u32_sec!(5, &ex.toks.ctx);
-    push_u8_sec!(6, &ex.src.base);
-    push_u8_sec!(7, &ex.src.ext);
-    push_u32_sec!(8, &ex.syms.lo);
-    push_u32_sec!(9, &ex.syms.hi);
-    push_u32_sec!(10, &ex.arena.head);
-    push_u32_sec!(11, &ex.arena.parent);
-    push_u32_sec!(12, &ex.arena.size);
-    push_u32_sec!(13, &ex.arena.tok_lo);
-    push_u32_sec!(14, &ex.arena.tok_hi);
-    push_u32_sec!(15, &ex.arena.payload);
-    push_u8_sec!(16, &ex.dead);
+    let sym_slots = ex.syms.index_slots().map_or(&[][..], |(s, _)| s);
+    let sources: [BulkSrc<'_>; N_BULK_SECTIONS] = [
+        BulkSrc::U8(&ex.toks.kind),
+        BulkSrc::U8(&ex.toks.flags),
+        BulkSrc::U32(&ex.toks.lo),
+        BulkSrc::U32(&ex.toks.hi),
+        BulkSrc::U32(&ex.toks.aux),
+        BulkSrc::U32(&ex.toks.ctx),
+        BulkSrc::U8(&ex.src.base),
+        BulkSrc::U8(&ex.src.ext),
+        BulkSrc::U32(&ex.syms.lo),
+        BulkSrc::U32(&ex.syms.hi),
+        BulkSrc::U32(&ex.arena.head),
+        BulkSrc::U32(&ex.arena.parent),
+        BulkSrc::U32(&ex.arena.size),
+        BulkSrc::U32(&ex.arena.tok_lo),
+        BulkSrc::U32(&ex.arena.tok_hi),
+        BulkSrc::U32(&ex.arena.payload),
+        BulkSrc::U8(&ex.dead),
+        BulkSrc::U64(sym_slots),
+        BulkSrc::Ctx(&ex.hyg.ctx),
+        BulkSrc::Expn(&ex.hyg.expn),
+        BulkSrc::Exps(&ex.expansions),
+        BulkSrc::U32Map(&ex.exp_of),
+        BulkSrc::U32Map(&ex.body_root),
+    ];
 
-    let meta_off = w.buf.len() as u64;
-    encode_meta_section(&mut w, ld, map, ex);
+    let mut byte_lens = [0usize; N_BULK_SECTIONS];
+    for (i, &src) in sources.iter().enumerate() {
+        let (cnt, bytes) = match src {
+            BulkSrc::U8(s) => (s.len(), s.len()),
+            BulkSrc::U32(s) => (s.len(), s.len() * 4),
+            BulkSrc::U64(s) => (s.len(), s.len() * 8),
+            BulkSrc::Ctx(s) => (s.len(), s.len() * 12),
+            BulkSrc::Expn(s) => (s.len(), s.len() * 12),
+            BulkSrc::Exps(s) => (s.len(), s.len() * 36),
+            BulkSrc::U32Map(m) => (m.len(), m.len() * 8),
+        };
+        dir[i] = (cursor as u64, cnt as u64);
+        byte_lens[i] = bytes;
+        cursor += bytes;
+    }
+    let meta_off = cursor;
+    let meta_bytes = meta_w.buf.as_slice();
+    let total = meta_off + meta_bytes.len();
 
-    // Patch directory at offset 0.
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    let spare = &mut out.spare_capacity_mut()[..total];
+    let (dir_dst, mut rest) = spare.split_at_mut(dir_bytes);
+
+    let mut dir_hdr = [0u8; N_BULK_SECTIONS * 16 + 8];
     for (i, &(off, cnt)) in dir.iter().enumerate() {
         let base = i * 16;
-        w.buf[base..base + 8].copy_from_slice(&off.to_le_bytes());
-        w.buf[base + 8..base + 16].copy_from_slice(&cnt.to_le_bytes());
+        dir_hdr[base..base + 8].copy_from_slice(&off.to_le_bytes());
+        dir_hdr[base + 8..base + 16].copy_from_slice(&cnt.to_le_bytes());
     }
-    w.buf[N_BULK_SECTIONS * 16..dir_bytes].copy_from_slice(&meta_off.to_le_bytes());
-    w.buf
+    dir_hdr[N_BULK_SECTIONS * 16..dir_bytes].copy_from_slice(&(meta_off as u64).to_le_bytes());
+    // SAFETY: `dir_hdr` and `dir_dst` have exact length `dir_bytes`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(dir_hdr.as_ptr(), dir_dst.as_mut_ptr().cast::<u8>(), dir_bytes);
+    }
+
+    // Parallel chunked copy into uninitialized pages so page faults & memcpy scale across all `shared_pool()` cores.
+    const COPY_CHUNK_BYTES: usize = 4 << 20;
+    let mut jobs: Vec<upload::Task<'_>> = Vec::with_capacity(N_BULK_SECTIONS + 16);
+    for (i, &src) in sources.iter().enumerate() {
+        let len = byte_lens[i];
+        let (sec_dst, next_rest) = rest.split_at_mut(len);
+        rest = next_rest;
+        if len == 0 {
+            continue;
+        }
+        match src {
+            BulkSrc::U8(s) => {
+                for (d, c) in sec_dst.chunks_mut(COPY_CHUNK_BYTES).zip(s.chunks(COPY_CHUNK_BYTES)) {
+                    jobs.push(Box::new(move || unsafe {
+                        std::ptr::copy_nonoverlapping(c.as_ptr(), d.as_mut_ptr().cast::<u8>(), c.len());
+                    }));
+                }
+            }
+            BulkSrc::U32(s) => {
+                #[cfg(target_endian = "little")]
+                {
+                    // SAFETY: `u32` has no padding and little-endian wire layout matches host memory.
+                    let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), s.len() * 4) };
+                    for (d, c) in sec_dst.chunks_mut(COPY_CHUNK_BYTES).zip(bytes.chunks(COPY_CHUNK_BYTES)) {
+                        jobs.push(Box::new(move || unsafe {
+                            std::ptr::copy_nonoverlapping(c.as_ptr(), d.as_mut_ptr().cast::<u8>(), c.len());
+                        }));
+                    }
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    jobs.push(Box::new(move || {
+                        let dst = sec_dst.as_mut_ptr().cast::<u8>();
+                        for (j, &v) in s.iter().enumerate() {
+                            let le = v.to_le_bytes();
+                            unsafe { std::ptr::copy_nonoverlapping(le.as_ptr(), dst.add(j * 4), 4) };
+                        }
+                    }));
+                }
+            }
+            BulkSrc::U64(s) => {
+                #[cfg(target_endian = "little")]
+                {
+                    // SAFETY: `u64` has no padding and little-endian wire layout matches host memory.
+                    let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), s.len() * 8) };
+                    for (d, c) in sec_dst.chunks_mut(COPY_CHUNK_BYTES).zip(bytes.chunks(COPY_CHUNK_BYTES)) {
+                        jobs.push(Box::new(move || unsafe {
+                            std::ptr::copy_nonoverlapping(c.as_ptr(), d.as_mut_ptr().cast::<u8>(), c.len());
+                        }));
+                    }
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    jobs.push(Box::new(move || {
+                        let dst = sec_dst.as_mut_ptr().cast::<u8>();
+                        for (j, &v) in s.iter().enumerate() {
+                            let le = v.to_le_bytes();
+                            unsafe { std::ptr::copy_nonoverlapping(le.as_ptr(), dst.add(j * 8), 8) };
+                        }
+                    }));
+                }
+            }
+            BulkSrc::Ctx(s) => {
+                jobs.push(Box::new(move || {
+                    let dst = sec_dst.as_mut_ptr().cast::<u8>();
+                    for (j, c) in s.iter().enumerate() {
+                        let mut b = [0u8; 12];
+                        b[0..4].copy_from_slice(&c.parent.to_le_bytes());
+                        b[4..8].copy_from_slice(&c.expn.to_le_bytes());
+                        b[8..12].copy_from_slice(&c.transp.to_le_bytes());
+                        // SAFETY: `j < s.len()` and `sec_dst` has exact length `s.len() * 12`.
+                        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(j * 12), 12) };
+                    }
+                }));
+            }
+            BulkSrc::Expn(s) => {
+                jobs.push(Box::new(move || {
+                    let dst = sec_dst.as_mut_ptr().cast::<u8>();
+                    for (j, e) in s.iter().enumerate() {
+                        let mut b = [0u8; 12];
+                        b[0..4].copy_from_slice(&e.macro_id.to_le_bytes());
+                        b[4..8].copy_from_slice(&e.call_tok.to_le_bytes());
+                        b[8..12].copy_from_slice(&e.call_ctx.to_le_bytes());
+                        // SAFETY: `j < s.len()` and `sec_dst` has exact length `s.len() * 12`.
+                        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(j * 12), 12) };
+                    }
+                }));
+            }
+            BulkSrc::Exps(s) => {
+                jobs.push(Box::new(move || {
+                    let dst = sec_dst.as_mut_ptr().cast::<u8>();
+                    for (j, e) in s.iter().enumerate() {
+                        let words = [e.node, e.macro_id, e.lo, e.hi, e.root, e.arm, e.ctx_base, e.args.0, e.args.1];
+                        let mut b = [0u8; 36];
+                        for (w_i, &w) in words.iter().enumerate() {
+                            b[w_i * 4..w_i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                        // SAFETY: `j < s.len()` and `sec_dst` has exact length `s.len() * 36`.
+                        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(j * 36), 36) };
+                    }
+                }));
+            }
+            BulkSrc::U32Map(m) => {
+                jobs.push(Box::new(move || {
+                    let mut v: Vec<(u32, u32)> = m.iter().map(|(&k, &val)| (k, val)).collect();
+                    v.sort_unstable_by_key(|x| x.0);
+                    let dst = sec_dst.as_mut_ptr().cast::<u8>();
+                    for (j, (k, val)) in v.into_iter().enumerate() {
+                        let mut b = [0u8; 8];
+                        b[0..4].copy_from_slice(&k.to_le_bytes());
+                        b[4..8].copy_from_slice(&val.to_le_bytes());
+                        // SAFETY: `j < m.len()` and `sec_dst` has exact length `m.len() * 8`.
+                        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(j * 8), 8) };
+                    }
+                }));
+            }
+        }
+    }
+    debug_assert_eq!(rest.len(), meta_bytes.len());
+    for (d, c) in rest.chunks_mut(COPY_CHUNK_BYTES).zip(meta_bytes.chunks(COPY_CHUNK_BYTES)) {
+        jobs.push(Box::new(move || unsafe {
+            std::ptr::copy_nonoverlapping(c.as_ptr(), d.as_mut_ptr().cast::<u8>(), c.len());
+        }));
+    }
+    upload::par(jobs);
+    // SAFETY: `0..dir_bytes`, every bulk section `byte_lens[i]`, and `meta_off..total` have been fully written.
+    unsafe { out.set_len(total) };
+    out
 }
 
 fn decode_payload(
     payload: &[u8],
     target: TargetSpec,
     library: &Path,
-    extra_headroom: bool,
+    headroom: ExtraHeadroom,
 ) -> Result<(Loaded, CrateMap, Expander), String> {
     let dir_bytes = N_BULK_SECTIONS * 16 + 8;
     if payload.len() < dir_bytes {
@@ -1558,8 +1818,27 @@ fn decode_payload(
         }
         Ok((&payload[off..end], cnt))
     };
+    let u64_slice = |idx: usize| -> Result<(&[u8], usize), String> {
+        let (off, cnt) = dir[idx];
+        let bytes = cnt.checked_mul(8).ok_or("bulk u64 section overflow")?;
+        let end = off.checked_add(bytes).ok_or("bulk u64 section overflow")?;
+        if end > payload.len() {
+            return Err("bulk u64 section out of bounds".into());
+        }
+        Ok((&payload[off..end], cnt))
+    };
 
-    // Validate all 17 bulk ranges up front.
+    let stride_slice = |idx: usize, stride: usize| -> Result<(&[u8], usize), String> {
+        let (off, cnt) = dir[idx];
+        let bytes = cnt.checked_mul(stride).ok_or("bulk section overflow")?;
+        let end = off.checked_add(bytes).ok_or("bulk section overflow")?;
+        if end > payload.len() {
+            return Err("bulk section out of bounds".into());
+        }
+        Ok((&payload[off..end], cnt))
+    };
+
+    // Validate all 23 bulk ranges up front.
     let s_tk = u8_slice(0)?;
     let s_tf = u8_slice(1)?;
     let (s_tlo, n_tlo) = u32_slice(2)?;
@@ -1577,26 +1856,33 @@ fn decode_payload(
     let (s_athi, n_athi) = u32_slice(14)?;
     let (s_apl, n_apl) = u32_slice(15)?;
     let s_dead = u8_slice(16)?;
+    let (s_six, n_six) = u64_slice(17)?;
+    let (s_hctx, n_hctx) = stride_slice(18, 12)?;
+    let (s_hexpn, n_hexpn) = stride_slice(19, 12)?;
+    let (s_exps, n_exps) = stride_slice(20, 36)?;
+    let (s_expof, n_expof) = stride_slice(21, 8)?;
+    let (s_broot, n_broot) = stride_slice(22, 8)?;
     if n_slo != n_shi {
         return Err("FrontSnapshot mismatched symbol lo/hi section lengths".into());
     }
 
     // Virtual spare capacity when downstream crates will be merged on top: avoids 14 serial `Vec` reallocations
-    // (~175 MiB redundant `memcpy`) inside `merge_extra_into_prefix` with zero extra physical pages touched up front.
-    let (tok_pad, node_pad, src_pad, ext_pad, sym_pad) = if extra_headroom {
-        (
+    // inside `merge_extra_into_prefix`, while keeping single-crate `build.rs` (`Small`) virtual regions lean to
+    // minimize XNU `vm_map` churn across concurrent processes.
+    let (tok_pad, node_pad, src_pad, ext_pad, sym_pad) = match headroom {
+        ExtraHeadroom::Large => (
             (n_tlo / 4).max(262_144),
             (n_ah / 4).max(131_072),
             (s_base.len() / 4).max(2 << 20),
             (s_ext.len() / 4).max(65_536),
             (n_slo / 4).max(16_384),
-        )
-    } else {
-        (0, 0, 0, 0, 0)
+        ),
+        ExtraHeadroom::Small => (65_536, 32_768, 512 << 10, 16_384, 4_096),
+        ExtraHeadroom::None => (0, 0, 0, 0, 0),
     };
+    let need_sym_index = headroom != ExtraHeadroom::None;
 
-    // Parallel bulk copy of all 17 columns alongside metadata decoding and symbol-index construction (LPT order:
-    // heaviest CPU jobs first so `decode_meta_section` and `Symbols::prepare_over_slices` never tail-straggle).
+    // Parallel bulk unpack of all 23 columns & tables alongside compact metadata decoding (LPT order).
     let mut tok_kind = Vec::new();
     let mut tok_flags = Vec::new();
     let mut tok_lo = Vec::new();
@@ -1606,6 +1892,7 @@ fn decode_payload(
     let mut src_base = Vec::new();
     let mut src_ext = Vec::new();
     let mut syms_out: Option<Symbols> = None;
+    let mut sym_idx_slots: Vec<u64> = Vec::new();
     let mut a_head = Vec::new();
     let mut a_parent = Vec::new();
     let mut a_size = Vec::new();
@@ -1613,22 +1900,66 @@ fn decode_payload(
     let mut a_tok_hi = Vec::new();
     let mut a_payload = Vec::new();
     let mut dead = Vec::new();
+    let mut hyg_ctx = Vec::new();
+    let mut hyg_expn = Vec::new();
+    let mut expansions = Vec::new();
+    let mut exp_of = FxMap::default();
+    let mut body_root = FxMap::default();
     let mut meta_res: Option<Result<DecodedMeta, String>> = None;
 
     {
-        let jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
+        let jobs: Vec<upload::Task<'_>> = vec![
             Box::new(|| {
                 let mut r = BinReader::new(&payload[meta_off..]);
                 meta_res = Some(decode_meta_section(&mut r, target, library));
             }),
             Box::new(|| {
-                let sym_lo = bytes_to_u32_vec_with_cap(s_slo, n_slo, sym_pad);
-                let sym_hi = bytes_to_u32_vec_with_cap(s_shi, n_shi, sym_pad);
-                let mut s = Symbols::new(sym_lo, sym_hi);
-                if extra_headroom {
-                    s.prepare_over_slices(s_base, s_ext);
+                let mut m = FxMap::with_capacity_and_hasher(n_expof, Default::default());
+                for c in s_expof.chunks_exact(8) {
+                    m.insert(le_u32(&c[0..4]), le_u32(&c[4..8]));
                 }
-                syms_out = Some(s);
+                exp_of = m;
+            }),
+            Box::new(|| {
+                let mut m = FxMap::with_capacity_and_hasher(n_broot, Default::default());
+                for c in s_broot.chunks_exact(8) {
+                    m.insert(le_u32(&c[0..4]), le_u32(&c[4..8]));
+                }
+                body_root = m;
+            }),
+            Box::new(|| {
+                let mut v = Vec::with_capacity(n_hctx);
+                for c in s_hctx.chunks_exact(12) {
+                    v.push(CtxData { parent: le_u32(&c[0..4]), expn: le_u32(&c[4..8]), transp: le_u32(&c[8..12]) });
+                }
+                hyg_ctx = v;
+            }),
+            Box::new(|| {
+                let mut v = Vec::with_capacity(n_exps);
+                for c in s_exps.chunks_exact(36) {
+                    v.push(Exp {
+                        node: le_u32(&c[0..4]),
+                        macro_id: le_u32(&c[4..8]),
+                        lo: le_u32(&c[8..12]),
+                        hi: le_u32(&c[12..16]),
+                        root: le_u32(&c[16..20]),
+                        arm: le_u32(&c[20..24]),
+                        ctx_base: le_u32(&c[24..28]),
+                        args: (le_u32(&c[28..32]), le_u32(&c[32..36])),
+                    });
+                }
+                expansions = v;
+            }),
+            Box::new(|| {
+                let mut v = Vec::with_capacity(n_hexpn);
+                for c in s_hexpn.chunks_exact(12) {
+                    v.push(ExpnData {
+                        macro_id: le_u32(&c[0..4]),
+                        call_tok: le_u32(&c[4..8]),
+                        call_ctx: le_u32(&c[8..12]),
+                    });
+                }
+                hyg_expn = v;
             }),
             Box::new(|| src_base = copy_bytes_with_cap(s_base, src_pad)),
             Box::new(|| tok_lo = bytes_to_u32_vec_with_cap(s_tlo, n_tlo, tok_pad)),
@@ -1641,25 +1972,39 @@ fn decode_payload(
             Box::new(|| a_tok_lo = bytes_to_u32_vec_with_cap(s_atlo, n_atlo, node_pad)),
             Box::new(|| a_tok_hi = bytes_to_u32_vec_with_cap(s_athi, n_athi, node_pad)),
             Box::new(|| a_payload = bytes_to_u32_vec_with_cap(s_apl, n_apl, node_pad)),
+            Box::new(|| {
+                let sym_lo = bytes_to_u32_vec_with_cap(s_slo, n_slo, sym_pad);
+                let sym_hi = bytes_to_u32_vec_with_cap(s_shi, n_shi, sym_pad);
+                let mut s = Symbols::new(sym_lo, sym_hi);
+                if need_sym_index && n_six == 0 {
+                    s.prepare_over_slices(s_base, s_ext);
+                }
+                syms_out = Some(s);
+            }),
+            Box::new(|| {
+                if need_sym_index && n_six > 0 {
+                    sym_idx_slots = bytes_to_u64_vec(s_six, n_six);
+                }
+            }),
             Box::new(|| tok_kind = copy_bytes_with_cap(s_tk, tok_pad)),
             Box::new(|| tok_flags = copy_bytes_with_cap(s_tf, tok_pad)),
             Box::new(|| dead = copy_bytes_with_cap(s_dead, node_pad)),
             Box::new(|| src_ext = copy_bytes_with_cap(s_ext, ext_pad)),
         ];
-        let jobs_slots: Vec<std::sync::Mutex<Option<Box<dyn FnOnce() + Send + '_>>>> =
-            jobs.into_iter().map(|j| std::sync::Mutex::new(Some(j))).collect();
-        concorde_cpu::shared_pool().for_each_claimed(jobs_slots.len(), 1, |i| {
-            if let Some(job) = jobs_slots[i].lock().unwrap().take() {
-                job();
-            }
-        });
+        upload::par(jobs);
     }
 
     let meta = meta_res.expect("meta decoded")?;
     let ld = Loaded::from_meta(meta.loaded)?;
     let toks = Toks { kind: tok_kind, flags: tok_flags, lo: tok_lo, hi: tok_hi, aux: tok_aux, ctx: tok_ctx };
     let src = Source { base: src_base, ext: src_ext };
-    let syms = syms_out.expect("syms decoded");
+    let mut syms = syms_out.expect("syms decoded");
+    if need_sym_index
+        && !syms.is_prepared()
+        && !syms.set_index_from_slots(sym_idx_slots, meta.sym_index_n)
+    {
+        syms.prepare_over_slices(&src.base, &src.ext);
+    }
     let arena = Arena {
         head: a_head,
         parent: a_parent,
@@ -1674,13 +2019,13 @@ fn decode_payload(
         syms,
         arena,
         dead,
-        hyg: meta.hyg,
+        hyg: Hygiene { ctx: hyg_ctx, expn: hyg_expn },
         prog: meta.prog,
         macros: meta.macros,
         crates: meta.crates,
         names: meta.names,
-        expansions: meta.expansions,
-        exp_of: meta.exp_of,
+        expansions,
+        exp_of,
         diags: meta.diags,
         syntax_errors: meta.syntax_errors,
         formats: meta.formats,
@@ -1690,7 +2035,7 @@ fn decode_payload(
         deferred: meta.deferred,
         defer_stack: meta.defer_stack,
         materialized: meta.materialized,
-        body_root: meta.body_root,
+        body_root,
         body_pending: meta.body_pending,
         files: meta.files,
         user_root: meta.user_root,
@@ -1719,13 +2064,10 @@ fn decode_payload(
 struct DecodedMeta {
     loaded: LoadedMeta,
     map: CrateMap,
-    hyg: Hygiene,
     prog: Program,
     macros: Vec<MacroInfo>,
     crates: Vec<CrateInfo>,
     names: Names,
-    expansions: Vec<Exp>,
-    exp_of: FxMap<u32, u32>,
     diags: Vec<Diag>,
     syntax_errors: Vec<SyntaxError>,
     formats: Vec<FormatArgs>,
@@ -1735,7 +2077,6 @@ struct DecodedMeta {
     deferred: Vec<Deferred>,
     defer_stack: Vec<u32>,
     materialized: FxMap<u32, (u32, u32)>,
-    body_root: FxMap<u32, u32>,
     body_pending: Vec<u32>,
     files: Vec<FileMeta>,
     user_root: Option<(PathBuf, String)>,
@@ -1757,6 +2098,7 @@ struct DecodedMeta {
     attr_pending: Vec<u32>,
     item_epoch: u64,
     quiescent_epoch: u64,
+    sym_index_n: usize,
 }
 
 fn encode_meta_section(w: &mut BinWriter, ld: &Loaded, map: &CrateMap, ex: &Expander) {
@@ -1842,19 +2184,7 @@ fn encode_meta_section(w: &mut BinWriter, ld: &Loaded, map: &CrateMap, ex: &Expa
     w.write_u32_slice(&map.to_ex);
     w.write_u32_slice(&map.to_load);
 
-    // 3. Expander tables
-    w.write_u32(ex.hyg.ctx.len() as u32);
-    for c in &ex.hyg.ctx {
-        w.write_u32(c.parent);
-        w.write_u32(c.expn);
-        w.write_u32(c.transp);
-    }
-    w.write_u32(ex.hyg.expn.len() as u32);
-    for e in &ex.hyg.expn {
-        w.write_u32(e.macro_id);
-        w.write_u32(e.call_tok);
-        w.write_u32(e.call_ctx);
-    }
+    // 3. Expander tables (`hyg.ctx`, `hyg.expn`, `expansions`, `exp_of`, `body_root` live in bulk sections 18..23)
     w.write_u32x4_slice(&ex.prog.code);
     w.write_u32x4_slice(&ex.prog.arms);
     w.write_u32_slice(&ex.prog.meta);
@@ -1896,19 +2226,6 @@ fn encode_meta_section(w: &mut BinWriter, ld: &Loaded, map: &CrateMap, ex: &Expa
     for v in [n.cfg, n.cfg_attr, n.derive, n.derive_const, n.macro_use, n.macro_export, n.builtin_macro, n.path, n.doc, n.bench] {
         w.write_u32(v);
     }
-    w.write_u32(ex.expansions.len() as u32);
-    for e in &ex.expansions {
-        w.write_u32(e.node);
-        w.write_u32(e.macro_id);
-        w.write_u32(e.lo);
-        w.write_u32(e.hi);
-        w.write_u32(e.root);
-        w.write_u32(e.arm);
-        w.write_u32(e.ctx_base);
-        w.write_u32(e.args.0);
-        w.write_u32(e.args.1);
-    }
-    write_sorted_u32_map(w, &ex.exp_of);
     w.write_u32(ex.diags.len() as u32);
     for d in &ex.diags {
         w.write_u32(d.node);
@@ -1987,7 +2304,6 @@ fn encode_meta_section(w: &mut BinWriter, ld: &Loaded, map: &CrateMap, ex: &Expa
         w.write_u32(a);
         w.write_u32(b);
     }
-    write_sorted_u32_map(w, &ex.body_root);
     w.write_u32_slice(priv_st.body_pending);
     w.write_u32(ex.files.len() as u32);
     for f in &ex.files {
@@ -2046,6 +2362,7 @@ fn encode_meta_section(w: &mut BinWriter, ld: &Loaded, map: &CrateMap, ex: &Expa
     w.write_u32_slice(priv_st.attr_pending);
     w.write_u64(priv_st.item_epoch);
     w.write_u64(priv_st.quiescent_epoch);
+    w.write_u64(ex.syms.index_slots().map_or(0u64, |(_, n)| n as u64));
 }
 
 fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path) -> Result<DecodedMeta, String> {
@@ -2098,23 +2415,25 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
         ld_crates.push(CrateRow { name, edition, user, root_file, root_module, deps, env, cfgs });
     }
     let n_mods = r.read_u32()? as usize;
+    let mods_bytes = r.take(n_mods.checked_mul(27).ok_or("modules overflow")?)?;
     let mut modules = Vec::with_capacity(n_mods);
-    for _ in 0..n_mods {
+    for c in mods_bytes.chunks_exact(27) {
         modules.push(ModuleRow {
-            crate_id: r.read_u16()?,
-            parent: r.read_u32()?,
-            name: r.read_u32()?,
-            decl_file: r.read_u32()?,
-            decl_node: r.read_u32()?,
-            decl_tok: r.read_u32()?,
-            body_file: r.read_u32()?,
-            flags: r.read_u8()?,
+            crate_id: le_u16(&c[0..2]),
+            parent: le_u32(&c[2..6]),
+            name: le_u32(&c[6..10]),
+            decl_file: le_u32(&c[10..14]),
+            decl_node: le_u32(&c[14..18]),
+            decl_tok: le_u32(&c[18..22]),
+            body_file: le_u32(&c[22..26]),
+            flags: c[26],
         });
     }
     let n_branches = r.read_u32()? as usize;
+    let br_bytes = r.take(n_branches.checked_mul(12).ok_or("branches overflow")?)?;
     let mut branches = Vec::with_capacity(n_branches);
-    for _ in 0..n_branches {
-        branches.push(BranchRow { call_node: r.read_u32()?, tok_lo: r.read_u32()?, tok_hi: r.read_u32()? });
+    for c in br_bytes.chunks_exact(12) {
+        branches.push(BranchRow { call_node: le_u32(&c[0..4]), tok_lo: le_u32(&c[4..8]), tok_hi: le_u32(&c[8..12]) });
     }
     let n_data = r.read_u32()? as usize;
     let mut data = Vec::with_capacity(n_data);
@@ -2153,17 +2472,6 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
 
     let map = CrateMap { to_ex: r.read_u32_vec()?, to_load: r.read_u32_vec()? };
 
-    let n_ctx = r.read_u32()? as usize;
-    let mut ctx = Vec::with_capacity(n_ctx);
-    for _ in 0..n_ctx {
-        ctx.push(CtxData { parent: r.read_u32()?, expn: r.read_u32()?, transp: r.read_u32()? });
-    }
-    let n_expn = r.read_u32()? as usize;
-    let mut expn = Vec::with_capacity(n_expn);
-    for _ in 0..n_expn {
-        expn.push(ExpnData { macro_id: r.read_u32()?, call_tok: r.read_u32()?, call_ctx: r.read_u32()? });
-    }
-    let hyg = Hygiene { ctx, expn };
     let prog = Program {
         code: r.read_u32x4_vec()?,
         arms: r.read_u32x4_vec()?,
@@ -2171,24 +2479,19 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
         macros: r.read_u32x4_vec()?,
     };
     let n_macros = r.read_u32()? as usize;
+    let mac_bytes = r.take(n_macros.checked_mul(23).ok_or("macros overflow")?)?;
     let mut macros = Vec::with_capacity(n_macros);
-    for _ in 0..n_macros {
-        let name = r.read_u32()?;
-        let crate_id = r.read_u16()?;
-        let def_node = r.read_u32()?;
-        let fl = r.read_u8()?;
-        let builtin = r.read_u32()?;
-        let attr = r.read_u32()?;
-        let derive = r.read_u32()?;
+    for c in mac_bytes.chunks_exact(23) {
+        let fl = c[10];
         macros.push(MacroInfo {
-            name,
-            crate_id,
-            def_node,
+            name: le_u32(&c[0..4]),
+            crate_id: le_u16(&c[4..6]),
+            def_node: le_u32(&c[6..10]),
             exported: fl & 1 != 0,
-            builtin,
+            builtin: le_u32(&c[11..15]),
             opaque: fl & 2 != 0,
-            attr,
-            derive,
+            attr: le_u32(&c[15..19]),
+            derive: le_u32(&c[19..23]),
         });
     }
     let n_crates = r.read_u32()? as usize;
@@ -2226,21 +2529,6 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
         doc: r.read_u32()?,
         bench: r.read_u32()?,
     };
-    let n_exps = r.read_u32()? as usize;
-    let mut expansions = Vec::with_capacity(n_exps);
-    for _ in 0..n_exps {
-        expansions.push(Exp {
-            node: r.read_u32()?,
-            macro_id: r.read_u32()?,
-            lo: r.read_u32()?,
-            hi: r.read_u32()?,
-            root: r.read_u32()?,
-            arm: r.read_u32()?,
-            ctx_base: r.read_u32()?,
-            args: (r.read_u32()?, r.read_u32()?),
-        });
-    }
-    let exp_of = read_u32_map(r)?;
     let n_diags = r.read_u32()? as usize;
     let mut diags = Vec::with_capacity(n_diags);
     for _ in 0..n_diags {
@@ -2309,11 +2597,11 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
     }
     let defer_stack = r.read_u32_vec()?;
     let n_mat = r.read_u32()? as usize;
+    let mat_bytes = r.take(n_mat.checked_mul(12).ok_or("materialized overflow")?)?;
     let mut materialized = FxMap::with_capacity_and_hasher(n_mat, Default::default());
-    for _ in 0..n_mat {
-        materialized.insert(r.read_u32()?, (r.read_u32()?, r.read_u32()?));
+    for c in mat_bytes.chunks_exact(12) {
+        materialized.insert(le_u32(&c[0..4]), (le_u32(&c[4..8]), le_u32(&c[8..12])));
     }
-    let body_root = read_u32_map(r)?;
     let body_pending = r.read_u32_vec()?;
     let n_ex_files = r.read_u32()? as usize;
     let mut files = Vec::with_capacity(n_ex_files);
@@ -2339,9 +2627,10 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
         local_defs.insert((r.read_u16()?, r.read_u32()?), r.read_u32_vec()?);
     }
     let n_expm = r.read_u32()? as usize;
+    let expm_bytes = r.take(n_expm.checked_mul(10).ok_or("exports overflow")?)?;
     let mut exports = FxMap::with_capacity_and_hasher(n_expm, Default::default());
-    for _ in 0..n_expm {
-        exports.insert((r.read_u16()?, r.read_u32()?), r.read_u32()?);
+    for c in expm_bytes.chunks_exact(10) {
+        exports.insert((le_u16(&c[0..2]), le_u32(&c[2..6])), le_u32(&c[6..10]));
     }
     let pending = r.read_u32_vec()?;
     let derive_pending = r.read_u32_vec()?;
@@ -2356,17 +2645,15 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
     let attr_pending = r.read_u32_vec()?;
     let item_epoch = r.read_u64()?;
     let quiescent_epoch = r.read_u64()?;
+    let sym_index_n = r.read_u64()? as usize;
 
     Ok(DecodedMeta {
         loaded,
         map,
-        hyg,
         prog,
         macros,
         crates,
         names,
-        expansions,
-        exp_of,
         diags,
         syntax_errors,
         formats,
@@ -2376,7 +2663,6 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
         deferred,
         defer_stack,
         materialized,
-        body_root,
         body_pending,
         files,
         user_root,
@@ -2398,6 +2684,7 @@ fn decode_meta_section(r: &mut BinReader<'_>, target: TargetSpec, library: &Path
         attr_pending,
         item_epoch,
         quiescent_epoch,
+        sym_index_n,
     })
 }
 
@@ -2411,11 +2698,22 @@ fn write_sorted_u32_map(w: &mut BinWriter, m: &FxMap<u32, u32>) {
     }
 }
 
+#[inline]
+fn le_u16(b: &[u8]) -> u16 {
+    u16::from_le_bytes(b.try_into().unwrap())
+}
+
+#[inline]
+fn le_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b.try_into().unwrap())
+}
+
 fn read_u32_map(r: &mut BinReader<'_>) -> Result<FxMap<u32, u32>, String> {
     let n = r.read_u32()? as usize;
+    let bytes = r.take(n.checked_mul(8).ok_or("u32 map overflow")?)?;
     let mut m = FxMap::with_capacity_and_hasher(n, Default::default());
-    for _ in 0..n {
-        m.insert(r.read_u32()?, r.read_u32()?);
+    for c in bytes.chunks_exact(8) {
+        m.insert(le_u32(&c[0..4]), le_u32(&c[4..8]));
     }
     Ok(m)
 }

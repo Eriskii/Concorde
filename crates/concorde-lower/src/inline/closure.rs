@@ -4,7 +4,6 @@ use concorde_check::ast::k;
 use concorde_check::typed::TypedBody;
 use concorde_codegen::ir::Block;
 use concorde_resolve::consts::res;
-use concorde_ty::solve_cpu::tcx::FxMap;
 
 use crate::R;
 use crate::expr::V;
@@ -107,7 +106,7 @@ impl Fx<'_, '_, '_> {
         // Avoid taking `self.addr(env_pl)` for zero-capture closures (`|a, b| a + *b`) so caller slots stay unpoisoned.
         let env_ptr = if cl.caps.is_empty() { 0 } else { self.addr(env_pl) };
 
-        let mut callee_locals: FxMap<u32, (Pl, u32)> = FxMap::default();
+        self.inline_scratch[depth].locals.clear();
         let mut complex_params = [(0u32, Pl { b: Base::Fr(0), off: 0, meta: None }, 0u32); PM_MAX_PARAMS];
         let mut n_complex = 0usize;
         for (&pat, &(v, pt)) in param_pats[..n_params].iter().zip(vals.iter()) {
@@ -115,17 +114,19 @@ impl Fx<'_, '_, '_> {
             let addr = !simple_ident || param_slot_addressed(&tb, body_node, pat);
             let pl = self.bind_inline_arg(&mut snap, v, pt, addr)?;
             if simple_ident {
-                callee_locals.insert(pat, (pl, pt));
+                self.inline_scratch[depth].locals.insert(pat, (pl, pt));
             } else {
                 complex_params[n_complex] = (pat, pl, pt);
                 n_complex += 1;
             }
         }
+        self.inline_scratch[depth].args.clear();
+        self.inline_scratch[depth].args.extend_from_slice(key_args);
 
         let ret_dst = self.take_call_ret_dst(ret);
         let edition = self.cx.edition_of(owner);
         self.run_inlined_body(
-            snap, depth, clo_def, tb, key_args.to_vec(), callee_locals,
+            snap, depth, clo_def, tb,
             Some(CloEnv { info: cl, env_ptr, offs }), body_node, None, edition, ret, ret_dst, Block(0),
             |fx, marks| {
                 for &(pat, pl, pt) in &complex_params[..n_complex] {

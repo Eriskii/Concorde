@@ -165,8 +165,10 @@ impl Fx<'_, '_, '_> {
     }
 
     fn finish_shim_call(mut self, target: Key, vals: &[(V, u32)], ret: u32) -> R<()> {
+        self.sret_dst = self.ret_place()?.map(|d| (ret, d));
         let f = self.cx.func_id(self.b.m, target);
         let v = self.emit_call(crate::call::Target::Direct(f), vals, ret)?;
+        self.sret_dst = None;
         self.emit_return(Some((v, ret)))?;
         self.finish()
     }
@@ -252,7 +254,9 @@ impl Fx<'_, '_, '_> {
         let pls = fx.incoming(&pts, ret)?;
         fx.begin_body();
         let vals = fx.load_vals(&pls, &pts)?;
+        fx.sret_dst = fx.ret_place()?.map(|d| (ret, d));
         let v = fx.call_def(key.def, key.args, vals, ret)?;
+        fx.sret_dst = None;
         fx.emit_return(Some((v, ret)))?;
         fx.finish()
     }

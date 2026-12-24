@@ -25,7 +25,7 @@ mod const_eval;
 mod tests;
 
 use bounds::{is_paren_bound, opaque_bound_consts, pred_bound_consts};
-pub(super) use const_eval::discriminant_sites;
+pub(super) use const_eval::check_variant_discriminants;
 use const_eval::{
     const_item_value, eval_const_item, eval_const_span_in_mod, find_const_in_mod, identity_args,
     last_path_seg, len_item_in_mod, literal_len, lookup_mod_def, param_default_of, paren_bound_arg_tys,
@@ -762,8 +762,18 @@ pub(super) fn anon_consts(
     let mut sites = vec![];
     rewrite_param_defaults(dump, &paths, facts, w, tcx, &mut sites);
     let facts: &crate::facts::Facts = facts;
-    let kinds =
+    const KINDS: [u32; 9] =
         [dk::FIELD, dk::FN, dk::ASSOC_FN, dk::TY_ALIAS, dk::ASSOC_TY, dk::CONST, dk::ASSOC_CONST, dk::STATIC, dk::IMPL];
+    const KINDS_MASK: u32 = {
+        let mut m = 0u32;
+        let mut i = 0;
+        while i < KINDS.len() {
+            assert!(KINDS[i] < 32);
+            m |= 1u32 << KINDS[i];
+            i += 1;
+        }
+        m
+    };
     let sp = concorde_cpu::trace::span("anon consts: candidates");
     let n_ents = tcx.n_ents();
     let mut cand_memo = vec![0u8; n_ents];
@@ -815,7 +825,6 @@ pub(super) fn anon_consts(
     #[allow(clippy::too_many_arguments)]
     fn filter_defs<'a>(
         slice: &'a [concorde_resolve::output::Def],
-        kinds: &[u32; 9],
         ty_of: &[u32],
         pred_first: &[u32],
         pred_count: &[u32],
@@ -830,7 +839,7 @@ pub(super) fn anon_consts(
                 continue;
             }
             let id = def.id as usize;
-            if kinds.contains(&def.kind) && id < ty_of.len() {
+            if def.kind < 32 && (KINDS_MASK >> def.kind) & 1 != 0 && id < ty_of.len() {
                 let t = ty_of[id];
                 if t != 0
                     && (t as usize) < tcx_ref.n_ents()
@@ -867,20 +876,17 @@ pub(super) fn anon_consts(
     let ((tref_recs, self_recs), (mut cands, pred_cands)) = if threads > 1 && defs_slice.len() >= 32_768 {
         let parts = threads.min(8);
         let per = defs_slice.len().div_ceil(parts);
-        let kinds_ref = &kinds;
         std::thread::scope(|sc| {
             let th_impls = sc.spawn(scan_impls);
             let mut it = defs_slice.chunks(per);
             let first = it.next().unwrap();
             let hs: Vec<_> = it
                 .map(|ch| {
-                    sc.spawn(move || {
-                        filter_defs(ch, kinds_ref, ty_of, pred_first, pred_count, preds, tcx_ref, memo)
-                    })
+                    sc.spawn(move || filter_defs(ch, ty_of, pred_first, pred_count, preds, tcx_ref, memo))
                 })
                 .collect();
             let (mut cands, mut pred_cands) =
-                filter_defs(first, kinds_ref, ty_of, pred_first, pred_count, preds, tcx_ref, memo);
+                filter_defs(first, ty_of, pred_first, pred_count, preds, tcx_ref, memo);
             for h in hs {
                 let (c, pc) = h.join().expect("anon cands chunk");
                 cands.extend(c);
@@ -890,7 +896,7 @@ pub(super) fn anon_consts(
             (impl_maps, (cands, pred_cands))
         })
     } else {
-        (scan_impls(), filter_defs(defs_slice, &kinds, ty_of, pred_first, pred_count, preds, tcx_ref, memo))
+        (scan_impls(), filter_defs(defs_slice, ty_of, pred_first, pred_count, preds, tcx_ref, memo))
     };
     if !tref_recs.is_empty() {
         let mut extra_impls: Vec<&concorde_resolve::output::Def> = Vec::new();

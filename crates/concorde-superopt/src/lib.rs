@@ -35,8 +35,8 @@ pub use gpu_eval::{Evaluator, GpuScore, SharedEvaluator};
 pub use prover::{DEFAULT_CONFLICT_BUDGET, ProveResult, prove_equiv};
 pub use slice::{Cost, Inst, Program, Spec, Width, Window, extract_windows, program_cost, spec_fingerprint};
 pub use ssa_bridge::{
-    BudgetSpec, PortfolioCfg, PortfolioRunner, PortfolioStats, SsaBlockView, SsaConePatch, SsaFnView, SsaNode,
-    parse_budget_spec, run_portfolio_live,
+    BudgetSpec, ConcretePortfolioEngines, PortfolioCfg, PortfolioRunner, PortfolioStats, SsaBlockView, SsaConePatch,
+    SsaFnView, SsaNode, parse_budget_spec, run_portfolio_live, run_portfolio_live_with_engines,
 };
 
 /// Configuration for [`superopt_module`] and [`superopt_spec`].

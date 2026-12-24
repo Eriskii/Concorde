@@ -108,6 +108,17 @@ fn host_only_mask(host_root: usize, program: &[usize], libs: &[(Manifest, Vec<(S
     (0..host_root).map(|i| !prog_reach[i]).collect()
 }
 
+/// Configures the shared-world proc-macro host's `file` and optimization flags: whenever the host's lowered module is
+/// NOT handed to the target program (`!hand_lowering`, including decoupled `-O0` binary builds where `share_lowering`
+/// is true but `decoupled` is true), the host compiles without overflow checks (`configure_host_opt`), speeding up
+/// both host lowering and proc-macro execution (`rustc_macros`, `serde_derive`, `syn`/`quote`).
+fn configure_shared_host_cfg(host_cfg: &mut Cfg, hand_lowering: bool, pm_debug: bool, o2: bool) {
+    host_cfg.file = if hand_lowering { HOST_SHOWN.into() } else { "concorde-pm-host/host.rs".into() };
+    if !hand_lowering {
+        configure_host_opt(host_cfg, pm_debug, o2);
+    }
+}
+
 /// Builds the program `cfg` names and the macro host of its proc-macro crates `pms` (`used`) in one world; `None` when
 /// the world cannot be shared (the caller builds the two worlds). Returns the user crate's source files.
 pub fn build(
@@ -148,10 +159,7 @@ pub fn build(
     let program_main_only = crate::back::use_main_only_lower(cfg, false, crate::back::lower_all_env());
     let share_pass2 = share_lowering && !program_main_only && !decoupled;
     let hand_lowering = share_lowering && !decoupled;
-    host_cfg.file = if share_lowering { HOST_SHOWN.into() } else { "concorde-pm-host/host.rs".into() };
-    if !share_lowering {
-        configure_host_opt(&mut host_cfg, pm_debug_enabled(), needs_o2_host(graph, pms));
-    }
+    configure_shared_host_cfg(&mut host_cfg, hand_lowering, pm_debug_enabled(), needs_o2_host(graph, pms));
     let host_name = "concorde_pm_host".to_string();
     let root_manifest = Manifest {
         name: host_name.clone(),
@@ -665,5 +673,22 @@ mod tests {
         assert_eq!(hg.user, vec![(alias(0), 0)]);
         assert_eq!(hg.deps, vec![vec![("syn".into(), 1)], vec![("unicode_ident".into(), 2)], vec![]]);
         assert_eq!(hg.paths, vec![PathBuf::from("/b"), PathBuf::from("/c"), PathBuf::from("/d")]);
+    }
+
+    #[test]
+    fn shared_host_cfg_optimizes_decoupled_hosts_and_preserves_coupled_hosts() {
+        let mut decoupled = Cfg { overflow_checks: true, optimize: false, ..Default::default() };
+        configure_shared_host_cfg(&mut decoupled, false, false, true);
+        assert_eq!(decoupled.file, "concorde-pm-host/host.rs");
+        assert!(!decoupled.overflow_checks);
+        assert!(decoupled.optimize);
+        assert_eq!(decoupled.opt_mode, concorde_lower::opt_mode::O2);
+
+        let mut coupled = Cfg { overflow_checks: true, optimize: false, ..Default::default() };
+        configure_shared_host_cfg(&mut coupled, true, false, true);
+        assert_eq!(coupled.file, HOST_SHOWN);
+        assert!(coupled.overflow_checks);
+        assert!(!coupled.optimize);
+        assert_eq!(coupled.opt_mode, concorde_lower::opt_mode::DEFAULT);
     }
 }

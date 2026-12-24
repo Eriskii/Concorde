@@ -50,6 +50,7 @@ struct Phase<'a> {
     is_pm_host: bool,
     opt_mode: u8,
     panic_handler: Option<u32>,
+    global_alloc: Option<Option<u32>>,
     locs: &'a BaseMap<(u32, u32, u32), u32>,
     sh: &'a Arc<crate::shared::Shared>,
 }
@@ -189,8 +190,27 @@ pub(crate) fn shard_caps_for_world(base_funcs: usize, n: usize, n_roots: usize, 
 /// `Qos::Utility` thread across `concorde-opt` + `concorde-codegen`. Kept above `std` + `build.rs` (~125k–190k defs,
 /// `32 MiB` shard buffers) while still catching `selfhost` (`260k+`), `rustc-main` (`600k+`), and `bevy` (`750k+`).
 pub(crate) const SYNC_DROP_MIN_DEFS: usize = 220_000;
-/// Total simultaneous shard Metal-buffer byte threshold above which shard buffers are always dropped synchronously.
+/// Total simultaneous shard Metal-buffer byte threshold above which shard buffers are dropped synchronously on
+/// `-O1+` or `<= 24 GiB` hosts.
 pub(crate) const SYNC_DROP_MIN_SHARD_BYTES: usize = 256 << 20;
+/// Host RAM threshold below which `-O0` still reclaims large lowering teardown synchronously (`<= 24 GiB` laptops).
+const SYNC_DROP_LOW_RAM_BYTES: u64 = 24 << 30;
+
+/// Whether large lowering teardown (`apps`, `garbages`, `Namer`, `CxGarbage`) must run synchronously instead of on a
+/// `Qos::Utility` background thread: always synchronous on large `-O1+` (`mid_opt`) builds (reclaiming RAM before
+/// `concorde-opt`) and on `<= 24 GiB` hosts, while `-O0` on `> 24 GiB` hosts offloads teardown off the critical path
+/// (only fast GPU codegen remains before process exit).
+#[inline]
+pub(crate) fn need_sync_drop(mid_opt: bool, n_defs: usize, shard_buf_bytes: usize) -> bool {
+    if n_defs <= SYNC_DROP_MIN_DEFS && shard_buf_bytes < SYNC_DROP_MIN_SHARD_BYTES {
+        return false;
+    }
+    if mid_opt {
+        return true;
+    }
+    let ram = concorde_cpu::caps::host_memory_bytes();
+    ram > 0 && ram <= SYNC_DROP_LOW_RAM_BYTES
+}
 
 /// Exact Metal-buffer byte footprint of a single shard `ModuleBuf::new(ctx, c)` allocation.
 #[inline]
@@ -425,6 +445,7 @@ fn start_cx<'a>(
         is_pm_host: ph.is_pm_host,
         opt_mode: ph.opt_mode,
         panic_handler: ph.panic_handler,
+        global_alloc: ph.global_alloc,
         locs: ph.locs.share(),
         owners,
         static_vals: ph.static_vals.as_ref().map(BaseMap::share),
@@ -506,10 +527,10 @@ impl<'a> Shard<'a> {
     }
 }
 
-/// What lowering produces beside the merged module: the names of the shards' new functions (merged ids) and the
-/// statics initialized before `main` (initializer, data offset, def, in phase A's order).
+/// What lowering produces beside the merged module: per-shard `(names, shift)` pairs (scattered directly into
+/// `st.what`/`st.user` in parallel with zero intermediate copy) and the statics initialized before `main`.
 pub(crate) struct Lowered {
-    pub names: Names,
+    pub names: Vec<(Names, Shift)>,
     pub inits: Vec<(FuncId, u32, u32)>,
     pub namer: done::Namer,
     /// `Opts::keep`: what a later lowering of the same world takes (`prior.rs`).
@@ -631,6 +652,7 @@ pub(crate) fn run<'a>(
         is_pm_host: cx.is_pm_host,
         opt_mode: cx.opt_mode,
         panic_handler: cx.panic_handler,
+        global_alloc: cx.global_alloc,
         locs: &cx.locs,
         sh: &cx.sh,
     };
@@ -697,28 +719,31 @@ pub(crate) fn run<'a>(
     };
     let body = &body;
     std::thread::scope(|s| {
-        // The merge writes `m`'s ops and blocks past the base; their pages (fresh memory) are faulted in meanwhile, on a
-        // thread of its own, up to what the shards hold so far (the merge keeps that much).
-        let pf = {
+        // The merge writes `m`'s ops and blocks past the base; their pages (fresh memory) are faulted in meanwhile on
+        // multi-shard builds (`n > 2`). Skip spawning the extra prefault thread on `<= 2`-shard concurrent `build.rs`
+        // processes so they avoid 30 extra OS thread spawns and core contention.
+        let pf = (n > 2).then(|| {
             let (ops, blocks) =
                 (&mut m.ops.as_mut_slice()[base.ops..], &mut m.block_first_op.as_mut_slice()[base.blocks..]);
             let fault = &fault;
             s.spawn(move || fault.run(ops, blocks))
-        };
+        });
         ShardWorkers::global().run(n, body, || {
-            // Meanwhile, the claims are put in order as they come (`ClaimOrder`).
+            // Meanwhile, the claims are put in order in geometric batches as they arrive (`ClaimOrder::pull_batch`).
             let mut g = outs.lock().unwrap();
             while g.iter().any(|o| o.is_none()) {
-                g = outs_ready.wait_timeout(g, std::time::Duration::from_millis(1)).unwrap().0;
+                g = outs_ready.wait_timeout(g, std::time::Duration::from_millis(15)).unwrap().0;
                 drop(g);
-                claim_order.pull(&pool);
+                claim_order.pull_batch(&pool);
                 g = outs.lock().unwrap();
             }
             drop(g);
         });
         t_work = t0.elapsed().as_secs_f64() * 1e3;
         fault.done.store(true, Ordering::Release);
-        pf.thread().unpark();
+        if let Some(pf) = pf {
+            pf.thread().unpark();
+        }
     });
     let mut done: Vec<Out> = vec![];
     for o in outs.into_inner().unwrap_or_else(|e| e.into_inner()) {

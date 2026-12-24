@@ -479,6 +479,8 @@ impl Expander {
                 }
                 self.by_name.entry(d.name).or_default().push(id);
                 self.local_defs.entry((d.crate_id, d.name)).or_default().push(id);
+                let (bw, bm) = super::local_def_bloom_bit(d.crate_id, d.name);
+                self.local_defs_bloom[bw] |= bm;
                 if d.exported {
                     self.exports.insert((d.crate_id, d.name), id);
                 }

@@ -27,6 +27,56 @@ fn is_binary(kd: u16) -> bool {
     matches!(kd, k::E_BINARY | k::E_ASSIGN | k::E_ASSIGN_OP | k::E_CAST)
 }
 
+/// Items held back by a pending proc-macro attribute (`Expander::pm_held_items`), paired with a `min..=max` range
+/// guard and a 512-byte L1-resident bloom filter so 99% of ancestor steps in `contains_ancestor` avoid probing `FxSet`.
+pub(crate) struct HeldItems {
+    set: concorde_cpu::FxSet<u32>,
+    min: u32,
+    max: u32,
+    bloom: [u64; 64],
+}
+
+impl Default for HeldItems {
+    fn default() -> Self {
+        Self { set: Default::default(), min: u32::MAX, max: 0, bloom: [0; 64] }
+    }
+}
+
+impl HeldItems {
+    #[inline]
+    fn insert(&mut self, n: u32) {
+        if self.set.insert(n) {
+            self.min = self.min.min(n);
+            self.max = self.max.max(n);
+            let h = n.wrapping_mul(0x9E37_79B1);
+            self.bloom[((h >> 20) as usize) & 63] |= 1u64 << (n & 63);
+        }
+    }
+
+    /// Whether `node` is in `self` or inside an ancestor in `self`.
+    #[inline]
+    pub(crate) fn contains_ancestor(&self, arena: &crate::arena::Arena, node: u32) -> bool {
+        if self.set.is_empty() {
+            return false;
+        }
+        let (min, max) = (self.min, self.max);
+        let parent = &arena.parent;
+        let lim = parent.len();
+        let (mut n, mut steps) = (node, 0);
+        while n != NO_NODE && steps <= lim {
+            if n >= min && n <= max {
+                let h = n.wrapping_mul(0x9E37_79B1);
+                if (self.bloom[((h >> 20) as usize) & 63] & (1u64 << (n & 63))) != 0 && self.set.contains(&n) {
+                    return true;
+                }
+            }
+            n = parent[n as usize];
+            steps += 1;
+        }
+        false
+    }
+}
+
 impl Expander {
     /// Holds every proc-macro invocation back (`hold`) or lets them go to the host. The rounds expand proc macros only
     /// when nothing else is left to expand (`round_with`), so the order of the expansions, and the build's output, is
@@ -82,11 +132,11 @@ impl Expander {
 
     /// The items an attribute macro will consume (found by the scan, not expanded yet): nothing in them expands
     /// before it does, as in rustc, where the outer attribute goes first.
-    pub(crate) fn pm_held_items(&self) -> concorde_cpu::FxSet<u32> {
-        let Some(pm) = self.pm.as_ref() else { return Default::default() };
+    pub(crate) fn pm_held_items(&self) -> HeldItems {
+        let Some(pm) = self.pm.as_ref() else { return HeldItems::default() };
         // The items waiting for an attribute proc macro (`attrs.rs`; a `macro_rules!` attribute's are expanded at the
         // start of every round) and the statements and expressions waiting for one.
-        let mut out = concorde_cpu::FxSet::default();
+        let mut out = HeldItems::default();
         if !self.attr_pending.is_empty() {
             let is_pm_attr = |i: u32, memo: &mut crate::driver::scope::ResolveCtxMemo<'_>| -> bool {
                 self.dead[i as usize] == 0

@@ -13,6 +13,28 @@ pub(super) const F_DIRTY: u8 = 1;
 /// Node has an entry in `ex.exp_of` (`~0.4%` of nodes; avoids allocating/faulting an 18 MB `exp_at: Vec<u32>` table).
 pub(super) const F_EXP: u8 = 2;
 
+const fn dirty_kind_mask() -> [u64; 4] {
+    let mut m = [0u64; 4];
+    let mut kd = k::MOD;
+    while kd <= k::MACRO2 {
+        if kd != k::FILE {
+            m[(kd >> 6) as usize] |= 1u64 << (kd & 63);
+        }
+        kd += 1;
+    }
+    let extra = [k::MACRO_CALL, concorde_syntax::ast::REUSE, concorde_syntax::ast::REUSE_ITEM];
+    let mut i = 0;
+    while i < extra.len() {
+        let e = extra[i];
+        assert!(e < 256);
+        m[(e >> 6) as usize] |= 1u64 << (e & 63);
+        i += 1;
+    }
+    m
+}
+
+const DIRTY_KIND_MASK: [u64; 4] = dirty_kind_mask();
+
 /// Parallel pass building `dirty` (`F_DIRTY` for subtrees the walk must split, `F_EXP` for nodes present in
 /// `ex.exp_of`), plus whether any glob delegation exists.
 pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
@@ -62,9 +84,7 @@ pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
             }
             let kd = (heads[off] & 0xFFFF) as u16;
             let split = sz == 0
-                || ((k::MOD..=k::MACRO2).contains(&kd) && kd != k::FILE)
-                || kd == k::MACRO_CALL
-                || super::deleg::is_reuse(kd);
+                || (kd < 256 && (DIRTY_KIND_MASK[(kd >> 6) as usize] & (1u64 << (kd & 63))) != 0);
             if split {
                 let j = lo + off;
                 if super::deleg::is_glob(ex, j) {
@@ -215,12 +235,13 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
                     for (i, dst) in std::slice::from_raw_parts_mut(d6.add(at), rem).iter_mut().enumerate() {
                         *dst = (o0 + i) as u32;
                     }
-                    // Bulk-copy `a.head[o0..o1]` and run a vectorizable `head_or` / outer-`ATTR` scan so the ~97% of
-                    // clean body/expression subtrees with zero attributes skip `cfg_attr` checks completely.
+                    // Fuse `a.head[o0..o1]` copy with `head_or` / outer-`ATTR` detection in one SIMD-vectorizable
+                    // pass so ~97% of clean body/expression subtrees touch `a.head` once and skip `cfg_attr` checks.
                     let src_head = &a.head[o0..o1];
-                    std::slice::from_raw_parts_mut(d0.add(at), rem).copy_from_slice(src_head);
+                    let dst_head = std::slice::from_raw_parts_mut(d0.add(at), rem);
                     let mut any_attr = false;
-                    for &h in src_head {
+                    for (dh, &h) in dst_head.iter_mut().zip(src_head) {
+                        *dh = h;
                         head_or |= h;
                         any_attr |= (h & 0x1_FFFF) == ATTR_K;
                     }

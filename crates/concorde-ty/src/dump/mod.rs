@@ -42,22 +42,40 @@ pub struct Dump<'a> {
     pub strict_join: bool,
 }
 
+/// Computes per-def ordinals for the only def kinds whose path segment uses an ordinal (`IMPL`, `FOREIGN_MOD`, and
+/// unnamed tuple `FIELD`s where `name == NONE`), skipping all named fields (~95% of `FIELD`s) and coalescing
+/// contiguous `(parent, kind)` runs in registers before updating `counts`.
+fn compute_ordinals(defs: &[Def]) -> Vec<u32> {
+    let mut counts: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(defs.len() / 32, Default::default());
+    let mut ordinals = Vec::with_capacity(defs.len());
+    let mut last_key: Option<(u32, u32)> = None;
+    let mut last_next = 0u32;
+    for d in defs {
+        if !(d.kind == dk::IMPL || d.kind == dk::FOREIGN_MOD || (d.kind == dk::FIELD && d.name == NONE)) {
+            ordinals.push(0);
+            continue;
+        }
+        let key = (d.parent, d.kind);
+        if last_key == Some(key) {
+            ordinals.push(last_next);
+            last_next += 1;
+        } else {
+            if let Some(prev) = last_key {
+                counts.insert(prev, last_next);
+            }
+            let cur = counts.get(&key).copied().unwrap_or(0);
+            ordinals.push(cur);
+            last_key = Some(key);
+            last_next = cur + 1;
+        }
+    }
+    ordinals
+}
+
 impl<'a> Dump<'a> {
     pub fn new(c: &'a Corpus, r: &'a Resolved, l: &'a Lowered, path_override: HashMap<u32, String>) -> Self {
         let defs = r.defs();
-        // Only the kinds whose path segment is an ordinal are counted.
-        let mut counts: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(defs.len() / 8, Default::default());
-        let ordinals = defs
-            .iter()
-            .map(|d| {
-                if !matches!(d.kind, dk::IMPL | dk::FOREIGN_MOD | dk::FIELD) {
-                    return 0;
-                }
-                let n = counts.entry((d.parent, d.kind)).or_insert(0);
-                *n += 1;
-                *n - 1
-            })
-            .collect();
+        let ordinals = compute_ordinals(&defs);
         Dump {
             c,
             r,
@@ -180,5 +198,34 @@ impl Names for Dump<'_> {
         };
         let ginfo = self.l.ginfo.as_slice();
         ginfo.get(d.node as usize).map_or(0, |g| g[2] as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_def(id: u32, kind: u32, parent: u32, name: u32) -> Def {
+        Def { id, node: 0, kind, attrs: 0, name, parent, module: 0, cidx: NONE, krate: 0, vis: 0 }
+    }
+
+    #[test]
+    fn compute_ordinals_skips_named_fields_and_preserves_interleaved_counts() {
+        let defs = vec![
+            mk_def(0, dk::MOD, NONE, 1),
+            mk_def(1, dk::IMPL, 0, NONE),         // impl #0 in mod 0
+            mk_def(2, dk::IMPL, 0, NONE),         // impl #1 in mod 0 (contiguous)
+            mk_def(3, dk::FOREIGN_MOD, 0, NONE),  // extern #0 in mod 0
+            mk_def(4, dk::IMPL, 0, NONE),         // impl #2 in mod 0 (interleaved!)
+            mk_def(5, dk::STRUCT, 0, 2),
+            mk_def(6, dk::FIELD, 5, 10),          // named field -> 0 (skipped)
+            mk_def(7, dk::FIELD, 5, 11),          // named field -> 0 (skipped)
+            mk_def(8, dk::STRUCT, 0, 3),
+            mk_def(9, dk::FIELD, 8, NONE),        // tuple field #0
+            mk_def(10, dk::FIELD, 8, NONE),       // tuple field #1
+            mk_def(11, dk::FIELD, 8, NONE),       // tuple field #2
+            mk_def(12, dk::FOREIGN_MOD, 0, NONE), // extern #1 in mod 0 (interleaved!)
+        ];
+        assert_eq!(compute_ordinals(&defs), vec![0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 1, 2, 1]);
     }
 }

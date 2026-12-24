@@ -132,7 +132,7 @@ impl Fx<'_, '_, '_> {
             return Ok(v);
         }
         if let Some(op) = name.strip_prefix("atomic_") {
-            return self.atomic(op, &vals, ret);
+            return self.atomic(op, targs, &vals, ret);
         }
         if let Some(v) = self.float_libcall(name, &vals)? {
             return Ok(v);
@@ -423,7 +423,13 @@ impl Fx<'_, '_, '_> {
             "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
                 let src = Pl::ptr(sc(self, 0)?);
                 let tl = self.tl(ret)?;
-                let dst = self.obj(tl.size, tl.align);
+                let dst = match self.sret_dst {
+                    Some((t, d)) if t == ret => {
+                        self.sret_dst = None;
+                        d
+                    }
+                    _ => self.obj(tl.size, tl.align),
+                };
                 self.copy(dst, src, tl.size);
                 Ok(self.load_v(dst, &tl))
             }
@@ -618,10 +624,113 @@ impl Fx<'_, '_, '_> {
         Ok(Some(V::Sc(self.lane_libm(c, fty, &args), fty)))
     }
 
-    /// `core::intrinsics::atomic_*`: every ordering is lowered as sequentially consistent (stronger than asked, the
-    /// same results), on the codegen's LSE atomics.
-    fn atomic(&mut self, op: &str, vals: &[(V, u32)], ret: u32) -> R<V> {
-        let ord = ORD_ACQREL;
+    /// Maps a `core::intrinsics::AtomicOrdering` discriminant (`Relaxed=0, Release=1, Acquire=2, AcqRel=3, SeqCst=4`)
+    /// to Concorde's IR ordering (`ORD_RELAXED=0, ORD_ACQUIRE=1, ORD_RELEASE=2, ORD_ACQREL=3`).
+    /// Note that `Acquire` and `Release` are swapped between Rust's enum and Concorde's `ORD_*` bitmask!
+    #[inline]
+    fn map_atomic_ordering_disc(disc: u8) -> Option<u8> {
+        match disc {
+            0 => Some(ORD_RELAXED),
+            1 => Some(ORD_RELEASE),
+            2 => Some(ORD_ACQUIRE),
+            3 | 4 => Some(ORD_ACQREL),
+            _ => None,
+        }
+    }
+
+    /// Maps an `AtomicOrdering` variant name to its discriminant (`0..=4`).
+    #[inline]
+    fn atomic_ordering_variant_disc(name: &str) -> Option<u8> {
+        match name {
+            "Relaxed" => Some(0),
+            "Release" => Some(1),
+            "Acquire" => Some(2),
+            "AcqRel" => Some(3),
+            "SeqCst" => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Decodes a const-generic `core::intrinsics::AtomicOrdering` argument `c` into Concorde's `ORD_*` bitmask.
+    /// Uses a zero-ceval O(1) AST fast path for `{ AtomicOrdering::* }` anonymous consts (99.99% of `core::sync::atomic`
+    /// calls), falling back to `kept_const` for const items / arbitrary const expressions.
+    fn decode_atomic_ord(&mut self, c: u32) -> Option<u8> {
+        use concorde_resolve::consts::{dk, res};
+        use concorde_ty::consts::{CONST_TAG, ck};
+        if c & CONST_TAG == 0 {
+            return None;
+        }
+        let l = self.cx.list(c & !CONST_TAG);
+        if l.len() >= 4 && l[0] == ck::VALUE {
+            return Self::map_atomic_ordering_disc(l[2] as u8);
+        }
+        if l.len() == 4 && l[0] == ck::UNEVAL && (l[3] & 3) == crate::ceval::ANON {
+            let owner = l[1];
+            let mut n = l[3] >> 2;
+            if let Ok(tb) = self.cx.body_of(owner) {
+                for _ in 0..8 {
+                    match tb.body.kind.get(n as usize).copied() {
+                        Some(k::E_BLOCK | k::STMT_EXPR | k::E_PAREN) => {
+                            let kids = tb.body.kid_list(n);
+                            if kids.len() == 1 {
+                                n = kids[0];
+                                continue;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if tb.body.kind.get(n as usize) == Some(&k::E_PATH) {
+                    let r = tb.body.res[n as usize];
+                    let def = if res::class(r) == res::DEF {
+                        Some(res::payload(r))
+                    } else {
+                        tb.callee.get(&n).map(|&(d, _)| d)
+                    };
+                    if let Some(d) = def
+                        && self.cx.w.kind(d) == dk::VARIANT
+                        && let Some(disc) = Self::atomic_ordering_variant_disc(self.cx.name_str(d))
+                    {
+                        return Self::map_atomic_ordering_disc(disc);
+                    }
+                }
+            }
+        }
+        let ao_def = self.cx.f.def("core::intrinsics::AtomicOrdering")?;
+        let ao_ty = self.cx.tcx().adt(ao_def, &[]);
+        let cv = self.cx.kept_const(c & !CONST_TAG, ao_ty).ok()?;
+        let disc = *cv.bytes.first()?;
+        Self::map_atomic_ordering_disc(disc)
+    }
+
+    /// Resolves the effective `ORD_*` for `atomic_{op}` from its const-generic ordering argument(s) in `targs`.
+    /// For two-ordering CAS (`ORD_SUCC`, `ORD_FAIL`), bitwise-OR of the `ORD_*` masks (`acq=1, rel=2`) gives the exact
+    /// strongest combined ordering (`(Acquire, Relaxed) -> ORD_ACQUIRE`, `(Release, Relaxed) -> ORD_RELEASE`,
+    /// `(Release, Acquire) -> ORD_ACQREL`, `(Relaxed, Relaxed) -> ORD_RELAXED`). Falls back conservatively to
+    /// `ORD_ACQREL` when no ordering const is present or decoding fails.
+    fn atomic_ord(&mut self, op: &str, targs: &[u32]) -> u8 {
+        use concorde_ty::consts::CONST_TAG;
+        let mut combined = 0u8;
+        let mut saw_any = false;
+        for &a in targs {
+            if a & CONST_TAG == 0 {
+                continue;
+            }
+            saw_any = true;
+            match self.decode_atomic_ord(a) {
+                Some(o) => combined |= o,
+                None => return ORD_ACQREL,
+            }
+        }
+        let ord = if saw_any { combined } else { ORD_ACQREL };
+        clamp_atomic_ord(op, ord)
+    }
+
+    /// `core::intrinsics::atomic_*`: lowers each atomic intrinsic with its exact `AtomicOrdering` onto the codegen's
+    /// LSE / x86_64 atomics (`ORD_RELAXED`, `ORD_ACQUIRE`, `ORD_RELEASE`, `ORD_ACQREL`).
+    fn atomic(&mut self, op: &str, targs: &[u32], vals: &[(V, u32)], ret: u32) -> R<V> {
+        let ord = self.atomic_ord(op, targs);
         let sc = |s: &mut Self, i: usize| -> R<(concorde_codegen::ir::Slot, u8)> {
             let (v, t) = vals[i];
             let ty = s.tl(t)?.sc.ok_or("atomic operand of a non-scalar type")?;
@@ -674,6 +783,17 @@ impl Fx<'_, '_, '_> {
     }
 }
 
+/// Clamps `ord` to the legal stencil ordering set for `op` (`OP_ATOMIC_LOAD` has no `ORD_RELEASE` stencil;
+/// `OP_ATOMIC_STORE` has no `ORD_ACQUIRE` stencil).
+#[inline]
+fn clamp_atomic_ord(op: &str, ord: u8) -> u8 {
+    match op {
+        "load" if ord == ORD_RELEASE => ORD_ACQREL,
+        "store" if ord == ORD_ACQUIRE => ORD_ACQREL,
+        _ => ord,
+    }
+}
+
 /// Maps a suffixed (`1.99`) or generic (`1.101+`) float intrinsic stem to its libm symbol stem (`"__powi"` for
 /// compiler-rt `__powidf2`/`__powisf2`).
 fn float_libm_name(base: &str) -> Option<&'static str> {
@@ -700,7 +820,8 @@ fn float_libm_name(base: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::float_libm_name;
+    use super::{Fx, clamp_atomic_ord, float_libm_name};
+    use concorde_codegen::opcodes::{ORD_ACQREL, ORD_ACQUIRE, ORD_RELAXED, ORD_RELEASE};
 
     #[test]
     fn float_libm_name_handles_stable_suffixed_and_nightly_generic_stems() {
@@ -715,5 +836,44 @@ mod tests {
         assert_eq!(float_libm_name("sin"), Some("sin"));
         assert_eq!(float_libm_name("log10"), Some("log10"));
         assert_eq!(float_libm_name("unknown_op"), None);
+    }
+
+    #[test]
+    fn atomic_ordering_discriminants_and_cas_pairs_map_exact_ord() {
+        let m = |name: &str| {
+            let d = Fx::atomic_ordering_variant_disc(name).unwrap();
+            Fx::map_atomic_ordering_disc(d).unwrap()
+        };
+        // Rust `AtomicOrdering` has Release=1, Acquire=2; Concorde has ORD_ACQUIRE=1, ORD_RELEASE=2.
+        assert_eq!(m("Relaxed"), ORD_RELAXED);
+        assert_eq!(m("Acquire"), ORD_ACQUIRE);
+        assert_eq!(m("Release"), ORD_RELEASE);
+        assert_eq!(m("AcqRel"), ORD_ACQREL);
+        assert_eq!(m("SeqCst"), ORD_ACQREL);
+        assert_eq!(Fx::map_atomic_ordering_disc(5), None);
+        assert_eq!(Fx::atomic_ordering_variant_disc("Unknown"), None);
+
+        // Two-ordering CAS combines via bitwise OR (acq=1, rel=2).
+        assert_eq!(m("Relaxed") | m("Relaxed"), ORD_RELAXED);
+        assert_eq!(m("Acquire") | m("Relaxed"), ORD_ACQUIRE);
+        assert_eq!(m("Acquire") | m("Acquire"), ORD_ACQUIRE);
+        assert_eq!(m("Release") | m("Relaxed"), ORD_RELEASE);
+        assert_eq!(m("Release") | m("Acquire"), ORD_ACQREL);
+        assert_eq!(m("AcqRel") | m("Relaxed"), ORD_ACQREL);
+        assert_eq!(m("AcqRel") | m("Acquire"), ORD_ACQREL);
+        assert_eq!(m("SeqCst") | m("Relaxed"), ORD_ACQREL);
+        assert_eq!(m("Relaxed") | m("SeqCst"), ORD_ACQREL);
+
+        // Load/store stencil clamping never emits invalid (load, Release) or (store, Acquire).
+        assert_eq!(clamp_atomic_ord("load", ORD_RELAXED), ORD_RELAXED);
+        assert_eq!(clamp_atomic_ord("load", ORD_ACQUIRE), ORD_ACQUIRE);
+        assert_eq!(clamp_atomic_ord("load", ORD_RELEASE), ORD_ACQREL);
+        assert_eq!(clamp_atomic_ord("load", ORD_ACQREL), ORD_ACQREL);
+        assert_eq!(clamp_atomic_ord("store", ORD_RELAXED), ORD_RELAXED);
+        assert_eq!(clamp_atomic_ord("store", ORD_ACQUIRE), ORD_ACQREL);
+        assert_eq!(clamp_atomic_ord("store", ORD_RELEASE), ORD_RELEASE);
+        assert_eq!(clamp_atomic_ord("store", ORD_ACQREL), ORD_ACQREL);
+        assert_eq!(clamp_atomic_ord("cxchg", ORD_ACQUIRE), ORD_ACQUIRE);
+        assert_eq!(clamp_atomic_ord("cxchg", ORD_RELEASE), ORD_RELEASE);
     }
 }

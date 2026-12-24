@@ -256,7 +256,7 @@ impl Expander {
     /// module path matches `path_mods` and, on ties, shares the deepest common ancestor `MOD` with `at`. With
     /// `require_mod`, rejects definitions whose enclosing module does not match all segments of `path_mods`.
     fn any_in_crate_near(&self, c: u16, name: u32, at: u32, path_mods: &[u32], require_mod: bool) -> Option<u32> {
-        let list = self.local_defs.get(&(c, name))?;
+        let list = self.local_defs_get(c, name)?;
         let first = *list.first()?;
         let rest = &list[1..];
         if rest.is_empty() && (!require_mod || path_mods.is_empty()) {
@@ -295,7 +295,7 @@ impl Expander {
 
     /// A local macro definition named `name` at the root of crate `c` (not nested inside any submodule).
     fn at_crate_root(&self, c: u16, name: u32) -> Option<u32> {
-        let list = self.local_defs.get(&(c, name))?;
+        let list = self.local_defs_get(c, name)?;
         list.iter().copied().find(|&m| {
             let def = self.macros[m as usize].def_node;
             def != NONE && self.module_node(def) == NONE
@@ -1251,7 +1251,7 @@ impl Expander {
 
     /// Bare-name local scopes in `at`'s crate: textual `macro_rules!` scope, then enclosing-block `macro` (2.0) items.
     fn resolve_bare_local(&self, call: u32, own: u16, last: u32) -> Option<u32> {
-        let list = self.local_defs.get(&(own, last))?;
+        let list = self.local_defs_get(own, last)?;
         let mut best: Option<u32> = None;
         for &m in list {
             let info = &self.macros[m as usize];

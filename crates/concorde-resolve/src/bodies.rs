@@ -100,18 +100,70 @@ fn dispatch_order(part: &[u32], sizes: &[u32]) -> Vec<u32> {
     let mut keyed: Vec<(std::cmp::Reverse<u32>, u32)> =
         part.iter().enumerate().map(|(t, &b)| (std::cmp::Reverse(sizes[b as usize]), t as u32)).collect();
     keyed.sort_unstable();
-    let by_size: Vec<u32> = keyed.into_iter().map(|(_, t)| t).collect();
-    let n = by_size.len();
+    let n = keyed.len();
     let rows = n.div_ceil(32);
     let mut order = Vec::with_capacity(n);
     for r in 0..rows {
         for lane in 0..32 {
-            if let Some(&t) = by_size.get(lane * rows + r) {
+            if let Some(&(_, t)) = keyed.get(lane * rows + r) {
                 order.push(t);
             }
         }
     }
     order
+}
+
+/// Unpacks GPU `[u32; 4]` body path records into `[u32; 3]`, parallelizing page faults and copies across
+/// `shared_pool()` for large corpora (`>= 65_536` records, e.g. `~2–4M` records on `rustc`).
+fn unpack_recs(src: &[[u32; 4]]) -> Vec<[u32; 3]> {
+    let n = src.len();
+    const PAR_MIN: usize = 65_536;
+    const CHUNK: usize = 16_384;
+    if n < PAR_MIN || concorde_cpu::Capabilities::global().cpu_threads <= 2 {
+        return src.iter().map(|r| [r[0], r[1], r[2]]).collect();
+    }
+    let mut out: Vec<[u32; 3]> = Vec::with_capacity(n);
+    let dst = concorde_cpu::RawSlice::new(out.as_mut_ptr(), n);
+    concorde_cpu::shared_pool().for_each_claimed(n.div_ceil(CHUNK), 0, |c| {
+        let lo = c * CHUNK;
+        let hi = (lo + CHUNK).min(n);
+        // SAFETY: chunks `lo..hi` are disjoint across workers and within `out`'s reserved capacity `n`.
+        unsafe {
+            let p = dst.as_ptr().add(lo);
+            for (k, r) in src[lo..hi].iter().enumerate() {
+                p.add(k).write([r[0], r[1], r[2]]);
+            }
+        }
+    });
+    // SAFETY: every index in `0..n` was initialized by exactly one chunk above.
+    unsafe { out.set_len(n) };
+    out
+}
+
+/// Packs `[u32; 3]` body path records into GPU `[u32; 4]` rows, parallelizing large batches across `shared_pool()`.
+fn pack_recs(src: &[[u32; 3]]) -> Vec<[u32; 4]> {
+    let n = src.len();
+    const PAR_MIN: usize = 65_536;
+    const CHUNK: usize = 16_384;
+    if n < PAR_MIN || concorde_cpu::Capabilities::global().cpu_threads <= 2 {
+        return src.iter().map(|r| [r[0], r[1], r[2], 0]).collect();
+    }
+    let mut out: Vec<[u32; 4]> = Vec::with_capacity(n);
+    let dst = concorde_cpu::RawSlice::new(out.as_mut_ptr(), n);
+    concorde_cpu::shared_pool().for_each_claimed(n.div_ceil(CHUNK), 0, |c| {
+        let lo = c * CHUNK;
+        let hi = (lo + CHUNK).min(n);
+        // SAFETY: chunks `lo..hi` are disjoint across workers and within `out`'s reserved capacity `n`.
+        unsafe {
+            let p = dst.as_ptr().add(lo);
+            for (k, r) in src[lo..hi].iter().enumerate() {
+                p.add(k).write([r[0], r[1], r[2], 0]);
+            }
+        }
+    });
+    // SAFETY: every index in `0..n` was initialized by exactly one chunk above.
+    unsafe { out.set_len(n) };
+    out
 }
 
 /// The nodes of the bodies `bodies` (the shares of a body pass scale with them).
@@ -357,7 +409,7 @@ impl Resolved {
             return Ok(0.0);
         }
         let n = b.recs.len();
-        let recs: Vec<[u32; 4]> = b.recs.iter().map(|r| [r[0], r[1], r[2], 0]).collect();
+        let recs = pack_recs(&b.recs);
         let bout = ctx.upload_slice(&recs)?;
         // About 2.2 steps a record on the std graph; split into <= TARGET_MS parts on large graphs.
         let share = (pool::MARGIN * pool::MERGE).saturating_mul(n as u64).div_ceil(pool::BODY_RECS).max(pool::MIN);
@@ -620,7 +672,7 @@ impl PathsBegun {
         let b = bout.as_slice();
         let out = BodyRes {
             bodies: bodies.to_vec(),
-            recs: b[..n_recs].iter().map(|r| [r[0], r[1], r[2]]).collect(),
+            recs: unpack_recs(&b[..n_recs]),
             off,
             status: b[out_cap..out_cap + nb].iter().map(|r| r[0]).collect(),
             gpu_ms,
@@ -636,5 +688,43 @@ impl PathsBegun {
         for (s, _) in self.sent {
             s.abandon();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dispatch_order, pack_recs, unpack_recs};
+
+    #[test]
+    fn unpack_and_pack_recs_match_serial_across_parallel_threshold() {
+        for n in [0usize, 17, 65_535, 65_536, 70_123] {
+            let src4: Vec<[u32; 4]> = (0..n as u32).map(|i| [i, i.wrapping_mul(3), i ^ 0x55aa, 99]).collect();
+            let unpacked = unpack_recs(&src4);
+            assert_eq!(unpacked.len(), n);
+            for (i, r) in unpacked.iter().enumerate() {
+                let k = i as u32;
+                assert_eq!(*r, [k, k.wrapping_mul(3), k ^ 0x55aa]);
+            }
+            let repacked = pack_recs(&unpacked);
+            assert_eq!(repacked.len(), n);
+            for (i, r) in repacked.iter().enumerate() {
+                let k = i as u32;
+                assert_eq!(*r, [k, k.wrapping_mul(3), k ^ 0x55aa, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_order_interleaves_size_classes_deterministically() {
+        let sizes = vec![10, 50, 20, 40, 30, 50];
+        let part: Vec<u32> = (0..sizes.len() as u32).collect();
+        let order = dispatch_order(&part, &sizes);
+        assert_eq!(order.len(), sizes.len());
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, part);
+        // Largest size class (50, tie broken by lower index 1 before 5) starts at lane 0.
+        assert_eq!(order[0], 1);
+        assert_eq!(order[1], 5);
     }
 }

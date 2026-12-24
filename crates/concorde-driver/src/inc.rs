@@ -462,6 +462,20 @@ pub fn build_key(cfg: &Cfg) -> u128 {
         put(29, k.as_bytes());
         put(30, v.as_bytes());
     }
+    if !cfg.target_features_on.is_empty() {
+        let mut feats = cfg.target_features_on.clone();
+        feats.sort();
+        for f in &feats {
+            put(31, f.as_bytes());
+        }
+    }
+    if !cfg.target_features_off.is_empty() {
+        let mut feats = cfg.target_features_off.clone();
+        feats.sort();
+        for f in &feats {
+            put(32, f.as_bytes());
+        }
+    }
     hash_bytes_128(&buf)
 }
 
@@ -1557,25 +1571,31 @@ fn try_load_verified_std_pack(
 
 /// Captures a `std` `FrontSnapshot` for `std_opts` and publishes `<out_path>.front` atomically FIRST, followed by
 /// `<out_path>` (`.cpack`) atomically SECOND so no concurrent lock-free reader can observe `.cpack` without its
-/// matching `.front` sidecar.
-fn build_std_pack_atomic(
+/// matching `.front` sidecar. When `skip_file_stamps` is true (auto-shared Cargo packs on installed rustup sysroots,
+/// whose filename fingerprint already hashes `compiler_exe_id + std_sysroot_source_hash`), skips walking/hashing all
+/// ~2,000 sysroot `.rs` files inside the serialized `FileLock` window.
+fn build_std_pack_atomic_with(
     std_opts: &concorde_front::Options,
     out_path: &Path,
+    skip_file_stamps: bool,
 ) -> Result<(concorde_front::FrontSnapshot, usize), String> {
-    let mut files = Vec::with_capacity(2048);
-    collect_rs_files_under(&std_opts.library, &mut files);
-    files.sort();
-    if files.is_empty() {
-        return Err(format!("no Rust sources found under sysroot library directory `{}`", std_opts.library.display()));
-    }
-    let (stamps_r, snap_r) = std::thread::scope(|s| {
-        let h_stamps = s.spawn(|| stamp_files_parallel(&files));
-        let snap = concorde_front::FrontSnapshot::capture_prefix(std_opts);
-        let stamps = h_stamps.join().unwrap_or_else(|_| Err("stamp thread panicked".into()));
-        (stamps, snap)
-    });
-    let stamps = stamps_r?;
-    let snap = snap_r?;
+    let (stamps, snap) = if skip_file_stamps {
+        (Vec::new(), concorde_front::FrontSnapshot::capture_prefix(std_opts)?)
+    } else {
+        let mut files = Vec::with_capacity(2048);
+        collect_rs_files_under(&std_opts.library, &mut files);
+        files.sort();
+        if files.is_empty() {
+            return Err(format!("no Rust sources found under sysroot library directory `{}`", std_opts.library.display()));
+        }
+        let (stamps_r, snap_r) = std::thread::scope(|s| {
+            let h_stamps = s.spawn(|| stamp_files_parallel(&files));
+            let snap = concorde_front::FrontSnapshot::capture_prefix(std_opts);
+            let stamps = h_stamps.join().unwrap_or_else(|_| Err("stamp thread panicked".into()));
+            (stamps, snap)
+        });
+        (stamps_r?, snap_r?)
+    };
     let sidecar = front_sidecar_path(out_path);
     if let Some(parent) = sidecar.parent()
         && !parent.as_os_str().is_empty()
@@ -1594,6 +1614,24 @@ fn build_std_pack_atomic(
     let n_files = pack.files.len();
     pack.write_atomic(out_path)?;
     Ok((snap, n_files))
+}
+
+fn build_std_pack_atomic(
+    std_opts: &concorde_front::Options,
+    out_path: &Path,
+) -> Result<(concorde_front::FrontSnapshot, usize), String> {
+    build_std_pack_atomic_with(std_opts, out_path, false)
+}
+
+/// Temporarily raises `Capabilities::global().cpu_threads` while this single process holds the exclusive `std.cpack`
+/// build `FileLock` (peer Cargo workers sleep at 0% CPU), restoring the previous concurrency cap unconditionally on
+/// exit so downstream `tables`/`check`/`lower` still respect Cargo's per-worker cap.
+struct RestoreCapsGuard(concorde_cpu::Capabilities);
+
+impl Drop for RestoreCapsGuard {
+    fn drop(&mut self) {
+        concorde_cpu::Capabilities::set_global(self.0);
+    }
 }
 
 /// Thread count for the single serialized worker holding the `std.cpack` build lock: when the user did not pin
@@ -1651,57 +1689,104 @@ fn has_rustc_bootstrap_cfg(cfgs: &[String]) -> bool {
     cfgs.iter().any(|c| c == "rustc_bootstrap" || c.starts_with("rustc_bootstrap="))
 }
 
-/// Whether auto-shared `concorde cargo` `std.cpack` must be skipped for `(cfg, opts)` (explicit `--std-pack` /
-/// `--precompiled-std` is handled before this check and always honored).
-pub fn should_skip_auto_std_pack(cfg: &Cfg, opts: &concorde_front::Options) -> bool {
-    if no_std_pack_env() || cfg.target.no_std_only || cfg.pm_host || opts.proc_macro || cfg.force_unstable_if_unmarked {
+/// Whether `cfg` is a Cargo host build script (`build_script_*` / `build-script-*`, even if threads were pinned).
+fn is_cargo_build_script_cfg(cfg: &Cfg) -> bool {
+    if cfg.build_script {
         return true;
+    }
+    let under_cargo = std::env::var_os("CARGO_MAKEFLAGS").is_some() || std::env::var_os("CARGO_PKG_NAME").is_some();
+    under_cargo
+        && cfg
+            .crate_name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("build_script_") || n.starts_with("build-script-"))
+}
+
+/// Reason why auto-shared `concorde cargo` `std.cpack` must be skipped for `(cfg, opts)`, or `None` when eligible
+/// (explicit `--std-pack` / `--precompiled-std` is handled before this check and always honored).
+fn skip_auto_std_pack_reason(cfg: &Cfg, opts: &concorde_front::Options) -> Option<&'static str> {
+    if no_std_pack_env() {
+        return Some("CONCORDE_NO_STD_PACK=1");
+    }
+    if cfg.target.no_std_only {
+        return Some("no_std_only target");
+    }
+    if cfg.pm_host {
+        return Some("pm_host");
+    }
+    if opts.proc_macro {
+        return Some("proc_macro");
     }
     if cfg.crate_name.as_deref().is_some_and(is_sysroot_crate_name)
         || opts.user.as_ref().is_some_and(|u| is_sysroot_crate_name(&u.name))
     {
-        return true;
+        return Some("sysroot crate");
     }
     if cfg.externs.iter().any(|(name, path)| path.is_some() && is_sysroot_crate_name(name)) {
-        return true;
+        return Some("extern sysroot override");
     }
-    if opts.libs.iter().any(|l| is_sysroot_crate_name(&l.krate.name) || has_rustc_bootstrap_cfg(&l.krate.cfgs)) {
-        return true;
-    }
-    if has_rustc_bootstrap_cfg(&cfg.cfgs) {
-        return true;
+    if opts.libs.iter().any(|l| is_sysroot_crate_name(&l.krate.name)) {
+        return Some("sysroot lib in graph");
     }
     if cfg.user_src.as_deref().is_some_and(has_no_core_attr) {
-        return true;
+        return Some("no_core");
     }
-    false
+    // Host Cargo build scripts (`build_script_*`) always compile against the unmodified host rustup sysroot `std`
+    // even when Cargo forwards workspace `RUSTFLAGS` (`-Z force-unstable-if-unmarked` / `--cfg rustc_bootstrap`,
+    // neither of which alters `FrontSnapshot`'s `std` prefix crates). Non-build-script crates keep the strict guard.
+    if !is_cargo_build_script_cfg(cfg) {
+        if cfg.force_unstable_if_unmarked {
+            return Some("force-unstable-if-unmarked");
+        }
+        if has_rustc_bootstrap_cfg(&cfg.cfgs)
+            || opts.libs.iter().any(|l| has_rustc_bootstrap_cfg(&l.krate.cfgs))
+        {
+            return Some("rustc_bootstrap");
+        }
+    }
+    None
+}
+
+/// Whether auto-shared `concorde cargo` `std.cpack` must be skipped for `(cfg, opts)` (explicit `--std-pack` /
+/// `--precompiled-std` is handled before this check and always honored).
+#[cfg(test)]
+pub fn should_skip_auto_std_pack(cfg: &Cfg, opts: &concorde_front::Options) -> bool {
+    skip_auto_std_pack_reason(cfg, opts).is_some()
 }
 
 /// Loads or lazily builds (with exclusive `flock` + double-checked locking + atomic `.front`/`.cpack` publish) the
 /// shared `concorde cargo` `std.cpack` inside `dir` (`<dir>/.concorde-std-<fp>.cpack`).
 ///
-/// Strictly scoped to `concorde cargo` (never runs on cold standalone `concorde build`/`check` compiles), skips
+/// Strictly scoped to Cargo target directories (never runs on cold standalone `concorde build`/`check` compiles), skips
 /// sysroot/bootstrap builds (`rustc-main` / `library/proc_macro` / `#![no_core]`), and honors `CONCORDE_NO_STD_PACK=1`.
 pub fn load_or_build_cargo_std_pack_in(
     dir: &Path,
     cfg: &Cfg,
     opts: &concorde_front::Options,
 ) -> Option<(concorde_front::FrontSnapshot, PathBuf)> {
-    if should_skip_auto_std_pack(cfg, opts) {
+    let debug = cfg.timings || std::env::var_os("CONCORDE_STD_PACK_DEBUG").is_some();
+    if let Some(reason) = skip_auto_std_pack_reason(cfg, opts) {
+        if debug {
+            eprintln!("[std-pack] skip ({reason}) for {:?}", cfg.crate_name);
+        }
         return None;
     }
     let fp = std_pack_fingerprint(opts.target, &opts.library, opts.lazy_std_bodies, opts.test, opts.proc_macro, opts.lazy);
     let pack_path = cargo_std_pack_path(dir, fp);
     // 1. Lock-free warm fast path (`< 0.5 ms` stat + `0.11 ms` zero-copy mmap).
     if let Some(snap) = try_load_verified_std_pack(&pack_path, cfg.target, opts, true) {
+        if debug {
+            eprintln!("[std-pack] hit (lock-free) {}", pack_path.display());
+        }
         return Some((snap, pack_path));
     }
     // 2. Cold or stale miss: serialize across concurrent Cargo build scripts / workers via `flock(LOCK_EX)`.
     let lock_path = pack_path.with_extension("lock");
+    let t_lock = std::time::Instant::now();
     let _guard = match FileLock::acquire(&lock_path) {
         Ok(g) => g,
         Err(e) => {
-            if cfg.timings {
+            if debug {
                 eprintln!("[std-pack] lock failed ({e}); falling back to cold std load");
             }
             return None;
@@ -1709,9 +1794,17 @@ pub fn load_or_build_cargo_std_pack_in(
     };
     // 3. Double-check after acquiring lock (peer worker may have just finished publishing it).
     if let Some(snap) = try_load_verified_std_pack(&pack_path, cfg.target, opts, true) {
+        if debug {
+            eprintln!(
+                "[std-pack] hit (after {:.1} ms lock wait) {}",
+                t_lock.elapsed().as_secs_f64() * 1e3,
+                pack_path.display()
+            );
+        }
         return Some((snap, pack_path));
     }
     // 4. Build ONCE and publish `.front` then `.cpack` atomically before releasing `flock`.
+    let t_build = std::time::Instant::now();
     let mut std_opts = concorde_front::Options::new(&opts.library);
     std_opts.target = opts.target;
     std_opts.lazy = opts.lazy;
@@ -1721,10 +1814,34 @@ pub fn load_or_build_cargo_std_pack_in(
     std_opts.test = opts.test;
     std_opts.proc_macro = opts.proc_macro;
     std_opts.threads = std_pack_builder_threads(cfg.threads);
-    match build_std_pack_atomic(&std_opts, &pack_path) {
-        Ok((snap, _)) => Some((snap, pack_path)),
+    let prev_caps = concorde_cpu::Capabilities::global();
+    let _caps_guard = if std_opts.threads > prev_caps.cpu_threads {
+        let mut boosted = prev_caps;
+        boosted.cpu_threads = std_opts.threads;
+        concorde_cpu::Capabilities::set_global(boosted);
+        Some(RestoreCapsGuard(prev_caps))
+    } else {
+        None
+    };
+    // Promote `shared_pool()` and `syn` onto P-cores (`Qos::UserInitiated`) immediately: Process #1 holds the
+    // serialized `FileLock` while all peer `build.rs` processes sleep at 0% CPU, so running `capture_prefix` +
+    // `encode_payload` in `Qos::Utility` (E-cores) would add ~150-200 ms of pure serialized wall time.
+    concorde_cpu::note_boot_done();
+    let skip_stamps = is_installed_sysroot_library(&std_opts.library);
+    match build_std_pack_atomic_with(&std_opts, &pack_path, skip_stamps) {
+        Ok((snap, _)) => {
+            if debug {
+                eprintln!(
+                    "[std-pack] built in {:.1} ms ({} threads, skip_stamps={skip_stamps}) -> {}",
+                    t_build.elapsed().as_secs_f64() * 1e3,
+                    std_opts.threads,
+                    pack_path.display()
+                );
+            }
+            Some((snap, pack_path))
+        }
         Err(e) => {
-            if cfg.timings {
+            if debug {
                 eprintln!("[std-pack] auto precompile failed ({e}); falling back to cold std load");
             }
             None
@@ -1732,13 +1849,38 @@ pub fn load_or_build_cargo_std_pack_in(
     }
 }
 
-/// Loads and verifies a precompiled [`concorde_front::FrontSnapshot`] from:
-/// 1. Explicit `--std-pack <path>` or `--precompiled-std`, or
-/// 2. Auto-shared `concorde cargo` cache (`CONCORDE_CARGO_STD_PACK_DIR`, set ONLY by `concorde cargo`, disabled by
-///    `CONCORDE_NO_STD_PACK=1`).
+/// Infers Cargo's per-profile target directory (`<target-dir>/<profile>`) for a `RUSTC=concorde cargo build`
+/// `build_script_*` compilation from its `--out-dir` (or `-o` parent, `<target-dir>/<profile>/build/<pkg>-<hash>`).
 ///
-/// Cold standalone `concorde build` / `concorde check` never set `CONCORDE_CARGO_STD_PACK_DIR` and return `None` in
-/// 0 ns with zero filesystem touches.
+/// Strictly scoped to Cargo build scripts and stored inside Cargo's own `--target-dir` (wiped automatically on
+/// every `rm -rf <target-dir>` / `cargo clean` — zero cross-run cache), letting concurrent `build.rs` waves share one
+/// `std.cpack` within the active build even when invoked via `RUSTC=concorde cargo` instead of `concorde cargo`.
+fn infer_cargo_build_script_pack_dir(cfg: &Cfg) -> Option<PathBuf> {
+    if !is_cargo_build_script_cfg(cfg) {
+        return None;
+    }
+    let out_dir = cfg
+        .out_dir
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .or_else(|| (!cfg.out.is_empty()).then(|| Path::new(&cfg.out).parent()).flatten())?;
+    let build_dir = out_dir.parent()?;
+    if build_dir.file_name().and_then(|n| n.to_str()) != Some("build") {
+        return None;
+    }
+    let profile_dir = build_dir.parent()?;
+    profile_dir.is_dir().then(|| profile_dir.to_path_buf())
+}
+
+/// Loads and verifies a precompiled [`concorde_front::FrontSnapshot`] from:
+/// 1. Explicit `--std-pack <path>` or `--precompiled-std`,
+/// 2. Auto-shared `concorde cargo` cache (`CONCORDE_CARGO_STD_PACK_DIR`, disabled by `CONCORDE_NO_STD_PACK=1`), or
+/// 3. Cargo's own active `<target-dir>/<profile>` directory for concurrent `RUSTC=concorde cargo` `build_script_*`
+///    waves (zero cross-run cache; wiped with `--target-dir`).
+///
+/// Cold standalone `concorde build` / `concorde check` never set `CONCORDE_CARGO_STD_PACK_DIR` or `cfg.build_script`
+/// and return `None` in 0 ns with zero filesystem touches.
 pub fn load_front_snapshot_for(
     cfg: &Cfg,
     opts: &concorde_front::Options,
@@ -1751,8 +1893,11 @@ pub fn load_front_snapshot_for(
     if no_std_pack_env() {
         return None;
     }
-    let dir = std::env::var_os("CONCORDE_CARGO_STD_PACK_DIR").filter(|v| !v.is_empty())?;
-    load_or_build_cargo_std_pack_in(Path::new(&dir), cfg, opts)
+    let dir = std::env::var_os("CONCORDE_CARGO_STD_PACK_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| infer_cargo_build_script_pack_dir(cfg))?;
+    load_or_build_cargo_std_pack_in(&dir, cfg, opts)
 }
 
 /// `concorde precompile-std [--target <triple>] [--out <path> | -o <path>] [--sysroot <dir>]`:
@@ -2280,5 +2425,68 @@ mod tests {
         let mut pm_opts = base_opts();
         pm_opts.proc_macro = true;
         assert!(should_skip_auto_std_pack(&base_cfg(), &pm_opts));
+
+        // 5. Host Cargo `build_script_*` crates inherit workspace `RUSTFLAGS` (`-Z force-unstable-if-unmarked`,
+        // `--cfg rustc_bootstrap`), yet still compile against host sysroot `std` -> must NOT skip `std.cpack`
+        // unless they actually link a sysroot crate or `#![no_core]`.
+        let bs_with_ws_flags = Cfg {
+            crate_name: Some("build_script_build".into()),
+            build_script: true,
+            force_unstable_if_unmarked: true,
+            cfgs: vec!["rustc_bootstrap".into()],
+            ..Default::default()
+        };
+        assert!(!should_skip_auto_std_pack(&bs_with_ws_flags, &base_opts()));
+        assert!(should_skip_auto_std_pack(&bs_with_ws_flags, &rustc_main_opts));
+    }
+
+    #[test]
+    fn restore_caps_guard_restores_previous_cpu_threads_on_drop() {
+        let orig = concorde_cpu::Capabilities::global();
+        let bumped = concorde_cpu::Capabilities { cpu_threads: orig.cpu_threads.saturating_add(4), ..orig };
+        {
+            let _guard = RestoreCapsGuard(orig);
+            concorde_cpu::Capabilities::set_global(bumped);
+            assert_eq!(concorde_cpu::Capabilities::global().cpu_threads, bumped.cpu_threads);
+        }
+        assert_eq!(concorde_cpu::Capabilities::global().cpu_threads, orig.cpu_threads);
+    }
+
+    #[test]
+    fn infer_cargo_build_script_pack_dir_matches_cargo_layout_only() {
+        let dir = temp_dir("bs_pack_dir");
+        let profile = dir.join("debug");
+        let bs_out = profile.join("build").join("thiserror-0123456789abcdef");
+        let deps_out = profile.join("deps");
+        std::fs::create_dir_all(&bs_out).unwrap();
+        std::fs::create_dir_all(&deps_out).unwrap();
+
+        let bs_cfg = Cfg {
+            build_script: true,
+            out_dir: Some(bs_out.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(infer_cargo_build_script_pack_dir(&bs_cfg), Some(profile.clone()));
+
+        // `-o <target-dir>/<profile>/build/<pkg>-<hash>/build-script-build` fallback matches too.
+        let bs_out_file_cfg = Cfg {
+            build_script: true,
+            out: bs_out.join("build-script-build").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert_eq!(infer_cargo_build_script_pack_dir(&bs_out_file_cfg), Some(profile.clone()));
+
+        // Non-build-script crates and non-`build/` out dirs must never match.
+        let non_bs_cfg = Cfg { build_script: false, ..bs_cfg };
+        assert_eq!(infer_cargo_build_script_pack_dir(&non_bs_cfg), None);
+
+        let wrong_parent_cfg = Cfg {
+            build_script: true,
+            out_dir: Some(deps_out.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(infer_cargo_build_script_pack_dir(&wrong_parent_cfg), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -127,7 +127,10 @@ impl<'a> Lowering<'a> {
     }
 
     pub(crate) fn opts(&self, roots: Vec<u32>, shards: usize, keep: bool) -> concorde_lower::Opts {
-        let (keep_going, threads, opt_mode) = (self.cfg.keep_going, self.cfg.threads, self.cfg.opt_mode);
+        let allow_opt_bs = self.cfg.build_script
+            && std::env::var_os("CONCORDE_OPT_BUILD_SCRIPTS").is_some_and(|v| !v.is_empty() && v != "0");
+        let (keep_going, threads, opt_mode) =
+            (self.cfg.keep_going, self.cfg.threads, lower_opt_mode_for(self.cfg, allow_opt_bs));
         let import_check = if self.cfg.output_kind == crate::pipeline::OutputKind::Staticlib {
             None
         } else if self.cfg.target.is_host() {
@@ -139,6 +142,14 @@ impl<'a> Lowering<'a> {
         };
         concorde_lower::Opts { roots, keep_going, shards, threads, import_check, keep, opt_mode }
     }
+}
+
+/// Lowering `opt_mode` for `cfg`: throwaway Cargo `build_script_*` compilations (which already bypass `concorde-opt`
+/// unless `CONCORDE_OPT_BUILD_SCRIPTS=1`) lower with `opt_mode::FAST` even when Cargo passes `-C opt-level=0|3`,
+/// skipping heavy AST inlining, peephole, ICF/VFE, and `mid_opt` while keeping full typeck, NLL borrowck, and
+/// `overflow_checks`/`debug_assertions` intact.
+fn lower_opt_mode_for(cfg: &Cfg, allow_opt_bs: bool) -> u8 {
+    if cfg.build_script && !allow_opt_bs { concorde_lower::opt_mode::FAST } else { cfg.opt_mode }
 }
 
 /// Pure decision core for [`backend_uses_gpu`]: whether any back-end stage after `co_check` (GPU merge, GPU superopt,
@@ -327,6 +338,7 @@ pub(crate) fn co_check<'w>(
     host_defs: &[u32],
     from_host_def: &(dyn Fn(u32) -> bool + Sync),
     own: &[u32],
+    sig_linked: Option<&[bool]>,
     own_only_check: bool,
     total_body_defs: usize,
     host_reuse_buf: bool,
@@ -355,9 +367,23 @@ pub(crate) fn co_check<'w>(
         || {
             let give = SigGive(&beside);
             let s = trace::span("signature consts: prepare (beside the check)");
+            let own_mask: Vec<bool> = if own_only_check {
+                let max_k = own.iter().copied().max().map_or(0, |k| k as usize + 1);
+                let mut m = vec![false; max_k];
+                for &k in own {
+                    m[k as usize] = true;
+                }
+                m
+            } else {
+                Vec::new()
+            };
             let skip_sig = |d: u32| {
                 from_host_def(d)
-                    || (own_only_check && !facts.krate.get(d as usize).is_some_and(|k| own.contains(k)))
+                    || sig_linked.is_some_and(|l| {
+                        !facts.krate.get(d as usize).is_some_and(|&k| l.get(k as usize).copied().unwrap_or(false))
+                    })
+                    || (own_only_check
+                        && !facts.krate.get(d as usize).is_some_and(|&k| own_mask.get(k as usize).copied().unwrap_or(false)))
             };
             let prepared = prepare_sig_consts(ex, refs, dump, src, facts, sw, &skip_sig);
             drop(s);
@@ -383,7 +409,15 @@ pub(crate) fn co_check<'w>(
             // A shared-world host's merged module becomes the program's starting module (`OnPrior`): size it with
             // the root-enumerating tiers so the program's own lowering never outgrows it.
             let cap_roots = if host_reuse_buf { pre_roots.1.len().max(1) } else { pre_roots.1.len() };
-            let ahead = Ahead::make_for(refs.ctx, threads, pre_roots.1.len(), cap_roots, total_body_defs, sw.defs.len());
+            let ahead = Ahead::make_for(
+                refs.ctx,
+                threads,
+                pre_roots.1.len(),
+                cap_roots,
+                total_body_defs,
+                sw.defs.len(),
+                sched.build_script,
+            );
             let link_frameworks = match link_libs {
                 Some(libs) => {
                     let _sp = trace::span("native: link_frameworks (beside the check)");
@@ -450,9 +484,21 @@ pub(crate) fn roots_of(
 
 #[cfg(test)]
 mod tests {
-    use super::backend_uses_gpu_with;
+    use super::{backend_uses_gpu_with, lower_opt_mode_for};
     use crate::pipeline::{Cfg, OutputKind};
     use concorde_load::TargetSpec;
+
+    #[test]
+    fn build_scripts_lower_fast_unless_opted_in() {
+        use concorde_lower::opt_mode as om;
+        let normal = Cfg { opt_mode: om::O3, build_script: false, ..Default::default() };
+        assert_eq!(lower_opt_mode_for(&normal, false), om::O3);
+        let bs_o3 = Cfg { opt_mode: om::O3, build_script: true, ..Default::default() };
+        assert_eq!(lower_opt_mode_for(&bs_o3, false), om::FAST);
+        assert_eq!(lower_opt_mode_for(&bs_o3, true), om::O3);
+        let bs_o0 = Cfg { opt_mode: om::DEFAULT, build_script: true, ..Default::default() };
+        assert_eq!(lower_opt_mode_for(&bs_o0, false), om::FAST);
+    }
 
     #[test]
     fn backend_uses_gpu_skips_native_ssa_opt_and_non_gpu_outputs_but_keeps_superopt() {

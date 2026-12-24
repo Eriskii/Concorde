@@ -200,6 +200,7 @@ impl Expander {
         let mut st = StagedBodies { lo: self.toks.len(), ..Default::default() };
         let has_body_roots = !self.body_root.is_empty();
         let first_def = self.deferred.first().map_or(u32::MAX, |d| d.tok);
+        let last_def = self.deferred.last().map_or(0, |d| d.tok);
         // Each leaf's entry and piece, found on the pool (lookups only); this thread keeps the order and checks that
         // no deferred body comes twice.
         let classify = |leaf: u32| -> Classified {
@@ -215,7 +216,7 @@ impl Expander {
                 91..=94 => crate::parse::ENTRY_EXPR,
                 _ => return None,
             };
-            let piece = if kd == k::FN_BODY && a >= first_def {
+            let piece = if kd == k::FN_BODY && a >= first_def && a <= last_def {
                 match self.deferred_at(a) {
                     Some(d) => match self.materialized.get(&(d as u32)).copied() {
                         Some((x, y)) => Piece::Copy(x, y),
@@ -308,6 +309,71 @@ impl Expander {
             self.push_bg_drop(std::thread::spawn(move || drop((plans, lexed))));
         }
         st
+    }
+
+    /// Zero-copy-plain variant of [`write_stage`](Self::write_stage): writes ONLY deferred (`Piece::Plan` /
+    /// `Piece::Lexed`) bodies into `self.toks` and leaves plain `Piece::Copy(a, b)` bodies referencing their original
+    /// token ranges `(a, b)` directly (avoiding duplicating millions of plain body tokens into `self.toks` and Metal
+    /// `TokBufs`). Returns `(st, ranges)` where `st.lo == 0` and `ranges[i]` is piece `i`'s global token range.
+    pub fn write_stage_deferred_only(&mut self, plan: StagePlan) -> (StagedBodies, Vec<(u32, u32)>) {
+        let StagePlan { mut st, pieces, plans, lexed, at: _, done } = plan;
+        if done {
+            let n = st.starts.len();
+            let mut ranges = Vec::with_capacity(n);
+            for i in 0..n {
+                let lo = st.starts[i];
+                let hi = if i + 1 < n { st.starts[i + 1] } else { st.hi as u32 };
+                ranges.push((lo, hi));
+            }
+            st.lo = 0;
+            return (st, ranges);
+        }
+        assert_eq!(self.toks.len(), st.lo, "the token buffer changed between plan_stage and write_stage_deferred_only");
+        let base = self.toks.len();
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(pieces.len());
+        let mut def_indices: Vec<usize> = Vec::new();
+        let mut def_at: Vec<usize> = Vec::new();
+        let mut end = base;
+        for (i, p) in pieces.iter().enumerate() {
+            match *p {
+                Piece::Copy(a, b) => ranges.push((a, b)),
+                Piece::Plan(_) => {
+                    let len = plans[i].as_ref().map_or(0, |p| p.n_tok as usize);
+                    def_indices.push(i);
+                    def_at.push(end);
+                    ranges.push((end as u32, (end + len) as u32));
+                    end += len;
+                }
+                Piece::Lexed { t0, t1, .. } => {
+                    let len = t1 - t0;
+                    def_indices.push(i);
+                    def_at.push(end);
+                    ranges.push((end as u32, (end + len) as u32));
+                    end += len;
+                }
+            }
+        }
+        def_at.push(end);
+        let total = end - base;
+        if total > 0 {
+            let span = concorde_cpu::trace::span("stage: write deferred");
+            self.write_selected_pieces(&pieces, &def_indices, &plans, lexed.as_ref(), &def_at, total);
+            drop(span);
+        }
+        let _span = concorde_cpu::trace::span("stage: record");
+        st.starts = ranges.iter().map(|&(lo, _)| lo).collect();
+        self.materialized.reserve(def_indices.len());
+        for (k, &i) in def_indices.iter().enumerate() {
+            if let Piece::Plan(d) | Piece::Lexed { d, .. } = pieces[i] {
+                self.materialized.insert(d as u32, (def_at[k] as u32, def_at[k + 1] as u32));
+            }
+        }
+        st.lo = 0;
+        st.hi = self.toks.len();
+        if (plans.len() >= 1024 || lexed.is_some()) && !concorde_cpu::is_beside() {
+            self.push_bg_drop(std::thread::spawn(move || drop((plans, lexed))));
+        }
+        (st, ranges)
     }
 
     /// The plans of the deferred template bodies among `pieces` (`None` for the other pieces), on the pool: one job
@@ -610,23 +676,42 @@ impl Expander {
         at: &[usize],
         total: usize,
     ) {
+        let indices: Vec<usize> = (0..pieces.len()).collect();
+        self.write_selected_pieces(pieces, &indices, plans, lexed, at, total);
+    }
+
+    /// Writes `pieces[indices[k]]` at `at[k]` (`total` tokens from the end of the buffer on), in parallel.
+    fn write_selected_pieces(
+        &mut self,
+        pieces: &[Piece],
+        indices: &[usize],
+        plans: &[Option<PlanOut>],
+        lexed: Option<&LexedStage>,
+        at: &[usize],
+        total: usize,
+    ) {
+        if indices.is_empty() || total == 0 {
+            return;
+        }
         let base = self.toks.len();
         let (src, cols) = Cols::spare_with_src(&mut self.toks, total);
-        let n_blocks = pieces.len().div_ceil(WRITE_BLOCK);
+        let n_blocks = indices.len().div_ceil(WRITE_BLOCK);
         // Schedule heaviest token blocks first so large functions never tail-straggle on one core.
         let mut order: Vec<usize> = (0..n_blocks).collect();
         if n_blocks >= 4 {
             order.sort_unstable_by_key(|&blk| {
                 let lo = blk * WRITE_BLOCK;
-                let hi = (lo + WRITE_BLOCK).min(pieces.len());
+                let hi = (lo + WRITE_BLOCK).min(indices.len());
                 std::cmp::Reverse(at[hi] - at[lo])
             });
         }
-        self.par_each(n_blocks, n_blocks, |k| {
+        let weight = n_blocks.max(total / 256);
+        self.par_each(n_blocks, weight, |k| {
             let blk = order[k];
-            for i in blk * WRITE_BLOCK..((blk + 1) * WRITE_BLOCK).min(pieces.len()) {
-                let d = at[i] - base;
-                // SAFETY: piece `i` owns `d..at[i + 1] - base` in `cols`, disjoint from `src` (`0..base`).
+            for s in blk * WRITE_BLOCK..((blk + 1) * WRITE_BLOCK).min(indices.len()) {
+                let i = indices[s];
+                let d = at[s] - base;
+                // SAFETY: piece `s` owns `d..at[s + 1] - base` in `cols`, disjoint from `src` (`0..base`).
                 unsafe {
                     match pieces[i] {
                         Piece::Copy(a, b) => {

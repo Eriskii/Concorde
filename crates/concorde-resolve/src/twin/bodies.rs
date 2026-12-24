@@ -136,6 +136,52 @@ pub(super) fn outer_blocks(
     na
 }
 
+/// All AST kinds that `body_paths_core`'s main walk acts on (`FN_BODY`, `CONST_INIT`, `starts_nested_item`,
+/// `E_BLOCK`, `USE_TREE`, and `body_path_kind`), packed into one compile-time 256-bit mask so `SINGLE` mode skips
+/// ~75% of expression/stmt/arg nodes in 4 instructions before touching `nb`, `nl`, or `nested_item` checks.
+const BODY_WALK_MASK: [u64; 4] = {
+    const KINDS: &[u16] = &[
+        k::FN_BODY,
+        k::CONST_INIT,
+        k::MOD,
+        k::EXTERN_CRATE,
+        k::FN,
+        k::STRUCT,
+        k::UNION,
+        k::ENUM,
+        k::TRAIT,
+        k::IMPL,
+        k::TYPE_ALIAS,
+        k::CONST,
+        k::STATIC,
+        k::EXTERN_BLOCK,
+        k::MACRO2,
+        k::E_BLOCK,
+        k::USE_TREE,
+        k::E_PATH,
+        k::TY_PATH,
+        k::TRAIT_BOUND,
+        k::PAT_PATH,
+        k::PAT_IDENT,
+        k::E_FIELD_INIT,
+        k::PAT_FIELD,
+    ];
+    let mut m = [0u64; 4];
+    let mut i = 0;
+    while i < KINDS.len() {
+        let kd = KINDS[i] as usize;
+        assert!(kd < 256);
+        m[kd >> 6] |= 1u64 << (kd & 63);
+        i += 1;
+    }
+    m
+};
+
+#[inline(always)]
+fn body_walk_interesting(x: u32) -> bool {
+    x < 256 && ((BODY_WALK_MASK[(x >> 6) as usize] >> (x & 63)) & 1) != 0
+}
+
 /// Whether a node of kind `x` inside a body starts an item whose paths resolve in its own scope (not a generic
 /// parameter, field, variant or `macro_rules`).
 pub(super) fn starts_nested_item(x: u32) -> bool {
@@ -290,14 +336,16 @@ pub(crate) fn body_paths_with(
     out: &mut Vec<[u32; 3]>,
     m: &mut Meter,
 ) -> u32 {
-    body_paths_core::<false, NAME_CACHE>(t, a, d0, crates, b, cnt_max, locals_cap, locals_buf, out, m, None)
+    let mut nc = NameCache::<NAME_CACHE>::new();
+    body_paths_core::<false, NAME_CACHE>(t, a, d0, crates, b, cnt_max, locals_cap, locals_buf, out, m, &mut nc, None)
         .expect("two-pass body_paths_core always returns Some")
 }
 
 /// Single-pass byte-exact fast path for `resolve_bodies_no_meters`: avoids the preliminary `body_count` walk,
-/// uses a 64-entry per-body [`NameCache`], skips generic-chain walks for non-generic owners, and consults a
-/// worker-persistent 256-entry module-scope [`ModCache`]. Returns `None` on rare edge cases (`size > fuel::WALK`,
-/// missing owner def, or fuel overflow) so the caller falls back to exact two-pass `body_count` + `body_paths_with`.
+/// reuses a worker-persistent epoch-reset 64-entry [`NameCache`], skips generic-chain walks for non-generic owners,
+/// and consults a worker-persistent 4096-entry module-scope [`ModCache`]. Returns `None` on rare edge cases
+/// (`size > fuel::WALK`, missing owner def, or fuel overflow) so the caller falls back to exact two-pass `body_count`
+/// + `body_paths_with`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn body_paths_single_pass(
     t: &Tab<'_>,
@@ -307,13 +355,15 @@ pub(crate) fn body_paths_single_pass(
     b: u32,
     locals_buf: &mut Vec<[u32; 4]>,
     out: &mut Vec<[u32; 3]>,
+    nc: &mut NameCache<64>,
     mc: &mut ModCache,
 ) -> Option<u32> {
     if a.size(b) > fuel::WALK {
         return None;
     }
+    nc.reset();
     let mut m = Meter::default();
-    body_paths_core::<true, 64>(t, a, d0, crates, b, 0, 0, locals_buf, out, &mut m, Some(mc))
+    body_paths_core::<true, 64>(t, a, d0, crates, b, 0, 0, locals_buf, out, &mut m, nc, Some(mc))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,6 +378,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
     locals_buf: &mut Vec<[u32; 4]>,
     out: &mut Vec<[u32; 3]>,
     m: &mut Meter,
+    nc: &mut NameCache<NC>,
     mut mc: Option<&mut ModCache>,
 ) -> Option<u32> {
     let first_out = out.len();
@@ -395,7 +446,6 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
     let mut nested_binds = true;
-    let mut nc = NameCache::<NC>::new();
 
     // The patterns of the owner fn's parameters: their bindings are visible in the whole body, their paths resolve in
     // the owner's scope.
@@ -418,7 +468,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                 d0,
                 &wd,
                 0,
-                &mut nc,
+                nc,
                 &blocks[..nb],
                 d,
                 d,
@@ -441,13 +491,24 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
     let mut fw = 0u32;
     let mut i = b + 1;
     while i < end {
-        fw += 1;
-        if fw > fuel::WALK {
-            o |= ovf::FUEL;
-            break;
+        let head = a.head[i as usize];
+        let x = head & 0xFFFF;
+        if SINGLE {
+            // `a.size(b) <= fuel::WALK` is verified by `body_paths_single_pass`, so `fw` can never exceed `fuel::WALK`.
+            // Non-interesting nodes neither read nor mutate `nb`/`nl`, so deferring expiration to the next interesting
+            // node is exact (and any `fuel::LOCALS` overflow falls back to two-pass `body_paths_with`).
+            if !body_walk_interesting(x) {
+                i += 1;
+                continue;
+            }
+        } else {
+            fw += 1;
+            if fw > fuel::WALK {
+                o |= ovf::FUEL;
+                break;
+            }
         }
-        let x = a.kind(i);
-        let fl = a.flags(i);
+        let fl = head >> 16;
         if x == kk(k::FN_BODY) || x == kk(k::CONST_INIT) {
             i = i.wrapping_add(a.size(i));
             continue;
@@ -551,7 +612,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                 d0,
                 &wd,
                 first,
-                &mut nc,
+                nc,
                 &blocks[..nbd],
                 d,
                 dd,

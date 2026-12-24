@@ -80,6 +80,9 @@ pub struct Cfg {
     pub keep_going: bool,
     pub edition: u16,
     pub cfgs: Vec<String>,
+    /// Extra target features explicitly enabled (`+feat`) or disabled (`-feat`) via `-C target-feature=...`.
+    pub target_features_on: Vec<String>,
+    pub target_features_off: Vec<String>,
     /// `--test` (`Some(true)` with `-Z panic-abort-tests`).
     pub test: Option<bool>,
     pub lib_dirs: Vec<String>,
@@ -131,7 +134,25 @@ impl Cfg {
             (self.ub_checks, "ub_checks"),
             (self.crate_type.as_deref() == Some("proc-macro"), "proc_macro"),
         ];
-        self.cfgs.iter().cloned().chain(flags.into_iter().filter(|f| f.0).map(|f| f.1.to_string())).collect()
+        let mut out: Vec<String> = self
+            .cfgs
+            .iter()
+            .cloned()
+            .chain(flags.into_iter().filter(|f| f.0).map(|f| f.1.to_string()))
+            .collect();
+        if self.static_pie && !self.target_features_on.iter().any(|f| f == "crt-static") {
+            let kv = "target_feature=crt-static";
+            if !out.iter().any(|c| c == kv) {
+                out.push(kv.to_string());
+            }
+        }
+        for feat in &self.target_features_on {
+            let kv = format!("target_feature={feat}");
+            if !out.iter().any(|c| c == &kv) {
+                out.push(kv);
+            }
+        }
+        out
     }
 }
 
@@ -488,8 +509,18 @@ pub(crate) fn side_job(
 /// The default capacity of the module lowering merges into (medium-large crate graphs).
 pub(crate) const LOWER_CAPS: Caps = Caps { ops: 1 << 25, funcs: 1 << 20, blocks: 1 << 23 };
 
+/// Right-sized merged `ModuleBuf` capacities for a build with `n_roots` non-generic roots and `n_defs` total body defs
+/// (`build_script == true` uses a lean `17.25 MiB` reachability-only tier for `<= 75k` body defs, cutting Metal buffer
+/// allocations `2x–4x` across 30 concurrent Cargo `build.rs` processes with `~15x–25x` headroom).
+pub(crate) fn lower_caps_for_build(n_roots: usize, n_defs: usize, build_script: bool) -> Caps {
+    if build_script && n_roots == 0 && n_defs <= 75_000 {
+        return Caps { ops: 1 << 20, funcs: 1 << 16, blocks: 1 << 18 };
+    }
+    lower_caps_for(n_roots, n_defs)
+}
+
 /// Right-sized merged `ModuleBuf` capacities for a build with `n_roots` non-generic roots and `n_defs` total body defs:
-/// keeps reachability-only (`n_roots == 0`) builds lean (`34 MiB` on `std`/`hello`/`build.rs`, `68 MiB` on
+/// keeps reachability-only (`n_roots == 0`) builds lean (`34 MiB` on `std`/`hello`, `68 MiB` on
 /// `regex`/`tokio`/`rkyv`/`serde_derive`) while sizing `selfhost` and multi-hundred-crate graphs (e.g. 380-crate Bevy)
 /// up front so `merge` never reallocates.
 pub(crate) fn lower_caps_for(n_roots: usize, n_defs: usize) -> Caps {
@@ -526,8 +557,9 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
-    /// `n_roots` sizes the shards' modules, `cap_roots` + `n_body_defs` the merged module (`lower_caps_for`), and
-    /// `n_world_defs` (all solver defs) the reachability-only shard tiers (`concorde_lower::Ahead::make_for_world`).
+    /// `n_roots` sizes the shards' modules, `cap_roots` + `n_body_defs` + `build_script` the merged module
+    /// (`lower_caps_for_build`), and `n_world_defs` (all solver defs) the reachability-only shard tiers
+    /// (`concorde_lower::Ahead::make_for_world`).
     pub(crate) fn make_for(
         ctx: &concorde_gpu::MetalContext,
         threads: usize,
@@ -535,9 +567,10 @@ impl Ahead {
         cap_roots: usize,
         n_body_defs: usize,
         n_world_defs: usize,
+        build_script: bool,
     ) -> Ahead {
         let span = trace::span("lowering's module (beside the check)");
-        let module = ModuleBuf::new(ctx, lower_caps_for(cap_roots, n_body_defs)).ok();
+        let module = ModuleBuf::new(ctx, lower_caps_for_build(cap_roots, n_body_defs, build_script)).ok();
         drop(span);
         Ahead {
             module,
@@ -768,6 +801,12 @@ mod tests {
 
         let bevy = lower_caps_for(260_000, 348_951);
         assert_eq!((bevy.ops, bevy.funcs, bevy.blocks), (1 << 27, 1 << 21, 1 << 24));
+
+        // Build scripts (`n_roots == 0`, `n_defs <= 75k`) use the lean 17.25 MiB tier, scaling cleanly above 75k.
+        let bs_lean = super::lower_caps_for_build(0, 65_000, true);
+        assert_eq!((bs_lean.ops, bs_lean.funcs, bs_lean.blocks), (1 << 20, 1 << 16, 1 << 18));
+        let bs_large = super::lower_caps_for_build(0, 80_000, true);
+        assert_eq!((bs_large.ops, bs_large.funcs, bs_large.blocks), (1 << 22, 1 << 17, 1 << 20));
     }
 
     #[test]

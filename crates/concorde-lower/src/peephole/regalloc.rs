@@ -698,7 +698,7 @@ pub(super) fn optimize_ops_inner(
         if ops[i].code == OP_CONST && ops[i].a == 0 && ops[i].b == 0 {
             continue;
         }
-        if matches!(ops[i].code, OP_SELECT | OP_MULHU | OP_MULHS | OP_MADD | OP_MSUB | OP_BITOP) {
+        if matches!(ops[i].code, OP_SELECT | OP_MULHU | OP_MULHS | OP_MADD | OP_MSUB | OP_BITOP | OP_SIMD64) {
             continue;
         }
         // Non-`x0` / narrow `OP_PARAM`, `OP_RETVAL`, and `TY_I8`/`TY_I16` bitwise/shift ops cannot forward via `r0`;

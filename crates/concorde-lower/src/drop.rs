@@ -22,6 +22,11 @@ impl Fx<'_, '_, '_> {
         if self.coro.is_some() {
             self.coro_scoped(pl, tl.l.largest_niche);
         }
+        self.declare_local_at(node, ty, pl)
+    }
+
+    /// Registers binding node `node` of type `ty` at existing storage `pl` (used by `declare_local` and tail NRVO).
+    pub fn declare_local_at(&mut self, node: u32, ty: u32, pl: Pl) -> R<Pl> {
         self.locals.insert(node, (pl, ty));
         if self.cx.needs_drop(ty) {
             let flag = self.flag_slot();

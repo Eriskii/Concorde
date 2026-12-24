@@ -191,7 +191,7 @@ fn self_res(d0: &[[u32; 4]], d: u32, o: &mut u32, m: &mut Meter) -> u32 {
 
 /// Direct-mapped worker-persistent cache of module-scope `lex_lookup` results (`(mm, cr, w, ns_key) -> (res, flags)`).
 /// Pure function of immutable `Tab` tables, shared across all bodies resolved on the same worker thread.
-pub const MOD_CACHE: usize = 1024;
+pub const MOD_CACHE: usize = 4096;
 
 pub struct ModCache {
     key: [[u32; 4]; MOD_CACHE],

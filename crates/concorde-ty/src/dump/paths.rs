@@ -125,7 +125,8 @@ impl DefPaths {
         };
         let listed_bit = |def: &Def| if def.kind != dk::MOD && def.node != NONE { LISTED_BIT } else { 0 };
         let in_order = defs.iter().enumerate().all(|(k, x)| x.id as usize == k);
-        let chunks = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 4);
+        let cpu_threads = concorde_cpu::Capabilities::global().cpu_threads;
+        let chunks = if cpu_threads <= 2 { 1 } else { cpu_threads.clamp(1, 4) };
         let (parent, seg, text) = if chunks > 1 && n >= 4096 && overrides.is_none() && in_order {
             let per = n.div_ceil(chunks).max(1);
             type ChunkPart = (Vec<u32>, Vec<(u32, u32)>, Vec<u8>);
@@ -183,38 +184,49 @@ impl DefPaths {
             (parent, seg, text)
         };
 
-        // Hashes, parents first (fast path when parent < def, which holds for ~99.9% of defs).
+        // Hashes, parents first: fast topological path (no `done` allocation or writes when every `parent < def`,
+        // which holds for ~99.9% of worlds), lazily falling back to DFS only from the first forward parent edge.
         let mut hash = Vec::with_capacity(cap_n);
         hash.resize(n, 0u64);
-        let mut done = vec![0u8; n];
-        let mut stack: Vec<u32> = Vec::new();
+        let mut fwd_start = n;
         for d0 in 0..n {
-            if done[d0] != 0 {
-                continue;
-            }
             let p = parent[d0];
-            if p == NONE || p as usize >= n || (p as usize) < d0 {
+            if p == NONE || p as usize >= n {
                 let (lo, hi) = seg[d0];
-                let base = if p == NONE || p as usize >= n { FNV_INIT } else { fnv(hash[p as usize], b"::") };
+                hash[d0] = fnv(FNV_INIT, &text[lo as usize..(hi & SEG_HI_MASK) as usize]);
+            } else if (p as usize) < d0 {
+                let (lo, hi) = seg[d0];
+                let base = fnv(hash[p as usize], b"::");
                 hash[d0] = fnv(base, &text[lo as usize..(hi & SEG_HI_MASK) as usize]);
-                done[d0] = 1;
-                continue;
+            } else {
+                fwd_start = d0;
+                break;
             }
-            let mut x = d0 as u32;
-            while done[x as usize] == 0 {
-                stack.push(x);
-                let px = parent[x as usize];
-                if px == NONE || px as usize >= n {
-                    break;
+        }
+        if fwd_start < n {
+            let mut done = vec![0u8; n];
+            done[..fwd_start].fill(1);
+            let mut stack: Vec<u32> = Vec::new();
+            for d0 in fwd_start..n {
+                if done[d0] != 0 {
+                    continue;
                 }
-                x = px;
-            }
-            while let Some(x) = stack.pop() {
-                let (lo, hi) = seg[x as usize];
-                let px = parent[x as usize];
-                let base = if px == NONE || px as usize >= n { FNV_INIT } else { fnv(hash[px as usize], b"::") };
-                hash[x as usize] = fnv(base, &text[lo as usize..(hi & SEG_HI_MASK) as usize]);
-                done[x as usize] = 1;
+                let mut x = d0 as u32;
+                while done[x as usize] == 0 {
+                    stack.push(x);
+                    let px = parent[x as usize];
+                    if px == NONE || px as usize >= n {
+                        break;
+                    }
+                    x = px;
+                }
+                while let Some(x) = stack.pop() {
+                    let (lo, hi) = seg[x as usize];
+                    let px = parent[x as usize];
+                    let base = if px == NONE || px as usize >= n { FNV_INIT } else { fnv(hash[px as usize], b"::") };
+                    hash[x as usize] = fnv(base, &text[lo as usize..(hi & SEG_HI_MASK) as usize]);
+                    done[x as usize] = 1;
+                }
             }
         }
         let n_chunks = n.div_ceil(MADE_CHUNK);

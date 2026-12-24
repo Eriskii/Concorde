@@ -3,21 +3,42 @@
 use crate::cx::Cx;
 use concorde_resolve::consts::dk;
 
-/// Whether user-crate fn `d` carries a live `#[rustc_main]` attribute (rustc's entry point before any `main`,
-/// `rustc_passes::entry`: the test harness's `concorde_expand::expand_test_harness`).
+/// Checks `#[panic_handler]` (when `want_ph`) and live `#[rustc_main]` (when `want_rustc_main`) for fn `d` in a
+/// single `fn_by_tok` lookup and single arena child walk, populating `Shared::attrs`'s `ab::ARENA` cache at the same
+/// time so subsequent shard lowering avoids repeating the `fn_by_tok` lookup.
 #[inline]
-pub(super) fn is_rustc_main_fn(cx: &Cx, d: u32) -> bool {
+pub(super) fn fn_entry_and_panic_attrs(cx: &Cx, d: u32, want_ph: bool, want_rustc_main: bool) -> (bool, bool) {
+    use crate::shared::ab;
+    if !want_ph && !want_rustc_main {
+        return (false, false);
+    }
+    if !want_rustc_main {
+        return (cx.has_attr(d, "panic_handler"), false);
+    }
     let prov = cx.prov_ref();
     let a = &prov.ex.arena;
     let node = cx.w.defs[d as usize].node;
     let tl = prov.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
-    prov.src.fn_by_tok.get(&tl).is_some_and(|&f| {
-        a.children(f as usize).any(|c| {
-            a.kind(c) == concorde_syntax::ast::ATTR
-                && cx.f.syms.get(a.payload[c] as usize).is_some_and(|s| s == "rustc_main")
-                && !prov.ex.is_dead(c)
-        })
-    })
+    let Some(&f) = prov.src.fn_by_tok.get(&tl) else {
+        let _ = cx.sh.attr_bits(d, ab::ARENA, || 0);
+        return (false, false);
+    };
+    let mut arena_v = 0u32;
+    let mut is_rm = false;
+    for c in a.children(f as usize) {
+        if a.kind(c) == concorde_syntax::ast::ATTR
+            && let Some(s) = cx.f.syms.get(a.payload[c] as usize)
+        {
+            if let Some(b) = ab::arena(s) {
+                arena_v |= b;
+            }
+            if !is_rm && s == "rustc_main" && !prov.ex.is_dead(c) {
+                is_rm = true;
+            }
+        }
+    }
+    let _ = cx.sh.attr_bits(d, ab::ARENA, || arena_v);
+    (want_ph && (arena_v & ab::PANIC_HANDLER) != 0, is_rm)
 }
 
 /// The fn a `use` at the user crate's root module `root` brings in as `main` (`use foo::bar as main;`): a path from

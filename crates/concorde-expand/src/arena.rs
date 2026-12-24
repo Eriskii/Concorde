@@ -65,6 +65,15 @@ pub mod k {
     pub const E_USE: u16 = 151;
 }
 
+/// Whether `kd` is a non-macro statement or expression kind (`STMT_LET | STMT_EXPR | STMT_SEMI` or `E_LIT..=E_USE`
+/// excluding `E_MACRO`). Only attribute macros targeting a statement or expression ever insert such a node into
+/// `Expander::exp_of`.
+#[inline]
+pub(crate) fn is_non_macro_stmt_or_expr(kd: u16) -> bool {
+    matches!(kd, k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI)
+        || ((k::E_LIT..=k::E_USE).contains(&kd) && kd != k::E_MACRO)
+}
+
 pub const NONE: u32 = u32::MAX;
 /// Flag (bit 0, before `<< 16`) that concorde-expand sets on an `E_PAREN` / `TY_PAREN` made by an invisible group (the
 /// `F_INVIS` parentheses around an interpolated `expr`/`ty`): the node only groups, consumers treat it as its child.
@@ -116,11 +125,9 @@ impl Arena {
     #[inline(always)]
     pub fn payload_is_token_of(head: u32, payload: u32) -> bool {
         let kd = head & 0xFFFF;
-        if kd == k::E_LIT as u32 || kd == k::E_TUPLE_FIELD as u32 || kd == k::ABI as u32 {
-            payload != NONE
-        } else {
-            kd == k::E_FIELD_INIT as u32 && (head & (2 << 16)) != 0
-        }
+        let is_lit_tup_abi = (kd == k::E_LIT as u32) | (kd == k::E_TUPLE_FIELD as u32) | (kd == k::ABI as u32);
+        let is_fi = (kd == k::E_FIELD_INIT as u32) & ((head & (2 << 16)) != 0);
+        (is_lit_tup_abi & (payload != NONE)) | is_fi
     }
     /// Appends `seg` (parsed from a token slice that starts at global token `tok_base`) and returns the index of
     /// its first node. Roots get `root_parent`.

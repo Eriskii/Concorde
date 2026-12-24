@@ -322,6 +322,22 @@ impl Symbols {
     pub fn is_prepared(&self) -> bool {
         self.index.is_some()
     }
+    /// Raw open-addressed hash slots and occupied-entry count of the prepared index, for zero-rebuild snapshot
+    /// serialization (`FrontSnapshot`).
+    pub fn index_slots(&self) -> Option<(&[u64], usize)> {
+        let ix = self.index.as_ref()?;
+        Some((&ix.slots, ix.n))
+    }
+    /// Installs a pre-built open-addressed index restored from a snapshot (`slots.len()` must be a non-zero power of
+    /// two strictly greater than `n` so lookups always terminate). Returns `true` if installed.
+    pub fn set_index_from_slots(&mut self, slots: Vec<u64>, n: usize) -> bool {
+        let cap = slots.len();
+        if cap == 0 || !cap.is_power_of_two() || n >= cap {
+            return false;
+        }
+        self.index = Some(SymIndex { slots, mask: cap - 1, n });
+        true
+    }
     pub fn text<'a>(&self, src: &'a Source, id: u32) -> &'a [u8] {
         let i = id as usize;
         if i >= self.lo.len() {
@@ -753,5 +769,14 @@ mod tests {
         for probe in [b"fn".as_slice(), b"ext_symbol_tail", b"not_present"] {
             assert_eq!(par.peek(&src, probe), serial.peek(&src, probe));
         }
+        let (slots, n) = serial.index_slots().expect("prepared index slots");
+        let mut restored = Symbols::new(serial.lo.clone(), serial.hi.clone());
+        assert!(restored.set_index_from_slots(slots.to_vec(), n));
+        for probe in [b"fn".as_slice(), b"sym_00000", b"sym_03000", b"ext_symbol_tail", b"not_present"] {
+            assert_eq!(restored.peek(&src, probe), serial.peek(&src, probe));
+        }
+        let mut src2 = src;
+        let new_id = restored.intern(&mut src2, b"brand_new_after_restore");
+        assert_eq!(restored.peek(&src2, b"brand_new_after_restore"), Some(new_id));
     }
 }

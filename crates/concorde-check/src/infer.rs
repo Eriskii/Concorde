@@ -69,6 +69,9 @@ pub struct Infer {
     pub gaps: Vec<(u32, u32, u32)>,
     pub st: InferStats,
     pub step_budget: u64,
+    /// True after [`Infer::compress_all`] when no `ivar` binding has changed since (skips redundant 2nd full-table
+    /// sweep between `Chk::run` and `Chk::typed_with_verdicts_inner`).
+    pub(crate) compressed: bool,
 }
 
 impl Default for Infer {
@@ -99,6 +102,7 @@ impl Infer {
             gaps: vec![],
             st: InferStats::default(),
             step_budget: 50_000_000,
+            compressed: false,
         }
     }
 
@@ -127,12 +131,14 @@ impl Infer {
         self.gaps.clear();
         self.st = InferStats::default();
         self.step_budget = 50_000_000;
+        self.compressed = false;
     }
 
     pub fn fresh_var(&mut self, class: u8) -> u32 {
         let v = self.ivar.len() as u32;
         self.ivar.push(UNSET);
         self.class.push(class);
+        self.compressed = false;
         v
     }
 
@@ -201,6 +207,9 @@ impl Infer {
     /// `NAME2CODE_DISP`) only calls `shallow` on the newest element's variables, leaving interior element variables
     /// with uncompressed chains longer than `Tcx::fold`'s 4096-link fuel cap.
     pub fn compress_all(&mut self, tcx: &Tcx) {
+        if self.compressed {
+            return;
+        }
         let len = self.ivar.len();
         for v in 0..len {
             let b = self.ivar[v];
@@ -239,6 +248,7 @@ impl Infer {
                 }
             }
         }
+        self.compressed = true;
     }
 
     /// Follows the bindings of a const variable.
@@ -563,10 +573,12 @@ impl Infer {
             match (var(p), var(t)) {
                 (Some(v), _) if !is_err(t) => {
                     self.ivar[v as usize] = t;
+                    self.compressed = false;
                     return true;
                 }
                 (_, Some(v)) if !is_err(p) => {
                     self.ivar[v as usize] = p;
+                    self.compressed = false;
                     return true;
                 }
                 (Some(_), _) | (_, Some(_)) => return true,
@@ -602,6 +614,7 @@ impl Infer {
                     (te[1], p)
                 };
                 self.ivar[from as usize] = to;
+                self.compressed = false;
                 return true;
             }
             (true, false) | (false, true) => {
@@ -617,6 +630,7 @@ impl Infer {
                     return false;
                 }
                 self.ivar[v[1] as usize] = other;
+                self.compressed = false;
                 return true;
             }
             _ => {}
@@ -854,5 +868,36 @@ mod tests {
             assert_eq!(typed[0].ty[tn as usize], pair_ty, "tuple node {tn} must resolve to (u16, u16)");
             assert_eq!(tcx.flags(typed[0].ty[tn as usize]) & tf::HAS_INFER, 0);
         }
+    }
+
+    #[test]
+    fn compress_all_tracks_dirty_state_across_unifications_and_resets() {
+        let mut tcx = base_tcx();
+        let mut inf = Infer::new(0);
+        let v0 = inf.fresh(&mut tcx, CLASS_ANY);
+        let v1 = inf.fresh(&mut tcx, CLASS_ANY);
+        let v2 = inf.fresh(&mut tcx, CLASS_ANY);
+        assert!(!inf.compressed);
+        assert!(inf.unify(&mut tcx, v0, v1));
+        assert!(inf.unify(&mut tcx, v1, v2));
+        assert!(inf.unify(&mut tcx, v2, ty::BOOL));
+        assert!(!inf.compressed);
+        inf.compress_all(&tcx);
+        assert!(inf.compressed);
+        assert_eq!(inf.ivar[0], ty::BOOL);
+        assert_eq!(inf.ivar[1], ty::BOOL);
+        assert_eq!(inf.ivar[2], ty::BOOL);
+        // New unification clears `compressed` and subsequent `compress_all` compresses the new chain.
+        let v3 = inf.fresh(&mut tcx, CLASS_ANY);
+        let v4 = inf.fresh(&mut tcx, CLASS_ANY);
+        assert!(!inf.compressed);
+        assert!(inf.unify(&mut tcx, v3, v4));
+        assert!(inf.unify(&mut tcx, v4, ty::CHAR));
+        inf.compress_all(&tcx);
+        assert!(inf.compressed);
+        assert_eq!(inf.ivar[3], ty::CHAR);
+        assert_eq!(inf.ivar[4], ty::CHAR);
+        inf.reset(2);
+        assert!(!inf.compressed);
     }
 }

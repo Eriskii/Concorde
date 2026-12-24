@@ -129,13 +129,52 @@ fn is_check_only_invocation(args: &[String]) -> bool {
     rustc::wanted(args) && rustc::is_check_only(rustc::args_of(args))
 }
 
+/// Returns `(need_cg_specs, need_awake_spec)` for Metal boot-thread shader compilation.
+/// Native SSA optimization builds (`-O1..-O4`, `-Os`, `-Oz`) never run GPU stencil codegen on the target binary
+/// (only an in-process shared-world proc-macro host can, which requires `--extern`), and builds without GPU codegen,
+/// GPU merge, or `--superopt` never start `concorde_gpu::awake::Awake`.
+fn boot_shader_flags(args: &[String], no_ssa_env: bool, lower_merge_gpu: bool) -> (bool, bool) {
+    if is_check_only_invocation(args) {
+        return (false, false);
+    }
+    let cg = codegen_opts(args);
+    let opt_mode = cg.opt_mode_raw();
+    let target = parse_target(args).unwrap_or(concorde_load::TargetSpec::HOST);
+    let ssa_target = matches!(
+        (target.arch, target.os),
+        (concorde_load::Arch::Aarch64, concorde_load::Os::MacOs | concorde_load::Os::Linux | concorde_load::Os::None)
+            | (concorde_load::Arch::X86_64, concorde_load::Os::Linux)
+    );
+    let run_ssa_opt = !no_ssa_env && ssa_target && generate::ssa_opt_mode(opt_mode) > 0;
+    let wants_superopt = args.iter().any(|a| {
+        matches!(a.as_str(), "--superopt" | "--superopt-oracle" | "--superopt-progress")
+            || a.starts_with("--superopt-budget")
+            || a.starts_with("--superopt-cache")
+    }) || matches!(opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250);
+    let in_memory = args.iter().any(|a| a == "--in-memory" || a == "--mem");
+    let arm64_elf = !target.is_macho() && target.arch == concorde_load::Arch::Aarch64;
+    let has_extern = args.iter().any(|a| a == "--extern" || a.starts_with("--extern="));
+    let need_cg = !in_memory && !arm64_elf && (!run_ssa_opt || has_extern);
+    let need_awake = lower_merge_gpu || wants_superopt || (!run_ssa_opt && !in_memory && !arm64_elf);
+    (need_cg, need_awake)
+}
+
 /// The front half's libraries plus only the optional GPU stages enabled for this build, compiled on boot threads.
 fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     if !concorde_cpu::Capabilities::global().has_gpu() {
         return vec![];
     }
+    let no_ssa = std::env::var_os("CONCORDE_NO_SSA_OPT").is_some();
+    let lower_merge_gpu = std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu"));
+    let (need_cg, need_awake) = match cached_args().as_ref() {
+        Ok(a) => boot_shader_flags(a, no_ssa, lower_merge_gpu),
+        Err(_) => (true, true),
+    };
     let check_only = cached_args().as_ref().is_ok_and(|a| is_check_only_invocation(a));
     let mut v = concorde_front::specs();
+    if !need_awake || std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|val| val == "1") {
+        v.retain(|s| s.label != concorde_gpu::awake::SPEC.label);
+    }
     if !v.is_empty() {
         if std::env::var_os("CONCORDE_LOAD_LEX").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
             v.extend(concorde_lex::specs());
@@ -143,11 +182,11 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
         if std::env::var_os("CONCORDE_BODY_PARSE").as_deref() != Some(std::ffi::OsStr::new("cpu")) {
             v.extend(concorde_syntax::specs());
         }
-        if !check_only && std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu")) {
+        if !check_only && lower_merge_gpu {
             v.extend(concorde_lower::specs());
         }
         // The back end's kernels, when code generation runs on the GPU (`codegen::on_gpu`).
-        if !check_only && crate::codegen::on_gpu() {
+        if need_cg && crate::codegen::on_gpu() {
             v.extend(concorde_codegen::compile::specs());
         }
     }
@@ -510,5 +549,39 @@ fn run(
             error(&format!("internal error: {}", panic_message(&p)));
             std::process::exit(101);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::boot_shader_flags;
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn boot_shader_flags_skip_unused_gpu_codegen_and_awake_shaders() {
+        // Check-only skips both codegen and awake shaders.
+        assert_eq!(boot_shader_flags(&args(&["concorde", "check", "a.rs"]), false, false), (false, false));
+        // Default `-O0` on host ARM64 macOS uses GPU stencil codegen + awake.
+        assert_eq!(boot_shader_flags(&args(&["concorde", "build", "a.rs"]), false, false), (true, true));
+        // Standalone `-O3` on host uses native SSA backend (no GPU stencil codegen, no awake).
+        assert_eq!(boot_shader_flags(&args(&["concorde", "build", "-O3", "a.rs"]), false, false), (false, false));
+        // `-O3` with `--extern` keeps GPU codegen specs ready for an in-process shared-world proc-macro host,
+        // while still skipping unused `awake::SPEC`.
+        assert_eq!(
+            boot_shader_flags(&args(&["concorde", "build", "-O3", "--extern", "m=libm.rlib", "a.rs"]), false, false),
+            (true, false)
+        );
+        // `-O4` / `--superopt` keeps `awake::SPEC` active for Metal GPU superoptimization.
+        assert_eq!(boot_shader_flags(&args(&["concorde", "build", "-O4", "a.rs"]), false, false), (false, true));
+        // `CONCORDE_NO_SSA_OPT=1` restores GPU stencil codegen + awake at `-O3`.
+        assert_eq!(boot_shader_flags(&args(&["concorde", "build", "-O3", "a.rs"]), true, false), (true, true));
+        // ARM64 Linux ELF never runs GPU stencil codegen.
+        assert_eq!(
+            boot_shader_flags(&args(&["concorde", "build", "--target", "aarch64-unknown-linux-gnu", "a.rs"]), false, false),
+            (false, false)
+        );
     }
 }

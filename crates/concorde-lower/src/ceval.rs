@@ -977,6 +977,21 @@ impl Cx<'_> {
         false
     }
 
+    /// Lock-free O(1) check whether `t` (non-const) is already cached as `!has_uneval(t)` (zero hash/recursion).
+    #[inline]
+    pub(crate) fn is_known_no_uneval(&self, t: u32) -> bool {
+        if t < ty::N_PRESEEDED {
+            return true;
+        }
+        const KNOWN: u8 = 1 << 6;
+        const VAL: u8 = 1 << 7;
+        let sh_idx = self.lc.tcx.shared_index(t);
+        if let Some(b) = self.shared_flag(sh_idx, KNOWN, VAL) {
+            return !b;
+        }
+        sh_idx.is_none() && self.local_flag(t, KNOWN, VAL) == Some(false)
+    }
+
     fn has_uneval(&mut self, t: u32) -> bool {
         if t < ty::N_PRESEEDED || t == u32::MAX {
             return false;

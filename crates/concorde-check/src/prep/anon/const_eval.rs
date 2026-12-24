@@ -411,34 +411,50 @@ pub(super) fn typenum_uint_value(w: &World, facts: &crate::facts::Facts, tcx: &T
 }
 
 
-/// Enum discriminants given by a non-literal expression (`Bar = { let x = 1; 3 }`): scans only the arena and tokens
-/// in `dump`, so it runs on a beside thread while `SWorld::build` runs.
-pub(in crate::prep) fn discriminant_sites(dump: &Dump<'_>) -> Vec<(u32, u32)> {
+/// Zero-alloc fast check for single-token plain unsigned ASCII decimal integer literals (`0..=999_999_999_999_999_999`),
+/// which `concorde_ty::const_expr::eval` always accepts without needing token `String` allocations.
+#[inline]
+fn is_plain_decimal_discr(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.len() <= 18 && bytes.iter().all(u8::is_ascii_digit)
+}
+
+/// Checks one `dk::VARIANT` def for non-literal discriminant expressions (`Bar = { let x = 1; 3 }`),
+/// called during the fused single-pass def scan `tail::collect_def_sites`.
+#[inline]
+pub(in crate::prep) fn check_variant_discriminants(
+    dump: &Dump<'_>,
+    head: &[u32],
+    size: &[u32],
+    tok_lo: &[u32],
+    tok_hi: &[u32],
+    lex_lo: &[u32],
+    lex_hi: &[u32],
+    src: &[u8],
+    def_id: u32,
+    node: usize,
+    toks: &mut Vec<String>,
+    sites: &mut Vec<(u32, u32)>,
+) {
     let p = &dump.c.parsed;
-    let (head, size, tok_lo, tok_hi) = (
-        p.ast.head.as_slice(),
-        p.ast.size.as_slice(),
-        p.ast.tok_lo.as_slice(),
-        p.ast.tok_hi.as_slice(),
-    );
-    let mut sites = Vec::new();
-    let mut toks = Vec::new();
-    for def in dump.defs.iter().filter(|d| d.kind == dk::VARIANT && d.node != u32::MAX) {
-        let node = def.node as usize;
-        let end = node + size[node].max(1) as usize;
-        let mut c = node + 1;
-        while c < end {
-            if k::kind_of(head[c]) == k::DISCR {
-                let (t0, t1) = (tok_lo[c] as usize, tok_hi[c] as usize);
-                toks.clear();
-                toks.extend((t0..t1).map(|t| p.tok_text(t)));
-                if concorde_ty::const_expr::eval(&toks).is_none() {
-                    sites.push((def.id, c as u32));
+    let end = node + size[node].max(1) as usize;
+    let mut c = node + 1;
+    while c < end {
+        if k::kind_of(head[c]) == k::DISCR {
+            let (t0, t1) = (tok_lo[c] as usize, tok_hi[c] as usize);
+            if t1 == t0 + 1 {
+                let (lo, hi) = (lex_lo[t0] as usize, lex_hi[t0] as usize);
+                if hi <= src.len() && lo <= hi && is_plain_decimal_discr(&src[lo..hi]) {
+                    c += size[c].max(1) as usize;
+                    continue;
                 }
             }
-            c += size[c].max(1) as usize;
+            toks.clear();
+            toks.extend((t0..t1).map(|t| p.tok_text(t)));
+            if concorde_ty::const_expr::eval(toks).is_none() {
+                sites.push((def_id, c as u32));
+            }
         }
+        c += size[c].max(1) as usize;
     }
-    sites
 }
 

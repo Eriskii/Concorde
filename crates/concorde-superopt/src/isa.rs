@@ -1805,6 +1805,38 @@ impl VecBank {
             mix64(*st)
         };
 
+        // Harvest up to 8 unique non-zero scalar constants from `spec` (`c`, `c - 1`, `c + 1`) so
+        // comparison/tag/mask cones (`x == c`, `x < c`, `(x & m) == k`) test exact boundary inputs inside
+        // the 64-vector GPU filter instead of letting `Const(0)` pass 64 random vectors and trigger CEGIS!
+        let mut spec_edges: Vec<u64> = Vec::new();
+        if self.inputs.is_empty() && self.ty.is_scalar() {
+            let mask = self.ty.scalar_mask();
+            let mut push_edge = |v: u64| {
+                let m = v & mask;
+                if m != 0 && !spec_edges.contains(&m) && spec_edges.len() < 16 {
+                    spec_edges.push(m);
+                }
+            };
+            for inst in &spec.insts {
+                if matches!(
+                    inst.op,
+                    SuperOp::Const
+                        | SuperOp::AddImm
+                        | SuperOp::SubImm
+                        | SuperOp::AndImm
+                        | SuperOp::OrImm
+                        | SuperOp::XorImm
+                ) {
+                    let c = inst.imm & mask;
+                    if c > 1 && c != mask {
+                        push_edge(c);
+                        push_edge(c.wrapping_sub(1));
+                        push_edge(c.wrapping_add(1));
+                    }
+                }
+            }
+        }
+
         while self.inputs.len() < target {
             let idx = self.inputs.len();
             let mut row = [Val128::ZERO; MAX_SUPER_INPUTS];
@@ -1817,6 +1849,13 @@ impl VecBank {
                         0
                     };
                     row[j] = Val128 { lo, hi }.mask_for(self.ty);
+                }
+            } else if idx < ADVERSARIAL_SCALARS.len() + spec_edges.len() {
+                let e_idx = idx - ADVERSARIAL_SCALARS.len();
+                let ev = spec_edges[e_idx];
+                for j in 0..n_in {
+                    let lo = if j == 0 { ev } else { spec_edges[(e_idx + j) % spec_edges.len()] };
+                    row[j] = Val128 { lo, hi: 0 }.mask_for(self.ty);
                 }
             } else {
                 for j in 0..n_in {

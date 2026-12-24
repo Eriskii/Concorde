@@ -349,6 +349,7 @@ fn needs_o2_host(graph: &Graph, pms: &[usize]) -> bool {
             matches!(
                 graph.libs[i].name.as_str(),
                 "logos_derive"
+                    | "rustc_macros"
                     | "bevy_reflect_derive"
                     | "bevy_ecs_macros"
                     | "bevy_render_macros"

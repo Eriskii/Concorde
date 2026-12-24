@@ -81,13 +81,13 @@ impl Fx<'_, '_, '_> {
         self.b.bin_new(OP_OR, TY_I64, m, lo)
     }
 
-    /// Broadcasts a 1-, 2-, 4-, or 8-byte integer scalar into a 64-bit SWAR word.
+    /// Broadcasts a 1-, 2-, 4-, or 8-byte integer scalar into a 64-bit word (native `OP_SIMD64 sub=0` for `esz == 1`).
     fn swar_splat64(&mut self, x: Slot, esz: u32) -> Slot {
         match esz {
             1 => {
-                let x64 = self.int_conv(x, TY_I8, TY_I64, false);
-                let mult = self.konst(TY_I64, 0x0101_0101_0101_0101);
-                self.b.bin_new(OP_MUL, TY_I64, x64, mult)
+                let d = self.tmp(TY_I64);
+                self.b.op(OP_SIMD64, TY_I64, 0, d, x, 0);
+                d
             }
             2 => {
                 let x64 = self.int_conv(x, TY_I16, TY_I64, false);
@@ -152,7 +152,46 @@ impl Fx<'_, '_, '_> {
 
     /// Lane-parallel integer comparison inside a 64-bit word (`eq`, `ne`, `lt`, `le`, `gt`, `ge`),
     /// returning all-1s / all-0s per lane for 1-, 2-, or 4-byte lanes.
+    /// For 1-byte lanes (`uint8x8_t` / `int8x8_t`, e.g. `hashbrown::Group`), emits native `OP_SIMD64`
+    /// (`vceq_u8`, `vclt_s8`, `vcge_s8` -> ARM64 NEON `.8b` / x86_64 SSE2 `pcmpeqb`/`pcmpgtb`).
     fn swar_cmp64(&mut self, cmp: &str, signed: bool, a: Slot, b: Slot, esz: u32) -> Slot {
+        if esz == 1 {
+            match (cmp, signed) {
+                ("eq", _) => {
+                    let d = self.tmp(TY_I64);
+                    self.b.op(OP_SIMD64, TY_I64, 1, d, a, b);
+                    return d;
+                }
+                ("ne", _) => {
+                    let eq = self.tmp(TY_I64);
+                    self.b.op(OP_SIMD64, TY_I64, 1, eq, a, b);
+                    let d = self.tmp(TY_I64);
+                    self.b.op(OP_NOT, TY_I64, 0, d, eq, 0);
+                    return d;
+                }
+                ("lt", true) => {
+                    let d = self.tmp(TY_I64);
+                    self.b.op(OP_SIMD64, TY_I64, 2, d, a, b);
+                    return d;
+                }
+                ("gt", true) => {
+                    let d = self.tmp(TY_I64);
+                    self.b.op(OP_SIMD64, TY_I64, 2, d, b, a);
+                    return d;
+                }
+                ("ge", true) => {
+                    let d = self.tmp(TY_I64);
+                    self.b.op(OP_SIMD64, TY_I64, 3, d, a, b);
+                    return d;
+                }
+                ("le", true) => {
+                    let d = self.tmp(TY_I64);
+                    self.b.op(OP_SIMD64, TY_I64, 3, d, b, a);
+                    return d;
+                }
+                _ => {}
+            }
+        }
         let (hi_m, lo_m, shift) = swar_masks(esz).expect("swar_cmp64 requires 1/2/4-byte lanes");
         let (lo, hi) = (self.konst(TY_I64, lo_m), self.konst(TY_I64, hi_m));
         match cmp {

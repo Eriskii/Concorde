@@ -120,10 +120,11 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
     let resolve_one = |b: u32,
                        locals: &mut Vec<[u32; 4]>,
                        out: &mut Vec<[u32; 3]>,
+                       nc: &mut scope::NameCache<64>,
                        mc: &mut paths::ModCache,
                        count_status: &mut u32|
      -> u32 {
-        if let Some(st) = bodies::body_paths_single_pass(&tab, arena, d0, crates, b, locals, out, mc) {
+        if let Some(st) = bodies::body_paths_single_pass(&tab, arena, d0, crates, b, locals, out, nc, mc) {
             return st;
         }
         let (mut m, mut o) = (Meter::default(), 0u32);
@@ -143,10 +144,11 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
             meters: Vec::new(),
         };
         let mut locals = Vec::new();
+        let mut nc = scope::NameCache::<64>::new();
         let mut mc = paths::ModCache::new();
         for &b in bodies {
             out.off.push(out.recs.len() as u32);
-            let st = resolve_one(b, &mut locals, &mut out.recs, &mut mc, &mut out.count_status);
+            let st = resolve_one(b, &mut locals, &mut out.recs, &mut nc, &mut mc, &mut out.count_status);
             out.status.push(st);
         }
         out.off.push(out.recs.len() as u32);
@@ -185,6 +187,7 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
     let next = std::sync::atomic::AtomicUsize::new(0);
     concorde_cpu::shared_pool().run(&|_| {
         let mut locals = Vec::new();
+        let mut nc = scope::NameCache::<64>::new();
         let mut mc = paths::ModCache::new();
         loop {
             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -200,7 +203,7 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
             let mut count_status = 0u32;
             for &b in &bodies[lo..hi] {
                 let before = recs.len();
-                let st = resolve_one(b, &mut locals, &mut recs, &mut mc, &mut count_status);
+                let st = resolve_one(b, &mut locals, &mut recs, &mut nc, &mut mc, &mut count_status);
                 lens.push((recs.len() - before) as u32);
                 status.push(st);
             }
@@ -710,6 +713,7 @@ mod tests {
             n_ext: 0,
         };
 
+        let mut nc = scope::NameCache::<64>::new();
         let mut mc = paths::ModCache::new();
         let mut locals_fast = Vec::new();
         let mut locals_ref = Vec::new();
@@ -723,6 +727,7 @@ mod tests {
                 body,
                 &mut locals_fast,
                 &mut out_fast,
+                &mut nc,
                 &mut mc,
             )
             .expect("single pass succeeds on valid body");
@@ -844,10 +849,11 @@ mod tests {
             n_ext: 0,
         };
 
+        let mut nc = scope::NameCache::<64>::new();
         let mut mc = paths::ModCache::new();
         let mut locals = Vec::new();
         let mut out = Vec::new();
-        let st = bodies::body_paths_single_pass(&tab, &arena, &d0, &crates, 2, &mut locals, &mut out, &mut mc)
+        let st = bodies::body_paths_single_pass(&tab, &arena, &d0, &crates, 2, &mut locals, &mut out, &mut nc, &mut mc)
             .expect("single pass succeeds");
         assert_eq!(st, 0);
         let x_res = out.iter().find(|p| p[0] == 12).expect("E_PATH X")[1];

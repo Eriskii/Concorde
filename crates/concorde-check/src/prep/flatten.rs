@@ -16,6 +16,17 @@ pub struct Flattener<'a> {
     /// nodes from `arena`, tokens from `toks`, and (for `DeferKind::Derive`) source bytes from `src` instead of
     /// `ex.arena`/`ex.toks`/`ex.src`.
     pub(crate) lazy: Option<(&'a Arena, &'a Toks, Option<&'a [u8]>)>,
+    /// Set during `emit` if any `async` closure was emitted (`finish_fn` skips `mark_async_closures` otherwise).
+    pub(crate) has_async_closure: bool,
+    /// Set during `emit` if any labeled loop or block was emitted (`finish_fn`/`flatten_const` skip `label_hygiene`
+    /// otherwise).
+    pub(crate) has_labeled: bool,
+}
+
+impl<'a> Flattener<'a> {
+    pub(crate) fn new(ex: &'a Expander, b: Body, inline_consts: bool) -> Self {
+        Self { ex, b, inline_consts, lazy: None, has_async_closure: false, has_labeled: false }
+    }
 }
 
 fn is_stmt(kind: u16) -> bool {
@@ -171,6 +182,30 @@ impl<'a> Flattener<'a> {
         Some(out)
     }
 
+    /// Zero-allocation helper: emits all sibling expansion roots starting at `root` whose parent is `i`.
+    fn emit_exp_roots_from(&mut self, i: usize, mut r: u32, parent: u32) {
+        let a = &self.ex.arena;
+        let a_len = a.len();
+        while r != NONE && (r as usize) < a_len && a.parent[r as usize] == i as u32 && a.size[r as usize] != 0 {
+            let next = r.saturating_add(a.size[r as usize]);
+            self.emit(r as usize, parent);
+            r = next;
+        }
+    }
+
+    /// Zero-allocation `exp_roots` + emit: returns `true` when `i` was expanded in `ex.exp_of`.
+    fn emit_exp_roots(&mut self, i: usize, parent: u32) -> bool {
+        if self.lazy.is_some() {
+            return false;
+        }
+        let Some(&e) = self.ex.exp_of.get(&(i as u32)) else {
+            return false;
+        };
+        let r = self.ex.expansions[e as usize].root;
+        self.emit_exp_roots_from(i, r, parent);
+        true
+    }
+
     /// The last statement emitted under `parent` from node `before` on becomes `STMT_SEMI` if it is an expression
     /// statement (the semicolon after a statement macro call).
     fn semi_last(&mut self, before: usize, parent: u32) {
@@ -201,6 +236,9 @@ impl<'a> Flattener<'a> {
         let toks = self.toks();
         let kd = a.kind(i);
         if kd == k::E_FOR && a.flags(i) & k::F_FOR_AWAIT != 0 {
+            if a.flags(i) & k::F_LABEL != 0 {
+                self.has_labeled = true;
+            }
             self.for_await(i, parent);
             return;
         }
@@ -225,9 +263,7 @@ impl<'a> Flattener<'a> {
             let me = self.b.push(kd, 0, path.map_or(NONE, |p| code(p.1)), parent, sp);
             self.b.old[me as usize] = i as u32;
             self.b.litval[me as usize] = path.and_then(|p| p.0).map_or(u64::MAX, |v| code(v) as u64);
-            for r in self.exp_roots(i).unwrap_or_default() {
-                self.emit(r, me);
-            }
+            self.emit_exp_roots_from(i, ex.expansions[e as usize].root, me);
             self.b.size[me as usize] = self.b.len() as u32 - me;
             return;
         }
@@ -236,47 +272,53 @@ impl<'a> Flattener<'a> {
             && kd == xk::E_MACRO
             && let Some(&e) = ex.exp_of.get(&(i as u32))
             && ex.macros.get(ex.expansions[e as usize].macro_id as usize).is_some_and(|m| m.builtin == BI_TYPE_ASCRIBE)
-            && let Some(&[cast]) = self.exp_roots(i).as_deref()
-            && a.kind(cast) == k::E_CAST
         {
-            let me = self.b.push(k::E_PAREN, k::F_ASCRIBE, NONE, parent, self.span(i));
-            self.b.old[me as usize] = cast as u32;
-            for c in a.children(cast) {
-                self.emit(c, me);
+            let r0 = ex.expansions[e as usize].root;
+            let single_cast = r0 != NONE
+                && (r0 as usize) < a.len()
+                && a.parent[r0 as usize] == i as u32
+                && a.size[r0 as usize] != 0
+                && a.kind(r0 as usize) == k::E_CAST
+                && {
+                    let r1 = r0.saturating_add(a.size[r0 as usize]);
+                    r1 == NONE || (r1 as usize) >= a.len() || a.parent[r1 as usize] != i as u32 || a.size[r1 as usize] == 0
+                };
+            if single_cast {
+                let cast = r0 as usize;
+                let me = self.b.push(k::E_PAREN, k::F_ASCRIBE, NONE, parent, self.span(i));
+                self.b.old[me as usize] = r0;
+                for c in a.children(cast) {
+                    self.emit(c, me);
+                }
+                self.b.size[me as usize] = self.b.len() as u32 - me;
+                return;
             }
-            self.b.size[me as usize] = self.b.len() as u32 - me;
-            return;
         }
         if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO) {
-            match self.exp_roots(i) {
-                Some(roots) => {
-                    let before = self.b.len();
-                    for r in roots {
-                        self.emit(r, parent);
-                    }
-                    // `m!(..);`: its last statement has the semicolon (rustc's `MacStmtStyle::Semicolon`), so an
-                    // expression there (`force_eval!(x + y);`, `unsafe { read_volatile(&$e) }`) is not `()`.
-                    if kd == xk::STMT_MACRO && a.flags(i) & k::F_STMT_SEMI != 0 {
-                        self.semi_last(before, parent);
-                    }
+            let before = self.b.len();
+            if self.emit_exp_roots(i, parent) {
+                // `m!(..);`: its last statement has the semicolon (rustc's `MacStmtStyle::Semicolon`), so an
+                // expression there (`force_eval!(x + y);`, `unsafe { read_volatile(&$e) }`) is not `()`.
+                if kd == xk::STMT_MACRO && a.flags(i) & k::F_STMT_SEMI != 0 {
+                    self.semi_last(before, parent);
                 }
-                None => {
-                    self.b.n_unexpanded += 1;
-                    let sp = self.span(i);
-                    let me = self.b.push(kd, a.flags(i), a.payload[i], parent, sp);
-                    self.b.old[me as usize] = if is_lazy { NONE } else { i as u32 };
-                }
+            } else {
+                self.b.n_unexpanded += 1;
+                let sp = self.span(i);
+                let me = self.b.push(kd, a.flags(i), a.payload[i], parent, sp);
+                self.b.old[me as usize] = if is_lazy { NONE } else { i as u32 };
             }
             return;
         }
         // A statement or an expression an attribute macro replaced (`concorde_expand::procmacro`, as the splice has it):
-        // its output in its place.
-        if (is_stmt(kd) || (k::E_LIT..=k::E_USE).contains(&kd))
-            && let Some(roots) = self.exp_roots(i)
+        // its output in its place. Guarded by `ex.body_attr_exps` (empty on >99.9% of builds) to avoid probing the
+        // multi-MiB `ex.exp_of` map on millions of plain statements and expressions.
+        if !is_lazy
+            && !ex.body_attr_exps.is_empty()
+            && (is_stmt(kd) || (k::E_LIT..=k::E_USE).contains(&kd))
+            && ex.body_attr_exps.contains(&(i as u32))
+            && self.emit_exp_roots(i, parent)
         {
-            for r in roots {
-                self.emit(r, parent);
-            }
             return;
         }
         // A block-local `const NAME: T = init;` inside an anonymous sig const (`ARRAY_LEN` / `CONST_ARG` / `DISCR`)
@@ -324,9 +366,7 @@ impl<'a> Flattener<'a> {
                 if ex.expansions[e as usize].macro_id == NONE {
                     self.b.n_items += 1;
                 }
-                for r in self.exp_roots(i).unwrap_or_default() {
-                    self.emit(r, parent);
-                }
+                self.emit_exp_roots_from(i, root, parent);
                 return;
             }
             // A statement before a skipped nested item in a block (`unsafe { return x; } fn parse() {}`, `loop { .. } fn
@@ -353,18 +393,29 @@ impl<'a> Flattener<'a> {
             if n_inner == 1
                 && let Some(c0) = inner
                 && a.kind(c0) == xk::E_MACRO
-                && let Some(roots) = self.exp_roots(c0)
-                && roots.iter().all(|&r| is_stmt(a.kind(r)) || is_item(a.kind(r)))
+                && let Some(&e) = ex.exp_of.get(&(c0 as u32))
             {
-                let before = self.b.len();
-                for r in roots {
-                    self.emit(r, parent);
+                let r0 = ex.expansions[e as usize].root;
+                let mut r = r0;
+                let mut all_stmt_or_item = true;
+                while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == c0 as u32 && a.size[r as usize] != 0
+                {
+                    let rk = a.kind(r as usize);
+                    if !is_stmt(rk) && !is_item(rk) {
+                        all_stmt_or_item = false;
+                        break;
+                    }
+                    r = r.saturating_add(a.size[r as usize]);
                 }
-                // The last statement of a `m!(..);` is a statement with a semicolon.
-                if kd == k::STMT_SEMI {
-                    self.semi_last(before, parent);
+                if all_stmt_or_item {
+                    let before = self.b.len();
+                    self.emit_exp_roots_from(c0, r0, parent);
+                    // The last statement of a `m!(..);` is a statement with a semicolon.
+                    if kd == k::STMT_SEMI {
+                        self.semi_last(before, parent);
+                    }
+                    return;
                 }
-                return;
             }
         }
         let sp = self.span(i);
@@ -374,9 +425,17 @@ impl<'a> Flattener<'a> {
             let c = ex.hyg.dollar_crate_macro(ctx).map_or(0, |m| ex.macros[m as usize].crate_id as u32);
             pl = concorde_resolve::consts::seg::DOLLAR | c;
         }
-        let me = self.b.push(kd, a.flags(i), pl, parent, sp);
+        let fl = a.flags(i);
+        let me = self.b.push(kd, fl, pl, parent, sp);
         self.b.tok[me as usize] = a.tok_lo[i];
         self.b.old[me as usize] = if is_lazy { NONE } else { i as u32 };
+        if kd == k::E_CLOSURE && fl & k::F_ASYNC != 0 {
+            self.has_async_closure = true;
+        } else if (matches!(kd, k::E_LOOP | k::E_WHILE | k::E_FOR) && fl & k::F_LABEL != 0)
+            || (kd == k::E_BLOCK && fl & k::F_BLOCK_LABEL != 0)
+        {
+            self.has_labeled = true;
+        }
         if kd == k::E_TUPLE_FIELD {
             let tok = a.payload[i];
             let bytes = self.src_text(toks.lo[tok as usize], toks.hi[tok as usize]);
@@ -498,12 +557,10 @@ impl<'a> Flattener<'a> {
         self.b.size[me as usize] = self.b.len() as u32 - me;
         // Macro-generated invisible parens (`vec![ #[cfg(false)] expr ]` -> `[ ($x) ]`) or statements whose
         // expression was stripped by `#[cfg]` must not leave a 0-child `E_PAREN` / `STMT_EXPR` / `STMT_SEMI` behind.
-        let drop_empty = match kd {
-            k::E_PAREN | k::STMT_EXPR => true,
-            k::STMT_SEMI => a.children(i).any(|c| a.kind(c) != k::ATTR),
-            _ => false,
-        };
-        if drop_empty && !self.b.children(me).any(|c| self.b.kind[c as usize] != k::ATTR) {
+        if matches!(kd, k::E_PAREN | k::STMT_EXPR | k::STMT_SEMI)
+            && !self.b.children(me).any(|c| self.b.kind[c as usize] != k::ATTR)
+            && (kd != k::STMT_SEMI || a.children(i).any(|c| a.kind(c) != k::ATTR))
+        {
             self.b.truncate(me as usize);
         }
     }
@@ -562,7 +619,15 @@ fn emit_fn_header(f: &mut Flattener<'_>, fnode: u32) {
     }
 }
 
-fn finish_fn(ex: &Expander, toks: &Toks, fnode: u32, body_start: u32, b: &mut Body) {
+fn finish_fn(
+    ex: &Expander,
+    toks: &Toks,
+    fnode: u32,
+    body_start: u32,
+    has_async_closure: bool,
+    has_labeled: bool,
+    b: &mut Body,
+) {
     b.size[0] = b.len() as u32;
     // The body of an `async fn` (a `gen fn`) is an `async move` (`gen move`) block: it moves the parameters in
     // (`coroutine.rs`).
@@ -570,14 +635,18 @@ fn finish_fn(ex: &Expander, toks: &Toks, fnode: u32, body_start: u32, b: &mut Bo
     if fl != 0 && (body_start as usize) < b.len() && b.kind[body_start as usize] == k::E_BLOCK {
         b.flags[body_start as usize] |= fl | k::F_MOVE;
     }
-    mark_async_closures(b);
-    label_hygiene(toks, b);
+    if has_async_closure {
+        mark_async_closures(b);
+    }
+    if has_labeled {
+        label_hygiene(toks, b);
+    }
 }
 
 fn flatten_fn_inner(ex: &Expander, fnode: u32, def: u32, body_cap: usize, lazy: Option<&LazyBody>, root: usize) -> Body {
     let params = ex.arena.children(fnode as usize).find(|&c| ex.arena.kind(c) == k::PARAMS);
     let extra = params.map_or(0, |p| ex.arena.size[p] as usize);
-    let mut f = Flattener { ex, b: body_with_cap(def, body_cap + extra), inline_consts: false, lazy: None };
+    let mut f = Flattener::new(ex, body_with_cap(def, body_cap + extra), false);
     emit_fn_header(&mut f, fnode);
     let body = f.b.len() as u32;
     let toks = lazy.and_then(|lb| lb.toks.as_ref()).unwrap_or(&ex.toks);
@@ -585,7 +654,7 @@ fn flatten_fn_inner(ex: &Expander, fnode: u32, def: u32, body_cap: usize, lazy: 
         f.lazy = Some((&lb.arena, toks, lb.src.as_deref()));
     }
     f.emit(root, 0);
-    finish_fn(ex, toks, fnode, body, &mut f.b);
+    finish_fn(ex, toks, fnode, body, f.has_async_closure, f.has_labeled, &mut f.b);
     f.b
 }
 
@@ -797,7 +866,7 @@ fn flatten_const_inner(
     root: usize,
 ) -> Body {
     let inline_consts = matches!(ex.arena.kind(leaf as usize), k::ARRAY_LEN | k::CONST_ARG | k::DISCR);
-    let mut f = Flattener { ex, b: body_with_cap(def, cap), inline_consts, lazy: None };
+    let mut f = Flattener::new(ex, body_with_cap(def, cap), inline_consts);
     let sp = f.span(item as usize);
     f.b.push(k::FN, 0, ex.arena.payload[item as usize], NONE, sp);
     let pn = f.b.push(k::PARAMS, 0, NONE, 0, sp);
@@ -812,7 +881,9 @@ fn flatten_const_inner(
     f.b.size[st as usize] = f.b.len() as u32 - st;
     f.b.size[blk as usize] = f.b.len() as u32 - blk;
     f.b.size[0] = f.b.len() as u32;
-    label_hygiene(toks, &mut f.b);
+    if f.has_labeled {
+        label_hygiene(toks, &mut f.b);
+    }
     f.b
 }
 
@@ -908,19 +979,19 @@ mod tests {
         ex.dead[dead_only] = 1;
         ex.dead[dead_st] = 1;
 
-        let mut f1 = Flattener { ex: &ex, b: Body::default(), inline_consts: false, lazy: None };
+        let mut f1 = Flattener::new(&ex, Body::default(), false);
         f1.emit(arr, NONE);
         assert_eq!(f1.b.kid_list(0).len(), 1, "only the live parenthesized element should remain");
         let kept_paren = f1.b.kid_list(0)[0];
         assert_eq!(f1.b.kind[kept_paren as usize], k::E_PAREN);
         assert_eq!(f1.b.kid_list(kept_paren).len(), 1);
 
-        let mut f2 = Flattener { ex: &ex, b: Body::default(), inline_consts: false, lazy: None };
+        let mut f2 = Flattener::new(&ex, Body::default(), false);
         f2.emit(arr_empty, NONE);
         assert_eq!(f2.b.kind[0], k::E_ARRAY);
         assert!(f2.b.kid_list(0).is_empty(), "single cfg-stripped element must flatten to empty []");
 
-        let mut f3 = Flattener { ex: &ex, b: Body::default(), inline_consts: false, lazy: None };
+        let mut f3 = Flattener::new(&ex, Body::default(), false);
         f3.emit(blk, NONE);
         assert_eq!(f3.b.kind[0], k::E_BLOCK);
         assert!(f3.b.kid_list(0).is_empty(), "stmt wrapping cfg-stripped paren must be omitted");
@@ -1032,7 +1103,7 @@ mod tests {
             arena: a,
             crates: vec![],
         });
-        let mut f = Flattener { ex: &ex, b: Body::default(), inline_consts: false, lazy: None };
+        let mut f = Flattener::new(&ex, Body::default(), false);
         f.emit(blk, NONE);
 
         let stmts = f.b.kid_list(0);
@@ -1180,5 +1251,72 @@ pub fn user_macro_type_err() {
                 "{bad} must report a TypeError (not be silently dropped), got {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn flattener_body_attr_exps_and_fused_flags_match_full_passes() {
+        let mut a = Arena::default();
+        let file = push_arena(&mut a, k::FILE, 0, NONE);
+        let blk = push_arena(&mut a, k::E_BLOCK, 0, file as u32);
+        let st_replaced = push_arena(&mut a, k::STMT_SEMI, 0, blk as u32);
+        let _orig_lit = push_arena(&mut a, k::E_LIT, 0, st_replaced as u32);
+        close_arena(&mut a, st_replaced);
+        let st_plain = push_arena(&mut a, k::STMT_EXPR, 0, blk as u32);
+        let cl = push_arena(&mut a, k::E_CLOSURE, k::F_ASYNC, st_plain as u32);
+        let cl_blk = push_arena(&mut a, k::E_BLOCK, k::F_BLOCK_LABEL, cl as u32);
+        close_arena(&mut a, cl_blk);
+        close_arena(&mut a, cl);
+        close_arena(&mut a, st_plain);
+        close_arena(&mut a, blk);
+        close_arena(&mut a, file);
+        // Expansion attached outside `file` with parent `st_replaced`.
+        let repl_st = push_arena(&mut a, k::STMT_LET, 0, st_replaced as u32);
+        close_arena(&mut a, repl_st);
+
+        let mut ex = Expander::new(ExpandInput {
+            toks: Toks::default(),
+            src: Source::new(vec![]),
+            syms: Symbols::new(vec![], vec![]),
+            arena: a,
+            crates: vec![],
+        });
+        ex.expansions.push(concorde_expand::driver::Exp {
+            node: st_replaced as u32,
+            macro_id: NONE,
+            lo: 0,
+            hi: 0,
+            root: repl_st as u32,
+            arm: 0,
+            ctx_base: 0,
+            args: (0, 0),
+        });
+        ex.exp_of.insert(st_replaced as u32, 0);
+        ex.body_attr_exps.insert(st_replaced as u32);
+
+        let mut f = Flattener::new(&ex, Body::default(), false);
+        f.emit(blk, NONE);
+        assert!(f.has_async_closure, "async closure must set has_async_closure");
+        assert!(f.has_labeled, "labeled block must set has_labeled");
+        assert!(f.b.kind.contains(&k::STMT_LET), "body_attr_exps entry must emit replacement STMT_LET");
+        assert!(!f.b.kind.contains(&k::STMT_SEMI), "replaced STMT_SEMI must not be emitted");
+
+        // Plain body with neither async closure nor labeled loop/block leaves both flags false.
+        let mut a2 = Arena::default();
+        let b2 = push_arena(&mut a2, k::E_BLOCK, 0, NONE);
+        let s2 = push_arena(&mut a2, k::STMT_EXPR, 0, b2 as u32);
+        let _p2 = push_arena(&mut a2, k::E_PATH, 0, s2 as u32);
+        close_arena(&mut a2, s2);
+        close_arena(&mut a2, b2);
+        let ex2 = Expander::new(ExpandInput {
+            toks: Toks::default(),
+            src: Source::new(vec![]),
+            syms: Symbols::new(vec![], vec![]),
+            arena: a2,
+            crates: vec![],
+        });
+        let mut f2 = Flattener::new(&ex2, Body::default(), false);
+        f2.emit(b2, NONE);
+        assert!(!f2.has_async_closure);
+        assert!(!f2.has_labeled);
     }
 }

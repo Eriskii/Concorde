@@ -118,7 +118,9 @@ fn is_barrier(inst: &MInst, slot_offs: &[u32]) -> bool {
         | MInst::AtomicCas { .. }
         | MInst::Fence { .. }
         | MInst::IntOvf { .. }
-        | MInst::LdpPost { .. } => true,
+        | MInst::LdpPost { .. }
+        | MInst::LdrPost { .. }
+        | MInst::StrPost { .. } => true,
         // Guard against out-of-range offsets whose `emit_a64` expansion clobbers implicit scratch GPRs (`x15..x17`).
         MInst::LdrImm { size, off, .. }
         | MInst::StrImm { size, off, .. }
@@ -184,6 +186,8 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
             if class == RegClass::Gpr {
                 use_gpr(src);
                 def_gpr(dst);
+                // Apple Silicon frontend register-renamer eliminates GPR-to-GPR `mov` in 0 execution cycles.
+                lat = 0;
             } else {
                 use_fpr(src);
                 def_fpr(dst);
@@ -207,7 +211,8 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
             } else {
                 use_fpr(src);
             }
-            mem = MemAccess::SpFixed { off: off as i32, len: mem_bytes(size), is_store: true, is_spill: false };
+            // Outgoing call-arg slots `[sp + 0 .. sp + out_args)` never escape before the call -> disjoint from heap!
+            mem = MemAccess::SpFixed { off: off as i32, len: mem_bytes(size), is_store: true, is_spill: true };
             pipe = Pipe::Store;
         }
         MInst::AluShift { dst, lhs, rhs, .. } | MInst::AddExt { dst, lhs, rhs, .. } => {
@@ -579,6 +584,8 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
         | MInst::AtomicCas { .. }
         | MInst::Fence { .. }
         | MInst::LdpPost { .. }
+        | MInst::LdrPost { .. }
+        | MInst::StrPost { .. }
         | MInst::Jump(_)
         | MInst::BCond { .. }
         | MInst::Cbz { .. }
@@ -627,11 +634,12 @@ fn mem_may_alias(a: MemAccess, b: MemAccess, same_base_unmodified: bool) -> bool
     }
 }
 
-/// Schedules a single barrier-free instruction slice `window` (`len in 4..=MAX_WINDOW`) in place using
-/// critical-path-first Apple Silicon list scheduling.
-fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32) {
+/// Schedules a single barrier-free instruction slice `window` (`len in 3..=MAX_WINDOW`) in place using
+/// critical-path-first Apple Silicon list scheduling, prioritizing loads/ops feeding `tail_use_gprs` (the
+/// immediately-following branch/cmp/call/ret barrier) to hide 3–4 cycle L1D load-use stalls.
+fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32, tail_use_gprs: u32) {
     let n = window.len();
-    if n <= 3 {
+    if n <= 2 {
         return;
     }
 
@@ -706,9 +714,12 @@ fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32) {
     }
 
     // Compute critical-path height `height[i]` from DAG sinks (backward pass).
+    // Give any final producer of a GPR read by the immediately-following barrier (`cmp`/`cbz`/`tbz`/`call`/`ret`)
+    // a `+2` critical-path boost so branch-feeding loads hoist to the very top of the window!
     let mut height = [0u16; MAX_WINDOW];
     for i in (0..n).rev() {
-        let mut h = info[i].lat;
+        let tail_boost = if (info[i].gpr_def & tail_use_gprs) != 0 && raw_mask[i] == 0 { 2 } else { 0 };
+        let mut h = info[i].lat.saturating_add(tail_boost);
         let mut m = succ_mask[i];
         while m != 0 {
             let j = m.trailing_zeros() as usize;
@@ -848,7 +859,40 @@ fn is_pinned_bcond_setter(insts: &[MInst], i: usize) -> bool {
         )
 }
 
-/// Schedules all non-cold blocks (`insts.len() >= 6`) of `mf` for Apple Silicon out-of-order execution.
+/// Extracts physical GPRs read by the barrier/pinned-setter instruction immediately following a scheduling window.
+#[inline]
+fn tail_barrier_use_gprs(inst: &MInst) -> u32 {
+    let mut m = 0u32;
+    let mut add = |v: VReg| {
+        if v.is_phys() && v.phys_num() < 31 {
+            m |= 1u32 << v.phys_num();
+        }
+    };
+    match *inst {
+        MInst::Cbz { reg, .. }
+        | MInst::Tbz { reg, .. }
+        | MInst::CmpImm { lhs: reg, .. }
+        | MInst::TstImm { lhs: reg, .. }
+        | MInst::AddSubImmFlags { lhs: reg, .. } => add(reg),
+        MInst::CmpReg { lhs, rhs, .. }
+        | MInst::TstReg { lhs, rhs, .. }
+        | MInst::AddSubFlags { lhs, rhs, .. } => {
+            add(lhs);
+            add(rhs);
+        }
+        MInst::Ret { ret_gpr_mask, .. } => m |= ret_gpr_mask as u32,
+        MInst::Call { target, arg_gpr_mask, .. } | MInst::TailCall { target, arg_gpr_mask, .. } => {
+            if let MCallTarget::Indirect(r) = target {
+                add(r);
+            }
+            m |= arg_gpr_mask as u32;
+        }
+        _ => {}
+    }
+    m
+}
+
+/// Schedules all non-cold blocks (`insts.len() >= 4`) of `mf` for Apple Silicon out-of-order execution.
 pub fn schedule_func(mf: &mut MFunc) {
     // Compute `slots_end`: upper byte bound of all `SsaFn::slots` (everything `>= slots_end` is a private spill slot!).
     let mut slots_end = mf.out_args.next_multiple_of(8) as i32;
@@ -863,7 +907,7 @@ pub fn schedule_func(mf: &mut MFunc) {
 
     let slot_offs = &mf.slot_offs;
     for blk in &mut mf.blocks {
-        if blk.is_cold || blk.insts.len() < 6 {
+        if blk.is_cold || blk.insts.len() < 4 {
             continue;
         }
         let len = blk.insts.len();
@@ -881,8 +925,9 @@ pub fn schedule_func(mf: &mut MFunc) {
             {
                 hi += 1;
             }
-            if hi - lo >= 4 {
-                schedule_window(&mut blk.insts[lo..hi], slot_offs, slots_end);
+            if hi - lo >= 3 {
+                let tail_uses = blk.insts.get(hi).map_or(0, tail_barrier_use_gprs);
+                schedule_window(&mut blk.insts[lo..hi], slot_offs, slots_end, tail_uses);
             }
             lo = hi;
         }
@@ -1041,5 +1086,74 @@ mod tests {
             "disjoint private spill load should hoist ahead of unrelated stores & aliasing load: {:?}",
             mf.blocks[0].insts
         );
+    }
+
+    #[test]
+    fn wave90_sched_a64_hides_load_use_in_small_5insn_branch_block_and_across_stack_arg() {
+        let x0 = VReg::phys(0);
+        let x1 = VReg::phys(1);
+        let x2 = VReg::phys(2);
+        let x3 = VReg::phys(3);
+        let x4 = VReg::phys(4);
+
+        // 5-instruction hot block: `add; add; ldr x4, [x0]; cmp x4, #0; b.eq exit` ->
+        // `ldr x4, [x0]` feeds the tail `cmp+b.eq` barrier and MUST hoist to pos 0 ahead of both `add`s!
+        let mut mf = MFunc {
+            func_id: 0,
+            blocks: vec![
+                MBlock {
+                    insts: vec![
+                        MInst::AddSubImm { dst: x2, is64: true, is_sub: false, lhs: x1, imm12: 7, shift12: false },
+                        MInst::AddSubImm { dst: x3, is64: true, is_sub: false, lhs: x2, imm12: 11, shift12: false },
+                        MInst::LdrImm { dst: x4, size: MemSize::U64, base: x0, off: 0 },
+                        MInst::CmpImm { is64: true, lhs: x4, imm12: 0, is_cmn: false },
+                        MInst::BCond { cond: Cond::Eq, target: 1 },
+                    ],
+                    succs: vec![1],
+                    loop_depth: 1,
+                    is_cold: false,
+                },
+                MBlock {
+                    insts: vec![
+                        MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x3, rhs: x4, shift: ShiftKind::Lsl, amt: 0 },
+                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                    ],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+            ],
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+
+        schedule_func(&mut mf);
+        assert!(
+            matches!(mf.blocks[0].insts[0], MInst::LdrImm { dst, .. } if dst == x4),
+            "5-insn hot block must hoist branch-feeding LdrImm to index 0: {:?}",
+            mf.blocks[0].insts
+        );
+        // `cmp + b.eq` must stay atomically pinned at indices [3, 4]!
+        assert!(matches!(mf.blocks[0].insts[3], MInst::CmpImm { .. }));
+        assert!(matches!(mf.blocks[0].insts[4], MInst::BCond { .. }));
+
+        let nf = emit_mfunc(&mf).expect("emit_mfunc");
+        let mut jit = load_native_jit("_w90_sched_5insn", nf);
+        for (mem_v, b) in [(0i64, 5i64), (100i64, 5i64)] {
+            let slot = [mem_v];
+            let got = jit.call_i64(sym_hash("_w90_sched_5insn"), slot.as_ptr() as i64, b).unwrap();
+            assert_eq!(got, b + 7 + 11 + mem_v);
+        }
     }
 }

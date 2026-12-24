@@ -26,93 +26,98 @@ pub struct Tait {
     pub definer: u32,
     /// All fns carrying `#[define_opaque(Alias)]` (or the sibling `ASSOC_FN` for an ATPIT).
     pub definers: Vec<u32>,
-    /// True for an associated-type `impl Trait` (`dk::ASSOC_TY` inside `dk::IMPL`).
-    pub is_assoc: bool,
 }
 
 /// The aliases, per-def header `w.ty_of` users, and per-def `where`/generic predicate users; a scan of the arena, the
 /// resolver's header paths and the tokens around the defining fns, so it can run before the tables exist.
 pub type Sites = (Vec<Tait>, Vec<(u32, Vec<u32>)>, Vec<(u32, Vec<u32>)>);
 
-pub fn tait_sites(dump: &Dump<'_>) -> Sites {
+/// Raw TAIT/ATPIT def discovered during the fused single-pass def scan (`tail::collect_def_sites`):
+/// `(def_id, parent_def, name_sym, outermost TY_IMPL leaves, is_assoc_ty)`.
+pub(super) type RawTait = (u32, u32, u32, Vec<u32>, bool);
+
+/// Finishes TAIT/ATPIT site resolution from the pre-collected `raw` TAIT aliases.
+pub(super) fn finish_tait_sites(dump: &Dump<'_>, raw: Vec<RawTait>) -> Sites {
+    if raw.is_empty() {
+        return (vec![], vec![], vec![]);
+    }
     let r = dump.r;
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let (pnode, pres) = (&r.pnode.as_slice()[..n_paths], &r.pres.as_slice()[..n_paths]);
     let paths = PathRes { nodes: pnode, res: pres };
     let parent = dump.c.parsed.ast.parent.as_slice();
     let size = dump.c.parsed.ast.size.as_slice();
-
-    let mut taits = vec![];
-    for def in &dump.defs {
-        if def.node == NONE {
+    // Single O(N) bucketed pass over `dump.defs` instead of O(T * N) per TAIT/ATPIT.
+    let mut mod_parents: concorde_cpu::FxSet<u32> = concorde_cpu::FxSet::default();
+    let mut impl_parents: concorde_cpu::FxSet<u32> = concorde_cpu::FxSet::default();
+    for &(_, p, _, _, is_assoc) in &raw {
+        if is_assoc {
+            impl_parents.insert(p);
+        } else {
+            mod_parents.insert(p);
+        }
+    }
+    let mut mod_fns: concorde_cpu::FxMap<u32, Vec<(u32, u32)>> = concorde_cpu::FxMap::default();
+    let mut impl_fns: concorde_cpu::FxMap<u32, Vec<u32>> = concorde_cpu::FxMap::default();
+    for f in &dump.defs {
+        if f.node == NONE || !matches!(f.kind, dk::FN | dk::ASSOC_FN) {
             continue;
         }
-        if def.kind == dk::TY_ALIAS {
-            let mut leaves = vec![];
-            impl_nodes(dump, def.node, &mut leaves);
-            if leaves.is_empty() {
-                continue;
+        if f.kind == dk::ASSOC_FN && impl_parents.contains(&f.parent) {
+            impl_fns.entry(f.parent).or_default().push(f.id);
+        }
+        if !mod_parents.is_empty() {
+            if mod_parents.contains(&f.parent) {
+                mod_fns.entry(f.parent).or_default().push((f.id, f.node));
+            } else if f.parent != NONE
+                && dump.defs[f.parent as usize].kind == dk::IMPL
+                && mod_parents.contains(&dump.defs[f.parent as usize].parent)
+            {
+                mod_fns.entry(dump.defs[f.parent as usize].parent).or_default().push((f.id, f.node));
             }
-            let name = dump.sym(def.name);
-            let definers: Vec<u32> = dump
-                .defs
+        }
+    }
+    let mut taits = Vec::with_capacity(raw.len());
+    let mut ty_alias_set: concorde_cpu::FxSet<u32> = concorde_cpu::FxSet::default();
+    for (id, parent_def, name_sym, leaves, is_assoc) in raw {
+        if !is_assoc {
+            let name = dump.sym(name_sym);
+            let definers: Vec<u32> = mod_fns
+                .get(&parent_def)
+                .map_or(&[][..], Vec::as_slice)
                 .iter()
-                .filter(|f| {
-                    matches!(f.kind, dk::FN | dk::ASSOC_FN)
-                        && f.node != NONE
-                        && (f.parent == def.parent
-                            || (f.parent != NONE
-                                && dump.defs[f.parent as usize].kind == dk::IMPL
-                                && dump.defs[f.parent as usize].parent == def.parent))
-                })
-                .filter(|f| defines(dump, f.node, &name))
-                .map(|f| f.id)
+                .filter(|&&(_, fnode)| defines(dump, fnode, &name))
+                .map(|&(fid, _)| fid)
                 .collect();
-            // Prefer a definer whose return type directly mentions `def.id` (e.g. `erase_val<T> -> Erased<T>` over
+            // Prefer a definer whose return type directly mentions `id` (e.g. `erase_val<T> -> Erased<T>` over
             // `restore_val<T>(erased_value: Erased<T>) -> T`) so lowering reveals from its return type.
             let definer = definers
                 .iter()
                 .copied()
-                .find(|&fid| fn_ret_mentions_def(dump, &paths, size, dump.defs[fid as usize].node, def.id))
+                .find(|&fid| fn_ret_mentions_def(dump, &paths, size, dump.defs[fid as usize].node, id))
                 .or_else(|| definers.first().copied())
                 .unwrap_or(NONE);
-            taits.push(Tait { alias: def.id, leaves, definer, definers, is_assoc: false });
-        } else if def.kind == dk::ASSOC_TY
-            && def.parent != NONE
-            && dump.defs[def.parent as usize].kind == dk::IMPL
-        {
-            let mut leaves = vec![];
-            impl_nodes(dump, def.node, &mut leaves);
-            if leaves.is_empty() {
-                continue;
-            }
-            let sibs: Vec<u32> = dump
-                .defs
-                .iter()
-                .filter(|f| f.kind == dk::ASSOC_FN && f.parent == def.parent && f.node != NONE)
-                .map(|f| f.id)
-                .collect();
+            ty_alias_set.insert(id);
+            taits.push(Tait { alias: id, leaves, definer, definers });
+        } else {
+            let sibs = impl_fns.get(&parent_def).map_or(&[][..], Vec::as_slice);
             let definer = sibs
                 .iter()
                 .copied()
-                .find(|&fid| fn_ret_mentions_sym(dump, size, dump.defs[fid as usize].node, def.name))
+                .find(|&fid| fn_ret_mentions_sym(dump, size, dump.defs[fid as usize].node, name_sym))
                 .or_else(|| sibs.first().copied())
                 .unwrap_or(NONE);
             let definers = if definer != NONE { vec![definer] } else { vec![] };
-            taits.push(Tait { alias: def.id, leaves, definer, definers, is_assoc: true });
+            taits.push(Tait { alias: id, leaves, definer, definers });
         }
     }
-    if taits.is_empty() {
-        return (taits, vec![], vec![]);
-    }
-    let has_ty_alias = taits.iter().any(|t| !t.is_assoc);
-    if !has_ty_alias {
+    if ty_alias_set.is_empty() {
         return (taits, vec![], vec![]);
     }
     let mut users: Vec<(u32, u32)> = vec![];
     let mut pred_users: Vec<(u32, u32)> = vec![];
     for (j, &rs) in pres.iter().enumerate() {
-        if res::class(rs) != res::DEF || !taits.iter().any(|t| !t.is_assoc && t.alias == res::payload(rs)) {
+        if res::class(rs) != res::DEF || !ty_alias_set.contains(&res::payload(rs)) {
             continue;
         }
         // Up to the def whose header or `where`/generics clause holds the path (not through a body or `impl Trait`).

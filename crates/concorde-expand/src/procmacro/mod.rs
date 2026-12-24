@@ -432,7 +432,7 @@ impl crate::driver::Expander {
                 ctx_base: ctxs[j],
                 args: (0, 0),
             });
-            self.exp_of.insert(root, idx);
+            self.insert_exp_of(root, idx);
             if lo < hi {
                 parse_starts.push(lo as u32);
                 parse_map.push(j);

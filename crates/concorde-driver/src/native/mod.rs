@@ -145,12 +145,24 @@ pub(super) fn parse_link_framework_attrs(toks: &[String]) -> Vec<String> {
     out
 }
 
+/// Insertion bucket in [`NativeLibs`], preserving exact `LC_LOAD_DYLIB` order (`Dylib`s -> `Framework`s -> `Archive`
+/// wrappers) even when `extend_for_target` appends extra `#[link]` libraries discovered during lowering.
+#[derive(Clone, Copy)]
+enum InsertAt {
+    Dylib,
+    Framework,
+    Archive,
+}
+
 /// The native libraries and frameworks of a program, in bind-ordinal order (2, 3, ..), and what each exports.
 #[derive(Default)]
 pub struct NativeLibs {
     /// Install names (`LC_LOAD_DYLIB` paths).
     pub paths: Vec<String>,
     exports: Vec<Exports>,
+    n_dylibs: usize,
+    n_non_archive: usize,
+    archive_dirs: Vec<std::path::PathBuf>,
 }
 
 pub(super) enum Exports {
@@ -188,6 +200,25 @@ impl NativeLibs {
         framework_dirs: &[String],
     ) -> Result<NativeLibs, String> {
         let mut out = NativeLibs::default();
+        let _ = out.extend_for_target(target, names, dirs, frameworks, framework_dirs)?;
+        Ok(out)
+    }
+
+    /// Extends an already-resolved `NativeLibs` (built overlapped with `lower_all`) with any extra `#[link]` libraries
+    /// discovered during lowering while preserving exact `LC_LOAD_DYLIB` ordering (`dylibs -> frameworks -> archives`).
+    /// Returns `Ok(false)` only if an extra static archive shares a directory with a previously bundled archive group
+    /// (signaling the caller to rebuild via `find_for_target` so sibling archives bundle into one wrapper dylib).
+    pub fn extend_for_target(
+        &mut self,
+        target: concorde_load::TargetSpec,
+        names: &[String],
+        dirs: &[String],
+        frameworks: &[String],
+        framework_dirs: &[String],
+    ) -> Result<bool, String> {
+        if names.is_empty() && frameworks.is_empty() {
+            return Ok(true);
+        }
         let cpu = mach_cpu_type(target.arch);
         let clang_arch = match target.arch {
             concorde_load::Arch::Aarch64 => "arm64",
@@ -202,12 +233,15 @@ impl NativeLibs {
         for name in names.iter().filter(|n| !is_system_lib(n)) {
             let found = find_static_archives(name, dirs);
             if found.is_empty() {
-                out.add_dylib(name, dirs, host, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
+                self.add_dylib(name, dirs, host, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
             } else {
                 // Group sibling archives in the same build output directory (e.g. `luau-build/libluau*.a`) so they
                 // link into one wrapper dylib and resolve direct intra-project `arm64_adrp_lo12` data fixups cleanly.
                 for canon in found {
                     let dir = canon.parent().map(Path::to_path_buf).unwrap_or_default();
+                    if self.archive_dirs.contains(&dir) {
+                        return Ok(false);
+                    }
                     if let Some((_, group)) = archive_groups.iter_mut().find(|(d, _)| *d == dir) {
                         if !group.contains(&canon) {
                             group.push(canon);
@@ -219,23 +253,57 @@ impl NativeLibs {
             }
         }
         for name in frameworks {
-            out.add_framework(name, framework_dirs, dirs, host, cpu, tbd_target, &mut tbd_cache)?;
+            self.add_framework(name, framework_dirs, dirs, host, cpu, tbd_target, &mut tbd_cache)?;
         }
-        // Pass 2: link grouped static archives into cached `.concorde.dylib` wrappers.
-        for (_, group) in archive_groups {
-            out.add_on_disk(static_archives_to_dylib(&group, clang_arch)?, false, cpu)?;
+        // Pass 2: link grouped static archives into cached `.concorde.dylib` wrappers (in parallel when > 1 group,
+        // inserting in deterministic `archive_groups` order so `LC_LOAD_DYLIB` ordinals are bit-exact).
+        let built: Vec<(std::path::PathBuf, Result<String, String>)> = if archive_groups.len() <= 1 {
+            archive_groups
+                .into_iter()
+                .map(|(dir, group)| (dir, static_archives_to_dylib(&group, clang_arch)))
+                .collect()
+        } else {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = archive_groups
+                    .into_iter()
+                    .map(|(dir, group)| sc.spawn(move || (dir, static_archives_to_dylib(&group, clang_arch))))
+                    .collect();
+                hs.into_iter().map(|h| h.join().expect("static_archives_to_dylib worker panicked")).collect()
+            })
+        };
+        for (dir, res) in built {
+            self.add_on_disk(res?, false, cpu, InsertAt::Archive)?;
+            self.archive_dirs.push(dir);
         }
-        Ok(out)
+        Ok(true)
     }
 
-    fn push_image(&mut self, path: String, exports: Exports) {
-        if !self.paths.contains(&path) {
-            self.paths.push(path);
-            self.exports.push(exports);
+    fn push_image(&mut self, path: String, exports: Exports, bucket: InsertAt) {
+        if self.paths.contains(&path) {
+            return;
+        }
+        match bucket {
+            InsertAt::Dylib => {
+                let at = self.n_dylibs;
+                self.paths.insert(at, path);
+                self.exports.insert(at, exports);
+                self.n_dylibs += 1;
+                self.n_non_archive += 1;
+            }
+            InsertAt::Framework => {
+                let at = self.n_non_archive;
+                self.paths.insert(at, path);
+                self.exports.insert(at, exports);
+                self.n_non_archive += 1;
+            }
+            InsertAt::Archive => {
+                self.paths.push(path);
+                self.exports.push(exports);
+            }
         }
     }
 
-    fn add_on_disk(&mut self, path: String, fallback_dlopen: bool, cpu: u32) -> Result<(), String> {
+    fn add_on_disk(&mut self, path: String, fallback_dlopen: bool, cpu: u32, bucket: InsertAt) -> Result<(), String> {
         if self.paths.contains(&path) {
             return Ok(());
         }
@@ -246,7 +314,7 @@ impl NativeLibs {
                 .map(|(_, e)| e)
                 .ok_or_else(|| format!("{path}: no export trie and dlopen failed"))?,
         };
-        self.push_image(path, exports);
+        self.push_image(path, exports, bucket);
         Ok(())
     }
 
@@ -256,12 +324,13 @@ impl NativeLibs {
         sdk: &Path,
         tbd_target: &str,
         tbd_cache: &mut TbdCache,
+        bucket: InsertAt,
         fallback_install: impl FnOnce() -> String,
     ) -> bool {
         if p.is_file()
             && let Some((install, syms)) = load_tbd_exports_cached(p, sdk, tbd_target, tbd_cache)
         {
-            self.push_image(install.unwrap_or_else(fallback_install), Exports::Trie(syms));
+            self.push_image(install.unwrap_or_else(fallback_install), Exports::Trie(syms), bucket);
             return true;
         }
         false
@@ -280,11 +349,11 @@ impl NativeLibs {
     ) -> Result<(), String> {
         let file = if name.ends_with(".dylib") { name.to_string() } else { format!("lib{name}.dylib") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&file)).find(|p| p.is_file()) {
-            return self.add_on_disk(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(), false, cpu);
+            return self.add_on_disk(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(), false, cpu, InsertAt::Dylib);
         }
         let archive_file = if name.ends_with(".a") { name.to_string() } else { format!("lib{name}.a") };
         if let Some(p) = dirs.iter().map(|d| Path::new(d).join(&archive_file)).find(|p| p.is_file()) {
-            return self.add_on_disk(static_archives_to_dylib(&[p], clang_arch)?, false, cpu);
+            return self.add_on_disk(static_archives_to_dylib(&[p], clang_arch)?, false, cpu, InsertAt::Archive);
         }
         if host {
             let mut cands = vec![format!("/usr/lib/{file}")];
@@ -296,10 +365,10 @@ impl NativeLibs {
                     return Ok(());
                 }
                 if Path::new(cand).is_file() {
-                    return self.add_on_disk(cand.clone(), false, cpu);
+                    return self.add_on_disk(cand.clone(), false, cpu, InsertAt::Dylib);
                 }
                 if let Some((canon, exports)) = dlopen_shared(cand)? {
-                    self.push_image(canon, exports);
+                    self.push_image(canon, exports, InsertAt::Dylib);
                     return Ok(());
                 }
             }
@@ -309,7 +378,7 @@ impl NativeLibs {
                 let stem = name.strip_suffix(".dylib").unwrap_or(name);
                 let stem = stem.strip_prefix("lib").unwrap_or(stem);
                 for rel in [format!("usr/lib/lib{stem}.tbd"), format!("usr/lib/lib{stem}.A.tbd")] {
-                    if self.add_tbd(&sdk.join(&rel), sdk, tbd_target, tbd_cache, || format!("/usr/lib/{file}")) {
+                    if self.add_tbd(&sdk.join(&rel), sdk, tbd_target, tbd_cache, InsertAt::Dylib, || format!("/usr/lib/{file}")) {
                         return Ok(());
                     }
                 }
@@ -334,12 +403,22 @@ impl NativeLibs {
             for d in framework_dirs.iter().chain(lib_dirs) {
                 let p = Path::new(d).join(&rel);
                 if p.is_file() {
-                    return self.add_on_disk(p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(), false, cpu);
+                    return self.add_on_disk(
+                        p.canonicalize().unwrap_or(p).to_string_lossy().into_owned(),
+                        false,
+                        cpu,
+                        InsertAt::Framework,
+                    );
                 }
                 if let Some(sdk) = sdk_root()
-                    && self.add_tbd(&Path::new(d).join(format!("{rel}.tbd")), sdk, tbd_target, tbd_cache, || {
-                        format!("/System/Library/Frameworks/{rel}")
-                    })
+                    && self.add_tbd(
+                        &Path::new(d).join(format!("{rel}.tbd")),
+                        sdk,
+                        tbd_target,
+                        tbd_cache,
+                        InsertAt::Framework,
+                        || format!("/System/Library/Frameworks/{rel}"),
+                    )
                 {
                     return Ok(());
                 }
@@ -347,7 +426,7 @@ impl NativeLibs {
             if let Some(sdk) = sdk_root() {
                 for base in SYSTEM_FRAMEWORK_DIRS {
                     let p = sdk.join(base.trim_start_matches('/')).join(format!("{rel}.tbd"));
-                    if self.add_tbd(&p, sdk, tbd_target, tbd_cache, || format!("{base}/{rel}")) {
+                    if self.add_tbd(&p, sdk, tbd_target, tbd_cache, InsertAt::Framework, || format!("{base}/{rel}")) {
                         return Ok(());
                     }
                 }
@@ -367,12 +446,12 @@ impl NativeLibs {
             }
             if Path::new(cand).is_file() {
                 let path = Path::new(cand).canonicalize().map_or_else(|_| cand.clone(), |p| p.to_string_lossy().into_owned());
-                return self.add_on_disk(path, true, cpu);
+                return self.add_on_disk(path, true, cpu, InsertAt::Framework);
             }
             if is_shared_cache_path(cand)
                 && let Some((canon, exports)) = dlopen_shared(cand)?
             {
-                self.push_image(canon, exports);
+                self.push_image(canon, exports, InsertAt::Framework);
                 return Ok(());
             }
         }

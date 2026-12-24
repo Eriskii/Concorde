@@ -1053,3 +1053,120 @@ fn wave85_pass_b_folds_const_arith_zext_sext_ptridx_and_zero_identities() {
     assert_eq!(body2[0].code, OP_CONST);
     assert_eq!(body2[0].a, expected);
 }
+
+#[test]
+fn wave88_unsigned_boundary_cmp_and_jmpz_fusion() {
+    let mut sc = Scratch::default();
+    // 1. `if x > 0` (`0 <u x` + `OP_JMPZ`) folds `0 <u x` -> `OP_ICMP_NE sub=1 #0` -> fuses into `OP_JMP_EQ sub=1 #0`!
+    let mut ops = vec![
+        pro(96),
+        prm(0, TY_I64, 16),
+        op(OP_CONST, TY_I64, 24, 0, 0),
+        op(OP_ICMP_ULT, TY_I64, 32, 24, 16), // 0 <u x  <=>  x != 0
+        op(OP_JMPZ, TY_I8, 0, 32, 0),        // jump blk 0 if !(x != 0) <=> x == 0
+        op(OP_CONST, TY_I64, 40, 1, 0),
+        reti(TY_I64, 40),
+        op(OP_CONST, TY_I64, 48, 2, 0),
+        reti(TY_I64, 48),
+    ];
+    let mut bops = vec![7u32];
+    let n = optimize_ops(&mut sc, &mut ops, &mut bops, 0, false, true, false, None);
+    let jmp = ops[1..n].iter().find(|o| o.code == OP_JMP_EQ).expect("expected fused OP_JMP_EQ sub=1 #0");
+    assert_eq!(jmp.flags & 7, 1);
+    assert_eq!(jmp.a, 16);
+    assert_eq!(jmp.b, 0);
+    assert!(!ops[1..n].iter().any(|o| matches!(o.code, OP_ICMP_ULT | OP_JMPZ)));
+
+    // 2. `!(x <=u 0)` and `!(x <u 1)` both fuse with `OP_JMPZ` into `OP_JMP_NE sub=1 #0`.
+    for (cmp_code, imm) in [(OP_ICMP_ULE, 0u32), (OP_ICMP_ULT, 1u32)] {
+        let mut ops2 = vec![
+            pro(96),
+            prm(0, TY_I64, 16),
+            op(OP_CONST, TY_I64, 24, imm, 0),
+            op(cmp_code, TY_I64, 32, 16, 24),
+            op(OP_JMPZ, TY_I8, 0, 32, 0),
+            op(OP_CONST, TY_I64, 40, 1, 0),
+            reti(TY_I64, 40),
+            op(OP_CONST, TY_I64, 48, 2, 0),
+            reti(TY_I64, 48),
+        ];
+        let mut b2 = vec![7u32];
+        let n2 = optimize_ops(&mut sc, &mut ops2, &mut b2, 0, false, true, false, None);
+        let jmp2 = ops2[1..n2].iter().find(|o| o.code == OP_JMP_NE).expect("expected fused OP_JMP_NE sub=1 #0");
+        assert_eq!(jmp2.flags & 7, 1);
+        assert_eq!(jmp2.a, 16);
+        assert_eq!(jmp2.b, 0);
+        assert!(!ops2[1..n2].iter().any(|o| matches!(o.code, OP_ICMP_ULE | OP_ICMP_ULT | OP_JMPZ)));
+    }
+
+    // 3. `x <u 0` is always false (`OP_CONST 0` -> `OP_JMPZ` folds to `OP_BR`); `0 <=u x` is always true (`OP_CONST 1`).
+    let mut ops3 = vec![
+        pro(96),
+        prm(0, TY_I64, 16),
+        op(OP_CONST, TY_I64, 24, 0, 0),
+        op(OP_ICMP_ULT, TY_I64, 32, 16, 24), // x <u 0 -> false
+        op(OP_JMPZ, TY_I8, 0, 32, 0),        // always jumps to blk 0
+        op(OP_CONST, TY_I64, 40, 99, 0),
+        reti(TY_I64, 40),
+        op(OP_CONST, TY_I64, 48, 7, 0),
+        reti(TY_I64, 48),
+    ];
+    let mut b3 = vec![7u32];
+    let n3 = optimize_ops(&mut sc, &mut ops3, &mut b3, 0, false, true, false, None);
+    assert!(ops3[1..n3].iter().any(|o| o.code == OP_BR && o.a == 0), "x <u 0 + JMPZ must fold to OP_BR");
+    assert!(!ops3[1..n3].iter().any(|o| o.code == OP_CONST && o.a == 99), "dead fallthrough must be pruned");
+
+    let mut ops4 = vec![
+        pro(96),
+        prm(0, TY_I8, 16),
+        op(OP_CONST, TY_I8, 24, 0, 0),
+        op(OP_ICMP_ULE, TY_I8, 32, 24, 16), // 0 <=u x -> always true (1)
+        reti(TY_I8, 32),
+    ];
+    let n4 = optimize_ops(&mut sc, &mut ops4, &mut [], 0, false, true, false, None);
+    assert!(ops4[1..n4].iter().any(|o| o.code == OP_CONST && o.a == 1), "0 <=u x must fold to const 1");
+    assert!(!ops4[1..n4].iter().any(|o| o.code == OP_ICMP_ULE));
+
+    // 4. Self-operand identities: `x - x -> 0`, `x ^ x -> 0`, `x & x -> x`, `x | x -> x`, `OP_JMP_NE(x, x) -> NOP`,
+    //    `OP_JMP_EQ(x, x) -> OP_BR`.
+    let mut ops5 = vec![
+        pro(96),
+        prm(0, TY_I64, 16),
+        op(OP_AND, TY_I64, 24, 16, 16),      // x & x -> x
+        op(OP_OR, TY_I64, 32, 24, 24),       // x | x -> x
+        op(OP_SUB, TY_I64, 40, 32, 32),      // x - x -> 0
+        op(OP_XOR, TY_I64, 48, 16, 16),      // x ^ x -> 0
+        op(OP_ADD, TY_I64, 56, 40, 48),      // 0 + 0 -> 0
+        op(OP_JMP_NE, TY_I64, 0, 16, 16),    // never taken -> NOP
+        op(OP_JMP_EQ, TY_I64, 0, 16, 16),    // always taken -> OP_BR 0
+        op(OP_CONST, TY_I64, 64, 77, 0),     // dead
+        reti(TY_I64, 64),
+        reti(TY_I64, 56),
+    ];
+    let mut b5 = vec![11u32];
+    let n5 = optimize_ops(&mut sc, &mut ops5, &mut b5, 0, false, true, false, None);
+    assert!(!ops5[1..n5].iter().any(|o| matches!(o.code, OP_AND | OP_OR | OP_SUB | OP_XOR | OP_JMP_NE | OP_JMP_EQ)));
+    assert!(ops5[1..n5].iter().any(|o| o.code == OP_BR && o.a == 0));
+    assert!(!ops5[1..n5].iter().any(|o| o.code == OP_CONST && o.a == 77));
+
+    // 5. `OP_SUBI(OP_ADDI(base, off1), off2)` folding:
+    //    - `off1 == off2` -> direct `base` (eliminates both `OP_ADDI` and `OP_SUBI`);
+    //    - `off1 > off2`  -> `OP_ADDI(base, off1 - off2)`;
+    //    - `off1 < off2`  -> `OP_SUBI(base, off2 - off1)`.
+    let mut ops6 = vec![
+        pro(96),
+        prm(0, TY_I64, 16),
+        op(OP_ADDI, TY_I64, 24, 16, 12), // s24 = base + 12
+        op(OP_SUBI, TY_I64, 32, 24, 12), // s32 = base
+        op(OP_SUBI, TY_I64, 40, 24, 4),  // s40 = base + 8
+        op(OP_SUBI, TY_I64, 48, 24, 20), // s48 = base - 8
+        op(OP_ADD, TY_I64, 56, 32, 40),
+        op(OP_ADD, TY_I64, 64, 56, 48),
+        reti(TY_I64, 64),
+    ];
+    let n6 = optimize_ops(&mut sc, &mut ops6, &mut [], 0, false, true, false, None);
+    // Original `OP_ADDI +12` is dead once all three `OP_SUBI` consumers re-anchor to `base`.
+    assert!(!ops6[1..n6].iter().any(|o| o.code == OP_ADDI && o.b == 12));
+    assert!(ops6[1..n6].iter().any(|o| o.code == OP_ADDI && o.b == 8));
+    assert!(ops6[1..n6].iter().any(|o| o.code == OP_SUBI && o.b == 8));
+}

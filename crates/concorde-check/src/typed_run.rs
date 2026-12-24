@@ -656,14 +656,106 @@ pub fn run_typed_shared<'w>(
         plan_chunks(&bodies, &f.krate, max_nodes, max_bodies, gpu_enabled);
     let n_chunks = ranges.len();
     let gpu_on = gpu_enabled && n_chunks >= 4 && any_gpu_cand;
+    let n = bodies.len();
+    let base = Base::of(tcx);
+    // Zero-thread-spawn inline fast path for 0–1 chunks without GPU (every Cargo `build.rs` crate and small
+    // standalone programs): avoids spawning a 64 MiB-stack `CheckPool` OS thread and a `spawn_bg_drop` thread
+    // while keeping interner IDs, closure renumbering, `EnvLater`, and `AfterImport` bit-identical.
+    if n_chunks <= 1 && !gpu_on {
+        let t0 = Instant::now();
+        let (from, table): (&Tcx, Option<concorde_ty::solve_cpu::EnvTable<'w>>) = match later {
+            Some(l) => {
+                let _span = concorde_cpu::trace::span("check: wait for the env table");
+                match l.wait().as_ref() {
+                    Some((t, tab)) => (t, Some(tab.view())),
+                    None => (tcx, None),
+                }
+            }
+            None => (tcx, None),
+        };
+        let mut dst = from.clone();
+        let n_before = dst.n_ents() + dst.pool_len();
+        let mut imp_state = Import::new(&mut dst, base, w.defs.len() as u32).state();
+        if n_chunks == 0 {
+            let sig_words = after_import(after, &mut dst, later, imp_state.next_closure_mut());
+            crate::closure::note_closures_used(imp_state.closures_taken());
+            let new_types = dst.n_ents() + dst.pool_len() - n_before - sig_words;
+            let run = TypedRun {
+                typed: vec![],
+                verdicts: vec![],
+                stats: WaveStats::default(),
+                check_ms: t0.elapsed().as_secs_f64() * 1e3,
+                import_ms: 0.0,
+                fix_ms: 0.0,
+                setup_ms: 0.0,
+                panics: 0,
+                chunks: 0,
+                new_types,
+            };
+            return (run, Shared::default(), dst);
+        }
+        let ts = Instant::now();
+        let mut solver = Some(match table {
+            Some(t) => Solver::with_envs(w, from.clone(), t),
+            None => Solver::new(w, from.clone()),
+        });
+        let setup_ms = ts.elapsed().as_secs_f64() * 1e3;
+        let mut scratch: Option<ChkScratch> = None;
+        let local: Vec<usize> = (0..n).collect();
+        let panics = AtomicUsize::new(0);
+        let (parts, stats) =
+            check_chunk_cpu(f, w, from, table, &lang, &bodies, &mut solver, &mut scratch, &local, &panics);
+        let check_ms = t0.elapsed().as_secs_f64() * 1e3;
+        drop((solver, scratch));
+        let ti = Instant::now();
+        let mut verdicts = vec![Verdict::Clean; n];
+        let mut jobs = Vec::with_capacity(parts.len());
+        let mut imp = Import::resume_with_stack(&mut dst, imp_state, Vec::new());
+        for mut p in parts {
+            let m = imp.chunk_take(&mut p.delta);
+            for (&k, v) in p.idx.iter().zip(p.verdicts) {
+                verdicts[k] = v;
+            }
+            jobs.push((m, p.idx, p.typed, p.body_later));
+        }
+        (imp_state, _) = imp.into_parts();
+        let import_ms = ti.elapsed().as_secs_f64() * 1e3;
+        let sig_words = after_import(after, &mut dst, later, imp_state.next_closure_mut());
+        crate::closure::note_closures_used(imp_state.closures_taken());
+        let tf = Instant::now();
+        let mut shared = Shared::default();
+        shared.reserve(n);
+        for (m, idx, typed, body_later) in jobs {
+            for (pos, (k, mut tb)) in idx.into_iter().zip(typed).enumerate() {
+                m.body_at(pos, &mut tb);
+                if body_later {
+                    tb.body = std::mem::take(&mut bodies[k]);
+                }
+                shared.add(Arc::new(tb));
+            }
+        }
+        let fix_ms = tf.elapsed().as_secs_f64() * 1e3;
+        let new_types = dst.n_ents() + dst.pool_len() - n_before - sig_words;
+        let run = TypedRun {
+            typed: vec![],
+            verdicts,
+            stats,
+            check_ms,
+            import_ms,
+            fix_ms,
+            setup_ms,
+            panics: panics.load(Ordering::Relaxed),
+            chunks: 1,
+            new_types,
+        };
+        return (run, shared, dst);
+    }
     let threads = threads.clamp(1, n_chunks.max(1));
     let heavy_workers = heavy.len().min(threads / 2);
-    let n = bodies.len();
     let states: Vec<AtomicU8> = (0..n_chunks).map(|_| AtomicU8::new(crate::gpu2::co_check::UNCLAIMED)).collect();
     let slots: Mutex<Vec<Option<ChunkOut>>> = Mutex::new((0..n_chunks).map(|_| None).collect());
     let setup = Mutex::new(0f64);
     let panics = AtomicUsize::new(0);
-    let base = Base::of(tcx);
     let fin = Finish {
         queue: Mutex::new((VecDeque::new(), false)),
         more: Condvar::new(),
@@ -1223,5 +1315,51 @@ mod tests {
         assert!(res.is_err());
         assert!(fin.failed.load(Ordering::SeqCst));
         let _ = fin.drain();
+    }
+
+    #[test]
+    fn single_chunk_inline_fast_path_matches_multi_chunk_and_runs_after_import() {
+        use super::{join_bg_drops, run_typed_beside, run_typed_shared};
+        use crate::ast::Body;
+        use crate::exec::Verdict;
+        use crate::test_util::{Ast, base_tcx, def, empty_facts, empty_world, fn_sig};
+        use concorde_resolve::consts::dk;
+        use concorde_ty::consts::{NONE, ty};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut base = base_tcx();
+        let fn_ty = fn_sig(&mut base, &[], ty::UINT0 + 2);
+        base.freeze();
+
+        let mut w = empty_world(2);
+        w.defs = vec![def(dk::MOD, NONE, 0), def(dk::FN, 0, 1)];
+        w.ty_of[1] = fn_ty;
+        let mut f = empty_facts(&w);
+        f.syms = vec!["m".into(), "f".into()];
+        let (b, _) = Ast::fn_lit(1, 42, false);
+        let bodies: Vec<Body> = vec![b; 4];
+
+        // Multi-chunk (`max_bodies = 1` -> 4 chunks) vs single-chunk inline (`max_bodies = 64` -> 1 chunk).
+        let (multi_run, multi_tcx) = run_typed_beside(&f, &w, &base, bodies.clone(), 2, 4000, 1, None);
+        let (inline_run, inline_tcx) = run_typed_beside(&f, &w, &base, bodies.clone(), 2, 4000, 64, None);
+        assert_eq!(inline_run.chunks, 1);
+        assert_eq!(inline_run.verdicts, vec![Verdict::Clean; 4]);
+        assert_runs_identical(&multi_run, &multi_tcx, &inline_run, &inline_tcx);
+
+        // Verify `AfterImport` runs on both `n_chunks == 0` and `n_chunks == 1` inline paths.
+        let calls = AtomicUsize::new(0);
+        let after = |_tcx: &mut concorde_ty::solve_cpu::Tcx,
+                     _env: Option<concorde_ty::solve_cpu::EnvTable<'_>>,
+                     _next: &mut u32| {
+            calls.fetch_add(1, Ordering::Relaxed);
+        };
+        let (r0, sh0, _) = run_typed_shared(&f, &w, &base, vec![], 2, 4000, 64, None, Some(&after));
+        assert_eq!(r0.chunks, 0);
+        assert!(sh0.ordered.is_empty());
+        let (r1, sh1, _) = run_typed_shared(&f, &w, &base, bodies, 2, 4000, 64, None, Some(&after));
+        assert_eq!(r1.chunks, 1);
+        assert_eq!(sh1.ordered.len(), 4);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        join_bg_drops();
     }
 }

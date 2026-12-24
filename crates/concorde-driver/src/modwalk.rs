@@ -318,45 +318,43 @@ fn is_ascii_ident_byte(b: u8) -> bool {
 
 /// Zero-allocation whole-word pre-filter: returns `true` iff `src` contains a standalone `mod` keyword or an
 /// `include`/`include_str`/`include_bytes` identifier followed (possibly after whitespace) by `!`.
-/// Rejects ~80% of Rust files (which only mention `mode`/`module`/`modify`) in `< 2 µs` without allocating `Vec<Tok>`.
+/// Uses `str::find` (SIMD/Two-Way substring search) to reject ~80% of Rust files in `< 1 µs`.
 fn has_mod_or_include_keyword(src: &str) -> bool {
     let b = src.as_bytes();
     let n = b.len();
-    let mut i = 0usize;
-    while i < n {
-        match b[i] {
-            b'm' if i + 3 <= n
-                && &b[i..i + 3] == b"mod"
-                && (i == 0 || !is_ascii_ident_byte(b[i - 1]))
-                && (i + 3 == n || !is_ascii_ident_byte(b[i + 3])) =>
-            {
-                return true;
-            }
-            b'i' if i + 7 <= n
-                && &b[i..i + 7] == b"include"
-                && (i == 0 || !is_ascii_ident_byte(b[i - 1])) =>
-            {
-                let rest = &b[i + 7..];
-                let after = if rest.starts_with(b"_str") {
-                    i + 11
-                } else if rest.starts_with(b"_bytes") {
-                    i + 13
-                } else {
-                    i + 7
-                };
-                if after == n || !is_ascii_ident_byte(b[after]) {
-                    let mut k = after;
-                    while k < n && b[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if b.get(k) == Some(&b'!') {
-                        return true;
-                    }
+    let mut pos = 0usize;
+    while let Some(off) = src[pos..].find("mod") {
+        let i = pos + off;
+        let after = i + 3;
+        if (i == 0 || !is_ascii_ident_byte(b[i - 1])) && (after == n || !is_ascii_ident_byte(b[after])) {
+            return true;
+        }
+        pos = after;
+    }
+    pos = 0;
+    while let Some(off) = src[pos..].find("include") {
+        let i = pos + off;
+        let base = i + 7;
+        if i == 0 || !is_ascii_ident_byte(b[i - 1]) {
+            let rest = &b[base..];
+            let after = if rest.starts_with(b"_str") {
+                base + 4
+            } else if rest.starts_with(b"_bytes") {
+                base + 6
+            } else {
+                base
+            };
+            if after == n || !is_ascii_ident_byte(b[after]) {
+                let mut k = after;
+                while k < n && b[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if b.get(k) == Some(&b'!') {
+                    return true;
                 }
             }
-            _ => {}
         }
-        i += 1;
+        pos = base;
     }
     false
 }
@@ -578,6 +576,77 @@ pub fn walk_crate_stream(
         files.push(file);
     }
     (files, data)
+}
+
+/// Like [`walk_crate_stream`], processing BFS waves of `>= 12` files in parallel across up to 4 scoped threads
+/// (speeding up giant Cargo library manifests like `rustc_middle`/`rustc_hir`/`rustc_ast` on Cargo's serial `.rmeta`
+/// pipeline chain with zero thread spawn on small crates and 100% deterministic BFS file/data/result ordering).
+pub fn walk_crate_stream_par<R: Send>(
+    root: &Path,
+    root_src: &str,
+    include_tests: bool,
+    on_file: impl Fn(&Path, &str) -> R + Sync,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<R>) {
+    let mut results = vec![on_file(root, root_src)];
+    let mut files = vec![root.to_path_buf()];
+    let mut data: Vec<PathBuf> = Vec::new();
+    if !has_mod_or_include_keyword(root_src) {
+        return (files, data, results);
+    }
+    let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let (next, d0) = children(&dir, &dir, root_src, include_tests);
+    data.extend(d0);
+    let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
+    seen.insert(root.to_path_buf());
+    let mut wave: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (f, d) in next {
+        if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+            wave.push((f, d));
+        }
+    }
+    type WaveItem<R> = Option<(PathBuf, R, Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)>;
+    let process_one = |(file, mod_dir): &(PathBuf, PathBuf)| -> WaveItem<R> {
+        let src = std::fs::read_to_string(file).ok()?;
+        let r = on_file(file, &src);
+        let file_dir = file.parent().unwrap_or(Path::new("."));
+        let (next, more_data) = children(file_dir, mod_dir, &src, include_tests);
+        Some((file.clone(), r, next, more_data))
+    };
+    while !wave.is_empty() {
+        let done: Vec<WaveItem<R>> = if wave.len() >= 12 {
+            let workers = 4usize.min(wave.len().div_ceil(4));
+            let per = wave.len().div_ceil(workers);
+            let proc_ref = &process_one;
+            let parts: Vec<Vec<WaveItem<R>>> = std::thread::scope(|sc| {
+                let mut chunks = wave.chunks(per);
+                let first = chunks.next().unwrap();
+                let hs: Vec<_> = chunks
+                    .map(|ch| sc.spawn(move || ch.iter().map(proc_ref).collect::<Vec<_>>()))
+                    .collect();
+                let mut out = Vec::with_capacity(workers);
+                out.push(first.iter().map(proc_ref).collect());
+                out.extend(hs.into_iter().map(|h| h.join().expect("modwalk wave worker")));
+                out
+            });
+            parts.into_iter().flatten().collect()
+        } else {
+            wave.iter().map(&process_one).collect()
+        };
+        let mut next_wave = Vec::new();
+        for item in done.into_iter().flatten() {
+            let (file, r, next, more_data) = item;
+            results.push(r);
+            data.extend(more_data);
+            for (f, d) in next {
+                if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+                    next_wave.push((f, d));
+                }
+            }
+            files.push(file);
+        }
+        wave = next_wave;
+    }
+    (files, data, results)
 }
 
 /// Lists the crate's source files (modules + `include!`) and data files (`include_str!`/`include_bytes!`) for `.d`
@@ -809,6 +878,51 @@ mod tests {
         assert_eq!(rel_sorted(&d, data.iter()), ["a.txt"]);
         assert_eq!(visited.len(), 2);
         assert!(visited.iter().any(|(_, t)| t.contains("MY_KEY")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn wave_parallel_walk_matches_serial_stream_on_large_crate() {
+        let d = std::env::temp_dir().join(format!("concorde-modwalk-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut root_src = String::new();
+        for i in 0..16 {
+            root_src.push_str(&format!("mod m{i};\n"));
+            let body = if i % 4 == 0 {
+                format!("const K{i}: &str = env!(\"ENV_{i}\");\nconst D{i}: &str = include_str!(\"d{i}.txt\");\n")
+            } else {
+                format!("pub fn f{i}() -> usize {{ {i} }}\n")
+            };
+            std::fs::write(d.join(format!("m{i}.rs")), body).unwrap();
+            if i % 4 == 0 {
+                std::fs::write(d.join(format!("d{i}.txt")), format!("data{i}")).unwrap();
+            }
+        }
+        std::fs::write(d.join("lib.rs"), &root_src).unwrap();
+        let root = d.join("lib.rs");
+
+        let mut ser_env = Vec::new();
+        let (ser_files, ser_data) = walk_crate_stream(&root, &root_src, false, |_, text| {
+            crate::libs::scan_env_macros(text, &mut ser_env);
+        });
+        let (par_files, par_data, par_envs) = walk_crate_stream_par(&root, &root_src, false, |_, text| {
+            let mut v = Vec::new();
+            crate::libs::scan_env_macros(text, &mut v);
+            v
+        });
+        let mut merged_env = Vec::new();
+        for v in par_envs {
+            for k in v {
+                if !merged_env.contains(&k) {
+                    merged_env.push(k);
+                }
+            }
+        }
+        assert_eq!(par_files, ser_files);
+        assert_eq!(par_data, ser_data);
+        assert_eq!(merged_env, ser_env);
+        assert_eq!(merged_env, vec!["ENV_0", "ENV_4", "ENV_8", "ENV_12"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

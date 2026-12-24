@@ -1885,6 +1885,36 @@ fn build_tables() -> X86Tables {
         b.def(OP_BITOP, TY_I16, 2, rev16);
     }
 
+    // --- 64-bit Packed 8x8-bit SIMD Ops (`OP_SIMD64`, `ty = TY_I64`: sub 0 splat, 1 cmpeq, 2 cmplt_s, 3 cmpge_s) ---
+    {
+        let mut splat = XAsm::new();
+        splat.ld_rsp(RAX, 1, S_A);
+        splat.rex(true, 0, 0, RCX, false).b(0xB8 | RCX).slice(&0x0101_0101_0101_0101u64.to_le_bytes());
+        splat.rex(true, RAX, 0, RCX, false).slice(&[0x0F, 0xAF]).modrm_rr(RAX, RCX); // imul rax, rcx
+        splat.st_rsp(RAX, 8, S_D);
+        b.def(OP_SIMD64, TY_I64, 0, splat);
+
+        let mut cmpeq = XAsm::new();
+        cmpeq.ldf_rsp(0, true, S_A).ldf_rsp(1, true, S_B);
+        cmpeq.slice(&[0x66, 0x0F, 0x74, 0xC1]); // pcmpeqb xmm0, xmm1
+        cmpeq.stf_rsp(0, true, S_D);
+        b.def(OP_SIMD64, TY_I64, 1, cmpeq);
+
+        let mut cmplt = XAsm::new();
+        cmplt.ldf_rsp(0, true, S_B).ldf_rsp(1, true, S_A);
+        cmplt.slice(&[0x66, 0x0F, 0x64, 0xC1]); // pcmpgtb xmm0, xmm1 (b >s a)
+        cmplt.stf_rsp(0, true, S_D);
+        b.def(OP_SIMD64, TY_I64, 2, cmplt);
+
+        let mut cmpge = XAsm::new();
+        cmpge.ldf_rsp(0, true, S_B).ldf_rsp(1, true, S_A);
+        cmpge.slice(&[0x66, 0x0F, 0x64, 0xC1]); // pcmpgtb xmm0, xmm1 (b >s a)
+        cmpge.slice(&[0x66, 0x0F, 0x74, 0xC9]); // pcmpeqb xmm1, xmm1 (all 1s)
+        cmpge.slice(&[0x66, 0x0F, 0xEF, 0xC1]); // pxor xmm0, xmm1 (!(b >s a))
+        cmpge.stf_rsp(0, true, S_D);
+        b.def(OP_SIMD64, TY_I64, 3, cmpge);
+    }
+
     let lut_u32 = b.lut.chunks_exact(2).map(|c| (c[0] as u32) | ((c[1] as u32) << 16)).collect();
     X86Tables { lut: b.lut, meta: b.meta, holes: b.holes, bytes: b.bytes, lut_u32 }
 }

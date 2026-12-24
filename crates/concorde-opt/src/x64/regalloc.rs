@@ -85,6 +85,8 @@ struct Interval {
     weight: f64,
     crosses_call: bool,
     used_in_hot: bool,
+    is_remat: bool,
+    in_loop: bool,
     hint: u8,
     forbidden_mask: u16,
 }
@@ -98,6 +100,7 @@ struct ActiveEntry {
     vreg: u32,
     weight: f64,
     class: X64RegClass,
+    is_remat: bool,
 }
 
 /// Exact two-pointer half-open `[lo, hi)` overlap check between two sorted disjoint live-range lists.
@@ -1256,6 +1259,7 @@ pub fn allocate(mf: &mut X64Func) -> bool {
     let mut iv_weight = vec![0.0f64; n_vregs];
     let mut crosses_call = vec![false; n_vregs];
     let mut used_in_hot = vec![false; n_vregs];
+    let mut max_use_loop_depth = vec![0u16; n_vregs];
     let mut forbidden_gpr = vec![0u16; n_vregs];
     let mut used_by_flag_consumer = vec![false; n_vregs];
     let mut vreg_ranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_vregs];
@@ -1351,15 +1355,15 @@ pub fn allocate(mf: &mut X64Func) -> bool {
                 iv_weight[i] += 1.25 * w_factor;
                 if !is_cold_blk {
                     used_in_hot[i] = true;
+                    if loop_depths[bi] > max_use_loop_depth[i] {
+                        max_use_loop_depth[i] = loop_depths[bi];
+                    }
                 }
             });
             for_each_vreg_def(inst, |v| {
                 let i = v.index();
                 iv_weight[i] += w_factor;
                 def_count[i] = def_count[i].saturating_add(1);
-                if !is_cold_blk {
-                    used_in_hot[i] = true;
-                }
             });
         }
 
@@ -1560,12 +1564,27 @@ pub fn allocate(mf: &mut X64Func) -> bool {
                 continue;
             }
             remat_def[v] = Some(rd);
-            let cap = match rd {
-                RematDef::MovImm { val: 0, .. } => 0.5,
-                RematDef::MovImm { is64, val } if is_small_imm32(val, is64) => 1.0,
-                RematDef::LeaSlot { .. } | RematDef::LeaStackParam { .. } | RematDef::GlobalAddr { .. } => 1.5,
-                // 10-byte `movabs` 64-bit constants (e.g. `FxHash` `0x517cc1b727220a95`) are expensive to re-emit.
-                RematDef::MovImm { .. } => 4.0,
+            let use_d = max_use_loop_depth[v];
+            let cap = if use_d >= 1 && !matches!(rd, RematDef::MovImm { val: 0, .. }) {
+                // Keep loop-invariant constants (especially 10-byte `movabs` 64-bit hash/SWAR constants) in a
+                // register across inner loops instead of letting depth-0 temps evict them, while still yielding
+                // to real same-depth loop variables (`>= 12.5 * 10^(d-1)`)!
+                let scale = 10.0f64.powi((use_d.min(3) - 1) as i32);
+                match rd {
+                    RematDef::MovImm { is64, val } if !is_small_imm32(val, is64) => 10.0 * scale,
+                    RematDef::LeaSlot { .. } | RematDef::LeaStackParam { .. } | RematDef::GlobalAddr { .. } => {
+                        5.0 * scale
+                    }
+                    RematDef::MovImm { .. } => 4.0 * scale,
+                }
+            } else {
+                match rd {
+                    RematDef::MovImm { val: 0, .. } => 0.5,
+                    RematDef::MovImm { is64, val } if is_small_imm32(val, is64) => 1.0,
+                    RematDef::LeaSlot { .. } | RematDef::LeaStackParam { .. } | RematDef::GlobalAddr { .. } => 1.5,
+                    // 10-byte `movabs` 64-bit constants (e.g. `FxHash` `0x517cc1b727220a95`) are expensive to re-emit.
+                    RematDef::MovImm { .. } => 4.0,
+                }
             };
             iv_weight[v] = iv_weight[v].min(cap);
         }
@@ -1682,21 +1701,30 @@ pub fn allocate(mf: &mut X64Func) -> bool {
         let e = iv_end[v];
         let xcall = crosses_call[v];
         // Eagerly rematerialize zero-cost `MovImm(0)` (when safe from RFLAGS consumers), cold-only call-crossing
-        // remats (0 hot insns & 0 callee-save traffic!), and single-use depth-0 call-crossing remats!
-        if let Some(rd) = remat_def[v]
-            && (matches!(rd, RematDef::MovImm { val: 0, .. })
-                || (xcall && (!used_in_hot[v] || raw_weight[v] <= 2.5)))
-        {
-            alloc[v] = Some(Loc::Remat(rd));
-            continue;
+        // remats (0 hot insns & 0 callee-save traffic!), and single-use depth-0 small call-crossing remats
+        // (never eagerly rematerializing 10-byte `movabs` or loop-used constants!).
+        if let Some(rd) = remat_def[v] {
+            let is_movabs = matches!(rd, RematDef::MovImm { is64, val } if !is_small_imm32(val, is64));
+            if matches!(rd, RematDef::MovImm { val: 0, .. })
+                || (xcall && !used_in_hot[v])
+                || (xcall && max_use_loop_depth[v] == 0 && !is_movabs && raw_weight[v] <= 2.5)
+            {
+                alloc[v] = Some(Loc::Remat(rd));
+                continue;
+            }
         }
         let weight = if remat_def[v].is_some() {
             iv_weight[v]
         } else {
             let span = e.saturating_sub(s).max(1) as f64;
-            iv_weight[v] / (1.0 + 0.004 * span)
+            let base = iv_weight[v] / (1.0 + 0.004 * span);
+            if used_in_hot[v] { base } else { base * 0.15 }
         };
         let (range_off, range_len) = range_slice[v];
+        let is_movabs_remat = matches!(
+            remat_def[v],
+            Some(RematDef::MovImm { is64, val }) if !is_small_imm32(val, is64)
+        );
         let iv = Interval {
             vreg: v as u32,
             class: mf.vreg_class[v],
@@ -1707,6 +1735,10 @@ pub fn allocate(mf: &mut X64Func) -> bool {
             weight,
             crosses_call: xcall,
             used_in_hot: used_in_hot[v],
+            is_remat: remat_def[v].is_some(),
+            // Only 10-byte loop-invariant `movabs` constants in non-frameless functions justify dirtying a fresh
+            // callee-saved GPR (`push`/`pop` stack ops); small constants reuse free caller/already-dirty regs only!
+            in_loop: max_use_loop_depth[v] >= 1 && is_movabs_remat && (mf.has_calls || mf.uses_fp),
             hint: mf.vreg_hint[v],
             forbidden_mask: if mf.vreg_class[v] == X64RegClass::Gpr { forbidden_gpr[v] } else { 0 },
         };
@@ -1913,7 +1945,9 @@ fn linear_scan_bank(
     used_callee_gpr: &mut u16,
     is_gpr: bool,
 ) {
-    ivs.sort_unstable_by_key(|iv| (iv.start, iv.end, iv.vreg));
+    // Sort hinted intervals before unhinted intervals at the same `start` so entry `Param`s claim their exact
+    // SysV ABI registers (`rdi/rsi/rdx/rcx/r8/r9` / `xmm0..7`) first before unhinted temporaries!
+    ivs.sort_unstable_by_key(|iv| (iv.start, iv.hint == u8::MAX, iv.end, iv.vreg));
     let mut active: Vec<ActiveEntry> = Vec::with_capacity(64);
 
     let mark_callee = |r: u8, used_gpr: &mut u16| {
@@ -1933,7 +1967,8 @@ fn linear_scan_bank(
         }
     };
 
-    for iv in ivs.iter() {
+    for iv_idx in 0..ivs.len() {
+        let iv = &ivs[iv_idx];
         // Expire intervals whose `end <= iv.start`.
         let mut keep = 0;
         for i in 0..active.len() {
@@ -1988,6 +2023,10 @@ fn linear_scan_bank(
             }
         };
 
+        // Cold-only intervals AND depth-0 rematerializable constants may reuse ALREADY-dirty callee-saved regs
+        // for free, but NEVER dirty a fresh callee-saved reg (`push`/`pop` adds stack memory ops on every entry!).
+        let allow_fresh_callee = iv.used_in_hot && (!iv.is_remat || iv.in_loop);
+
         // 1. Try preferred hint register or either coalescing/2-address buddy (primary `lhs`/`fval`, then secondary
         //    commutative `rhs`/`tval`) if free & allowed (without dirtying a fresh callee-saved reg unnecessarily).
         let mut chosen: Option<u8> = None;
@@ -2006,27 +2045,47 @@ fn linear_scan_bank(
         for pref in prefs {
             if pref != u8::MAX && reg_allowed(pref) && (blocked & (1u16 << pref)) == 0 {
                 let dirty_fresh_callee =
-                    (!iv.crosses_call || !iv.used_in_hot) && is_fresh_callee(pref, *used_callee_gpr);
+                    (!iv.crosses_call || !allow_fresh_callee) && is_fresh_callee(pref, *used_callee_gpr);
                 if !dirty_fresh_callee {
                     chosen = Some(pref);
                     break;
                 }
             }
         }
-        // 2. Try ALL free caller-saved regs first (zero callee-save push/pop cost AND preserves scarce callee-saved
-        //    `rbx/r12..r15` strictly for call-crossing intervals!).
+        // 2. Try ALL free caller-saved regs first (avoiding registers hinted by upcoming overlapping `Call`-arg /
+        //    `Ret` intervals before falling back to any free caller-saved reg, preserving scarce callee-saved regs!).
         if chosen.is_none() && !iv.crosses_call {
-            for &r in caller_regs {
-                if (blocked & (1u16 << r)) == 0 {
-                    chosen = Some(r);
+            let mut future_hints = 0u16;
+            let look_hi = (iv_idx + 17).min(ivs.len());
+            for fut in &ivs[iv_idx + 1..look_hi] {
+                if fut.start >= iv.end {
                     break;
+                }
+                if !fut.crosses_call && fut.hint < 16 {
+                    future_hints |= 1u16 << fut.hint;
+                }
+            }
+            if future_hints != 0 {
+                for &r in caller_regs {
+                    if (blocked & (1u16 << r)) == 0 && (future_hints & (1u16 << r)) == 0 {
+                        chosen = Some(r);
+                        break;
+                    }
+                }
+            }
+            if chosen.is_none() {
+                for &r in caller_regs {
+                    if (blocked & (1u16 << r)) == 0 {
+                        chosen = Some(r);
+                        break;
+                    }
                 }
             }
         }
-        // 3. Try free callee-saved regs (cold-only intervals reuse already-dirty callee-saved regs only).
+        // 3. Try free callee-saved regs (cold-only / depth-0 remat intervals reuse already-dirty callee-saved regs only).
         if chosen.is_none() {
             for &r in callee_regs {
-                if (blocked & (1u16 << r)) == 0 && (iv.used_in_hot || !is_fresh_callee(r, *used_callee_gpr)) {
+                if (blocked & (1u16 << r)) == 0 && (allow_fresh_callee || !is_fresh_callee(r, *used_callee_gpr)) {
                     chosen = Some(r);
                     break;
                 }
@@ -2044,12 +2103,15 @@ fn linear_scan_bank(
                 vreg: iv.vreg,
                 weight: iv.weight,
                 class: iv.class,
+                is_remat: iv.is_remat,
             });
         } else {
-            // Hole-aware eviction heuristic: pick lowest total overlapping spill weight among allowed registers.
+            // Hole-aware eviction heuristic: keep `remat_def` priority strictly below real non-remat variables so
+            // constants NEVER evict real values to stack (`sp_mem`!) and real values always reclaim constant regs!
             let mut sum_w = [0.0f64; 16];
             let mut max_end = [0u32; 16];
             let mut cnt = [0u32; 16];
+            let mut has_non_remat = [false; 16];
             for a in &active {
                 if !reg_allowed(a.reg) {
                     continue;
@@ -2065,20 +2127,38 @@ fn linear_scan_bank(
                     sum_w[ri] += a.weight;
                     max_end[ri] = max_end[ri].max(a.end);
                     cnt[ri] += 1;
+                    if !a.is_remat {
+                        has_non_remat[ri] = true;
+                    }
                 }
             }
 
             let mut best_reg: Option<u8> = None;
+            let mut best_is_non_remat = true;
             let mut best_weight = f64::INFINITY;
             let mut best_end = 0u32;
-            let consider = |r: u8, best_reg: &mut Option<u8>, best_weight: &mut f64, best_end: &mut u32| {
+            let consider = |r: u8,
+                            best_reg: &mut Option<u8>,
+                            best_is_non_remat: &mut bool,
+                            best_weight: &mut f64,
+                            best_end: &mut u32| {
                 let ri = r as usize;
                 if cnt[ri] == 0 {
                     return;
                 }
+                let nr = has_non_remat[ri];
+                if iv.is_remat && nr {
+                    return;
+                }
                 let w = sum_w[ri];
                 let e = max_end[ri];
-                if w < *best_weight || (w == *best_weight && e > *best_end) {
+                let better = if !iv.is_remat && nr != *best_is_non_remat {
+                    !nr
+                } else {
+                    w < *best_weight || (w == *best_weight && e > *best_end)
+                };
+                if better {
+                    *best_is_non_remat = nr;
                     *best_weight = w;
                     *best_end = e;
                     *best_reg = Some(r);
@@ -2087,18 +2167,20 @@ fn linear_scan_bank(
             if !iv.crosses_call {
                 for &r in caller_regs {
                     if (fixed_blocked & (1u16 << r)) == 0 {
-                        consider(r, &mut best_reg, &mut best_weight, &mut best_end);
+                        consider(r, &mut best_reg, &mut best_is_non_remat, &mut best_weight, &mut best_end);
                     }
                 }
             }
             for &r in callee_regs {
                 if (fixed_blocked & (1u16 << r)) == 0 {
-                    consider(r, &mut best_reg, &mut best_weight, &mut best_end);
+                    consider(r, &mut best_reg, &mut best_is_non_remat, &mut best_weight, &mut best_end);
                 }
             }
 
             let should_evict = best_reg.is_some()
-                && (best_weight < iv.weight || (best_weight == iv.weight && best_end > iv.end));
+                && ((!iv.is_remat && !best_is_non_remat)
+                    || best_weight < iv.weight
+                    || (best_weight == iv.weight && best_end > iv.end));
             if should_evict {
                 let r = best_reg.unwrap();
                 let mut keep = 0;
@@ -2130,6 +2212,7 @@ fn linear_scan_bank(
                     vreg: iv.vreg,
                     weight: iv.weight,
                     class: iv.class,
+                    is_remat: iv.is_remat,
                 });
             } else {
                 let sz = if iv.class == X64RegClass::Xmm { 16 } else { 8 };
@@ -2537,7 +2620,16 @@ impl<'a> RewriteCx<'a> {
 
     fn r_mem(&mut self, mem: X64Mem) -> X64Mem {
         match mem {
-            X64Mem::BaseDisp { base, disp } => X64Mem::BaseDisp { base: self.r(base), disp },
+            X64Mem::BaseDisp { base, disp } => {
+                if !base.is_phys()
+                    && let Loc::Remat(RematDef::LeaSlot { slot, disp: sdisp }) = loc_of(base, self.alloc)
+                    && let Some(tot) = sdisp.checked_add(disp)
+                {
+                    X64Mem::Slot { slot, disp: tot }
+                } else {
+                    X64Mem::BaseDisp { base: self.r(base), disp }
+                }
+            }
             X64Mem::Sib { base, idx, scale, disp } => {
                 let b = self.r(base);
                 let i = self.r(idx);
@@ -3377,6 +3469,144 @@ mod tests {
         assert!(
             !insts[cmp_pos + 1..cmov_pos].iter().any(|i| matches!(i, X64Inst::MovImm { val: 0, .. })),
             "MovImm(0) must NEVER be inserted between Cmp and CMov (would clobber RFLAGS!): {insts:?}"
+        );
+    }
+
+    #[test]
+    fn wave90_x64_loop_movabs_kept_and_lookahead_sysv_arg_coalesce() {
+        // 1a. Loop-invariant 10-byte `movabs` (`FxHash` 0x517cc1b727220a95) claims a free callee-saved GPR when
+        //     4 real call-crossing values (`3 outers + cnt`) leave 1 reg free (ZERO remat in loop `bb1` & ZERO spills!),
+        // 1b. When all 5 callee-saved GPRs hold real values (`4 outers + cnt`), `movabs` NEVER evicts a real var to stack!
+        let build_loop_movabs = |n_outers: usize| {
+            let mut mf = empty_fn();
+            mf.has_calls = true;
+            let mut outers = Vec::new();
+            let mut b0_insts = Vec::new();
+            for i in 0..n_outers {
+                let v = mf.new_vreg(X64RegClass::Gpr);
+                outers.push(v);
+                b0_insts.push(X64Inst::Load {
+                    dst: v,
+                    size: X64MemSize::U64,
+                    mem: X64Mem::BaseDisp { base: X64Reg::phys(RDI), disp: (i as i32) * 8 },
+                });
+            }
+            let fx_k = mf.new_vreg(X64RegClass::Gpr);
+            b0_insts.push(X64Inst::MovImm { dst: fx_k, is64: true, val: 0x517cc1b727220a95 });
+            let cnt = mf.new_vreg(X64RegClass::Gpr);
+            b0_insts.push(X64Inst::Mov { dst: cnt, src: X64Reg::phys(RSI), class: X64RegClass::Gpr });
+            b0_insts.push(X64Inst::Jmp(1));
+            mf.blocks.push(X64Block { insts: b0_insts, succs: vec![1], loop_depth: 0, is_cold: false });
+
+            let res = mf.new_vreg(X64RegClass::Gpr);
+            let prod = mf.new_vreg(X64RegClass::Gpr);
+            let dec = mf.new_vreg(X64RegClass::Gpr);
+            mf.blocks.push(X64Block {
+                insts: vec![
+                    X64Inst::Call {
+                        target: X64CallTarget::Direct(1),
+                        arg_gpr_mask: 0,
+                        arg_xmm_mask: 0,
+                        ret_gpr_mask: 1 << RAX,
+                        ret_xmm_mask: 0,
+                        lpad: None,
+                        lpad_catch: false,
+                    },
+                    X64Inst::Mov { dst: res, src: X64Reg::phys(RAX), class: X64RegClass::Gpr },
+                    X64Inst::Imul { dst: prod, is64: true, lhs: res, rhs: fx_k },
+                    X64Inst::AluImm { dst: dec, is64: true, op: X64AluOp::Sub, lhs: cnt, imm: 1 },
+                    X64Inst::ParCopy(vec![X64CopyMove { dst: cnt, src: dec, class: X64RegClass::Gpr }]),
+                    X64Inst::Test { is64: true, lhs: cnt, rhs: cnt },
+                    X64Inst::Jcc { cc: X64Cc::Ne, target: 1 },
+                    X64Inst::Jmp(2),
+                ],
+                succs: vec![1, 2],
+                loop_depth: 1,
+                is_cold: false,
+            });
+
+            let mut b2_insts = Vec::new();
+            let mut acc = prod;
+            for &ov in &outers {
+                let n = mf.new_vreg(X64RegClass::Gpr);
+                b2_insts.push(X64Inst::Alu { dst: n, is64: true, op: X64AluOp::Add, lhs: acc, rhs: ov });
+                acc = n;
+            }
+            b2_insts.push(X64Inst::Mov { dst: X64Reg::phys(RAX), src: acc, class: X64RegClass::Gpr });
+            b2_insts.push(X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 });
+            mf.blocks.push(X64Block { insts: b2_insts, succs: vec![], loop_depth: 0, is_cold: false });
+            mf
+        };
+
+        let mut mf_free = build_loop_movabs(3);
+        assert!(allocate(&mut mf_free));
+        assert_all_phys_and_tied(&mf_free);
+        assert!(
+            !mf_free.blocks[1].insts.iter().any(|i| matches!(i, X64Inst::MovImm { val: 0x517cc1b727220a95, .. })),
+            "loop-invariant 10-byte movabs must claim free callee-saved GPR instead of rematting in loop bb1: {:?}",
+            mf_free.blocks[1].insts
+        );
+        let has_spill = |m: &X64Func| {
+            m.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(
+                    i,
+                    X64Inst::Load { mem: X64Mem::Spill { .. }, .. }
+                        | X64Inst::Store { mem: X64Mem::Spill { .. }, .. }
+                        | X64Inst::AluMem { mem: X64Mem::Spill { .. }, .. }
+                )
+            })
+        };
+        assert!(!has_spill(&mf_free), "4 real vars + 1 movabs must fit in 5 callee-saved GPRs with ZERO spills");
+
+        let mut mf_full = build_loop_movabs(4);
+        assert!(allocate(&mut mf_full));
+        assert_all_phys_and_tied(&mf_full);
+        assert!(
+            !has_spill(&mf_full),
+            "Wave 91: loop-used movabs must NEVER evict any of the 5 real call-crossing vars to stack!"
+        );
+
+        // 2. Look-ahead hint avoidance on SysV AMD64: an unhinted temp overlapping an upcoming `Call` arg hinted
+        //    for `R9` must skip `R9` (picking `R8` instead after `R10` is occupied) so the Call arg lands in `R9`!
+        let mut mf2 = empty_fn();
+        mf2.has_calls = true;
+        let t0 = mf2.new_vreg(X64RegClass::Gpr);
+        let t1 = mf2.new_vreg(X64RegClass::Gpr);
+        let arg_r9 = mf2.new_vreg(X64RegClass::Gpr);
+        mf2.set_hint(arg_r9, R9);
+        let sum = mf2.new_vreg(X64RegClass::Gpr);
+        mf2.set_hint(sum, RDI);
+        mf2.blocks.push(X64Block {
+            insts: vec![
+                X64Inst::Load { dst: t0, size: X64MemSize::U64, mem: X64Mem::BaseDisp { base: X64Reg::phys(RBX), disp: 0 } },
+                X64Inst::Load { dst: t1, size: X64MemSize::U64, mem: X64Mem::BaseDisp { base: X64Reg::phys(RBX), disp: 8 } },
+                X64Inst::Lea { dst: arg_r9, mem: X64Mem::BaseDisp { base: t0, disp: 16 } },
+                X64Inst::Alu { dst: sum, is64: true, op: X64AluOp::Add, lhs: t0, rhs: t1 },
+                X64Inst::ParCopy(vec![
+                    X64CopyMove { dst: X64Reg::phys(RDI), src: sum, class: X64RegClass::Gpr },
+                    X64CopyMove { dst: X64Reg::phys(R9), src: arg_r9, class: X64RegClass::Gpr },
+                ]),
+                X64Inst::Call {
+                    target: X64CallTarget::Direct(1),
+                    arg_gpr_mask: (1 << RDI) | (1 << R9),
+                    arg_xmm_mask: 0,
+                    ret_gpr_mask: 1 << RAX,
+                    ret_xmm_mask: 0,
+                    lpad: None,
+                    lpad_catch: false,
+                },
+                X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
+            ],
+            succs: vec![],
+            loop_depth: 0,
+            is_cold: false,
+        });
+        assert!(allocate(&mut mf2));
+        assert_all_phys_and_tied(&mf2);
+        assert!(
+            mf2.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::Lea { dst, .. } if *dst == X64Reg::phys(R9))),
+            "look-ahead hint avoidance must keep R9 free so Lea emits directly into R9: {:?}",
+            mf2.blocks[0].insts
         );
     }
 }

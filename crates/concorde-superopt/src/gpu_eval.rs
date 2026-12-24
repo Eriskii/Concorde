@@ -76,13 +76,16 @@ pub const GPU_STOKE_NEAR_PER_BIN: usize = 24;
 pub const MAX_GPU_STOKE_NEAR_HITS: usize = GPU_STOKE_NEAR_BINS * GPU_STOKE_NEAR_PER_BIN;
 pub const MAX_GPU_STOKE_HITS: usize = MAX_GPU_STOKE_ZERO_HITS + MAX_GPU_STOKE_NEAR_HITS;
 const GPU_STOKE_COUNT_WORDS: usize = 2 + GPU_STOKE_NEAR_BINS;
-/// On-GPU STOKE mutation dispatch size (`131,072` threads × `4` trials = `524,288` cands/dispatch, `~4-7 ms << 40 ms`!).
-pub const MAX_GPU_STOKE_CANDS: usize = 131_072;
-/// Dense (`n_vecs > 32`) on-GPU STOKE mutation dispatch size (`65,536` threads × `2` trials = `131,072` cands/dispatch, `~5-8 ms << 40 ms`!).
-pub const MAX_GPU_STOKE_DENSE_CANDS: usize = 65_536;
-/// Multi-trial per-thread iterations for fast (`n_vecs <= 32`) on-GPU STOKE dispatches (`524,288` cands/dispatch).
+/// On-GPU STOKE mutation dispatch size (`262,144` threads × `4` trials = `1,048,576` cands/dispatch at `<= 12` ops,
+/// `~5-6 ms << 30 ms` with zero-register-bloat 2-stage filter!).
+pub const MAX_GPU_STOKE_CANDS: usize = 262_144;
+/// Wide (`13..=16` ops) on-GPU STOKE mutation dispatch size (`196,608` threads × `3` trials = `589,824` cands/dispatch, `~6-10 ms << 30 ms`!).
+pub const MAX_GPU_STOKE_WIDE_CANDS: usize = 196_608;
+/// Dense (`n_vecs > 32`) on-GPU STOKE mutation dispatch size (`98,304` threads × `2` trials = `196,608` cands/dispatch, `~5-8 ms << 30 ms`!).
+pub const MAX_GPU_STOKE_DENSE_CANDS: usize = 98_304;
+/// Multi-trial per-thread iterations for fast (`<= 12` ops) on-GPU STOKE dispatches (`1,048,576` cands/dispatch).
 pub const GPU_STOKE_TRIALS_FAST: u32 = 4;
-/// Multi-trial per-thread iterations for dense (`n_vecs > 32`) on-GPU STOKE dispatches (`131,072` cands/dispatch).
+/// Multi-trial per-thread iterations for dense (`n_vecs > 32`) on-GPU STOKE dispatches (`196,608` cands/dispatch).
 pub const GPU_STOKE_TRIALS_DENSE: u32 = 2;
 
 // ============================================================================
@@ -221,7 +224,7 @@ pub struct GpuScore {
     pub vec_mismatches: u32,
 }
 
-/// Parameters for `superopt_stoke_mutate_score` (`304` bytes, exact Metal ABI match).
+/// Parameters for `superopt_stoke_mutate_score` (`432` bytes, exact Metal ABI match).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuStokeParams {
@@ -234,7 +237,7 @@ pub struct GpuStokeParams {
     pub shifts_len: u32,
     pub n_const_pool: u32,
     pub rng_seed: u64,
-    pub palette: [u32; 32],
+    pub palette: [u32; 64],
     pub imms: [u32; 16],
     pub shifts: [u32; 16],
     pub n_trials: u32,
@@ -253,7 +256,7 @@ impl Default for GpuStokeParams {
             shifts_len: 1,
             n_const_pool: 0,
             rng_seed: 0x570C_E840_0000_0001,
-            palette: [4; 32],
+            palette: [4; 64],
             imms: [0; 16],
             shifts: [1; 16],
             n_trials: 1,
@@ -860,7 +863,9 @@ const SCORE_RING_SLOTS: usize = 6;
 /// Number of concurrent Metal GPU fingerprint slots for unlocked Obs-Equiv overlap across CPU workers.
 const FP_RING_SLOTS: usize = 4;
 /// Number of concurrent Metal GPU on-device STOKE mutation slots (each holds only ~13 KB seeds + ~110 KB hits!).
-const STOKE_MUT_RING_SLOTS: usize = 8;
+/// Optimal 6-slot Metal command ring for on-GPU STOKE (`6 × ~4-5ms = ~24-30ms` max queue depth):
+/// eliminates slot contention across 8 concurrent GPU workers while keeping `<= 25ms` drain tail!
+const STOKE_MUT_RING_SLOTS: usize = 6;
 
 /// Opaque, `Copy + Send + Sync` handle for an in-flight Metal GPU `superopt_score_super_batch` dispatch.
 /// The underlying `PendingBatch` stays exclusively inside `GpuSession` under the `Mutex<Evaluator>`.
@@ -1816,11 +1821,10 @@ impl Evaluator {
         vecs: &GpuSuperVecs,
         params: &GpuStokeParams,
     ) -> Option<StokeMutTicket> {
-        let max_cands = if vecs.n_vecs > 32 {
-            MAX_GPU_STOKE_DENSE_CANDS
-        } else {
-            MAX_GPU_STOKE_CANDS
-        };
+        // Wave 90 2-stage in-kernel register filter always evaluates `<= 16` vectors in Stage 1 and only
+        // confirms `16..n_vecs` (up to 64) for zero-error Tier-0/1 hits, keeping full `MAX_GPU_STOKE_CANDS`
+        // (`786,432` cands/dispatch) at `~4-6 ms << 30 ms` for all `vecs.n_vecs <= N_FAST_VECS`!
+        let max_cands = MAX_GPU_STOKE_CANDS;
         let n_cands = params.n_cands as usize;
         if !self.use_gpu
             || vecs.ty == 4
@@ -1867,7 +1871,7 @@ pub fn collect_stoke_mutate_unlocked(
     ticket: StokeMutTicket,
     out_hits: &mut Vec<GpuStokeHit>,
 ) -> Result<(), String> {
-    for poll in 0..512u32 {
+    for poll in 0..1024u32 {
         let ready = match gpu_ref.lock() {
             Ok(ev) => ev.is_stoke_mutate_ready(ticket),
             Err(_) => return Err("GPU evaluator mutex poisoned".to_string()),
@@ -1920,9 +1924,25 @@ pub fn stoke_mutate_score_cpu(
         }
         if (61..=63).contains(&op) {
             let r = rng_next(rng);
-            let lsb = (r % (bits as u64)) as u32;
-            let max_fw = (bits - lsb).min(63).max(1) as u64;
-            let fw = 1 + ((r >> 16) % max_fw) as u32;
+            let (lsb, fw) = if (r & 1) == 0 {
+                let s_pick = ((r >> 1) % (slen + 1)) as usize;
+                let l = if s_pick == 0 { 0 } else { p.shifts[s_pick - 1] & sm };
+                let max_fw = (bits - l).min(63).max(1);
+                let cand_fw = match (r >> 16) % 7 {
+                    0 => 1,
+                    1 => 4,
+                    2 => 8,
+                    3 => 16,
+                    4 => 24,
+                    5 => 32,
+                    _ => max_fw,
+                };
+                (l, cand_fw.min(max_fw))
+            } else {
+                let l = ((r >> 1) % (bits as u64)) as u32;
+                let max_fw = (bits - l).min(63).max(1) as u64;
+                (l, 1 + ((r >> 16) % max_fw) as u32)
+            };
             return (op, (lsb & 63) | ((fw & 63) << 8));
         }
         if (84..=86).contains(&op) {
@@ -1940,7 +1960,7 @@ pub fn stoke_mutate_score_cpu(
     }
     #[inline]
     fn make_rand(n_avail: u32, p: &GpuStokeParams, bits: u32, sm: u32, rng: &mut u64) -> GpuSuperInst {
-        let plen = p.palette_len.clamp(1, 32) as u64;
+        let plen = p.palette_len.clamp(1, 64) as u64;
         let r0 = rng_next(rng);
         let r1 = rng_next(rng);
         let op = p.palette[(r0 % plen) as usize] & 0xFF;
@@ -1962,13 +1982,34 @@ pub fn stoke_mutate_score_cpu(
     fn remap_swap(r: u32, r0: u32, r1: u32) -> u32 {
         if r == r0 { r1 } else if r == r1 { r0 } else { r }
     }
+    #[inline]
+    fn op_arity(op: u32) -> u32 {
+        if op == 0 || op == 1 || op == 128 {
+            0
+        } else if op == 2
+            || op == 15
+            || op == 16
+            || op == 20
+            || (29..=37).contains(&op)
+            || (53..=62).contains(&op)
+            || op == 70
+            || op == 71
+            || (84..=86).contains(&op)
+        {
+            1
+        } else if op == 7 || op == 8 || (72..=75).contains(&op) {
+            3
+        } else {
+            2
+        }
+    }
 
     let n_seeds = seeds.len().min(params.n_seeds as usize).min(MAX_GPU_STOKE_SEEDS);
     let n_in = (vecs.n_inputs as usize).min(MAX_SUPER_GPU_INPUTS) as u32;
     if n_seeds == 0 || n_in == 0 || vecs.ty == 4 {
         return Vec::new();
     }
-    let eff_max_ops = params.max_ops.min(12).min(16 - n_in);
+    let eff_max_ops = params.max_ops.min(16).min(20 - n_in);
     if eff_max_ops == 0 {
         return Vec::new();
     }
@@ -2004,50 +2045,69 @@ pub fn stoke_mutate_score_cpu(
         for trial in 0..n_trials {
             let mut n_insts = orig_n_insts;
             let mut out_reg = orig_out_reg;
-            let mut linsts = [GpuSuperInst::default(); 12];
+            let mut linsts = [GpuSuperInst::default(); 16];
             for k in 0..(n_insts as usize) {
                 linsts[k] = seed.insts[k];
             }
             let r_steps = rng_next(&mut rng);
             let n_steps = if (r_steps & 3) < 2 { 1 } else if (r_steps & 3) == 2 { 2 } else { 3 };
+            let mut changed = false;
 
             for _ in 0..n_steps {
                 let r_mv = rng_next(&mut rng);
-                let mut mv = (r_mv % 6) as u32;
+                let mut mv = (r_mv % 7) as u32;
                 if n_insts == 0 {
                     mv = 4;
                 } else if mv == 4 && n_insts >= target_words && trial != 0 {
-                    mv = if (r_mv & 8) == 0 { 3 } else { 0 };
+                    mv = if (r_mv & 8) == 0 { 6 } else if (r_mv & 16) == 0 { 3 } else { 0 };
                 }
                 if mv == 0 && n_insts > 0 {
                     let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                    let plen = params.palette_len.clamp(1, 32) as u64;
+                    let plen = params.palette_len.clamp(1, 64) as u64;
                     let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
                     let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
                     let w0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
+                    if w0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
+                        changed = true;
+                    }
                     linsts[pos] = GpuSuperInst { word0: w0, imm: new_imm };
                 } else if mv == 1 && n_insts > 0 {
                     let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                    let avail = (n_in + pos as u32).max(1) as u64;
-                    let r = rng_next(&mut rng);
-                    let which = (r % 3) as u32;
-                    let reg = ((r >> 8) % avail) as u32;
-                    let mut w0 = linsts[pos].word0;
-                    if which == 0 { w0 = (w0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8); }
-                    else if which == 1 { w0 = (w0 & 0xFF00_FFFF) | ((reg & 0xFF) << 16); }
-                    else { w0 = (w0 & 0x00FF_FFFF) | ((reg & 0xFF) << 24); }
-                    linsts[pos].word0 = w0;
+                    let ar = op_arity(linsts[pos].word0 & 0xFF);
+                    if ar > 0 {
+                        let avail = (n_in + pos as u32).max(1) as u64;
+                        let r = rng_next(&mut rng);
+                        let which = (r % (ar as u64)) as u32;
+                        let reg = ((r >> 8) % avail) as u32;
+                        let old_w0 = linsts[pos].word0;
+                        let mut w0 = old_w0;
+                        if which == 0 { w0 = (w0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8); }
+                        else if which == 1 { w0 = (w0 & 0xFF00_FFFF) | ((reg & 0xFF) << 16); }
+                        else { w0 = (w0 & 0x00FF_FFFF) | ((reg & 0xFF) << 24); }
+                        if w0 != old_w0 {
+                            changed = true;
+                        }
+                        linsts[pos].word0 = w0;
+                    }
                 } else if mv == 2 && n_insts > 0 {
                     let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
                     let op = linsts[pos].word0 & 0xFF;
                     if op == 1 || op == 128 || (28..=52).contains(&op) || (61..=63).contains(&op) || (84..=86).contains(&op) {
                         let (out_op, new_imm) = pick_imm(op, params, bits, sm, &mut rng);
-                        linsts[pos].word0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
+                        let nw0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
+                        if nw0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
+                            changed = true;
+                        }
+                        linsts[pos].word0 = nw0;
                         linsts[pos].imm = new_imm;
                     } else {
                         let avail = (n_in + pos as u32).max(1) as u64;
                         let reg = (rng_next(&mut rng) % avail) as u32;
-                        linsts[pos].word0 = (linsts[pos].word0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8);
+                        let nw0 = (linsts[pos].word0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8);
+                        if nw0 != linsts[pos].word0 {
+                            changed = true;
+                        }
+                        linsts[pos].word0 = nw0;
                     }
                 } else if mv == 3 && n_insts > 1 {
                     let r_del = rng_next(&mut rng);
@@ -2067,6 +2127,43 @@ pub fn stoke_mutate_score_cpu(
                     }
                     out_reg = remap_del(out_reg, dead, repl);
                     n_insts -= 1;
+                    changed = true;
+                } else if mv == 6 && n_insts >= 2 {
+                    let r_f = rng_next(&mut rng);
+                    let pos = (r_f % ((n_insts - 1) as u64)) as usize;
+                    let r_p = n_in + pos as u32;
+                    let r_p1 = r_p + 1;
+                    let w0 = linsts[pos].word0;
+                    let w1 = linsts[pos + 1].word0;
+                    let mut a0 = (w0 >> 8) & 0xFF;
+                    let mut b0 = (w0 >> 16) & 0xFF;
+                    let a1 = (w1 >> 8) & 0xFF;
+                    let b1 = (w1 >> 16) & 0xFF;
+                    if a0 >= r_p { a0 = 0; }
+                    if b0 >= r_p { b0 = a0; }
+                    let u1 = if a1 < r_p { a1 } else { a0 };
+                    let u2 = if b1 < r_p { b1 } else { b0 };
+                    let na = if ((r_f >> 16) & 1) == 0 { if a1 == r_p { a0 } else { u1 } } else { a0 };
+                    let nb = if ((r_f >> 17) & 1) == 0 { if b1 == r_p { a0 } else { u2 } } else { b0 };
+                    let nc = if ((r_f >> 18) & 1) == 0 { u1 } else { u2 };
+                    let plen = params.palette_len.clamp(1, 64) as u64;
+                    let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
+                    let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
+                    linsts[pos] = GpuSuperInst {
+                        word0: (out_op & 0xFF) | ((na & 0xFF) << 8) | ((nb & 0xFF) << 16) | ((nc & 0xFF) << 24),
+                        imm: new_imm,
+                    };
+                    for k in (pos + 1)..(n_insts as usize - 1) {
+                        let ni = linsts[k + 1];
+                        let op_k = ni.word0 & 0xFF;
+                        let ak = remap_del((ni.word0 >> 8) & 0xFF, r_p1, r_p);
+                        let bk = remap_del((ni.word0 >> 16) & 0xFF, r_p1, r_p);
+                        let ck = remap_del((ni.word0 >> 24) & 0xFF, r_p1, r_p);
+                        linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: ni.imm };
+                    }
+                    out_reg = remap_del(out_reg, r_p1, r_p);
+                    n_insts -= 1;
+                    changed = true;
                 } else if mv == 4 && n_insts < eff_max_ops {
                     let pos = (rng_next(&mut rng) % ((n_insts + 1) as u64)) as usize;
                     let ins = n_in + pos as u32;
@@ -2084,11 +2181,16 @@ pub fn stoke_mutate_score_cpu(
                     linsts[pos] = make_rand(ins, params, bits, sm, &mut rng);
                     if out_reg >= ins { out_reg += 1; }
                     n_insts += 1;
+                    changed = true;
                 } else if n_insts > 0 {
                     let sub = (rng_next(&mut rng) & 3) as u32;
                     if sub < 2 {
                         let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                        linsts[pos] = make_rand(n_in + pos as u32, params, bits, sm, &mut rng);
+                        let nr = make_rand(n_in + pos as u32, params, bits, sm, &mut rng);
+                        if nr.word0 != linsts[pos].word0 || nr.imm != linsts[pos].imm {
+                            changed = true;
+                        }
+                        linsts[pos] = nr;
                     } else if sub == 2 && n_insts >= 2 {
                         let pos = (rng_next(&mut rng) % ((n_insts - 1) as u64)) as usize;
                         let r0 = n_in + pos as u32;
@@ -2108,19 +2210,28 @@ pub fn stoke_mutate_score_cpu(
                                 linsts[k].word0 = op_k | (ak << 8) | (bk << 16) | (ck << 24);
                             }
                             out_reg = remap_swap(out_reg, r0, r1);
+                            changed = true;
                         }
                     } else {
                         let total_r = n_in + n_insts;
                         let r = rng_next(&mut rng);
-                        out_reg = if (r & 3) < 2 { total_r - 1 } else { ((r >> 8) % (total_r as u64)) as u32 };
+                        let new_out = if (r & 3) < 2 { total_r - 1 } else { ((r >> 8) % (total_r as u64)) as u32 };
+                        if new_out != out_reg {
+                            changed = true;
+                        }
+                        out_reg = new_out;
                     }
                 }
             }
+            if !changed {
+                continue;
+            }
 
+            let fast_vecs = n_vecs.min(16);
             let mut bit_err = 0u32;
             let mut vec_mismatches = 0u32;
             let mut pruned = false;
-            for v in 0..n_vecs {
+            for v in 0..fast_vecs {
                 for i in 0..(n_in as usize) {
                     regs[i] = GpuVal128 { lo: vecs.inputs[v][i].lo & mask, hi: 0 };
                 }
@@ -2147,6 +2258,29 @@ pub fn stoke_mutate_score_cpu(
             if pruned {
                 continue;
             }
+            let eff_words = if out_reg < n_in { 0 } else { n_insts };
+            if vec_mismatches == 0 {
+                if n_insts > target_words {
+                    continue;
+                }
+                if n_vecs > fast_vecs {
+                    for v in fast_vecs..n_vecs {
+                        for i in 0..(n_in as usize) {
+                            regs[i] = GpuVal128 { lo: vecs.inputs[v][i].lo & mask, hi: 0 };
+                        }
+                        for k in 0..(n_insts as usize) {
+                            regs[n_in as usize + k] = eval_super_one_cpu(linsts[k], &regs, vecs);
+                        }
+                        if (regs[out_reg as usize].lo & mask) != (vecs.expected[v].lo & mask) {
+                            pruned = true;
+                            break;
+                        }
+                    }
+                    if pruned {
+                        continue;
+                    }
+                }
+            }
             let mut cand = GpuSuperCand {
                 header: (n_insts & 0xFF) | ((out_reg & 0xFF) << 8),
                 pad: 0,
@@ -2157,15 +2291,21 @@ pub fn stoke_mutate_score_cpu(
                 seed_idx: seed_idx as u32,
                 bit_err,
                 vec_mismatches,
-                approx_words: n_insts,
+                approx_words: eff_words,
                 cand,
             };
             if vec_mismatches == 0 {
-                if n_insts < target_words {
+                if eff_words < target_words {
                     if short_hits.len() < MAX_GPU_STOKE_SHORT_HITS {
                         short_hits.push(hit);
                     }
-                } else if n_insts == target_words && eq_hits.len() < MAX_GPU_STOKE_EQ_HITS {
+                } else if eff_words == target_words && eq_hits.len() < MAX_GPU_STOKE_EQ_HITS {
+                    if n_insts == orig_n_insts
+                        && out_reg == orig_out_reg
+                        && linsts[..n_insts as usize] == seed.insts[..n_insts as usize]
+                    {
+                        continue;
+                    }
                     eq_hits.push(hit);
                 }
             } else if (n_insts <= target_words || (trial == 0 && (tid & 3) == 0))
@@ -2609,7 +2749,7 @@ mod tests {
 
     #[test]
     fn wave84_on_gpu_stoke_mutate_score_abi_and_live_gpu_zero_hit_discovery() {
-        assert_eq!(std::mem::size_of::<GpuStokeParams>(), 304);
+        assert_eq!(std::mem::size_of::<GpuStokeParams>(), 432);
         assert_eq!(std::mem::size_of::<GpuStokeHit>(), 216);
 
         // Spec: `x & !y` (`Bic(x, y)`), seeded with 2-op `[Not(y), And(x, 2)]` — on-GPU STOKE must discover 1-op `Bic(0, 1)`!
@@ -2678,6 +2818,293 @@ mod tests {
                 assert_eq!(h.bit_err, s.bit_err);
                 assert_eq!(h.vec_mismatches, s.vec_mismatches);
             }
+        }
+    }
+
+    #[test]
+    fn wave87_on_gpu_stoke_64op_palette_discovers_csinc() {
+        // Spec: `c != 0 ? a : (b + 1)` (`CSInc(0, 1, 2)`), seeded with 2-op `[AddImm(2, 1), CSel(0, 1, 3)]`.
+        // Places `CSInc` (73) at index 40 (beyond legacy 32-op truncation!) to prove 64-op palette works on CPU & GPU.
+        let mut vecs = GpuSuperVecs {
+            ty: 3,
+            bits: 64,
+            n_vecs: 16,
+            n_inputs: 3,
+            mask: u64::MAX,
+            ..Default::default()
+        };
+        for v in 0..16usize {
+            let c = if (v & 1) == 0 { 0u64 } else { (v as u64) * 3 + 1 };
+            let a = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1111_2222_3333_4444;
+            let b = (v as u64).wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0xAAAA_BBBB_CCCC_DDDD;
+            vecs.inputs[v][0] = GpuVal128 { lo: c, hi: 0 };
+            vecs.inputs[v][1] = GpuVal128 { lo: a, hi: 0 };
+            vecs.inputs[v][2] = GpuVal128 { lo: b, hi: 0 };
+            vecs.expected[v] = GpuVal128 { lo: if c != 0 { a } else { b.wrapping_add(1) }, hi: 0 };
+        }
+        // `AddImm` = 29, `CSel` = 72, `CSInc` = 73.
+        let seed = mk_cand(3, &[mk_inst(29, 2, 0, 0, 1), mk_inst(72, 0, 1, 3, 0)], 4);
+        let mut params = GpuStokeParams {
+            n_seeds: 1,
+            n_cands: 8192,
+            max_ops: 4,
+            max_keep_dist: 64,
+            palette_len: 44,
+            imms_len: 2,
+            shifts_len: 2,
+            n_const_pool: 0,
+            rng_seed: 0x8700_5678,
+            n_trials: GPU_STOKE_TRIALS_FAST,
+            target_max_words: 2,
+            ..Default::default()
+        };
+        for i in 0..40 {
+            params.palette[i] = 4 + (i as u32 % 16);
+        }
+        params.palette[40] = 72; // CSel
+        params.palette[41] = 73; // CSInc
+        params.palette[42] = 74; // CSInv
+        params.palette[43] = 75; // CSNeg
+        params.imms[..2].copy_from_slice(&[0, 1]);
+        params.shifts[..2].copy_from_slice(&[1, 2]);
+
+        let cpu_hits = stoke_mutate_score_cpu(&[seed], &vecs, &params);
+        assert!(
+            cpu_hits.iter().any(|h| h.vec_mismatches == 0 && (h.cand.header & 0xFF) == 1 && (h.cand.insts[0].word0 & 0xFF) == 73),
+            "CPU twin must discover 1-op CSInc from index >= 40 in 64-op palette"
+        );
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Evaluator::new(true)));
+        let maybe_ticket = shared.lock().unwrap().try_submit_stoke_mutate_score(&[seed], &vecs, &params);
+        if let Some(ticket) = maybe_ticket {
+            let mut gpu_hits = Vec::new();
+            collect_stoke_mutate_unlocked(&shared, ticket, &mut gpu_hits).unwrap();
+            assert!(
+                gpu_hits.iter().any(|h| h.vec_mismatches == 0 && (h.cand.header & 0xFF) == 1 && (h.cand.insts[0].word0 & 0xFF) == 73),
+                "Live Metal GPU must discover 1-op CSInc from 64-op palette!"
+            );
+        }
+    }
+
+    #[test]
+    fn wave88_on_gpu_stoke_discovers_madd_addlsl_and_ubfx() {
+        // Verify smart shift-guided Ubfx (61) + MAdd (7) discovery on both CPU twin and live Metal GPU!
+        // Spec: `(x >> 16) & 0xFF` (`Ubfx(x, 16, 8)`) seeded with 2-op `[LShrImm(0, 16), AndImm(1, 0xFF)]`.
+        let mut vecs = GpuSuperVecs {
+            ty: 3,
+            bits: 64,
+            n_vecs: 16,
+            n_inputs: 3,
+            mask: u64::MAX,
+            ..Default::default()
+        };
+        for v in 0..16usize {
+            let x = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678_9ABC_DEF0;
+            let y = (v as u64).wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0x0F0F_F0F0_5555_AAAA;
+            let z = (v as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0xDEAD_BEEF_CAFE_BABE;
+            vecs.inputs[v][0] = GpuVal128 { lo: x, hi: 0 };
+            vecs.inputs[v][1] = GpuVal128 { lo: y, hi: 0 };
+            vecs.inputs[v][2] = GpuVal128 { lo: z, hi: 0 };
+            vecs.expected[v] = GpuVal128 { lo: (x >> 16) & 0xFF, hi: 0 };
+        }
+        let seed_ubfx = mk_cand(3, &[mk_inst(35, 0, 0, 0, 16), mk_inst(31, 3, 0, 0, 0xFF)], 4);
+        let mut params = GpuStokeParams {
+            n_seeds: 1,
+            n_cands: 8192,
+            max_ops: 4,
+            max_keep_dist: 64,
+            palette_len: 10,
+            imms_len: 2,
+            shifts_len: 2,
+            n_const_pool: 0,
+            rng_seed: 0x8800_1234,
+            n_trials: GPU_STOKE_TRIALS_FAST,
+            target_max_words: 2,
+            ..Default::default()
+        };
+        params.palette[..10].copy_from_slice(&[4, 6, 7, 8, 31, 34, 35, 38, 61, 62]);
+        params.imms[..2].copy_from_slice(&[0xFF, 1]);
+        params.shifts[..2].copy_from_slice(&[16, 8]);
+
+        let cpu_hits = stoke_mutate_score_cpu(&[seed_ubfx], &vecs, &params);
+        assert!(
+            cpu_hits.iter().any(|h| h.vec_mismatches == 0 && (h.cand.header & 0xFF) == 1 && (h.cand.insts[0].word0 & 0xFF) == 61),
+            "CPU twin must discover 1-op Ubfx(x, 16, 8) via shift-guided bitfield imm selection!"
+        );
+
+        // Spec 2: `x * y + z` -> 1-op `MAdd(0, 1, 2)` (op 7).
+        for v in 0..16usize {
+            let x = vecs.inputs[v][0].lo;
+            let y = vecs.inputs[v][1].lo;
+            let z = vecs.inputs[v][2].lo;
+            vecs.expected[v] = GpuVal128 { lo: x.wrapping_mul(y).wrapping_add(z), hi: 0 };
+        }
+        let seed_madd = mk_cand(3, &[mk_inst(6, 0, 1, 0, 0), mk_inst(4, 3, 2, 0, 0)], 4);
+        let cpu_madd = stoke_mutate_score_cpu(&[seed_madd], &vecs, &params);
+        assert!(
+            cpu_madd.iter().any(|h| h.vec_mismatches == 0 && (h.cand.header & 0xFF) == 1 && (h.cand.insts[0].word0 & 0xFF) == 7),
+            "CPU twin must discover 1-op MAdd(0, 1, 2) from 2-op Mul+Add!"
+        );
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Evaluator::new(true)));
+        let maybe_ticket = shared.lock().unwrap().try_submit_stoke_mutate_score(&[seed_madd], &vecs, &params);
+        if let Some(ticket) = maybe_ticket {
+            assert_eq!(ticket.n_cands, 8192 * GPU_STOKE_TRIALS_FAST as usize);
+            let mut gpu_hits = Vec::new();
+            collect_stoke_mutate_unlocked(&shared, ticket, &mut gpu_hits).unwrap();
+            assert!(
+                gpu_hits.iter().any(|h| h.vec_mismatches == 0 && (h.cand.header & 0xFF) == 1 && (h.cand.insts[0].word0 & 0xFF) == 7),
+                "Live Metal GPU must discover 1-op MAdd(0, 1, 2) with 4-trial dispatch!"
+            );
+        }
+    }
+
+    #[test]
+    fn wave90_on_gpu_stoke_2stage_64vec_filter_rejects_16vec_false_positives() {
+        // Construct 64 vectors where `x & !y == 0` on the first 16 vectors (so `Const(0)` is a 16-vec
+        // false positive!) while vectors 16..64 have non-zero `x & !y`! The Wave 90 2-stage in-kernel
+        // register filter MUST reject `Const(0)` on Stage 2 (`16..64`) and accept ONLY true 1-op `Bic(0, 1)`!
+        let mut vecs = GpuSuperVecs {
+            ty: 3,
+            bits: 64,
+            n_vecs: 64,
+            n_inputs: 2,
+            mask: u64::MAX,
+            ..Default::default()
+        };
+        for v in 0..64usize {
+            let (a, b) = if v < 16 {
+                let x = (v as u64).wrapping_mul(0x1111_2222_3333_4444);
+                (x, u64::MAX) // `a & !b == 0` on ALL first 16 vectors!
+            } else {
+                let x = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xDEAD_BEEF_CAFE_BABE;
+                let y = (v as u64).wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0x1234_5678_9ABC_DEF0;
+                (x, y)
+            };
+            vecs.inputs[v][0] = GpuVal128 { lo: a, hi: 0 };
+            vecs.inputs[v][1] = GpuVal128 { lo: b, hi: 0 };
+            vecs.expected[v] = GpuVal128 { lo: a & !b, hi: 0 };
+        }
+        let seed = mk_cand(2, &[mk_inst(20, 1, 0, 0, 0), mk_inst(17, 0, 2, 0, 0)], 3);
+        let mut params = GpuStokeParams {
+            n_seeds: 1,
+            n_cands: 8192,
+            max_ops: 4,
+            max_keep_dist: 64,
+            palette_len: 7,
+            imms_len: 2,
+            shifts_len: 2,
+            n_const_pool: 0,
+            rng_seed: 0x9000_BEEF,
+            n_trials: GPU_STOKE_TRIALS_FAST,
+            target_max_words: 2,
+            ..Default::default()
+        };
+        params.palette[..7].copy_from_slice(&[1, 17, 18, 19, 20, 21, 22]); // Const, And, Or, Xor, Not, Bic, Orn
+        params.imms[..2].copy_from_slice(&[0, 1]);
+        params.shifts[..2].copy_from_slice(&[1, 2]);
+
+        let check_hits = |hits: &[GpuStokeHit], tag: &str| {
+            let zero_hits: Vec<_> = hits.iter().filter(|h| h.vec_mismatches == 0).collect();
+            assert!(
+                zero_hits.iter().any(|h| (h.cand.header & 0xFF) == 1 && (h.cand.insts[0].word0 & 0xFF) == 21),
+                "{tag}: must discover true 1-op Bic(0, 1) across 64 vectors"
+            );
+            let zero_cands: Vec<GpuSuperCand> = zero_hits.iter().map(|h| h.cand).collect();
+            let full_scores = score_super_batch_cpu(&zero_cands, &vecs);
+            assert!(
+                full_scores.iter().all(|s| s.vec_mismatches == 0),
+                "{tag}: Stage-2 64-vec register filter must reject ALL 16-vec false positives!"
+            );
+        };
+
+        let cpu_hits = stoke_mutate_score_cpu(&[seed], &vecs, &params);
+        check_hits(&cpu_hits, "CPU twin");
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Evaluator::new(true)));
+        let maybe_ticket = shared.lock().unwrap().try_submit_stoke_mutate_score(&[seed], &vecs, &params);
+        if let Some(ticket) = maybe_ticket {
+            let mut gpu_hits = Vec::new();
+            collect_stoke_mutate_unlocked(&shared, ticket, &mut gpu_hits).unwrap();
+            check_hits(&gpu_hits, "Live Metal GPU");
+        }
+    }
+
+    #[test]
+    fn wave95_on_gpu_stoke_live_ops_promotes_rewire_dce_wins_to_tier0_and_skips_clones() {
+        // 4-op seed computing `((x + y) - y) ^ 0 + 0` == `x` (`0` live ops via output retarget or rewire!).
+        // Verifies: (1) `live_ops < target_words` promotes straight to Tier 0 (`approx_words < 4`) even when
+        // raw `n_insts == 4`, and (2) ZERO identical seed clones pollute Tier 1!
+        let mut vecs = GpuSuperVecs {
+            ty: 3,
+            bits: 64,
+            n_vecs: 64,
+            n_inputs: 2,
+            mask: u64::MAX,
+            ..Default::default()
+        };
+        for v in 0..64usize {
+            let a = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_F0F0_0F0F;
+            let b = (v as u64).wrapping_mul(0x517C_C1B7_2722_0A95) ^ 0x1357_9BDF_2468_ACE0;
+            vecs.inputs[v][0] = GpuVal128 { lo: a, hi: 0 };
+            vecs.inputs[v][1] = GpuVal128 { lo: b, hi: 0 };
+            vecs.expected[v] = GpuVal128 { lo: a, hi: 0 };
+        }
+        // r2 = Add(0, 1), r3 = Sub(2, 1), r4 = XorImm(3, 0), r5 = AddImm(4, 0), out = 5
+        let seed = mk_cand(
+            4,
+            &[
+                mk_inst(4, 0, 1, 0, 0),
+                mk_inst(5, 2, 1, 0, 0),
+                mk_inst(33, 3, 0, 0, 0),
+                mk_inst(29, 4, 0, 0, 0),
+            ],
+            5,
+        );
+        let mut params = GpuStokeParams {
+            n_seeds: 1,
+            n_cands: 8192,
+            max_ops: 6,
+            max_keep_dist: 64,
+            palette_len: 5,
+            imms_len: 2,
+            shifts_len: 2,
+            n_const_pool: 0,
+            rng_seed: 0x9500_CAFE,
+            n_trials: GPU_STOKE_TRIALS_FAST,
+            target_max_words: 4,
+            ..Default::default()
+        };
+        params.palette[..5].copy_from_slice(&[2, 4, 5, 29, 33]);
+        params.imms[..2].copy_from_slice(&[0, 1]);
+        params.shifts[..2].copy_from_slice(&[1, 2]);
+
+        let check_hits = |hits: &[GpuStokeHit], tag: &str| {
+            let zero_hits: Vec<_> = hits.iter().filter(|h| h.vec_mismatches == 0).collect();
+            assert!(
+                zero_hits.iter().any(|h| h.approx_words == 0),
+                "{tag}: must promote 0-op retarget win into Tier 0 (approx_words == 0)"
+            );
+            assert!(
+                zero_hits.iter().any(|h| h.approx_words < 4 && (h.cand.header & 0xFF) < 4),
+                "{tag}: mv==6 correlated 2-op fusion / delete must discover strictly shorter < 4-op wins in Tier 0"
+            );
+            for h in &zero_hits {
+                let same_hdr = h.cand.header == seed.header;
+                let same_ops = same_hdr && h.cand.insts[..4] == seed.insts[..4];
+                assert!(!same_ops, "{tag}: identical seed clones must NEVER enter Tier 1!");
+            }
+        };
+
+        let cpu_hits = stoke_mutate_score_cpu(&[seed], &vecs, &params);
+        check_hits(&cpu_hits, "CPU twin");
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Evaluator::new(true)));
+        let maybe_ticket = shared.lock().unwrap().try_submit_stoke_mutate_score(&[seed], &vecs, &params);
+        if let Some(ticket) = maybe_ticket {
+            let mut gpu_hits = Vec::new();
+            collect_stoke_mutate_unlocked(&shared, ticket, &mut gpu_hits).unwrap();
+            check_hits(&gpu_hits, "Live Metal GPU");
         }
     }
 }

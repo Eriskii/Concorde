@@ -55,26 +55,40 @@ struct SendCols(Cols);
 // SAFETY: Metal buffers are thread-safe objects; the memory is only touched by one thread at a time here.
 unsafe impl Send for SendCols {}
 
-/// `Cols::prefault` running on a thread of its own.
-pub struct Prefault(std::thread::JoinHandle<SendCols>);
+enum PrefaultInner {
+    Ready(Cols),
+    Bg(std::thread::JoinHandle<SendCols>),
+}
+
+/// `Cols::prefault` running on a thread of its own (or already ready when skipped on low-core concurrent builds).
+pub struct Prefault(PrefaultInner);
 
 impl Cols {
     /// Prefaults the first `n` elements of every column on a single `Qos::Utility` helper thread (during item
     /// expansion and bodies) so background page faults never preempt P-core work in `Early::start` or `bodies`.
+    /// On pinned `<= 2`-thread concurrent builds (e.g. Cargo `build.rs`), skips spawning a background thread so
+    /// concurrent processes do not contend on XNU's `vm_map` lock over unused pages.
     pub fn prefault_async(self, n: usize) -> Prefault {
+        let caps = concorde_cpu::Capabilities::global();
+        if n == 0 || (caps.pinned && caps.cpu_threads <= 2) {
+            return Prefault(PrefaultInner::Ready(self));
+        }
         let c = SendCols(self);
-        Prefault(std::thread::spawn(move || {
+        Prefault(PrefaultInner::Bg(std::thread::spawn(move || {
             concorde_cpu::Qos::Utility.set_current();
             let mut c = c;
             c.0.prefault(n);
             c
-        }))
+        })))
     }
 }
 
 impl Prefault {
     pub fn join(self) -> Cols {
-        self.0.join().expect("prefault thread panicked").0
+        match self.0 {
+            PrefaultInner::Ready(c) => c,
+            PrefaultInner::Bg(h) => h.join().expect("prefault thread panicked").0,
+        }
     }
 }
 

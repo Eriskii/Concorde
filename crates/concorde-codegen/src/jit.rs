@@ -2030,4 +2030,53 @@ mod tests {
         assert_eq!(jit.run(&["app"]).unwrap(), 171);
         assert_eq!(jit.run_isolated(&["app"]).unwrap(), 171);
     }
+
+    #[test]
+    fn jit_executes_op_simd64_neon_splat_cmpeq_cmplt_cmpge_exact() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 8 }).unwrap();
+        let f_main = m.declare_func();
+        m.entry_func = f_main.0;
+        let ctrl: u64 = u64::from_le_bytes([0x80, 0xFF, 0x00, 0x42, 0x7F, 0xFE, 0x42, 0x01]);
+        let zero: u64 = 0;
+        let want_splat: u64 = 0x4242_4242_4242_4242;
+        let want_eq: u64 = u64::from_le_bytes([0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0xFF, 0x00]);
+        let want_lt0: u64 = u64::from_le_bytes([0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00]);
+        let want_ge0: u64 = !want_lt0;
+        {
+            let mut b = FuncBuilder::new(&mut m, f_main, 0);
+            let k_ctrl = b.konst_new(TY_I64, ctrl);
+            let k_zero = b.konst_new(TY_I64, zero);
+            let k_tag = b.konst_new(TY_I8, 0x42);
+
+            let sp = b.slot(TY_I64);
+            b.op(OP_SIMD64, TY_I64, 0, sp, k_tag, 0);
+            let eq = b.slot(TY_I64);
+            b.op(OP_SIMD64, TY_I64, 1, eq, k_ctrl, sp);
+            let lt = b.slot(TY_I64);
+            b.op(OP_SIMD64, TY_I64, 2, lt, k_ctrl, k_zero);
+            let ge = b.slot(TY_I64);
+            b.op(OP_SIMD64, TY_I64, 3, ge, k_ctrl, k_zero);
+
+            let e0 = b.konst_new(TY_I64, want_splat);
+            let e1 = b.konst_new(TY_I64, want_eq);
+            let e2 = b.konst_new(TY_I64, want_lt0);
+            let e3 = b.konst_new(TY_I64, want_ge0);
+            let d0 = b.bin_new(OP_XOR, TY_I64, sp, e0);
+            let d1 = b.bin_new(OP_XOR, TY_I64, eq, e1);
+            let d2 = b.bin_new(OP_XOR, TY_I64, lt, e2);
+            let d3 = b.bin_new(OP_XOR, TY_I64, ge, e3);
+            let o01 = b.bin_new(OP_OR, TY_I64, d0, d1);
+            let o23 = b.bin_new(OP_OR, TY_I64, d2, d3);
+            let diff = b.bin_new(OP_OR, TY_I64, o01, o23);
+            let z = b.konst_new(TY_I64, 0);
+            let ok = b.cmp_new(OP_ICMP_EQ, TY_I64, diff, z);
+            let ret = b.slot(TY_I64);
+            b.op(OP_ZEXT, TY_I64, TY_I8 as u16, ret, ok, 0);
+            b.ret_val(TY_I64, ret);
+            b.finish();
+        }
+        let mut jit = JitImage::load(&m, JitConfig::default()).unwrap();
+        assert_eq!(jit.run(&["simd64"]).unwrap(), 1);
+    }
 }

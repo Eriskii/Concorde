@@ -285,6 +285,9 @@ pub(super) fn fuse_icmp_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) {
             match code {
                 OP_ICMP_EQ => (OP_JMP_NE, 1, a, b),
                 OP_ICMP_NE => (OP_JMP_EQ, 1, a, b),
+                // `!(a <=u 0)` and `!(a <u 1)` are both `a != 0`.
+                OP_ICMP_ULE if b == 0 => (OP_JMP_NE, 1, a, 0),
+                OP_ICMP_ULT if b == 1 => (OP_JMP_NE, 1, a, 0),
                 _ => continue,
             }
         } else {
@@ -553,46 +556,58 @@ pub(super) fn pass_b_copy_const_fold(
                     }
                 }
                 OP_SUB if op.ty != TY_PTR => {
-                    match (get_const(op.a), get_const(op.b)) {
-                        (Some(va), Some(vb)) => *op = make_const(op.d, op.ty, va.wrapping_sub(vb), mask),
-                        (None, Some(v)) if (v & mask) == 0 => *op = copy_or_nop(op.d, op.a, op.ty),
-                        (None, Some(v)) if v <= u32::MAX as u64 => {
-                            *op = Op { code: OP_SUBI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
+                    if op.a == op.b {
+                        *op = make_const(op.d, op.ty, 0, mask);
+                    } else {
+                        match (get_const(op.a), get_const(op.b)) {
+                            (Some(va), Some(vb)) => *op = make_const(op.d, op.ty, va.wrapping_sub(vb), mask),
+                            (None, Some(v)) if (v & mask) == 0 => *op = copy_or_nop(op.d, op.a, op.ty),
+                            (None, Some(v)) if v <= u32::MAX as u64 => {
+                                *op = Op { code: OP_SUBI, ty: op.ty, flags: 0, d: op.d, a: op.a, b: v as u32 };
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 OP_AND | OP_OR | OP_XOR if op.ty != TY_PTR => {
-                    let lim = if op.ty == TY_I8 { 256u64 } else { 65536u64 };
-                    let imm_code = match op.code {
-                        OP_AND => OP_ANDI,
-                        OP_OR => OP_ORI,
-                        _ => OP_XORI,
-                    };
-                    match (get_const(op.a), get_const(op.b)) {
-                        (Some(va), Some(vb)) => {
-                            let res = match op.code {
-                                OP_AND => va & vb,
-                                OP_OR => va | vb,
-                                _ => va ^ vb,
-                            };
-                            *op = make_const(op.d, op.ty, res, mask);
-                        }
-                        (ca, cb) => {
-                            let one = cb
-                                .map(|x| (x & mask, op.a))
-                                .or_else(|| ca.map(|x| (x & mask, op.b)));
-                            if let Some((v, other)) = one {
-                                if op.code == OP_AND && v == 0 {
-                                    *op = make_const(op.d, op.ty, 0, mask);
-                                } else if (op.code == OP_AND && v == mask)
-                                    || (matches!(op.code, OP_OR | OP_XOR) && v == 0)
-                                {
-                                    *op = copy_or_nop(op.d, other, op.ty);
-                                } else if op.code == OP_OR && v == mask {
-                                    *op = make_const(op.d, op.ty, mask, mask);
-                                } else if v < lim {
-                                    *op = Op { code: imm_code, ty: op.ty, flags: 0, d: op.d, a: other, b: v as u32 };
+                    if op.a == op.b {
+                        *op = if op.code == OP_XOR {
+                            make_const(op.d, op.ty, 0, mask)
+                        } else {
+                            copy_or_nop(op.d, op.a, op.ty)
+                        };
+                    } else {
+                        let lim = if op.ty == TY_I8 { 256u64 } else { 65536u64 };
+                        let imm_code = match op.code {
+                            OP_AND => OP_ANDI,
+                            OP_OR => OP_ORI,
+                            _ => OP_XORI,
+                        };
+                        match (get_const(op.a), get_const(op.b)) {
+                            (Some(va), Some(vb)) => {
+                                let res = match op.code {
+                                    OP_AND => va & vb,
+                                    OP_OR => va | vb,
+                                    _ => va ^ vb,
+                                };
+                                *op = make_const(op.d, op.ty, res, mask);
+                            }
+                            (ca, cb) => {
+                                let one = cb
+                                    .map(|x| (x & mask, op.a))
+                                    .or_else(|| ca.map(|x| (x & mask, op.b)));
+                                if let Some((v, other)) = one {
+                                    if op.code == OP_AND && v == 0 {
+                                        *op = make_const(op.d, op.ty, 0, mask);
+                                    } else if (op.code == OP_AND && v == mask)
+                                        || (matches!(op.code, OP_OR | OP_XOR) && v == 0)
+                                    {
+                                        *op = copy_or_nop(op.d, other, op.ty);
+                                    } else if op.code == OP_OR && v == mask {
+                                        *op = make_const(op.d, op.ty, mask, mask);
+                                    } else if v < lim {
+                                        *op = Op { code: imm_code, ty: op.ty, flags: 0, d: op.d, a: other, b: v as u32 };
+                                    }
                                 }
                             }
                         }
@@ -689,6 +704,22 @@ pub(super) fn pass_b_copy_const_fold(
                         *op = copy_or_nop(op.d, op.a, op.ty);
                     } else if let Some(va) = get_const(op.a) {
                         *op = make_const(op.d, op.ty, va.wrapping_sub(op.b as u64), mask);
+                    } else if matches!(op.ty, TY_I64 | TY_PTR)
+                        && !sc.addi_active.is_empty()
+                        && (op.a as usize) < max_off
+                        && let Some(aidx) = sc.bb[op.a as usize].addi_idx(bb_ep)
+                    {
+                        let (base_u16, off1) = sc.addi_vals[aidx];
+                        let base = base_u16 as u32;
+                        if base.is_multiple_of(8) && base + 8 <= reach(8) {
+                            *op = if off1 == op.b {
+                                copy_or_nop(op.d, base, op.ty)
+                            } else if off1 > op.b {
+                                Op { code: OP_ADDI, ty: op.ty, flags: 0, d: op.d, a: base, b: off1 - op.b }
+                            } else {
+                                Op { code: OP_SUBI, ty: op.ty, flags: 0, d: op.d, a: base, b: op.b - off1 }
+                            };
+                        }
                     }
                 }
                 OP_ANDI if op.ty != TY_PTR => {
@@ -792,7 +823,20 @@ pub(super) fn pass_b_copy_const_fold(
                     let (is_imm, is_jmp) = ((op.flags & 7) == 1, op.code >= OP_JMP_EQ);
                     let kind = if is_jmp { op.code - OP_JMP_EQ } else { op.code - OP_ICMP_EQ };
                     let (va, vb) = (get_const(op.a), if is_imm { Some(op.b as u64) } else { get_const(op.b) });
-                    if let (Some(va), Some(vb)) = (va, vb) {
+                    if !is_imm && op.a == op.b {
+                        let res = matches!(kind, 0 | 3 | 5); // EQ, ULE, SLE
+                        if !is_jmp {
+                            *op = Op { code: OP_CONST, ty: TY_I8, flags: 0, d: op.d, a: res as u32, b: 0 };
+                        } else if res {
+                            *op = Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: op.d, b: 0 };
+                            dead_tail = true;
+                        } else {
+                            *op = NOP;
+                            if i + 1 < len && !sc.is_target[i + 1] {
+                                sc.is_head[i + 1] = false;
+                            }
+                        }
+                    } else if let (Some(va), Some(vb)) = (va, vb) {
                         let res = eval_const_cmp(kind, op.ty, va, vb, is_imm);
                         if !is_jmp {
                             *op = Op { code: OP_CONST, ty: TY_I8, flags: 0, d: op.d, a: res as u32, b: 0 };
@@ -805,16 +849,51 @@ pub(super) fn pass_b_copy_const_fold(
                                 sc.is_head[i + 1] = false;
                             }
                         }
-                    } else if !is_imm {
-                        if let Some(v) = vb.filter(|&v| cmp_imm_ok(op.code, op.ty, v)) {
+                    } else if let Some(v) = vb.map(|x| if is_imm { x } else { x & mask }) {
+                        // Unsigned boundary identities (`x <u 0` -> false, `x <=u 0` / `x <u 1` -> `x == 0`) enable
+                        // `fuse_icmp_jmp` to fuse inverted `OP_JMPZ` branches (`!(x <=u 0)` -> `OP_JMP_NE #0`).
+                        if v == 0 && matches!(op.code, OP_ICMP_ULT | OP_JMP_ULT) {
+                            if !is_jmp {
+                                *op = Op { code: OP_CONST, ty: TY_I8, flags: 0, d: op.d, a: 0, b: 0 };
+                            } else {
+                                *op = NOP;
+                                if i + 1 < len && !sc.is_target[i + 1] {
+                                    sc.is_head[i + 1] = false;
+                                }
+                            }
+                        } else if (v == 0 && matches!(op.code, OP_ICMP_ULE | OP_JMP_ULE))
+                            || (v == 1 && matches!(op.code, OP_ICMP_ULT | OP_JMP_ULT))
+                        {
+                            op.code = if is_jmp { OP_JMP_EQ } else { OP_ICMP_EQ };
+                            op.flags = (op.flags & !7) | 1;
+                            op.b = 0;
+                        } else if !is_imm && cmp_imm_ok(op.code, op.ty, v) {
                             op.flags = (op.flags & !7) | 1;
                             op.b = v as u32;
-                        } else if matches!(op.code, OP_ICMP_EQ | OP_ICMP_NE | OP_JMP_EQ | OP_JMP_NE)
-                            && let Some(v) = va.filter(|&v| cmp_imm_ok(op.code, op.ty, v))
+                        }
+                    } else if !is_imm
+                        && let Some(v) = va.map(|x| x & mask)
+                    {
+                        if matches!(op.code, OP_ICMP_EQ | OP_ICMP_NE | OP_JMP_EQ | OP_JMP_NE)
+                            && cmp_imm_ok(op.code, op.ty, v)
                         {
                             op.a = op.b;
                             op.b = v as u32;
                             op.flags = (op.flags & !7) | 1;
+                        } else if v == 0 && matches!(op.code, OP_ICMP_ULT | OP_JMP_ULT) {
+                            // `0 <u x` (Rust `x > 0`) === `x != 0`: unlocks `OP_JMP_EQ #0` fusion on `if x > 0`!
+                            op.code = if is_jmp { OP_JMP_NE } else { OP_ICMP_NE };
+                            op.a = op.b;
+                            op.b = 0;
+                            op.flags = (op.flags & !7) | 1;
+                        } else if v == 0 && matches!(op.code, OP_ICMP_ULE | OP_JMP_ULE) {
+                            // `0 <=u x` is unconditionally true.
+                            if !is_jmp {
+                                *op = Op { code: OP_CONST, ty: TY_I8, flags: 0, d: op.d, a: 1, b: 0 };
+                            } else {
+                                *op = Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: op.d, b: 0 };
+                                dead_tail = true;
+                            }
                         }
                     }
                 }

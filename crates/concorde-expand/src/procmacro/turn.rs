@@ -43,9 +43,10 @@ enum Unit {
 /// Per-item entry in [`BatchedBuiltins`].
 struct BatchedBuiltinEntry {
     lex_idx: Option<usize>,
-    bodies: Vec<u32>,
+    /// Precomputed `(rel_tok_off, derive_list_idx)` for `{ __concorde_body }` placeholders (computed in
+    /// `lex_batched_builtins` while overlapping `pm_expand_many` so `pm_apply_builtin` skips scanning tokens).
+    rel_defers: Vec<(u32, u32)>,
     lex_crate_sym: Option<u32>,
-    lex_body_sym: Option<u32>,
 }
 
 /// Pre-generated and single-call-lexed builtin derives for all top-level `Unit::Derive` items of one `pm_turn`.
@@ -54,6 +55,7 @@ struct BatchedBuiltins {
     fs: Vec<u32>,
     lexed: Result<Option<CpuLexOutput>, String>,
     sym_map: Vec<u32>,
+    unknown_left: usize,
     bi_clone: u32,
     entries: Vec<Option<Result<Option<BatchedBuiltinEntry>, String>>>,
 }
@@ -158,6 +160,7 @@ impl Expander {
                         fs: vec![],
                         lexed: Err("builtin derive lex thread panicked".into()),
                         sym_map: vec![],
+                        unknown_left: 0,
                         bi_clone: NO_NODE,
                         entries: (0..n_entries)
                             .map(|_| Some(Err("builtin derive lex thread panicked".into())))
@@ -178,11 +181,44 @@ impl Expander {
                 self.syms.prepare(&self.src);
                 let (slo, shi) = (out.sym_lo(), out.sym_hi());
                 let first_dyn = FIRST_DYNAMIC as usize;
-                for a in first_dyn..out.symbol_count().min(b.sym_map.len()) {
-                    let s = &b.bytes[slo[a] as usize..shi[a] as usize];
-                    if let Some(id) = self.syms.peek(&self.src, s) {
-                        b.sym_map[a] = id;
+                let end_sym = out.symbol_count().min(b.sym_map.len());
+                let n_dyn = end_sym.saturating_sub(first_dyn);
+                if n_dyn >= 2048 && self.pool.threads() > 1 {
+                    let unk_cnt = std::sync::atomic::AtomicUsize::new(0);
+                    let map_ptr = crate::driver::jobs::SyncSlotPtr::new(b.sym_map.as_mut_ptr());
+                    let bytes_ref = &b.bytes;
+                    let syms_ref = &self.syms;
+                    let src_ref = &self.src;
+                    let n_chunks = n_dyn.div_ceil(256);
+                    self.pool.for_each_claimed(n_chunks, 0, |c| {
+                        let lo = first_dyn + c * 256;
+                        let hi = (lo + 256).min(end_sym);
+                        let mut local_unk = 0usize;
+                        for a in lo..hi {
+                            let s = &bytes_ref[slo[a] as usize..shi[a] as usize];
+                            if let Some(id) = syms_ref.peek(src_ref, s) {
+                                // SAFETY: chunk `c` exclusively owns `lo..hi` of `b.sym_map`.
+                                unsafe { map_ptr.write(a, id) };
+                            } else {
+                                local_unk += 1;
+                            }
+                        }
+                        if local_unk > 0 {
+                            unk_cnt.fetch_add(local_unk, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                    b.unknown_left = unk_cnt.into_inner();
+                } else {
+                    let mut unk_cnt = 0usize;
+                    for a in first_dyn..end_sym {
+                        let s = &b.bytes[slo[a] as usize..shi[a] as usize];
+                        if let Some(id) = self.syms.peek(&self.src, s) {
+                            b.sym_map[a] = id;
+                        } else {
+                            unk_cnt += 1;
+                        }
                     }
+                    b.unknown_left = unk_cnt;
                 }
             }
         }
@@ -469,7 +505,7 @@ impl Expander {
                 self.diags.push(Diag { node: item, msg });
                 (empty(0), false)
             }
-            Ok(Some(BatchedBuiltinEntry { lex_idx, bodies, lex_crate_sym, lex_body_sym })) => {
+            Ok(Some(BatchedBuiltinEntry { lex_idx, rel_defers, lex_crate_sym })) => {
                 let call_tok = self.arena.tok_lo[item as usize];
                 let call_ctx = self.toks.ctx[call_tok as usize];
                 let ctx =
@@ -486,37 +522,32 @@ impl Expander {
                 let (b0, b1) = (batched.fs[j] as usize, batched.fs[j + 1] as usize);
                 let (t0, t1) = (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
                 let count = t1 - t0;
-                let (okind, oaux) = (out.kind(), out.aux());
-                let (osym_lo, osym_hi) = (out.sym_lo(), out.sym_hi());
-                let mut derive_defers = Vec::with_capacity(bodies.len());
-                let mut body_k = 0usize;
                 let lo = batch.tok_len();
-                for off in 0..count {
-                    let q = t0 + off;
-                    let kd = okind[q];
-                    let raw_a = oaux[q];
-                    if crate::tok::Toks::is_sym(kd, raw_a)
-                        && (raw_a as usize) < batched.sym_map.len()
-                        && batched.sym_map[raw_a as usize] == NO_NODE
-                    {
-                        let s = &batched.bytes[osym_lo[raw_a as usize] as usize..osym_hi[raw_a as usize] as usize];
-                        let id = self.syms.intern(&mut self.src, s);
-                        batched.sym_map[raw_a as usize] = id;
-                    }
-                    if !bodies.is_empty()
-                        && kd == kind::IDENT
-                        && Some(raw_a) == lex_body_sym
-                        && off > 0
-                        && off + 1 < count
-                        && okind[q - 1] == kind::OPEN_BRACE
-                        && okind[q + 1] == kind::CLOSE_BRACE
-                        && body_k < bodies.len()
-                    {
-                        derive_defers.push(((lo + off) as u32 - 1, bodies[body_k]));
-                        body_k += 1;
+                // Skip scanning builtin derive tokens on the main thread once every dynamic symbol is resolved in
+                // `batched.sym_map` (typically after the first item on turn 1, and immediately on later turns).
+                if batched.unknown_left > 0 {
+                    let (okind, oaux) = (out.kind(), out.aux());
+                    let (osym_lo, osym_hi) = (out.sym_lo(), out.sym_hi());
+                    for off in 0..count {
+                        let q = t0 + off;
+                        let kd = okind[q];
+                        let raw_a = oaux[q];
+                        if crate::tok::Toks::is_sym(kd, raw_a)
+                            && (raw_a as usize) < batched.sym_map.len()
+                            && batched.sym_map[raw_a as usize] == NO_NODE
+                        {
+                            let s = &batched.bytes[osym_lo[raw_a as usize] as usize..osym_hi[raw_a as usize] as usize];
+                            let id = self.syms.intern(&mut self.src, s);
+                            batched.sym_map[raw_a as usize] = id;
+                            batched.unknown_left = batched.unknown_left.saturating_sub(1);
+                            if batched.unknown_left == 0 {
+                                break;
+                            }
+                        }
                     }
                 }
-                debug_assert_eq!(body_k, bodies.len());
+                let derive_defers: Vec<(u32, u32)> =
+                    rel_defers.into_iter().map(|(rel, bi)| (lo as u32 + rel, bi)).collect();
                 let edition = self.crates[self.crate_of(item) as usize].edition;
                 let tok_off = batch.tok_rel;
                 let ext_off = batch.ext_rel;
@@ -604,7 +635,19 @@ impl Expander {
         let cols = crate::plan::Cols::spare(&mut self.toks, total_tok);
         let commits_ref = &commits;
         let weight = (total_tok / 256).max(commits_ref.len());
-        Self::par_each_on(pool, commits_ref.len(), weight, |ci| match &commits_ref[ci] {
+        // Schedule heaviest proc-macro/builtin commits first so mega-derives (`TyEncodable`, `HashStable`) never
+        // tail-straggle on one core at the end of `flush_pm_commits`.
+        let mut order: Vec<usize> = (0..commits_ref.len()).collect();
+        if commits_ref.len() >= 16 && weight >= 64 {
+            order.sort_unstable_by_key(|&ci| {
+                let len = match &commits_ref[ci] {
+                    PmCommit::Staged { staged, .. } => staged.toks.len(),
+                    PmCommit::Builtin { count, .. } => *count,
+                };
+                std::cmp::Reverse(len)
+            });
+        }
+        Self::par_each_on(pool, commits_ref.len(), weight, |k| match &commits_ref[order[k]] {
             PmCommit::Staged { staged, tok_off, ext_off, .. } => {
                 let n = staged.toks.len();
                 let ext_len = staged.ext_bytes.len();
@@ -865,7 +908,9 @@ fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads:
             static PM_BUILTIN_LEXER: std::sync::OnceLock<concorde_lex::cpu::CpuLexer> = std::sync::OnceLock::new();
             let lexer = PM_BUILTIN_LEXER.get_or_init(|| {
                 let n = concorde_cpu::Capabilities::global().cpu_threads.div_ceil(2).clamp(2, 6);
-                concorde_lex::cpu::CpuLexer::new(n)
+                let l = concorde_lex::cpu::CpuLexer::new(n);
+                l.pool().set_qos_others(concorde_cpu::after_boot());
+                l
             });
             lexer.lex_blocking_with(&bytes, &fs, limits)
         };
@@ -909,6 +954,7 @@ fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads:
             Err(e) => (Err(e), vec![], None, None, concorde_cpu::FxMap::default()),
         }
     };
+    let lex_out = lexed.as_ref().ok().and_then(Option::as_ref);
     let entries = raw_entries
         .into_iter()
         .map(|r| {
@@ -924,12 +970,34 @@ fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads:
                     } else {
                         custom_syms.get(bm.as_ref()).copied().flatten()
                     };
-                    BatchedBuiltinEntry { lex_idx, bodies, lex_crate_sym, lex_body_sym }
+                    let mut rel_defers = Vec::with_capacity(bodies.len());
+                    if let (Some(j), Some(out), Some(body_sym)) = (lex_idx, lex_out, lex_body_sym)
+                        && !bodies.is_empty()
+                    {
+                        let (t0, t1) = (out.file_token_start[j] as usize, out.file_token_start[j + 1] as usize);
+                        let count = t1 - t0;
+                        let (okind, oaux) = (out.kind(), out.aux());
+                        let mut body_k = 0usize;
+                        for off in 1..count.saturating_sub(1) {
+                            let q = t0 + off;
+                            if oaux[q] == body_sym
+                                && okind[q] == kind::IDENT
+                                && okind[q - 1] == kind::OPEN_BRACE
+                                && okind[q + 1] == kind::CLOSE_BRACE
+                                && body_k < bodies.len()
+                            {
+                                rel_defers.push((off as u32 - 1, bodies[body_k]));
+                                body_k += 1;
+                            }
+                        }
+                        debug_assert_eq!(body_k, bodies.len());
+                    }
+                    BatchedBuiltinEntry { lex_idx, rel_defers, lex_crate_sym }
                 })
             }))
         })
         .collect();
-    BatchedBuiltins { bytes, fs, lexed, sym_map, bi_clone: NO_NODE, entries }
+    BatchedBuiltins { bytes, fs, lexed, sym_map, unknown_left: 0, bi_clone: NO_NODE, entries }
 }
 
 /// What the host made of the turn's jobs, taken as the expansions are made.

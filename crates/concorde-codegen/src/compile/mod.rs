@@ -971,7 +971,10 @@ impl Backend {
         } = &mut *sc_guard;
 
         // Overlap Mach-O static image planning (`plan_image_with_far`) with op compaction / liveness & block-head
-        // bitset prep so both CPU setup stages run in parallel before GPU commit.
+        // bitset prep, and when the module triggers the far-call probe within one command-buffer budget, commit
+        // `cg_measure_scan` immediately after prep so the GPU runs it in parallel with `plan_image_with_far`'s tail
+        // and `img.pack_into`.
+        let budget = self.chunk_target_ms.min(concorde_gpu::safety::TARGET_MS);
         let _s_prep = concorde_cpu::trace::span("cg: prep+plan");
         let mr = ModRef(m);
         let ident_ref = ident.as_str();
@@ -1053,6 +1056,7 @@ impl Backend {
                 layout_b.as_mut_slice()[..N_LAYOUT].fill(0);
                 let status_b = ensure_cap(sc_status, ctx, 4)?;
                 status_b.as_mut_slice()[..4].fill(0);
+                let _ = ensure_cap(sc_far_bits, ctx, 1)?;
                 // When not compacting, wrap only the active pages of `m`'s large lowering buffers so Metal does not wire
                 // hundreds of megabytes of unused tail capacity.
                 let (ops_view, ffo_view, bfo_view) = if compact {
@@ -1063,6 +1067,48 @@ impl Backend {
                         used(ctx, &m.func_first_op, m.n_funcs),
                         used(ctx, &m.block_first_op, m.n_blocks),
                     )
+                };
+                let prep_ms = t_buf.elapsed().as_secs_f64() * 1e3;
+                let mut early_probe_enc_ms = 0.0f64;
+                let early_probe = if n_ops > 0 && bound_words >= self.far_threshold as u64 {
+                    let probe_ms = stages::measure_scan_worst_ms(n_ops, live_ops);
+                    if probe_ms <= budget {
+                        let t_enc = Instant::now();
+                        concorde_gpu::safety::check_budget("cg_measure_scan", probe_ms)?;
+                        let ops_ref =
+                            if compact { sc_c_ops.as_ref().unwrap() } else { ops_view.as_ref().unwrap_or(&m.ops) };
+                        let bfo_ref = if compact {
+                            sc_c_block_first.as_ref().unwrap()
+                        } else {
+                            bfo_view.as_ref().unwrap_or(&m.block_first_op)
+                        };
+                        let b = ctx.begin_batch()?;
+                        self.encode_measure_scan(
+                            ctx,
+                            ops_ref,
+                            sc_sizes.as_ref().unwrap(),
+                            sc_op_off.as_ref().unwrap(),
+                            sc_total.as_ref().unwrap(),
+                            sc_status.as_ref().unwrap(),
+                            sc_op_live.as_ref().unwrap(),
+                            sc_block_head.as_ref().unwrap(),
+                            bfo_ref,
+                            sc_far_bits.as_ref().unwrap(),
+                            n_ops,
+                            n_scan,
+                            n_blocks,
+                            gpu_strip,
+                            0,
+                            &b,
+                        )?;
+                        let pending = b.commit();
+                        early_probe_enc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
+                        Some(pending)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
                 Ok((
                     cmap,
@@ -1077,7 +1123,9 @@ impl Backend {
                     ops_view,
                     ffo_view,
                     bfo_view,
-                    t_buf.elapsed().as_secs_f64() * 1e3,
+                    prep_ms,
+                    early_probe,
+                    early_probe_enc_ms,
                 ))
             })();
             let (img, image_ms) = h.join().expect("image template thread panicked");
@@ -1085,9 +1133,6 @@ impl Backend {
         });
         drop(_s_prep);
         tm.image_ms = image_ms;
-        if let Some(e) = &img.error {
-            return Err(e.clone());
-        }
         let (
             cmap,
             n_ops,
@@ -1102,7 +1147,16 @@ impl Backend {
             ffo_view,
             bfo_view,
             prep_ms,
+            mut early_probe,
+            early_probe_enc_ms,
         ) = prep_res?;
+        tm.encode_ms += early_probe_enc_ms;
+        if let Some(e) = &img.error {
+            if let Some(p) = early_probe.take() {
+                let _ = p.wait();
+            }
+            return Err(e.clone());
+        }
         let t_buf = Instant::now();
         let _s_pack = concorde_cpu::trace::span("cg: pack_into");
 
@@ -1112,7 +1166,15 @@ impl Backend {
         let layout = sc_layout.as_mut().unwrap();
         layout.as_mut_slice()[LF_TVARS_REL as usize] = img.tvars_rel as u64;
         let status = sc_status.as_mut().unwrap();
-        let imgbuf = ensure_cap(sc_imgbuf, ctx, img.packed_size())?;
+        let imgbuf = match ensure_cap(sc_imgbuf, ctx, img.packed_size()) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(p) = early_probe.take() {
+                    let _ = p.wait();
+                }
+                return Err(e);
+            }
+        };
         let (blob_len, regions_off, patches_off, relocs_off, unwind_off) = match &cmap {
             Some(cm) => {
                 let map = |o: u32, hint: &mut usize| cm.map_op_hint(o, hint);
@@ -1123,13 +1185,19 @@ impl Backend {
         drop(_s_pack);
         tm.buffers_ms = prep_ms + t_buf.elapsed().as_secs_f64() * 1e3;
 
-        let _ = ensure_cap(sc_far_bits, ctx, 1)?;
         let raw_a64_len = m.raw_a64.len() as u32;
-        let raw_a64_buf = ensure_cap(sc_raw_a64, ctx, m.raw_a64.len().max(1))?;
+        let raw_a64_buf = match ensure_cap(sc_raw_a64, ctx, m.raw_a64.len().max(1)) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(p) = early_probe.take() {
+                    let _ = p.wait();
+                }
+                return Err(e);
+            }
+        };
         if !m.raw_a64.is_empty() {
             raw_a64_buf.as_mut_slice()[..m.raw_a64.len()].copy_from_slice(&m.raw_a64);
         }
-        let budget = self.chunk_target_ms.min(concorde_gpu::safety::TARGET_MS);
         // If the module could reach `far_threshold` (128 MiB by default), measure and scan once to check whether
         // actual `.text` words cross the ARM64 `BL` range. When `safe_far_reach > 0`, selectively widen only calls
         // whose probe distance >= `safe_far_reach` (`far_mode = 4`, keeping near calls 1-word `bl`); otherwise promote
@@ -1149,7 +1217,9 @@ impl Backend {
             };
             let t_enc = Instant::now();
             let mut probe_pending = Vec::new();
-            if probe_ms <= budget {
+            if let Some(p) = early_probe.take() {
+                probe_pending.push(p);
+            } else if probe_ms <= budget {
                 concorde_gpu::safety::check_budget("cg_measure_scan", probe_ms)?;
                 let b = ctx.begin_batch()?;
                 self.encode_measure_scan(
@@ -1553,7 +1623,10 @@ impl Backend {
         }
         tm.encode_ms += t.elapsed().as_secs_f64() * 1e3;
         let t = Instant::now();
-        let spin_wait = pending.len() == 1;
+        // Yield the core on pinned `<= 2`-thread concurrent `build.rs` processes instead of burning 100% CPU spinning
+        // while the GPU queue is shared across dozens of sibling builds; single-process builds keep low-latency spin.
+        let caps = concorde_cpu::caps::Capabilities::global();
+        let spin_wait = pending.len() == 1 && !(caps.pinned && caps.cpu_threads <= 2);
         let mut first_err: Option<String> = None;
         for p in pending {
             match if spin_wait { p.wait_spin() } else { p.wait() } {

@@ -15,7 +15,7 @@ use concorde_cpu::{FxMap, FxSet};
 
 use crate::cpu::emit::{EmitCtx, emit_op_id};
 use crate::cpu::{
-    CompileError, CpuBackend, CpuImage, CpuTimes, Sink, block_heads, is_bit, link, measure_op_at,
+    CompileError, CpuBackend, CpuImage, CpuTimes, Sink, block_heads, is_bit, measure_op_at,
     par_chunks, reloc, sha256, write_file,
 };
 use crate::ir::{
@@ -1725,47 +1725,45 @@ pub(crate) fn compile_native_macho(
     tm.kept_funcs = nlayout.order.len();
     tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
 
-    // 3. Build exact Apple `__unwind_info` + LSDA + Mach-O static image template.
+    // 3. Overlap `build_native_unwind` with unwind-independent `prepare_native_pre_plan` (`plan_data`, `fixups`,
+    //    `exports`, `sym_items`), then write every static Mach-O section directly into `out` (zero `~40 MiB` blob!).
     let t = Instant::now();
     let ubase = (m.rodata.len() as u32 + 15) & !15;
-    let uplan = match m.personality {
-        Some((_, pers_at)) => Some(
-            build_native_unwind(be, m, fs, &nlayout, ubase, pers_at).map_err(CompileError::Other)?,
-        ),
-        None => None,
-    };
-    let mut img = crate::macho::build_image_for_native(m, ident, fs, uplan, &nlayout.live_ids, &nlayout.fn_word_off);
-    if let Some(e) = img.error.take() {
-        return Err(CompileError::Other(e));
-    }
+    #[derive(Clone, Copy)]
+    struct ModRef<'a>(&'a ModuleBuf);
+    // SAFETY: `prepare_native_pre_plan` only reads immutable CPU-side slices of `ModuleBuf` while no GPU batch runs.
+    unsafe impl Send for ModRef<'_> {}
+    unsafe impl Sync for ModRef<'_> {}
+    let mr = ModRef(m);
+    let (uplan_res, pre_plan) = std::thread::scope(|s| {
+        let live_ids = &nlayout.live_ids;
+        let fn_word_off = &nlayout.fn_word_off;
+        let pre_h = s.spawn(move || {
+            let mr = mr;
+            crate::macho::prepare_native_pre_plan(mr.0, fs, live_ids, fn_word_off)
+        });
+        let uplan_res = match m.personality {
+            Some((_, pers_at)) => build_native_unwind(be, m, fs, &nlayout, ubase, pers_at).map(Some),
+            None => Ok(None),
+        };
+        let pre = pre_h.join().expect("prepare_native_pre_plan panicked");
+        (uplan_res, pre)
+    });
+    let uplan = uplan_res.map_err(CompileError::Other)?;
+    let img_plan = crate::macho::plan_image_for_native(m, ident, pre_plan, uplan);
     tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let t = Instant::now();
-    let l = link::layout(nlayout.total_words as u64, nlayout.entry_off, &img);
+    let l = img_plan.layout(nlayout.total_words as u64, nlayout.entry_off);
     let file_size = l[LF_FILE_SIZE as usize] as usize;
     let text_words = l[LF_TEXT_WORDS as usize] as usize;
     let text_w0 = (l[LF_TEXT_OFF as usize] >> 2) as usize;
     let mut out = vec![0u32; file_size.div_ceil(4)];
-    link::image_patch(&mut img.blob, &img.patches, &l);
-    let out_ptr = out.as_mut_ptr() as usize;
-    {
-        let blob = &img.blob;
-        let mut pieces = Vec::new();
-        for r in &img.regions {
-            let dest = link::region_dest(r, &l);
-            for off in (0..r[1] as usize).step_by(1 << 16) {
-                pieces.push((r[0] as usize + off, dest + off, (r[1] as usize - off).min(1 << 16)));
-            }
-        }
-        par_chunks(pool, pieces.len(), 8, &|lo, hi| {
-            for &(src, dst, len) in &pieces[lo..hi] {
-                // SAFETY: non-overlapping Mach-O template regions copied into `out`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(blob.as_ptr().add(src), (out_ptr as *mut u8).add(dst), len);
-                }
-            }
-        });
-    }
+    let (data_relocs, unwind_recs) = {
+        // SAFETY: `out` is a uniquely owned `Vec<u32>` of length `file_size.div_ceil(4) * 4 >= file_size` bytes.
+        let out_bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, file_size) };
+        img_plan.write_into_out(m, &l, out_bytes)
+    };
     tm.layout_image_ms = t.elapsed().as_secs_f64() * 1e3;
 
     // 4. Emit all native + stencil + veneer words in parallel and apply `__DATA` relocs + unwind/sym/export offsets.
@@ -1773,9 +1771,9 @@ pub(crate) fn compile_native_macho(
     emit_native_words(be, m, fs, &nlayout, &l, None, &mut out[text_w0..text_w0 + text_words])
         .map_err(CompileError::Other)?;
     let func_first = &m.func_first_op.as_slice()[..m.n_funcs];
-    reloc::apply(&img.relocs, &[], func_first, Some(&nlayout.reloc_func_off), &l, out.as_mut_ptr() as *mut u8);
+    reloc::apply(&data_relocs, &[], func_first, Some(&nlayout.reloc_func_off), &l, out.as_mut_ptr() as *mut u8);
     // All `R_ABS`, `R_SYM`, and `R_EXPORT` records directly carry final word offsets!
-    crate::unwind::apply(&img.unwind_recs, |w| w, &l, out.as_mut_ptr() as *mut u8);
+    crate::unwind::apply(&unwind_recs, |w| w, &l, out.as_mut_ptr() as *mut u8);
     tm.emit_ms = t.elapsed().as_secs_f64() * 1e3;
 
     // 5. Ad-hoc SHA-256 `CodeDirectory` (4 KiB pages in parallel).
@@ -1807,6 +1805,22 @@ pub(crate) fn compile_native_macho(
         Sink::Memory => Some(img_out),
         Sink::File(path) => {
             write_file(pool, path, img_out.bytes()).map_err(CompileError::Other)?;
+            // Offload multi-megabyte output buffer `munmap` to a `Qos::Utility` reaper off the critical path.
+            if file_size >= (4 << 20) {
+                static OUT_REAPER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Vec<u32>>>> =
+                    std::sync::OnceLock::new();
+                let tx = OUT_REAPER.get_or_init(|| {
+                    let (tx, rx) = std::sync::mpsc::channel::<Vec<u32>>();
+                    let _ = std::thread::Builder::new().name("concorde-native-reaper".into()).spawn(move || {
+                        concorde_cpu::Qos::Utility.set_current();
+                        for dead in rx {
+                            drop(dead);
+                        }
+                    });
+                    std::sync::Mutex::new(tx)
+                });
+                let _ = tx.lock().ok().and_then(|s| s.send(img_out.words).ok());
+            }
             None
         }
     };
@@ -2379,13 +2393,48 @@ mod tests {
         let lsda_1 = build_native_lsda_bytes(8, &m.native_fns[1].as_ref().unwrap().call_sites);
         assert_eq!(lsda_len as usize, lsda_1.len() + lsda_sorted.len());
 
-        // Verify parallel `build_image_for_native` symtab (`>= 2048` symbols) writes exact strings & `R_SYM` records.
-        let img = crate::macho::build_image_for_native(&m, "test_par", None, Some(uplan), &nlayout.live_ids, &nlayout.fn_word_off);
+        // Verify parallel `build_image_for_native` symtab (`>= 2048` symbols) writes exact strings & `R_SYM` records,
+        // and that zero-blob `NativeImagePlan::write_into_out` matches `build_image_for_native` bit-for-bit across
+        // every section (header, fixups, exports, symtab, CodeDirectory, GOT, rodata, unwind/LSDA, and `__DATA`).
+        m.add_rodata(b"hello_native_rodata_payload", 16);
+        let d0 = m.add_data(&[0x5Au8; 32], 16);
+        m.add_reloc(d0, RelocTarget::Func(crate::ir::FuncId(0)), 0);
+        m.add_export("_fn_0000", crate::ir::FuncId(0));
+        m.import("_write");
+        let ubase = (m.rodata.len() as u32 + 15) & !15;
+        let uplan_ref = build_native_unwind(&be, &m, None, &nlayout, ubase, 0).expect("uplan_ref");
+        let uplan_dir = build_native_unwind(&be, &m, None, &nlayout, ubase, 0).expect("uplan_dir");
+
+        let mut img = crate::macho::build_image_for_native(&m, "test_par", None, Some(uplan_ref), &nlayout.live_ids, &nlayout.fn_word_off);
         assert!(img.error.is_none());
         let sym_recs_count = img.unwind_recs.iter().filter(|r| r[1] == crate::unwind::R_SYM).count();
         assert_eq!(sym_recs_count, n, "expected exact R_SYM record for every live symbol");
-        // Verify first & last symbol names landed intact in the blob string table.
         assert!(img.blob.windows(9).any(|w| w == b"_fn_0000\0"));
         assert!(img.blob.windows(9).any(|w| w == b"_fn_2199\0"));
+
+        let l_ref = crate::cpu::link::layout(nlayout.total_words as u64, nlayout.entry_off, &img);
+        let file_size = l_ref[LF_FILE_SIZE as usize] as usize;
+        let mut out_ref = vec![0u8; file_size];
+        crate::cpu::link::image_patch(&mut img.blob, &img.patches, &l_ref);
+        for r in &img.regions {
+            let dest = crate::cpu::link::region_dest(r, &l_ref);
+            let src = r[0] as usize;
+            let len = r[1] as usize;
+            out_ref[dest..dest + len].copy_from_slice(&img.blob[src..src + len]);
+        }
+
+        let pre = crate::macho::prepare_native_pre_plan(&m, None, &nlayout.live_ids, &nlayout.fn_word_off);
+        let dir_plan = crate::macho::plan_image_for_native(&m, "test_par", pre, Some(uplan_dir));
+        let l_dir = dir_plan.layout(nlayout.total_words as u64, nlayout.entry_off);
+        assert_eq!(l_dir, l_ref);
+        let mut out_dir = vec![0u8; file_size];
+        let (relocs_dir, unwind_recs_dir) = dir_plan.write_into_out(&m, &l_dir, &mut out_dir);
+        assert_eq!(relocs_dir, img.relocs);
+        // `write_into_out` writes final `nlist_64.n_value` directly (zero `R_SYM` records emitted); verify bit-exact
+        // equality with the reference path after applying remaining `unwind_recs` on both images.
+        assert!(unwind_recs_dir.iter().all(|r| r[1] != crate::unwind::R_SYM));
+        crate::unwind::apply(&img.unwind_recs, |w| w, &l_ref, out_ref.as_mut_ptr());
+        crate::unwind::apply(&unwind_recs_dir, |w| w, &l_dir, out_dir.as_mut_ptr());
+        assert_eq!(out_dir, out_ref, "zero-blob NativeImagePlan::write_into_out must match reference bit-for-bit");
     }
 }

@@ -164,6 +164,12 @@ pub struct Shared {
     /// Dynamically verified `alloc::string::String` byte-buffer layout `(ptr_off, cap_off, len_off)` and
     /// `String::reserve(&mut self, usize)` def for zero-call direct `String` formatting (`fmt.rs`).
     pub string_fast_layout: OnceLock<Option<StringFastLayout>>,
+    /// ADT defs implementing `core::ops::Drop` (`None` if any blanket/non-ADT `Drop` impl exists -> fallback to solver).
+    pub drop_adts: OnceLock<Option<concorde_cpu::FxSet<u32>>>,
+    /// ADT defs implementing `core::marker::Copy` (`None` if any blanket/non-ADT `Copy` impl exists -> fallback to solver).
+    pub copy_adts: OnceLock<Option<concorde_cpu::FxSet<u32>>>,
+    /// Cached def id of `core::mem::manually_drop::ManuallyDrop` (`u32::MAX` if absent).
+    pub manually_drop_def: OnceLock<u32>,
 }
 
 /// Verified field layout of `alloc::string::String` (`Vec<u8>`) + `String::reserve` def for direct buffer formatting.
@@ -477,6 +483,9 @@ impl Shared {
             instances: Stripes::new(),
             infer_origin: Default::default(),
             string_fast_layout: OnceLock::new(),
+            drop_adts: OnceLock::new(),
+            copy_adts: OnceLock::new(),
+            manually_drop_def: OnceLock::new(),
         }
     }
 
@@ -507,6 +516,9 @@ impl Shared {
                     instances: Stripes { stripes: Box::default() },
                     infer_origin: Default::default(),
                     string_fast_layout: OnceLock::new(),
+                    drop_adts: OnceLock::new(),
+                    copy_adts: OnceLock::new(),
+                    manually_drop_def: OnceLock::new(),
                 })
             })
             .clone()

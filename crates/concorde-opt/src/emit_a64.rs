@@ -124,6 +124,10 @@ impl Emitter {
     fn emit_mov_imm(&mut self, rd: u32, is64: bool, val: u64) {
         let sf = u32::from(is64);
         let v = if is64 { val } else { val & 0xFFFF_FFFF };
+        if v == 0 {
+            self.push(0x5280_0000 | rd); // canonical `mov w(rd), #0` (zero-extends 64-bit, 0-cycle zero-idiom)
+            return;
+        }
         let chunks = if is64 { 4u32 } else { 2u32 };
         let mut nz = 0u32;
         let mut nf = 0u32;
@@ -840,6 +844,24 @@ impl Emitter {
                 let imm7 = (((inc >> shift) as u32) & 0x7F) << 15;
                 self.push(opc | imm7 | (d2 << 10) | (b << 5) | d1);
             }
+            MInst::LdrPost { dst, size, base, inc } => {
+                let (d, b) = (r(dst), r(base));
+                if b >= 31 || !(-256..=255).contains(&inc) || (size.class() == RegClass::Gpr && d == b) {
+                    return None;
+                }
+                let simm9 = ((inc as u32) & 0x1FF) << 12;
+                let base_op = mem_simm9_opcode(false, size);
+                self.push(base_op | simm9 | 0x0000_0400 | (b << 5) | d);
+            }
+            MInst::StrPost { src, size, base, inc } => {
+                let (s, b) = (r(src), r(base));
+                if b >= 31 || !(-256..=255).contains(&inc) || (size.class() == RegClass::Gpr && s == b) {
+                    return None;
+                }
+                let simm9 = ((inc as u32) & 0x1FF) << 12;
+                let base_op = mem_simm9_opcode(true, size);
+                self.push(base_op | simm9 | 0x0000_0400 | (b << 5) | s);
+            }
             MInst::StpImm { src1, src2, size, base, off } => {
                 let (shift, opc) = match size {
                     MemSize::U64 => (3, 0xA900_0000u32),
@@ -1002,7 +1024,7 @@ impl Emitter {
                     AtomicRmwOp::Nand => return None, // LL/SC loop -> stencil fallback
                 }
             }
-            MInst::AtomicCas { dst_old, dst_ok, ty, ord, ptr, expected, desired } => {
+            MInst::AtomicCas { dst_old, dst_ok, ty, ord, ptr, expected, desired, exp_imm } => {
                 let (d_old, d_ok, p, exp, des) = (r(dst_old), r(dst_ok), r(ptr), r(expected), r(desired));
                 let sz = ty.log2() as u32;
                 let (a_bit, r_bit) = match ord {
@@ -1013,35 +1035,61 @@ impl Emitter {
                 };
                 let ar = (a_bit << 22) | (r_bit << 15);
                 let sf = u32::from(sz == 3);
-                // Prefer `d_old` as CAS's in/out `rs` whenever disjoint from `{p, exp, des, ZR, d_ok}` so `cas*`
-                // writes the old value directly into `d_old` with ZERO trailing `mov d_old, rs`!
-                let rs = if d_old != p && d_old != exp && d_old != des && d_old != ZR && d_old != d_ok {
-                    d_old
-                } else {
-                    [T2, T0, T1].into_iter().find(|&c| c != p && c != exp && c != des)?
-                };
-                self.push(0xAA00_03E0 | (exp << 16) | rs); // mov rs, exp (or mov rs, xzr)
-                // `cas* rs, des, [p]` = `(sz << 30) | 0x08A0_7C00 | ar | (rs << 16) | (p << 5) | des`
-                self.push((sz << 30) | 0x08A0_7C00 | ar | (rs << 16) | (p << 5) | des);
-                if exp == ZR {
-                    // `exp == 0` (`xzr`/`wzr`): `casb`/`cash` already zero-extends `rs`, so `cmp rs, #0` needs ZERO `uxtb`!
-                    self.push((sf << 31) | 0x7100_001F | (rs << 5)); // cmp rs, #0
-                } else {
-                    let cmp_exp = if sz < 2 {
-                        // Narrow CAS zero-extends `rs`; zero-extend `exp` into a dead scratch reg `tmp != rs && tmp != exp`.
-                        let tmp = [T0, T1, T2].into_iter().find(|&c| c != rs && c != exp)?;
-                        let mask = if sz == 0 { 0x1C00 } else { 0x3C00 };
-                        self.push(0x5300_0000 | mask | (exp << 5) | tmp); // uxtb/uxth tmp, exp
-                        tmp
+                if let Some(imm) = exp_imm {
+                    // Constant expected `0..=4095` (99% of Rust mutexes pass `0` or `1`): emit compact 3-4 insn
+                    // `movz rs, #imm; cas* rs, des, [p]; cmp rs, #imm` (ZERO `uxtb`, ZERO `exp` reg, and when
+                    // `d_old == ZR` / `d_ok == ZR` ZERO trailing `mov`/`cset`!).
+                    let rs = if d_old != p && d_old != des && d_old != ZR && d_old != d_ok {
+                        d_old
                     } else {
-                        exp
+                        [T2, T0, T1].into_iter().find(|&c| c != p && c != des)?
                     };
-                    self.push((sf << 31) | 0x6B00_001F | (cmp_exp << 16) | (rs << 5)); // cmp rs, cmp_exp
+                    if imm == 0 {
+                        self.push(0xAA1F_03E0 | rs); // mov rs, xzr
+                    } else {
+                        self.push(0x5280_0000 | ((imm as u32) << 5) | rs); // movz w(rs), #imm (zero-extends 64b)
+                    }
+                    self.push((sz << 30) | 0x08A0_7C00 | ar | (rs << 16) | (p << 5) | des);
+                    self.push((sf << 31) | 0x7100_001F | ((imm as u32) << 10) | (rs << 5)); // cmp rs, #imm
+                    if d_old != ZR && d_old != rs {
+                        self.push(0xAA00_03E0 | (rs << 16) | d_old); // mov d_old, rs
+                    }
+                    if d_ok != ZR {
+                        self.push(0x1A9F_17E0 | d_ok); // cset d_ok, eq
+                    }
+                } else {
+                    // Prefer `d_old` as CAS's in/out `rs` whenever disjoint from `{p, exp, des, ZR, d_ok}` so `cas*`
+                    // writes the old value directly into `d_old` with ZERO trailing `mov d_old, rs`!
+                    let rs = if d_old != p && d_old != exp && d_old != des && d_old != ZR && d_old != d_ok {
+                        d_old
+                    } else {
+                        [T2, T0, T1].into_iter().find(|&c| c != p && c != exp && c != des)?
+                    };
+                    self.push(0xAA00_03E0 | (exp << 16) | rs); // mov rs, exp (or mov rs, xzr)
+                    // `cas* rs, des, [p]` = `(sz << 30) | 0x08A0_7C00 | ar | (rs << 16) | (p << 5) | des`
+                    self.push((sz << 30) | 0x08A0_7C00 | ar | (rs << 16) | (p << 5) | des);
+                    if exp == ZR {
+                        // `exp == 0` (`xzr`/`wzr`): `casb`/`cash` already zero-extends `rs`, so `cmp rs, #0` needs ZERO `uxtb`!
+                        self.push((sf << 31) | 0x7100_001F | (rs << 5)); // cmp rs, #0
+                    } else {
+                        let cmp_exp = if sz < 2 {
+                            // Narrow CAS zero-extends `rs`; zero-extend `exp` into a dead scratch reg `tmp != rs && tmp != exp`.
+                            let tmp = [T0, T1, T2].into_iter().find(|&c| c != rs && c != exp)?;
+                            let mask = if sz == 0 { 0x1C00 } else { 0x3C00 };
+                            self.push(0x5300_0000 | mask | (exp << 5) | tmp); // uxtb/uxth tmp, exp
+                            tmp
+                        } else {
+                            exp
+                        };
+                        self.push((sf << 31) | 0x6B00_001F | (cmp_exp << 16) | (rs << 5)); // cmp rs, cmp_exp
+                    }
+                    if d_old != ZR && d_old != rs {
+                        self.push(0xAA00_03E0 | (rs << 16) | d_old); // mov d_old, rs
+                    }
+                    if d_ok != ZR {
+                        self.push(0x1A9F_17E0 | d_ok); // cset d_ok, eq (invert(EQ)=NE=1)
+                    }
                 }
-                if d_old != rs {
-                    self.push(0xAA00_03E0 | (rs << 16) | d_old); // mov d_old, rs
-                }
-                self.push(0x1A9F_17E0 | d_ok); // cset d_ok, eq (invert(EQ)=NE=1)
             }
             MInst::Fence { ord } => {
                 let crm = match ord {
@@ -1517,20 +1565,267 @@ pub fn emit_mfunc(mf: &MFunc) -> Option<NativeFn> {
     emit_mfunc_for_target(mf, A64Target::Macos)
 }
 
+/// True if NZCV flags are dead for the rest of a block slice (never read before next flag write / block end).
+fn nzcv_dead_in_slice_a64(rest: &[MInst]) -> bool {
+    for inst in rest {
+        match inst {
+            MInst::BCond { .. }
+            | MInst::Cset { .. }
+            | MInst::CSel { .. }
+            | MInst::FCSel { .. }
+            | MInst::AdcSbc { .. } => return false,
+            MInst::CmpReg { .. }
+            | MInst::CmpImm { .. }
+            | MInst::TstReg { .. }
+            | MInst::TstImm { .. }
+            | MInst::FCmp { .. }
+            | MInst::AddSubFlags { .. }
+            | MInst::AddSubImmFlags { .. }
+            | MInst::IntOvf { .. }
+            | MInst::AtomicCas { .. }
+            | MInst::Call { .. }
+            | MInst::TlsAddr { .. }
+            | MInst::Ret { .. }
+            | MInst::TailCall { .. }
+            | MInst::Trap
+            | MInst::Jump(_) => return true,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// True if `inst` touches ZERO callee-saved registers (`x19..=x30`, `d8..=d15`), ZERO stack/SP/FP memory,
+/// and CANNOT call, trap, or unwind — safe to execute BEFORE the function prologue (entry shrink-wrapping!).
+fn inst_is_prologue_free_a64(inst: &MInst) -> bool {
+    let gpr_ok = |v: VReg| v.is_phys() && (v.phys_num() < 19 || v.phys_num() == 31);
+    let gpr_no_sp = |v: VReg| v.is_phys() && v.phys_num() < 19;
+    let fpr_ok = |v: VReg| v.is_phys() && !(8..=15).contains(&v.phys_num());
+    match *inst {
+        MInst::Nop | MInst::Jump(_) | MInst::BCond { .. } | MInst::Ret { .. } => true,
+        MInst::Mov { dst, src, class } => match class {
+            RegClass::Gpr => gpr_no_sp(dst) && gpr_ok(src),
+            RegClass::Fpr | RegClass::Vec => fpr_ok(dst) && fpr_ok(src),
+        },
+        MInst::MovImm { dst, .. } | MInst::GlobalAddr { dst, .. } | MInst::Cset { dst, .. } => gpr_no_sp(dst),
+        MInst::AluShift { dst, lhs, rhs, .. }
+        | MInst::Mul { dst, lhs, rhs, .. }
+        | MInst::MulH { dst, lhs, rhs, .. }
+        | MInst::Div { dst, lhs, rhs, .. }
+        | MInst::ShiftReg { dst, lhs, rhs, .. }
+        | MInst::AddSubFlags { dst, lhs, rhs, .. }
+        | MInst::AdcSbc { dst, lhs, rhs, .. } => gpr_ok(dst) && gpr_ok(lhs) && gpr_ok(rhs),
+        MInst::AddExt { dst, lhs, rhs, .. } => gpr_no_sp(dst) && gpr_no_sp(lhs) && gpr_ok(rhs),
+        MInst::AddSubImm { dst, lhs, .. } | MInst::AddSubImmFlags { dst, lhs, .. } => {
+            gpr_no_sp(dst) && gpr_no_sp(lhs)
+        }
+        MInst::LogicImm { dst, lhs, .. } | MInst::ShiftImm { dst, lhs, .. } => gpr_no_sp(dst) && gpr_ok(lhs),
+        MInst::MAdd { dst, lhs, rhs, acc, .. } => gpr_ok(dst) && gpr_ok(lhs) && gpr_ok(rhs) && gpr_ok(acc),
+        MInst::Bitfield { dst, src, .. } | MInst::IntUn { dst, src, .. } | MInst::Extend { dst, src, .. } => {
+            gpr_no_sp(dst) && gpr_ok(src)
+        }
+        MInst::CmpReg { lhs, rhs, .. } | MInst::TstReg { lhs, rhs, .. } => gpr_ok(lhs) && gpr_ok(rhs),
+        MInst::CmpImm { lhs, .. } => gpr_no_sp(lhs),
+        MInst::TstImm { lhs, .. } | MInst::Cbz { reg: lhs, .. } | MInst::Tbz { reg: lhs, .. } => gpr_ok(lhs),
+        MInst::CSel { dst, tval, fval, .. } => gpr_no_sp(dst) && gpr_ok(tval) && gpr_ok(fval),
+        MInst::FltBin { dst, lhs, rhs, .. } => fpr_ok(dst) && fpr_ok(lhs) && fpr_ok(rhs),
+        MInst::FltUn { dst, src, .. } | MInst::FpCvt { dst, src, .. } => fpr_ok(dst) && fpr_ok(src),
+        MInst::FMAdd { dst, lhs, rhs, acc, .. } => fpr_ok(dst) && fpr_ok(lhs) && fpr_ok(rhs) && fpr_ok(acc),
+        MInst::FCmp { lhs, rhs, .. } => fpr_ok(lhs) && fpr_ok(rhs),
+        MInst::FCSel { dst, tval, fval, .. } => fpr_ok(dst) && fpr_ok(tval) && fpr_ok(fval),
+        MInst::IntToFlt { dst, src, .. } => fpr_ok(dst) && gpr_ok(src),
+        MInst::FltToInt { dst, src, .. } => gpr_no_sp(dst) && fpr_ok(src),
+        MInst::FMovGpr { dst, src, to_fpr, .. } => {
+            if to_fpr { fpr_ok(dst) && gpr_ok(src) } else { gpr_no_sp(dst) && fpr_ok(src) }
+        }
+        MInst::LdrImm { dst, size, base, .. } | MInst::LdrPost { dst, size, base, .. } => {
+            gpr_no_sp(base) && if size.class() == RegClass::Gpr { gpr_no_sp(dst) } else { fpr_ok(dst) }
+        }
+        MInst::StrImm { src, size, base, .. } | MInst::StrPost { src, size, base, .. } => {
+            gpr_no_sp(base) && if size.class() == RegClass::Gpr { gpr_ok(src) } else { fpr_ok(src) }
+        }
+        MInst::LdrReg { dst, size, base, idx, .. } => {
+            gpr_no_sp(base)
+                && gpr_ok(idx)
+                && if size.class() == RegClass::Gpr { gpr_no_sp(dst) } else { fpr_ok(dst) }
+        }
+        MInst::StrReg { src, size, base, idx, .. } => {
+            gpr_no_sp(base)
+                && gpr_ok(idx)
+                && if size.class() == RegClass::Gpr { gpr_ok(src) } else { fpr_ok(src) }
+        }
+        MInst::LdpImm { dst1, dst2, size, base, .. } | MInst::LdpPost { dst1, dst2, size, base, .. } => {
+            gpr_no_sp(base)
+                && if size.class() == RegClass::Gpr {
+                    gpr_no_sp(dst1) && gpr_no_sp(dst2)
+                } else {
+                    fpr_ok(dst1) && fpr_ok(dst2)
+                }
+        }
+        MInst::StpImm { src1, src2, size, base, .. } => {
+            gpr_no_sp(base)
+                && if size.class() == RegClass::Gpr {
+                    gpr_ok(src1) && gpr_ok(src2)
+                } else {
+                    fpr_ok(src1) && fpr_ok(src2)
+                }
+        }
+        _ => false,
+    }
+}
+
+/// Detects entry fast-path shrink-wrapping: returns `Some((main_bb, bare_ret_bb))` when block `0` (and its fast-return
+/// block `bare_ret_bb`) use ZERO callee-saved regs, ZERO stack/SP/FP, and ZERO calls/traps, and `main_bb` has
+/// `pred_count == 1` (entered ONLY from block `0`) so the prologue can be deferred safely to `main_bb`!
+fn detect_entry_shrink_wrap_a64(mf: &MFunc) -> Option<(usize, usize)> {
+    let has_prologue = !mf.frameless || mf.frame_bytes > 0;
+    let nb = mf.blocks.len();
+    if !has_prologue || nb < 2 || mf.blocks[0].is_cold || mf.blocks[0].insts.is_empty() {
+        return None;
+    }
+    let mut pred_count = vec![0u32; nb];
+    for (bi, blk) in mf.blocks.iter().enumerate() {
+        if blk.insts.is_empty() {
+            continue;
+        }
+        let mut falls_through = true;
+        for inst in &blk.insts {
+            match *inst {
+                MInst::Jump(t) => {
+                    if (t as usize) < nb {
+                        pred_count[t as usize] += 1;
+                    }
+                    falls_through = false;
+                }
+                MInst::BCond { target: t, .. } | MInst::Cbz { target: t, .. } | MInst::Tbz { target: t, .. } => {
+                    if (t as usize) < nb {
+                        pred_count[t as usize] += 1;
+                    }
+                }
+                MInst::Call { lpad: Some(lp), .. } => {
+                    if (lp as usize) < nb {
+                        pred_count[lp as usize] += 1;
+                    }
+                }
+                MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap => {
+                    falls_through = false;
+                }
+                _ => {}
+            }
+        }
+        if falls_through
+            && let Some(nxt) = ((bi + 1)..nb).find(|&k| !mf.blocks[k].insts.is_empty())
+        {
+            pred_count[nxt] += 1;
+        }
+    }
+    if pred_count[0] != 0 {
+        return None;
+    }
+    let b0 = &mf.blocks[0];
+    if !b0.insts.iter().all(inst_is_prologue_free_a64) {
+        return None;
+    }
+    // Count conditional branches & jumps in `b0`; require exactly 1 conditional branch.
+    let mut cond_target: Option<usize> = None;
+    let mut cond_idx = 0usize;
+    let mut jmp_target: Option<usize> = None;
+    let mut has_ret = false;
+    for (idx, inst) in b0.insts.iter().enumerate() {
+        match *inst {
+            MInst::BCond { target: t, .. } | MInst::Cbz { target: t, .. } | MInst::Tbz { target: t, .. } => {
+                if cond_target.is_some() {
+                    return None;
+                }
+                cond_target = Some(t as usize);
+                cond_idx = idx;
+            }
+            MInst::Jump(t) => {
+                if idx + 1 != b0.insts.len() {
+                    return None;
+                }
+                jmp_target = Some(t as usize);
+            }
+            MInst::Ret { .. } => {
+                if idx + 1 != b0.insts.len() {
+                    return None;
+                }
+                has_ret = true;
+            }
+            _ => {}
+        }
+    }
+    let t_cond = cond_target?;
+    if t_cond == 0 || t_cond >= nb {
+        return None;
+    }
+    if has_ret {
+        // Case B: `b0` branches to `main_bb = t_cond`, and falls through inline to a bare `Ret`!
+        if cond_idx + 1 >= b0.insts.len() || pred_count[t_cond] != 1 {
+            return None;
+        }
+        return Some((t_cond, 0));
+    }
+    // Case A: `b0` ends in conditional branch `(t_cond, t_fall)` (either via `Jump` or fallthrough to block 1).
+    let t_fall = if let Some(jt) = jmp_target {
+        if cond_idx + 2 != b0.insts.len() {
+            return None;
+        }
+        jt
+    } else {
+        if cond_idx + 1 != b0.insts.len() {
+            return None;
+        }
+        (1..nb).find(|&k| !mf.blocks[k].insts.is_empty())?
+    };
+    if t_fall == 0 || t_fall >= nb || t_fall == t_cond {
+        return None;
+    }
+    let is_fast_ret_block = |bi: usize| -> bool {
+        if pred_count[bi] != 1 {
+            return false;
+        }
+        let blk = &mf.blocks[bi];
+        if blk.insts.is_empty() || !matches!(blk.insts.last(), Some(MInst::Ret { .. })) {
+            return false;
+        }
+        blk.insts[..blk.insts.len() - 1].iter().all(|inst| {
+            inst_is_prologue_free_a64(inst)
+                && !matches!(
+                    inst,
+                    MInst::Jump(_) | MInst::BCond { .. } | MInst::Cbz { .. } | MInst::Tbz { .. } | MInst::Ret { .. }
+                )
+        })
+    };
+    if is_fast_ret_block(t_cond) && pred_count[t_fall] == 1 {
+        Some((t_fall, t_cond))
+    } else if is_fast_ret_block(t_fall) && pred_count[t_cond] == 1 {
+        Some((t_cond, t_fall))
+    } else {
+        None
+    }
+}
+
 /// Encodes an allocated & peepholed `MFunc` into a complete `NativeFn` for `target` (`Macos` or `Linux`).
 /// - Emits O(1) PC-relative jump tables (`adr + ldrsw + add + br`) for dense `Switch` statements (`>= 5` arms),
 ///   placing the dense `i32` relative-offset table right after all blocks inside `NativeFn.words` (zero relocs!).
-/// - 16-byte aligns hot loop headers (`loop_depth >= 1` targets of backward edges) with `nop` padding.
+/// - 16-byte aligns hot loop headers (`loop_depth >= 1` targets of non-cold backward edges) with `nop` padding.
+/// - Shrink-wraps entry early-return fast paths (`cbz x2, fast_ret`) before the prologue so empty/null/cached
+///   fast returns pay ZERO callee-saved spills and ZERO frame setup (100% unwind-safe!).
 /// - Automatically relaxes any out-of-range `B14` (`±32 KiB`), `B19` (`±1 MiB`), or jump-table `ADR` (`±1 MiB`).
 pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> {
     let est_words = mf.blocks.iter().map(|b| b.insts.len()).sum::<usize>() + 16;
     let mut relaxed: Vec<(u32, u32)> = Vec::new();
     let mut bb_pc = vec![0u32; mf.blocks.len()];
+    let shrink_wrap = detect_entry_shrink_wrap_a64(mf);
 
-    // Identify true hot loop headers (non-cold `loop_depth >= 1` blocks targeted by an actual backward branch `src >= hdr`).
-    // Scan `b.insts` directly rather than `b.succs` so `peep_a64` trampoline-threaded loop headers stay 16-byte aligned.
+    // Identify true hot loop headers (non-cold `loop_depth >= 1` blocks targeted by a NON-COLD backward branch
+    // `src >= hdr`). Skipping cold-only backedges (e.g. `DroplessArena::grow` retry) eliminates hot-path NOPs!
     let mut is_loop_header = vec![false; mf.blocks.len()];
     for (src_bi, b) in mf.blocks.iter().enumerate() {
+        if b.is_cold {
+            continue;
+        }
         for inst in &b.insts {
             let target = match *inst {
                 MInst::Jump(t)
@@ -1554,7 +1849,9 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
 
     for _round in 0..4 {
         let mut em = Emitter::new(est_words + relaxed.len() * 3, target);
-        em.emit_prologue(mf);
+        if shrink_wrap.is_none() {
+            em.emit_prologue(mf);
+        }
         for (bi, blk) in mf.blocks.iter().enumerate() {
             // 16-byte align hot loop headers (`pc % 4 == 0`) for Apple Silicon 8-wide fetch alignment.
             if is_loop_header[bi] {
@@ -1563,6 +1860,10 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
                 }
             }
             bb_pc[bi] = em.pc();
+            if shrink_wrap.is_some_and(|(main_bb, _)| bi == main_bb) {
+                em.emit_prologue(mf);
+            }
+            let is_bare_ret_bb = shrink_wrap.is_some_and(|(_, bare_bb)| bi == bare_bb);
             let mut ii = 0usize;
             while ii < blk.insts.len() {
                 let key = (bi as u32, ii as u32);
@@ -1597,6 +1898,45 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
                         targets,
                     });
                     break;
+                }
+                // 3-insn `AtomicCas(expected == 0)` + `BCond(Eq|Ne)`: emit `mov w(rs), #0; cas* rs, des, [p]; cbz/cbnz rs, target`
+                // directly (drops `cmp rs, #0`, cutting every lock acquisition from 4i -> 3i!).
+                if let MInst::AtomicCas { dst_old, dst_ok, ty, ord, ptr, expected, desired, exp_imm } = blk.insts[ii]
+                    && dst_old == VReg::phys(31)
+                    && dst_ok == VReg::phys(31)
+                    && (exp_imm == Some(0) || (exp_imm.is_none() && expected == VReg::phys(31)))
+                    && let Some(&MInst::BCond { cond: cond @ (Cond::Eq | Cond::Ne), target: br_tgt }) =
+                        blk.insts.get(ii + 1)
+                    && nzcv_dead_in_slice_a64(&blk.insts[ii + 2..])
+                {
+                    let (p, des) = (ptr.phys_num() as u32, desired.phys_num() as u32);
+                    let rs = [T2, T0, T1].into_iter().find(|&c| c != p && c != des)?;
+                    let sz = ty.log2() as u32;
+                    let (a_bit, r_bit) = match ord {
+                        AtomicOrd::Relaxed => (0u32, 0u32),
+                        AtomicOrd::Acquire => (1, 0),
+                        AtomicOrd::Release => (0, 1),
+                        AtomicOrd::AcqRel => (1, 1),
+                    };
+                    let ar = (a_bit << 22) | (r_bit << 15);
+                    em.push(0x5280_0000 | rs); // mov w(rs), #0
+                    em.push((sz << 30) | 0x08A0_7C00 | ar | (rs << 16) | (p << 5) | des); // cas* rs, des, [p]
+                    let br_key = (bi as u32, (ii + 1) as u32);
+                    let br_rel = !relaxed.is_empty() && relaxed.binary_search(&br_key).is_ok();
+                    let cbz_inst = MInst::Cbz {
+                        reg: VReg::phys(rs as u8),
+                        is64: sz == 3,
+                        nonzero: cond == Cond::Ne,
+                        target: br_tgt,
+                    };
+                    em.emit_inst(&cbz_inst, mf, br_key, br_rel)?;
+                    ii += 2;
+                    continue;
+                }
+                if is_bare_ret_bb && matches!(blk.insts[ii], MInst::Ret { .. }) {
+                    em.push(0xD65F_03C0); // bare `ret` (no prologue was executed!)
+                    ii += 1;
+                    continue;
                 }
                 em.emit_inst(&blk.insts[ii], mf, key, is_rel)?;
                 ii += 1;
@@ -3827,5 +4167,102 @@ mod tests {
         assert_eq!(nf_lin.words.iter().filter(|&&w| w == 0xF900_03FF).count(), 2);
         assert!(nf_lin.words.contains(&0xD53B_D040), "expected `mrs x0, tpidr_el0` on Linux AArch64");
         assert!(nf_lin.relocs.iter().any(|r| matches!(r, NativeReloc::Arm64TlsLocalExec { tlv: 3, .. })));
+    }
+
+    #[test]
+    fn wave87_arm64_csinc_csinv_csneg_and_sparse_switch_bsearch_live_jit() {
+        // 1. Build SSA function exercising `csinc(a, a+1)`, `csinv(a, !b)`, and `csneg(x, -x)` (`abs`).
+        let mut s_cs = SsaFn::new(0, "_w87_csops".into());
+        let b0 = s_cs.new_block();
+        let a = s_cs.new_val(Ty::I64);
+        let b = s_cs.new_val(Ty::I64);
+        let x = s_cs.new_val(Ty::I64);
+        s_cs.params.push((AbiReg::Gpr(0), Ty::I64, a));
+        s_cs.params.push((AbiReg::Gpr(1), Ty::I64, b));
+        s_cs.params.push((AbiReg::Gpr(2), Ty::I64, x));
+        let c1 = s_cs.new_val(Ty::I8);
+        let a_p1 = s_cs.new_val(Ty::I64);
+        let r1 = s_cs.new_val(Ty::I64);
+        let c2 = s_cs.new_val(Ty::I8);
+        let not_b = s_cs.new_val(Ty::I64);
+        let r2 = s_cs.new_val(Ty::I64);
+        let c3 = s_cs.new_val(Ty::I8);
+        let neg_x = s_cs.new_val(Ty::I64);
+        let r3 = s_cs.new_val(Ty::I64);
+        let s12 = s_cs.new_val(Ty::I64);
+        let sum = s_cs.new_val(Ty::I64);
+        s_cs.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::ICmpImm { dst: c1, ty: Ty::I64, op: ICmpOp::Eq, lhs: b, imm: 0 },
+            Inst::IntBinImm { dst: a_p1, ty: Ty::I64, op: IntBinOp::Add, lhs: a, imm: 1 },
+            Inst::Select { dst: r1, ty: Ty::I64, cond: c1, tval: a, fval: a_p1 }, // csinc r1, a, a, eq
+            Inst::ICmpImm { dst: c2, ty: Ty::I64, op: ICmpOp::UGt, lhs: a, imm: 10 },
+            Inst::IntUn { dst: not_b, ty: Ty::I64, op: IntUnOp::Not, src: b },
+            Inst::Select { dst: r2, ty: Ty::I64, cond: c2, tval: a, fval: not_b }, // csinv r2, a, b, gt
+            Inst::ICmpImm { dst: c3, ty: Ty::I64, op: ICmpOp::SGe, lhs: x, imm: 0 },
+            Inst::IntUn { dst: neg_x, ty: Ty::I64, op: IntUnOp::Neg, src: x },
+            Inst::Select { dst: r3, ty: Ty::I64, cond: c3, tval: x, fval: neg_x }, // csneg r3, x, x, ge
+            Inst::IntBin { dst: s12, ty: Ty::I64, op: IntBinOp::Add, lhs: r1, rhs: r2 },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: s12, rhs: r3 },
+        ];
+        s_cs.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+
+        let nf_cs = compile_fn(&s_cs).expect("compile csops");
+        // Verify exact ARM64 `csinc` (`0x9A80_0400`), `csinv` (`0xDA80_0000`), and `csneg` (`0xDA80_0400`) encodings!
+        assert!(nf_cs.words.iter().any(|&w| (w & 0xFFE0_0C00) == 0x9A80_0400), "expected csinc: {:08x?}", nf_cs.words);
+        assert!(nf_cs.words.iter().any(|&w| (w & 0xFFE0_0C00) == 0xDA80_0000), "expected csinv: {:08x?}", nf_cs.words);
+        assert!(nf_cs.words.iter().any(|&w| (w & 0xFFE0_0C00) == 0xDA80_0400), "expected csneg: {:08x?}", nf_cs.words);
+
+        // 2. Build 10-case sparse `Switch` (`span > 3*uniq`, forcing balanced O(log N) binary search!).
+        let sparse_keys: &[(u64, u64)] = &[
+            (0, 100), (5, 101), (13, 102), (27, 103), (41, 104),
+            (64, 105), (130, 106), (255, 107), (999, 108), (4096, 109),
+        ];
+        let mut s_sw = SsaFn::new(1, "_w87_sparse_sw".into());
+        let sw_entry = s_sw.new_block();
+        let key = s_sw.new_val(Ty::I64);
+        s_sw.params.push((AbiReg::Gpr(0), Ty::I64, key));
+        s_sw.blocks[sw_entry.index()].insts.push(Inst::Param { dst: key, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        let sw_def = s_sw.new_block();
+        let def_v = s_sw.new_val(Ty::I64);
+        s_sw.blocks[sw_def.index()].insts.push(Inst::Const { dst: def_v, ty: Ty::I64, val: 9999 });
+        s_sw.blocks[sw_def.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, def_v)]);
+        let mut sw_cases = Vec::new();
+        for &(k, ret_val) in sparse_keys {
+            let bb = s_sw.new_block();
+            let rv = s_sw.new_val(Ty::I64);
+            s_sw.blocks[bb.index()].insts.push(Inst::Const { dst: rv, ty: Ty::I64, val: ret_val });
+            s_sw.blocks[bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rv)]);
+            sw_cases.push((k, bb));
+        }
+        s_sw.blocks[sw_entry.index()].term = Terminator::Switch { val: key, ty: Ty::I64, default: sw_def, cases: sw_cases };
+
+        let mf_sw = crate::isel::select_fn(&s_sw).expect("isel sparse switch");
+        assert!(
+            mf_sw.blocks[0].insts.iter().any(|i| matches!(i, MInst::BCond { cond: Cond::Lo, .. })),
+            "10-case sparse switch must lower via O(log N) binary search (b.lo): {:?}",
+            mf_sw.blocks[0].insts
+        );
+        let nf_sw = compile_fn(&s_sw).expect("compile sparse switch");
+
+        let jit = load_native_jit(vec![("_w87_csops", nf_cs), ("_w87_sparse_sw", nf_sw)]);
+        let cs_fn: extern "C" fn(i64, i64, i64) -> i64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w87_csops")).unwrap() as *const ()) };
+        for (av, bv, xv) in [(5i64, 0i64, -7i64), (5, 3, -7), (20, 3, 9), (20, 0, 0), (-3, 12, -100)] {
+            let r1 = if bv == 0 { av } else { av.wrapping_add(1) };
+            let r2 = if (av as u64) > 10 { av } else { !bv };
+            let r3 = if xv >= 0 { xv } else { xv.wrapping_neg() };
+            assert_eq!(cs_fn(av, bv, xv), r1.wrapping_add(r2).wrapping_add(r3), "csops({av},{bv},{xv})");
+        }
+        let sw_fn: extern "C" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w87_sparse_sw")).unwrap() as *const ()) };
+        for &(k, want) in sparse_keys {
+            assert_eq!(sw_fn(k), want, "sparse_sw({k})");
+        }
+        for miss in [1u64, 4, 6, 40, 42, 65, 254, 1000, 4095, 4097, u64::MAX] {
+            assert_eq!(sw_fn(miss), 9999, "sparse_sw miss({miss})");
+        }
     }
 }

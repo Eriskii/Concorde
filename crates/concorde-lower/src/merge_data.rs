@@ -110,6 +110,7 @@ pub struct Prep {
     hash: Vec<u64>,
     rels: Vec<(u32, u32)>,
     relocs: Vec<Reloc>,
+    n_ro: usize,
 }
 
 /// `Prep` for the items `items` of the shard module `m`.
@@ -120,12 +121,17 @@ pub fn prepare(m: &ModuleBuf, base: &Base, items: &[Item]) -> Result<Prep, Strin
         relocs.sort_by_key(|r| r.at);
     }
     let (mut hash, mut rels) = (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
-    let (mut k, mut last) = (0, 0);
+    let (mut k, mut last, mut n_ro) = (0, 0, 0usize);
     for it in items {
         let mut h = std::hash::BuildHasherDefault::<concorde_ty::solve_cpu::tcx::Fx>::default().build_hasher();
         it.kind.hash(&mut h);
         it.align.hash(&mut h);
-        let img = if it.kind == ik::RO { &m.rodata } else { &m.data };
+        let img = if it.kind == ik::RO {
+            n_ro += 1;
+            &m.rodata
+        } else {
+            &m.data
+        };
         let bytes =
             img.get(it.off as usize..(it.off + it.len) as usize).ok_or("lowering shards: an item out of its image")?;
         bytes.hash(&mut h);
@@ -155,18 +161,18 @@ pub fn prepare(m: &ModuleBuf, base: &Base, items: &[Item]) -> Result<Prep, Strin
     if k != relocs.len() {
         return Err("lowering shards: a relocation outside every data item".into());
     }
-    Ok(Prep { hash, rels, relocs })
+    Ok(Prep { hash, rels, relocs, n_ro })
 }
 
 /// The shards' rodata strings laid out after the base in `out` (which holds the base), one copy of each; returns, per
 /// shard, its strings' offsets, lengths and merged offsets. Needs nothing of the functions' layout.
 pub fn rodata(out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Spots>, String> {
-    let n: usize = shards.iter().map(|sh| sh.items.len()).sum();
+    let n: usize = shards.iter().map(|sh| sh.prep.n_ro).sum();
     let mut ids: FxMap<Pre<(u32, &[u8])>, u32> = FxMap::with_capacity_and_hasher(n, Default::default());
     let mut uniq: Vec<(u64, u32, &[u8])> = Vec::with_capacity(n / 2 + 64);
     let mut of: Vec<Vec<u32>> = Vec::with_capacity(shards.len());
     for sh in shards {
-        let mut v = Vec::with_capacity(sh.items.len());
+        let mut v = Vec::with_capacity(sh.prep.n_ro);
         for (it, &h) in sh.items.iter().zip(&sh.prep.hash).filter(|(it, _)| it.kind == ik::RO) {
             let bytes = &sh.m.rodata[it.off as usize..(it.off + it.len) as usize];
             let next = uniq.len() as u32;
@@ -189,6 +195,7 @@ pub fn rodata(out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Spots>, St
     });
     let est_bytes: usize = uniq.iter().map(|&(_, a, b)| b.len() + a.max(1) as usize - 1).sum();
     out.rodata.reserve(est_bytes);
+    out.rodata_items.reserve(order.len());
     let mut at = vec![0u32; uniq.len()];
     for &(_, u) in &order {
         let (_, align, bytes) = uniq[u as usize];
@@ -460,24 +467,32 @@ pub fn layout(
             return Err("lowering shards: data items point at each other".into());
         }
         type Key<'a> = (u64, &'a [u8], u32, Vec<Rel>);
-        let mut keys: Vec<Key> = vec![];
-        let mut kid: FxMap<Key, u32> = FxMap::default();
+        let mut keys: Vec<Key> = Vec::with_capacity(ready.len());
+        let mut kid: FxMap<u64, Vec<u32>> = FxMap::with_capacity_and_hasher(ready.len(), Default::default());
         let mut of = Vec::with_capacity(ready.len());
         for &(s, i) in &ready {
             let (it, h, r) = &dsets[s as usize].0[i as usize];
+            let mut kh = *h;
             let rels: Vec<Rel> =
                 rels_of(s as usize, *r)
                     .iter()
                     .map(|&(at, t, a)| {
-                        if t.0 == NEW { (at, (2, off[ids[s as usize][t.1 as usize] as usize]), a) } else { (at, t, a) }
+                        let resolved = if t.0 == NEW {
+                            (at, (2, off[ids[s as usize][t.1 as usize] as usize]), a)
+                        } else {
+                            (at, t, a)
+                        };
+                        kh = (kh.rotate_left(5) ^ (resolved.1.1 as u64)).wrapping_mul(0x517cc1b727220a95);
+                        resolved
                     })
                     .collect();
             let k = (*h, bytes_of(s as usize, it), it.align, rels);
-            let id = if let Some(&id) = kid.get(&k) {
+            let bucket = kid.entry(kh).or_default();
+            let id = if let Some(&id) = bucket.iter().find(|&&id| keys[id as usize] == k) {
                 id
             } else {
                 let next = keys.len() as u32;
-                kid.insert(k.clone(), next);
+                bucket.push(next);
                 keys.push(k);
                 next
             };

@@ -488,7 +488,7 @@ impl Fx<'_, '_, '_> {
                         self.st(pl, TY_PTR, p);
                         let pp = self.addr_as(pl, crate::coro_live::EV_USE);
                         vals.insert(0, (V::Sc(pp, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, ct, 0)));
-                        return self.emit_call(Target::Direct(f), &vals, ret);
+                        return self.with_call_dest(ret, rdst, |fx| fx.emit_call(Target::Direct(f), &vals, ret));
                     }
                 }
                 let lid = self.cx.ent(ct)[1];
@@ -498,16 +498,17 @@ impl Fx<'_, '_, '_> {
                     let cu = self.cx.fn_ptr_can_unwind(ct);
                     self.extern_call_target(CTarget::Indirect(p), None, &vals, call_ret, cu)?
                 } else {
-                    self.emit_call(Target::Indirect(p), &vals, call_ret)?
+                    let dst = (!sig_never).then_some(rdst).flatten();
+                    self.with_call_dest(call_ret, dst, |fx| fx.emit_call(Target::Indirect(p), &vals, call_ret))?
                 };
                 if sig_never && self.cx.tkind(ret) != tk::NEVER { self.undef(ret) } else { Ok(v) }
             }
-            _ => self.call_callable(n, callee, argn, ret),
+            _ => self.call_callable(n, callee, argn, ret, rdst),
         }
     }
 
-    /// `call_def` of the call being lowered, its result made at `rdst` (or scalar `sc_dest`) when one is given.
-    fn final_call(&mut self, def: u32, args: Vec<u32>, vals: Vec<(V, u32)>, ret: u32, rdst: Option<Pl>) -> R<V> {
+    /// Arms `sret_dst` and `sc_call_dst` for the current call around `emit`, clearing both on exit.
+    fn with_call_dest(&mut self, ret: u32, rdst: Option<Pl>, emit: impl FnOnce(&mut Self) -> R<V>) -> R<V> {
         self.sret_dst = rdst.map(|d| (ret, d));
         self.sc_call_dst = self
             .cur_call
@@ -518,10 +519,15 @@ impl Fx<'_, '_, '_> {
                 }
                 _ => None,
             });
-        let r = self.call_def(def, args, vals, ret);
+        let r = emit(self);
         self.sret_dst = None;
         self.sc_call_dst = None;
         r
+    }
+
+    /// `call_def` of the call being lowered, its result made at `rdst` (or scalar `sc_dest`) when one is given.
+    fn final_call(&mut self, def: u32, args: Vec<u32>, vals: Vec<(V, u32)>, ret: u32, rdst: Option<Pl>) -> R<V> {
+        self.with_call_dest(ret, rdst, |fx| fx.call_def(def, args, vals, ret))
     }
 
     /// A tuple struct or variant constructor called with its result's place `dst` given: each field is made in its
@@ -632,7 +638,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// `f(args)` where `f` is a closure, a reference to one, or a `dyn Fn*` object.
-    fn call_callable(&mut self, n: u32, callee: u32, argn: &[u32], ret: u32) -> R<V> {
+    fn call_callable(&mut self, n: u32, callee: u32, argn: &[u32], ret: u32, rdst: Option<Pl>) -> R<V> {
         let (mut pl, mut t) = match self.callee_capture(callee)? {
             Some(x) => x,
             None => match self.adjusted(callee)? {
@@ -736,14 +742,14 @@ impl Fx<'_, '_, '_> {
                     }
                 }
                 // `emit_closure_call` always returns `Ok(Some(_))`, so return `R<V>` directly.
-                self.emit_closure_call(e[1], key_args, t, pl, coro_env, arg_vals, ret)
+                self.with_call_dest(ret, rdst, |fx| fx.emit_closure_call(e[1], key_args, t, pl, coro_env, arg_vals, ret))
             }
             tk::FN_DEF => {
                 let e = self.cx.ent(t);
                 let args = self.cx.list(e[2]);
                 let mut vals = self.eval_args(argn)?;
                 self.maybe_splat(e[1], &args, &mut vals, false)?;
-                self.call_def(e[1], args, vals, ret)
+                self.with_call_dest(ret, rdst, |fx| fx.call_def(e[1], args, vals, ret))
             }
             tk::FN_PTR => {
                 let p = self.ld(pl, TY_PTR);
@@ -753,7 +759,7 @@ impl Fx<'_, '_, '_> {
                     let cu = self.cx.fn_ptr_can_unwind(t);
                     return self.extern_call_target(CTarget::Indirect(p), None, &vals, ret, cu);
                 }
-                self.emit_call(Target::Indirect(p), &vals, ret)
+                self.with_call_dest(ret, rdst, |fx| fx.emit_call(Target::Indirect(p), &vals, ret))
             }
             tk::DYN => {
                 let (def, mut args) = callee_info.ok_or("dyn call without a callee")?;
@@ -780,7 +786,7 @@ impl Fx<'_, '_, '_> {
                 let mut vals = vec![(V::Sc(data, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, tyc::UNIT, 0))];
                 vals.extend(self.eval_args(argn)?);
                 let fp = self.vtable_fn(meta, slot);
-                self.emit_call(Target::Indirect(fp), &vals, ret)
+                self.with_call_dest(ret, rdst, |fx| fx.emit_call(Target::Indirect(fp), &vals, ret))
             }
             // A type with its own `Fn*` impls: `extern "rust-call"` method with arguments packed as one tuple.
             tk::ADT | tk::REF | tk::REF_MUT if own_ref_impl || self.cx.tkind(t) == tk::ADT => {
@@ -809,7 +815,7 @@ impl Fx<'_, '_, '_> {
                     self.store_v(fp, v, &atl);
                 }
                 let tv = self.load_v(tp, &ttl);
-                self.call_def(def, args, vec![recv, (tv, tup_t)], ret)
+                self.with_call_dest(ret, rdst, |fx| fx.call_def(def, args, vec![recv, (tv, tup_t)], ret))
             }
             _ => Err(format!("call of a value of type {}", self.cx.show(t))),
         }
@@ -1213,11 +1219,11 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// Builds a tuple struct / variant value from constructor arguments.
-    pub fn build_ctor(&mut self, def: u32, t: u32, vals: &[(V, u32)]) -> R<V> {
+    /// Builds a tuple struct / variant value from constructor arguments (directly into `dst` when provided).
+    pub fn build_ctor_into(&mut self, def: u32, t: u32, vals: &[(V, u32)], dst: Option<Pl>) -> R<V> {
         let vi = self.cx.variant_of_def(def);
         let tl = self.tl(t)?;
-        let p = self.obj(tl.size, tl.align);
+        let p = dst.unwrap_or_else(|| self.obj(tl.size, tl.align));
         self.set_variant(p, t, vi)?;
         for (i, &(v, ft)) in vals.iter().enumerate() {
             let fp = self.field_pl(p, t, vi, i)?;
@@ -1225,6 +1231,18 @@ impl Fx<'_, '_, '_> {
             self.store_v(fp, v, &ftl);
         }
         Ok(self.load_v(p, &tl))
+    }
+
+    /// Builds a tuple struct / variant value from constructor arguments.
+    pub fn build_ctor(&mut self, def: u32, t: u32, vals: &[(V, u32)]) -> R<V> {
+        let dst = match self.sret_dst {
+            Some((dt, d)) if dt == t => {
+                self.sret_dst = None;
+                Some(d)
+            }
+            _ => None,
+        };
+        self.build_ctor_into(def, t, vals, dst)
     }
 
     /// The allocator shim rustc generates. `__rust_alloc` and friends call the `#[global_allocator]` static's

@@ -17,10 +17,10 @@ use concorde_opt::ir::{
 use concorde_opt::{OptConfig, OptTarget, layout};
 use concorde_superopt::isa::{AppleCostModel, SuperInst, SuperOp, SuperProg, SuperType, VecBank, matches_bank};
 use concorde_superopt::ssa_bridge::{
-    PortfolioCfg, PortfolioStats, SsaBinOp, SsaBlockView, SsaConePatch, SsaFnView, SsaICmpOp,
-    SsaNode, SsaTy, SsaUnOp, SsaVal, SsaVecBinOp, SsaVecElem, SsaVecUnOp, annotate_fn_loop_depths,
-    compute_loop_depths, extract_hot_cones, lower_prog_to_ssa_nodes, run_portfolio_live,
-    verify_lowered_ssa_nodes,
+    BudgetSpec, ConcretePortfolioEngines, PortfolioCfg, PortfolioStats, SsaBinOp, SsaBlockView, SsaConePatch,
+    SsaFnView, SsaICmpOp, SsaNode, SsaTy, SsaUnOp, SsaVal, SsaVecBinOp, SsaVecElem, SsaVecUnOp,
+    annotate_fn_loop_depths, compute_loop_depths, extract_hot_cones, lower_prog_to_ssa_nodes,
+    run_portfolio_live_with_engines, verify_lowered_ssa_nodes,
 };
 use concorde_superopt::synth::{SuperProveResult, prove_super_equiv_tiered};
 
@@ -535,8 +535,21 @@ fn build_preds(f: &SsaFn) -> Vec<Vec<usize>> {
 }
 
 fn valid_merge_phis(f: &SsaFn, merge_bb: usize, true_pred: usize, false_pred: usize) -> bool {
-    let phis = &f.blocks[merge_bb].phis;
+    let blk = &f.blocks[merge_bb];
+    let phis = &blk.phis;
     if phis.is_empty() || phis.len() > 2 {
+        return false;
+    }
+    // Wave 93 Gap #5 guard: never re-if-convert a niche-Option (`0` vs non-zero) diamond whose merge
+    // immediately branches on the merged Phi (`slice::Iter::next` -> keep 5-insn branch instead of 12-insn csel+cbz!).
+    let branches_on_phi = match blk.term {
+        Terminator::BrIf { cond, .. } => phis.iter().any(|p| p.dst == cond),
+        Terminator::BrICmpImm { op: ICmpOp::Eq | ICmpOp::Ne, lhs, imm: 0, .. } => {
+            phis.iter().any(|p| p.dst == lhs)
+        }
+        _ => false,
+    };
+    if branches_on_phi {
         return false;
     }
     let tp = BlockId(true_pred as u32);
@@ -1136,7 +1149,12 @@ fn try_pre_extract_cfg_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool)
 }
 
 /// Parallel small-diamond `if/else -> Select` + 2-branch compound range-check pre-extraction across `fns`.
-fn if_convert_small_diamonds(fns: &mut [Option<SsaFn>], opt_cfg: &OptConfig, prefer_size: bool) -> usize {
+fn if_convert_small_diamonds_bounded(
+    fns: &mut [Option<SsaFn>],
+    opt_cfg: &OptConfig,
+    prefer_size: bool,
+    deadline: Option<Instant>,
+) -> usize {
     let large_module = fns.len() > 4096;
     struct Work {
         fid: usize,
@@ -1172,6 +1190,9 @@ fn if_convert_small_diamonds(fns: &mut [Option<SsaFn>], opt_cfg: &OptConfig, pre
     }
     work.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.fid.cmp(&b.fid)));
     concorde_cpu::shared_pool().for_each_claimed(work.len(), 8, |i| {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return;
+        }
         let item = &work[i];
         let mut guard = item.func.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = guard.as_mut() {
@@ -1188,6 +1209,11 @@ fn if_convert_small_diamonds(fns: &mut [Option<SsaFn>], opt_cfg: &OptConfig, pre
     total
 }
 
+#[cfg(test)]
+fn if_convert_small_diamonds(fns: &mut [Option<SsaFn>], opt_cfg: &OptConfig, prefer_size: bool) -> usize {
+    if_convert_small_diamonds_bounded(fns, opt_cfg, prefer_size, None)
+}
+
 /// Converts a block's instructions into `SsaNode`s while promoting `{0, 1}` boolean combinations (`And`/`Or`/`Xor`,
 /// `!c`, and `Select(c1, c2, 0)` / `Select(c1, 1, c2)`) of same-width `ICmp`/`ICmpImm` (`I16`/`I32`/`I64`) into
 /// their comparison width so `concorde-superopt` sees compound range checks `(x >= lo) & (x <= hi)` across all widths!
@@ -1202,8 +1228,8 @@ fn build_block_ssa_nodes(blk: &concorde_opt::ir::Block, val_ty: &[Ty]) -> Vec<Ss
                 insts.push(inst_to_ssa_node(inst, val_ty));
             }
             Inst::ICmp { dst, ty, .. } | Inst::ICmpImm { dst, ty, .. } => {
-                if matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
-                    bool_cmp_width.insert(dst, ty);
+                if matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr) {
+                    bool_cmp_width.insert(dst, if ty == Ty::Ptr { Ty::I64 } else { ty });
                 }
                 insts.push(inst_to_ssa_node(inst, val_ty));
             }
@@ -1621,7 +1647,7 @@ fn splice_one_patch(
             break;
         }
     }
-    let Some(&mut_out) = val_map.get(&patch.out_val) else {
+    let Some(mut mut_out) = val_map.get(&patch.out_val).copied() else {
         f.val_ty.truncate(saved_val_len);
         return None;
     };
@@ -1630,6 +1656,22 @@ fn splice_one_patch(
         return None;
     }
     let mut out_ty = f.val_ty.get(mut_out.index()).copied();
+    // When patching a `Ty::I8` comparison root (`ICmp`/`ICmpImm` feeding `BrIf`/`Select`), pop the
+    // redundant trailing `ZExt(I8 -> I16|I32|I64)` emitted by `widen_i8_if_needed` so `ICmp`/`ICmpImm`
+    // fuses straight into `BrIf` (`cmp + b.cc` / `tst + b.ne` / `tbz`) with ZERO `ZExt`/`Trunc` overhead!
+    if root_ty == Ty::I8 && matches!(out_ty, Some(Ty::I16 | Ty::I32 | Ty::I64)) {
+        let trailing_zext_src = match new_insts.last() {
+            Some(Inst::ZExt { dst, src_ty: Ty::I8, src, .. }) if *dst == mut_out => Some(*src),
+            _ => None,
+        };
+        if let Some(src) = trailing_zext_src
+            && f.val_ty.get(src.index()).copied() == Some(Ty::I8)
+        {
+            new_insts.pop();
+            mut_out = src;
+            out_ty = Some(Ty::I8);
+        }
+    }
     if out_ty == Some(Ty::I64)
         && root_ty == Ty::Ptr
         && matches!(new_insts.last(), Some(Inst::PtrIdx { dst, .. }) if *dst == mut_out)
@@ -1824,10 +1866,11 @@ fn salvage_patches<'a>(
     slice: &[&'a SsaConePatch],
     opt_cfg: &OptConfig,
     prefer_size: bool,
+    salvage_deadline: Option<Instant>,
     probes_left: &mut usize,
     out: &mut Vec<&'a SsaConePatch>,
 ) {
-    if slice.is_empty() || *probes_left == 0 {
+    if slice.is_empty() || *probes_left == 0 || salvage_deadline.is_some_and(|dl| Instant::now() >= dl) {
         return;
     }
     *probes_left -= 1;
@@ -1844,22 +1887,23 @@ fn salvage_patches<'a>(
         out.extend_from_slice(&res.applied);
         return;
     }
-    if slice.len() == 1 || *probes_left == 0 {
+    if slice.len() == 1 || *probes_left == 0 || salvage_deadline.is_some_and(|dl| Instant::now() >= dl) {
         return;
     }
     let mid = slice.len() / 2;
-    salvage_patches(orig, orig_cost, &slice[..mid], opt_cfg, prefer_size, probes_left, out);
-    salvage_patches(orig, orig_cost, &slice[mid..], opt_cfg, prefer_size, probes_left, out);
+    salvage_patches(orig, orig_cost, &slice[..mid], opt_cfg, prefer_size, salvage_deadline, probes_left, out);
+    salvage_patches(orig, orig_cost, &slice[mid..], opt_cfg, prefer_size, salvage_deadline, probes_left, out);
 }
 
 /// Applies superopt patches targeting `f`, runs dead-cone cleanup, and verifies SSA validity, Stage 5
 /// native backend compilability, and real emitted machine-code profitability (`nf.words.len()` on ARM64,
 /// `nf.bytes.len()` on x86_64) so `-O4` superopt NEVER causes native fallbacks or code-size regressions.
-fn apply_patches_to_fn(
+fn apply_patches_to_fn_bounded(
     f: &mut SsaFn,
     patches: &[&SsaConePatch],
     opt_cfg: &OptConfig,
     prefer_size: bool,
+    salvage_deadline: Option<Instant>,
 ) -> usize {
     if patches.is_empty() {
         return 0;
@@ -1889,9 +1933,13 @@ fn apply_patches_to_fn(
     }
 
     // Divide-and-conquer salvage path: if a multi-patch batch failed verification, native codegen, or
-    // inflated real machine code size, split halves recursively with a size-aware probe cap!
-    if res.applied.len() > 1 {
-        let insts = fn_inst_count(&orig);
+    // inflated real machine code size, split halves recursively with a size- and deadline-aware probe cap!
+    let insts = fn_inst_count(&orig);
+    let salvage_allowed = salvage_deadline.is_none_or(|dl| {
+        let rem = dl.saturating_duration_since(Instant::now());
+        !rem.is_zero() && rem >= min_apply_headroom(insts)
+    });
+    if res.applied.len() > 1 && salvage_allowed {
         let mut probes_left = if insts > 1024 {
             4
         } else if insts > 256 {
@@ -1907,6 +1955,7 @@ fn apply_patches_to_fn(
             &res.applied[..mid],
             opt_cfg,
             prefer_size,
+            salvage_deadline,
             &mut probes_left,
             &mut safe_patches,
         );
@@ -1916,6 +1965,7 @@ fn apply_patches_to_fn(
             &res.applied[mid..],
             opt_cfg,
             prefer_size,
+            salvage_deadline,
             &mut probes_left,
             &mut safe_patches,
         );
@@ -1939,22 +1989,49 @@ fn apply_patches_to_fn(
     0
 }
 
+#[cfg(test)]
+fn apply_patches_to_fn(
+    f: &mut SsaFn,
+    patches: &[&SsaConePatch],
+    opt_cfg: &OptConfig,
+    prefer_size: bool,
+) -> usize {
+    apply_patches_to_fn_bounded(f, patches, opt_cfg, prefer_size, None)
+}
+
 #[inline]
 fn fn_inst_count(f: &SsaFn) -> usize {
     f.blocks.iter().map(|b| b.insts.len()).sum()
 }
 
+/// Minimum remaining wall-clock headroom required before launching a native recompile or salvage probe
+/// for a function of `n_insts` SSA instructions so mega-functions (e.g. `~25k`-inst `match_builtin_rules`)
+/// never overshoot `hard_deadline`.
+#[inline]
+fn min_apply_headroom(n_insts: usize) -> Duration {
+    if n_insts > 12_000 {
+        Duration::from_millis(4500)
+    } else if n_insts > 4096 {
+        Duration::from_millis(2500)
+    } else if n_insts > 1536 {
+        Duration::from_millis(800)
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Applies superopt patches across all touched functions in parallel on `concorde_cpu::shared_pool()`
-/// using Longest-Processing-Time-first (LPT) scheduling, then writes every function back into `fns`
-/// in deterministic ascending `func_id` order with zero lock contention.
-fn apply_patches_parallel(
+/// using Longest-Processing-Time-first (LPT) scheduling, returning `(total_applied, touched_fids)` in
+/// deterministic ascending `func_id` order with zero lock contention.
+fn apply_patches_parallel_tracking(
     fns: &mut [Option<SsaFn>],
     patches: &[SsaConePatch],
     opt_cfg: &OptConfig,
     prefer_size: bool,
-) -> usize {
+    salvage_deadline: Option<Instant>,
+) -> (usize, Vec<usize>) {
     if patches.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
 
     let mut by_fn: BTreeMap<usize, Vec<&SsaConePatch>> = BTreeMap::new();
@@ -1984,7 +2061,7 @@ fn apply_patches_parallel(
         });
     }
     if work.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
 
     // LPT order: schedule largest multi-patch functions first so giant functions never create tail stragglers.
@@ -1994,7 +2071,16 @@ fn apply_patches_parallel(
         let item = &work[i];
         let mut guard = item.func.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = guard.as_mut() {
-            let n = apply_patches_to_fn(f, &item.patches, opt_cfg, prefer_size);
+            // Hard wall-clock + mega-function headroom guard: never launch another function native recompile
+            // once the superopt budget deadline expires, and never start a `~2-4s` mega-function (`> 4096`
+            // insts, e.g. `match_builtin_rules`) when insufficient headroom remains before `salvage_deadline`!
+            if let Some(dl) = salvage_deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() || rem < min_apply_headroom(fn_inst_count(f)) {
+                    return;
+                }
+            }
+            let n = apply_patches_to_fn_bounded(f, &item.patches, opt_cfg, prefer_size, salvage_deadline);
             item.applied.store(n, Ordering::Relaxed);
         }
     });
@@ -2002,12 +2088,27 @@ fn apply_patches_parallel(
     // Write back in deterministic ascending `fid` order.
     work.sort_by_key(|w| w.fid);
     let mut total_applied = 0usize;
+    let mut touched_fids = Vec::new();
     for item in work {
-        total_applied += item.applied.into_inner();
+        let n = item.applied.into_inner();
+        total_applied += n;
+        if n > 0 {
+            touched_fids.push(item.fid);
+        }
         let f = item.func.into_inner().unwrap_or_else(|e| e.into_inner());
         fns[item.fid] = f;
     }
-    total_applied
+    (total_applied, touched_fids)
+}
+
+#[cfg(test)]
+fn apply_patches_parallel(
+    fns: &mut [Option<SsaFn>],
+    patches: &[SsaConePatch],
+    opt_cfg: &OptConfig,
+    prefer_size: bool,
+) -> usize {
+    apply_patches_parallel_tracking(fns, patches, opt_cfg, prefer_size, None).0
 }
 
 /// Constant-blind structural skeleton hash for parametric lemma generalization:
@@ -2275,12 +2376,13 @@ fn instantiate_template(tmpl: &ParamTemplate, target_orig: &SuperProg) -> Option
 /// Takes every SAT-proven `(orig, replacement)` rewrite discovered during `run_portfolio_live`, infers
 /// parametric constant-transfer templates, matches unpatched cones across `all_views` sharing the same
 /// constant-blind skeleton, and formally SAT-verifies each newly instantiated constant in parallel!
-fn generalize_parametric_lemmas(
+fn generalize_parametric_lemmas_bounded(
     all_views: &[SsaFnView],
     existing_patches: &[SsaConePatch],
     prefer_size: bool,
     sat_budget: u32,
     seed: u64,
+    sat_cap: Duration,
 ) -> (Vec<SsaConePatch>, usize) {
     if existing_patches.is_empty() || all_views.is_empty() {
         return (Vec::new(), 0);
@@ -2366,12 +2468,12 @@ fn generalize_parametric_lemmas(
             }
         }
     }
-    if matched_indices.is_empty() {
+    if matched_indices.is_empty() || sat_cap.is_zero() {
         return (new_patches, 0);
     }
 
     // 3. Instantiate, bank-filter, and formally SAT-verify each matched concrete cone in parallel!
-    let deadline = Instant::now() + Duration::from_millis(400);
+    let deadline = Instant::now() + sat_cap;
     let verified: Vec<Mutex<Option<(SuperProg, concorde_superopt::isa::AppleCost, VecBank)>>> =
         (0..matched_indices.len()).map(|_| Mutex::new(None)).collect();
 
@@ -2445,34 +2547,27 @@ fn generalize_parametric_lemmas(
     (new_patches, newly_proven)
 }
 
-/// Runs Wave 65's SOTA superoptimization portfolio directly over `concorde-opt`'s native `SsaFn`s and
-/// splices every formally SAT-proven rewrite back into SSA form before Stage 5 native codegen.
-pub(crate) fn run_ssa_superopt(
-    fns: &mut [Option<SsaFn>],
-    opt_cfg: &OptConfig,
-    pcfg: PortfolioCfg,
-) -> PortfolioStats {
-    let prefer_size = pcfg.prefer_size;
-    let sat_budget = pcfg.sat_conflict_budget;
-    let seed = pcfg.seed;
-    // Pre-extract small pure scalar `if/else` diamonds & triangles into straight-line `ICmp` + `Select`
-    // (strictly guarded by `SsaFn::verify` + Stage 5 `native_code_metric`) so superopt sees branchless cones.
-    let _if_converted = if_convert_small_diamonds(fns, opt_cfg, prefer_size);
+#[cfg(test)]
+fn generalize_parametric_lemmas(
+    all_views: &[SsaFnView],
+    existing_patches: &[SsaConePatch],
+    prefer_size: bool,
+    sat_budget: u32,
+    seed: u64,
+) -> (Vec<SsaConePatch>, usize) {
+    generalize_parametric_lemmas_bounded(
+        all_views,
+        existing_patches,
+        prefer_size,
+        sat_budget,
+        seed,
+        Duration::from_millis(400),
+    )
+}
 
-    // On giant modules (e.g. `rustc-main` 250k+ fns), focus cone extraction strictly on hot loops first
-    // so view extraction stays `< 20 ms` instead of scanning cold setup functions.
-    let mut all_views = if fns.len() > 4096 {
-        let loop_views = build_fn_views(fns, true);
-        if loop_views.is_empty() { build_fn_views(fns, false) } else { loop_views }
-    } else {
-        build_fn_views(fns, false)
-    };
-    if all_views.is_empty() {
-        return PortfolioStats::default();
-    }
-    // Prioritize hot, loop-deep, high-instruction-density functions FIRST so 30s GPU runs maximize real wins!
-    if all_views.len() > 1 {
-        all_views.sort_by_cached_key(|v| {
+fn sort_views_hot_first(views: &mut [SsaFnView]) {
+    if views.len() > 1 {
+        views.sort_by_cached_key(|v| {
             let max_depth = v.blocks.iter().map(|bl| bl.loop_depth).max().unwrap_or(0);
             let weight: usize = v
                 .blocks
@@ -2482,33 +2577,289 @@ pub(crate) fn run_ssa_superopt(
             (std::cmp::Reverse(max_depth), std::cmp::Reverse(weight), std::cmp::Reverse(v.blocks.len()), v.func_id)
         });
     }
+}
+
+fn build_views_for_fids(fns: &[Option<SsaFn>], fids: &[usize], loops_only: bool) -> Vec<SsaFnView> {
+    if fids.len() >= 256 {
+        let chunk_sz = 128usize;
+        let n_chunks = fids.len().div_ceil(chunk_sz);
+        let slots: Vec<Mutex<Vec<SsaFnView>>> = (0..n_chunks).map(|_| Mutex::new(Vec::new())).collect();
+        concorde_cpu::shared_pool().for_each_claimed(n_chunks, 2, |ci| {
+            let lo = ci * chunk_sz;
+            let hi = (lo + chunk_sz).min(fids.len());
+            let mut local = Vec::new();
+            for &fid in &fids[lo..hi] {
+                if let Some(Some(f)) = fns.get(fid)
+                    && let Some(v) = build_one_fn_view(fid, f, loops_only)
+                {
+                    local.push(v);
+                }
+            }
+            *slots[ci].lock().unwrap_or_else(|e| e.into_inner()) = local;
+        });
+        let mut views = Vec::new();
+        for slot in slots {
+            views.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        return views;
+    }
+    let mut views = Vec::with_capacity(fids.len());
+    for &fid in fids {
+        if let Some(Some(f)) = fns.get(fid)
+            && let Some(v) = build_one_fn_view(fid, f, loops_only)
+        {
+            views.push(v);
+        }
+    }
+    views
+}
+
+fn merge_portfolio_stats(acc: &mut PortfolioStats, next: &PortfolioStats) {
+    acc.cones_extracted = acc.cones_extracted.saturating_add(next.cones_extracted);
+    acc.unique_dags = acc.unique_dags.max(next.unique_dags);
+    acc.lemma_hits = acc.lemma_hits.saturating_add(next.lemma_hits);
+    acc.egraph_rewrites = acc.egraph_rewrites.saturating_add(next.egraph_rewrites);
+    acc.obs_equiv_rewrites = acc.obs_equiv_rewrites.saturating_add(next.obs_equiv_rewrites);
+    acc.mcts_rewrites = acc.mcts_rewrites.saturating_add(next.mcts_rewrites);
+    acc.stoke_rewrites = acc.stoke_rewrites.saturating_add(next.stoke_rewrites);
+    acc.synth_rewrites = acc.synth_rewrites.saturating_add(next.synth_rewrites);
+    acc.sat_proven = acc.sat_proven.saturating_add(next.sat_proven);
+    acc.sat_counterexamples = acc.sat_counterexamples.saturating_add(next.sat_counterexamples);
+    acc.oracle_evals = acc.oracle_evals.saturating_add(next.oracle_evals);
+    acc.oracle_wins = acc.oracle_wins.saturating_add(next.oracle_wins);
+    acc.lemmas_learned = acc.lemmas_learned.saturating_add(next.lemmas_learned);
+    acc.gpu_dispatches = acc.gpu_dispatches.saturating_add(next.gpu_dispatches);
+    acc.gpu_cands_eval = acc.gpu_cands_eval.saturating_add(next.gpu_cands_eval);
+    acc.cycles_completed = acc.cycles_completed.saturating_add(next.cycles_completed);
+    acc.max_window_reached = acc.max_window_reached.max(next.max_window_reached);
+    acc.cones_improved = acc.cones_improved.saturating_add(next.cones_improved);
+    acc.sites_patched = acc.sites_patched.saturating_add(next.sites_patched);
+    if acc.total_cost_before == 0 {
+        acc.total_cost_before = next.total_cost_before;
+        acc.total_cost_after = next.total_cost_after;
+    } else if next.total_cost_before > next.total_cost_after {
+        acc.total_cost_after = acc.total_cost_after.saturating_sub(next.total_cost_before - next.total_cost_after);
+    }
+    acc.stopped_by_sigint |= next.stopped_by_sigint;
+}
+
+/// Runs Wave 65/87's SOTA superoptimization portfolio over `concorde-opt`'s native `SsaFn`s with
+/// true cross-cycle anti-plateau compounding: on multi-second / hours-long budgets (`>= 4s` or `Infinite`),
+/// Pass 1 splices proven rewrites into `fns` and Pass 2+ re-extracts fresh cones directly from the
+/// mutated/shortened functions to discover 2nd- and 3rd-order rewrites!
+fn run_ssa_superopt_multipass(
+    fns: &mut [Option<SsaFn>],
+    opt_cfg: &OptConfig,
+    pcfg: PortfolioCfg,
+    max_passes: usize,
+) -> PortfolioStats {
+    let total_start = Instant::now();
+    let prefer_size = pcfg.prefer_size;
+    let sat_budget = pcfg.sat_conflict_budget;
+    let base_seed = pcfg.seed;
+    let max_passes = max_passes.max(1);
+
+    // Pre-extract small pure scalar/pointer `if/else` diamonds & triangles into straight-line `ICmp` + `Select`
+    // (strictly guarded by `SsaFn::verify` + Stage 5 `native_code_metric` and capped to `<= 10%` of budget, max 1.5s).
+    let if_conv_deadline = match pcfg.budget {
+        BudgetSpec::Duration(d) => Some(total_start + (d / 10).min(Duration::from_millis(1500)).max(Duration::from_millis(20))),
+        BudgetSpec::Infinite => Some(total_start + Duration::from_secs(3)),
+    };
+    let _if_converted = if_convert_small_diamonds_bounded(fns, opt_cfg, prefer_size, if_conv_deadline);
+
+    // On giant modules (e.g. `rustc-main` 250k+ fns), focus cone extraction strictly on hot loops first
+    // so view extraction stays `< 20 ms` instead of scanning cold setup functions.
+    let loops_only = fns.len() > 4096;
+    let mut all_views = if loops_only {
+        let loop_views = build_fn_views(fns, true);
+        if loop_views.is_empty() { build_fn_views(fns, false) } else { loop_views }
+    } else {
+        build_fn_views(fns, false)
+    };
+    if all_views.is_empty() {
+        return PortfolioStats::default();
+    }
+    sort_views_hot_first(&mut all_views);
     // Cap deep GPU search to top `8,192` hottest views, while retaining up to `32,768` loop-bearing views
     // for fast post-search parametric constant lemma generalization across the entire module!
     if all_views.len() > 32_768 {
         all_views.truncate(32_768);
     }
-    let search_cap = all_views.len().min(8192);
-    let (mut patches, mut stats) = run_portfolio_live(&all_views[..search_cap], pcfg);
-    if !patches.is_empty() {
-        let (gen_patches, gen_proven) =
-            generalize_parametric_lemmas(&all_views, &patches, prefer_size, sat_budget, seed);
-        stats.sat_proven += gen_proven;
-        stats.lemmas_learned += gen_proven;
-        patches.extend(gen_patches);
-    }
-    if patches.is_empty() {
-        return stats;
+
+    // Reuse one `ConcretePortfolioEngines` across all passes so Pass 2+ inherits Pass 1's warmed Metal GPU
+    // ring buffers, `learned_lemmas`, `LemmaDb`, and `BenchOracle` with zero re-initialization overhead!
+    let hard_deadline = match pcfg.budget {
+        // Multi-second budgets (`>= 2s`) reserve apply headroom inside `pass_budget`, so enforce exact `total_start + d`.
+        // Sub-2s budgets (`apply_reserve == 0`) get a `250ms` apply grace so discovered patches are never dropped!
+        BudgetSpec::Duration(d) if d >= Duration::from_secs(2) => Some(total_start + d),
+        BudgetSpec::Duration(d) => Some(total_start + d + Duration::from_millis(250)),
+        BudgetSpec::Infinite => None,
+    };
+    let mut engines = ConcretePortfolioEngines::from_cfg(&pcfg);
+    let mut total_stats = PortfolioStats::default();
+    let mut active_views = all_views;
+    let mut pass_idx = 0usize;
+    let mut last_apply_dur = Duration::ZERO;
+
+    while pass_idx < max_passes {
+        let pass_budget = match pcfg.budget {
+            BudgetSpec::Infinite => BudgetSpec::Duration(Duration::from_secs(600)),
+            BudgetSpec::Duration(total_d) => {
+                let Some(rem) = total_d.checked_sub(total_start.elapsed()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                if pass_idx + 1 >= max_passes {
+                    // Dynamically reserve final generalization + parallel patch-apply headroom (`1.25×` Pass-1 apply
+                    // time, capped to `<= 33%` of total budget) so 5s & 30s runs NEVER overshoot!
+                    let min_reserve = if total_d >= Duration::from_secs(2) {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::ZERO
+                    };
+                    let apply_reserve = if pass_idx > 0 {
+                        let padded_apply = last_apply_dur.saturating_mul(5) / 4;
+                        padded_apply.max(min_reserve).min(total_d / 3)
+                    } else if total_d >= Duration::from_secs(2) {
+                        Duration::from_millis(400).min(rem / 6)
+                    } else {
+                        Duration::ZERO
+                    };
+                    if pass_idx > 0 && rem <= apply_reserve + Duration::from_millis(1000) {
+                        break;
+                    }
+                    BudgetSpec::Duration(rem.saturating_sub(apply_reserve).max(Duration::from_millis(1)))
+                } else if max_passes == 2 {
+                    // 2-pass sweet spot: `68%` Pass 1 leaves full headroom for Pass 1 apply + Pass 2 + Pass 2 apply
+                    // with zero overshoot even under heavy host load!
+                    BudgetSpec::Duration(Duration::from_millis(((rem.as_millis() as u64) * 68 / 100).max(1)))
+                } else {
+                    let shares_left = (max_passes - pass_idx) as u64;
+                    let ms = ((rem.as_millis() as u64) / shares_left).max(1);
+                    BudgetSpec::Duration(Duration::from_millis(ms))
+                }
+            }
+        };
+
+        let mut pass_cfg = pcfg.clone();
+        pass_cfg.budget = pass_budget;
+        pass_cfg.seed = base_seed ^ (pass_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // Pass 2+ focuses directly on wider 2nd/3rd-order compounding around freshly shortened blocks,
+        // skipping redundant 4-op tier extraction!
+        if pass_idx > 0 {
+            if pass_cfg.window_tiers.is_empty() {
+                pass_cfg.window_tiers = vec![8, 12, 16, 24];
+            } else {
+                let wider: Vec<usize> = pass_cfg.window_tiers.iter().copied().filter(|&w| w >= 8).collect();
+                if !wider.is_empty() {
+                    pass_cfg.window_tiers = wider;
+                }
+            }
+        }
+
+        let search_cap = active_views.len().min(8192);
+        let (mut patches, mut pass_stats) =
+            run_portfolio_live_with_engines(&active_views[..search_cap], pass_cfg, &mut engines);
+
+        let apply_start = Instant::now();
+        if !patches.is_empty() {
+            let gen_sat_cap = match hard_deadline {
+                None => Duration::from_millis(400),
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem < Duration::from_millis(80) {
+                        Duration::ZERO
+                    } else {
+                        (rem / 6).min(Duration::from_millis(300))
+                    }
+                }
+            };
+            let (gen_patches, gen_proven) = generalize_parametric_lemmas_bounded(
+                &active_views,
+                &patches,
+                prefer_size,
+                sat_budget,
+                base_seed ^ (pass_idx as u64),
+                gen_sat_cap,
+            );
+            pass_stats.sat_proven += gen_proven;
+            pass_stats.lemmas_learned += gen_proven;
+            patches.extend(gen_patches);
+        }
+
+        let (patched_sites, touched_fids) = if patches.is_empty() {
+            (0usize, Vec::new())
+        } else {
+            apply_patches_parallel_tracking(fns, &patches, opt_cfg, prefer_size, hard_deadline)
+        };
+        last_apply_dur = apply_start.elapsed();
+        pass_stats.sites_patched = patched_sites;
+
+        if pass_idx == 0 {
+            total_stats = pass_stats;
+        } else {
+            merge_portfolio_stats(&mut total_stats, &pass_stats);
+        }
+
+        pass_idx += 1;
+        if pass_idx >= max_passes || touched_fids.is_empty() || total_stats.stopped_by_sigint {
+            break;
+        }
+        if let BudgetSpec::Duration(total_d) = pcfg.budget {
+            let min_next = if total_d >= Duration::from_secs(2) {
+                let padded_apply = last_apply_dur.saturating_mul(5) / 4;
+                padded_apply.max(Duration::from_millis(250)).min(total_d / 3) + Duration::from_millis(1000)
+            } else {
+                Duration::from_millis(20)
+            };
+            if total_d.saturating_sub(total_start.elapsed()) < min_next {
+                break;
+            }
+        }
+
+        // Cross-cycle compounding: re-extract fresh cones directly from the freshly mutated/shortened functions
+        // (`< 50ms` even on `rustc-main`!) so Pass 2+ discovers 2nd- and 3rd-order rewrites!
+        let mut next_views = build_views_for_fids(fns, &touched_fids, loops_only);
+        if next_views.is_empty() && loops_only {
+            next_views = build_views_for_fids(fns, &touched_fids, false);
+        }
+        if next_views.is_empty() {
+            break;
+        }
+        sort_views_hot_first(&mut next_views);
+        if next_views.len() > 32_768 {
+            next_views.truncate(32_768);
+        }
+        active_views = next_views;
     }
 
-    stats.sites_patched = apply_patches_parallel(fns, &patches, opt_cfg, prefer_size);
-    stats
+    let _ = engines.checkpoint.force_flush(&mut engines.db);
+    total_stats.elapsed_ms = total_start.elapsed().as_millis() as u64;
+    total_stats
+}
+
+/// Runs Wave 65/87's SOTA superoptimization portfolio directly over `concorde-opt`'s native `SsaFn`s and
+/// splices every formally SAT-proven rewrite back into SSA form before Stage 5 native codegen.
+pub(crate) fn run_ssa_superopt(
+    fns: &mut [Option<SsaFn>],
+    opt_cfg: &OptConfig,
+    pcfg: PortfolioCfg,
+) -> PortfolioStats {
+    let max_passes = match pcfg.budget {
+        BudgetSpec::Infinite => 8,
+        BudgetSpec::Duration(d) if d >= Duration::from_secs(60) => 4,
+        BudgetSpec::Duration(d) if d >= Duration::from_secs(8) => 2,
+        BudgetSpec::Duration(_) => 1,
+    };
+    run_ssa_superopt_multipass(fns, opt_cfg, pcfg, max_passes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use concorde_opt::ir::{AbiReg, Block, Terminator};
-    use concorde_superopt::BudgetSpec;
 
     #[test]
     fn splices_sat_proven_wave65_rewrite_directly_into_concorde_opt_ssafn_and_emits_native_arm64() {
@@ -3956,5 +4307,200 @@ mod tests {
         for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
             assert!(native_code_metric(p2, target).is_some(), "ptr_diamond must compile cleanly on {target:?}");
         }
+    }
+
+    #[test]
+    fn wave87_icmp_root_brif_and_cross_cycle_compounding() {
+        // 1. SwissTable SWAR `ICmpImm(I64, Eq, u | (u - (u >> 7)), 0)` feeding `BrIf` directly:
+        //    Previously invisible because `ICmpImm::dst_ty() == I8`! Must extract, prove `ICmpEq0(u)`,
+        //    pop redundant trailing `ZExt`, and strictly shrink ARM64 words!
+        let mut f = SsaFn::new(0, "swar_brif_icmp_root".into());
+        let x = f.new_val(Ty::I64);
+        let u = f.new_val(Ty::I64);
+        let sh = f.new_val(Ty::I64);
+        let sub = f.new_val(Ty::I64);
+        let orv = f.new_val(Ty::I64);
+        let cmp = f.new_val(Ty::I8);
+        let k1 = f.new_val(Ty::I64);
+        let k2 = f.new_val(Ty::I64);
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::IntBinImm { dst: u, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: 0x8080_8080_8080_8080 },
+                Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: u, imm: 7 },
+                Inst::IntBin { dst: sub, ty: Ty::I64, op: IntBinOp::Sub, lhs: u, rhs: sh },
+                Inst::IntBin { dst: orv, ty: Ty::I64, op: IntBinOp::Or, lhs: u, rhs: sub },
+                Inst::ICmpImm { dst: cmp, ty: Ty::I64, op: ICmpOp::Eq, lhs: orv, imm: 0 },
+            ],
+            term: Terminator::BrIf { cond: cmp, then_bb: BlockId(1), else_bb: BlockId(2) },
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: k1, ty: Ty::I64, val: 1 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k1)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: k2, ty: Ty::I64, val: 2 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k2)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.verify().expect("valid swar_brif_icmp_root fn");
+        let cfg = OptConfig::for_mode(4);
+        let orig_words = native_code_metric(&f, cfg.target).unwrap();
+
+        let mut fns = vec![Some(f)];
+        let pcfg = PortfolioCfg {
+            budget: BudgetSpec::from_ms(120),
+            cache_path: None,
+            enable_oracle: false,
+            progress: false,
+            window_tiers: vec![8],
+            ..PortfolioCfg::default()
+        };
+        let stats = run_ssa_superopt_multipass(&mut fns, &cfg, pcfg, 2);
+        assert!(stats.sites_patched >= 1, "expected ICmpImm root feeding BrIf patched: {stats:?}");
+        let patched = fns[0].as_ref().unwrap();
+        patched.verify().expect("patched swar_brif_icmp_root valid");
+        let new_words = native_code_metric(patched, cfg.target).unwrap();
+        assert!(new_words < orig_words, "SWAR ICmpEq0 BrIf cone must shrink ARM64 words ({new_words} vs {orig_words})");
+        assert!(
+            !patched.blocks[0].insts.iter().any(|i| matches!(i, Inst::ZExt { .. } | Inst::Trunc { .. })),
+            "trailing ZExt/Trunc must be eliminated before BrIf: {:?}",
+            patched.blocks[0].insts
+        );
+        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux] {
+            assert!(native_code_metric(patched, target).is_some(), "swar_brif_icmp_root must compile on {target:?}");
+        }
+    }
+
+    #[test]
+    fn wave89_multipass_strict_wall_clock_budget_no_overshoot() {
+        let mut fns = Vec::new();
+        for fid in 0..8usize {
+            let mut f = SsaFn::new(fid as u32, format!("budget_fn_{fid}"));
+            let x = f.new_val(Ty::I64);
+            let y = f.new_val(Ty::I64);
+            let ny = f.new_val(Ty::I64);
+            let out = f.new_val(Ty::I64);
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![
+                    Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                    Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                    Inst::IntUn { dst: ny, ty: Ty::I64, op: IntUnOp::Not, src: y },
+                    Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::And, lhs: x, rhs: ny },
+                ],
+                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+                loop_depth: 1,
+                is_cold: false,
+            });
+            fns.push(Some(f));
+        }
+        let cfg = OptConfig::for_mode(4);
+        let pcfg = PortfolioCfg {
+            budget: BudgetSpec::from_ms(120),
+            cache_path: None,
+            enable_oracle: false,
+            progress: false,
+            window_tiers: vec![4, 8],
+            ..PortfolioCfg::default()
+        };
+        let t0 = Instant::now();
+        let stats = run_ssa_superopt_multipass(&mut fns, &cfg, pcfg, 2);
+        let wall = t0.elapsed();
+        assert!(stats.sites_patched >= 1, "must patch cones within budget: {stats:?}");
+        assert!(
+            wall < Duration::from_millis(600),
+            "multipass superopt must stay tightly bounded near 120ms budget (got {wall:?})"
+        );
+    }
+
+    #[test]
+    fn wave93_if_convert_preserves_niche_option_branch_on_phi() {
+        // Niche-Option diamond (`if ptr == end { 0 } else { ptr }` feeding `BrICmpImm(Eq, res, 0)`):
+        // `if_convert_small_diamonds` MUST NOT turn this into `Select + BrICmpImm(0)` (Gap #5)!
+        let mut f = SsaFn::new(93, "niche_opt_diamond".into());
+        let ptr = f.new_val(Ty::Ptr);
+        let end = f.new_val(Ty::Ptr);
+        let zero = f.new_val(Ty::Ptr);
+        let res = f.new_val(Ty::Ptr);
+        let out_z = f.new_val(Ty::I64);
+        let out_nz = f.new_val(Ty::I64);
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: end, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            ],
+            term: Terminator::BrICmp {
+                ty: Ty::Ptr,
+                op: ICmpOp::Eq,
+                lhs: ptr,
+                rhs: end,
+                then_bb: BlockId(1),
+                else_bb: BlockId(2),
+            },
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: zero, ty: Ty::Ptr, val: 0 }],
+            term: Terminator::Jump(BlockId(2)),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.blocks.push(Block {
+            phis: vec![concorde_opt::ir::Phi {
+                dst: res,
+                ty: Ty::Ptr,
+                args: vec![(BlockId(1), zero), (BlockId(0), ptr)],
+            }],
+            insts: vec![],
+            term: Terminator::BrICmpImm {
+                ty: Ty::Ptr,
+                op: ICmpOp::Eq,
+                lhs: res,
+                imm: 0,
+                then_bb: BlockId(3),
+                else_bb: BlockId(4),
+            },
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: out_z, ty: Ty::I64, val: 0 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_z)]),
+            loop_depth: 0,
+            is_cold: false,
+        });
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: out_nz, ty: Ty::I64, val: 1 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_nz)]),
+            loop_depth: 0,
+            is_cold: false,
+        });
+
+        let mut fns = vec![Some(f)];
+        let converted = if_convert_small_diamonds(&mut fns, &OptConfig::for_mode(4), false);
+        assert_eq!(converted, 0, "must preserve niche-Option merge branching directly on Phi");
+    }
+
+    #[test]
+    fn wave96_mega_fn_apply_headroom_guards_large_functions() {
+        assert_eq!(min_apply_headroom(100), Duration::ZERO);
+        assert_eq!(min_apply_headroom(1536), Duration::ZERO);
+        assert_eq!(min_apply_headroom(1537), Duration::from_millis(800));
+        assert_eq!(min_apply_headroom(4097), Duration::from_millis(2500));
+        assert_eq!(min_apply_headroom(25_000), Duration::from_millis(4500));
     }
 }

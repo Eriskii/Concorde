@@ -195,22 +195,24 @@ fn pm_stage_text(
     (lo, hi)
 }
 
-/// Fast 256-slot direct-mapped hash for L1 symbol caching across repetitive proc-macro outputs (`TyEncodable`,
+/// Fast direct-mapped hash for L1 symbol caching across repetitive proc-macro outputs (`TyEncodable`,
 /// `HashStable`, `serde`, `bevy_reflect`).
 #[inline(always)]
-fn sym_cache_slot(b: &[u8]) -> usize {
+fn sym_cache_hash(b: &[u8]) -> usize {
     let n = b.len();
     if n == 0 {
         return 0;
     }
-    let h = ((b[0] as usize)
-        .wrapping_mul(0x9E37_79B1)
+    ((b[0] as usize).wrapping_mul(0x9E37_79B1)
         ^ (b[n - 1] as usize).wrapping_mul(0x85EB_CA6B)
         ^ (b[n >> 1] as usize).wrapping_mul(0xC2B2_AE35)
         ^ n.wrapping_mul(0x27D4_EB2D))
-        >> 16;
-    h & 255
+        >> 16
 }
+
+/// Per-worker direct-mapped symbol cache size in `pm_stage_outputs` (kept warm across all jobs a worker stages).
+const STAGE_SYM_CACHE: usize = 1024;
+const STAGE_SYM_MASK: usize = STAGE_SYM_CACHE - 1;
 
 impl Expander {
     /// Stages all eligible `Ok` proc-macro outputs in parallel across `self.pool` (symbol `peek`, text/span
@@ -241,16 +243,22 @@ impl Expander {
         work.sort_unstable_by_key(|&(_, len)| std::cmp::Reverse(len));
         let local_base = (EXT_BASE as usize + self.src.ext.len()) as u32;
         let this: &Expander = &*self;
-        let staged = this.par_map_blocks(work.len(), 1, total / 32, |wi| {
-            let j = work[wi].0;
-            let toks = results[j]
-                .as_ref()
-                .and_then(|o| o.as_ref().ok())
-                .and_then(|p| p.tokens.as_ref().ok())
-                .expect("work entry belongs to Ok tokens");
-            let krate = this.crate_of(jobs[j].node);
-            this.pm_stage_one(toks, krate, local_base)
-        });
+        let staged = this.par_map_blocks_with(
+            work.len(),
+            1,
+            total / 32,
+            || vec![(&b""[..], NO_SYM); STAGE_SYM_CACHE],
+            |sym_cache, wi| {
+                let j = work[wi].0;
+                let toks = results[j]
+                    .as_ref()
+                    .and_then(|o| o.as_ref().ok())
+                    .and_then(|p| p.tokens.as_ref().ok())
+                    .expect("work entry belongs to Ok tokens");
+                let krate = this.crate_of(jobs[j].node);
+                this.pm_stage_one(toks, krate, local_base, sym_cache)
+            },
+        );
         let mut out: Vec<Option<Result<StagedPmOut, String>>> = (0..results.len()).map(|_| None).collect();
         for ((j, _), res) in work.into_iter().zip(staged) {
             out[j] = Some(res);
@@ -258,7 +266,13 @@ impl Expander {
         out
     }
 
-    fn pm_stage_one<'a>(&self, toks: &'a [PmTok], krate: u16, local_base: u32) -> Result<StagedPmOut, String> {
+    fn pm_stage_one<'a>(
+        &self,
+        toks: &'a [PmTok],
+        krate: u16,
+        local_base: u32,
+        sym_cache: &mut [(&'a [u8], u32)],
+    ) -> Result<StagedPmOut, String> {
         let mut add = 0usize;
         for t in toks {
             add += match t.tag {
@@ -269,6 +283,31 @@ impl Expander {
         }
         let mut out = Toks::default();
         out.reserve(add);
+        // SAFETY: `add` elements were reserved on all 6 columns; `out` is not resized until `set_len(w)` below.
+        let (kp, fp, lp, hp, ap, cp) = (
+            out.kind.as_mut_ptr(),
+            out.flags.as_mut_ptr(),
+            out.lo.as_mut_ptr(),
+            out.hi.as_mut_ptr(),
+            out.aux.as_mut_ptr(),
+            out.ctx.as_mut_ptr(),
+        );
+        let mut w = 0usize;
+        macro_rules! push_tok {
+            ($k:expr, $fl:expr, $lo:expr, $hi:expr, $aux:expr, $ctx:expr) => {{
+                debug_assert!(w < add);
+                // SAFETY: `w < add` and `add` elements were reserved on all 6 columns.
+                unsafe {
+                    *kp.add(w) = $k;
+                    *fp.add(w) = $fl;
+                    *lp.add(w) = $lo;
+                    *hp.add(w) = $hi;
+                    *ap.add(w) = $aux;
+                    *cp.add(w) = $ctx;
+                }
+                w += 1;
+            }};
+        }
         let mut ext_bytes: Vec<u8> = Vec::with_capacity(toks.len().saturating_mul(6));
         let mut ext_pos: Vec<(u32, u32, PmSpan)> = Vec::new();
         let mut new_syms: Vec<(u32, u32, u32)> = Vec::new();
@@ -279,9 +318,8 @@ impl Expander {
         let src = &self.src;
         let pm = self.pm.as_deref();
         let syms = &self.syms;
-        let mut sym_cache: [(&'a [u8], u32); 256] = [(&[], NO_SYM); 256];
         let mut push_sym = |tok_off: usize, bytes: &'a [u8]| -> u32 {
-            let slot = sym_cache_slot(bytes);
+            let slot = sym_cache_hash(bytes) & STAGE_SYM_MASK;
             let cached = sym_cache[slot];
             if cached.1 != NO_SYM && cached.0 == bytes {
                 return cached.1;
@@ -319,9 +357,9 @@ impl Expander {
                             t.spacing,
                             &mut last_ext,
                         );
-                        out.push(kind::IDENT, 0, lo, hi, DOLLAR_CRATE, ctx);
+                        push_tok!(kind::IDENT, 0, lo, hi, DOLLAR_CRATE, ctx);
                     } else {
-                        let aux = push_sym(out.len(), t.text.as_bytes());
+                        let aux = push_sym(w, t.text.as_bytes());
                         let (lo, hi) = if t.raw {
                             scratch.clear();
                             scratch.push_str("r#");
@@ -350,11 +388,11 @@ impl Expander {
                                 &mut last_ext,
                             )
                         };
-                        out.push(kind::IDENT, if t.raw { F_RAW } else { 0 }, lo, hi, aux, ctx);
+                        push_tok!(kind::IDENT, if t.raw { F_RAW } else { 0 }, lo, hi, aux, ctx);
                     }
                 }
                 tag::LIFETIME => {
-                    let aux = push_sym(out.len(), t.text.as_bytes());
+                    let aux = push_sym(w, t.text.as_bytes());
                     scratch.clear();
                     scratch.push_str(if t.raw { "'r#" } else { "'" });
                     scratch.push_str(&t.text);
@@ -369,18 +407,18 @@ impl Expander {
                         t.spacing,
                         &mut last_ext,
                     );
-                    out.push(kind::LIFETIME, if t.raw { F_RAW } else { 0 }, lo, hi, aux, ctx);
+                    push_tok!(kind::LIFETIME, if t.raw { F_RAW } else { 0 }, lo, hi, aux, ctx);
                 }
                 tag::LIT => {
                     let mut sym = t.text.as_str();
                     if (t.kind == 2 || t.kind == 3) && sym.starts_with('-') {
                         let (lo, hi) = add_local(&mut ext_bytes, b"-");
-                        out.push(kind::PUNCT, 0, lo, hi, b'-' as u32, ctx);
+                        push_tok!(kind::PUNCT, 0, lo, hi, b'-' as u32, ctx);
                         sym = &sym[1..];
                     }
                     scratch.clear();
                     write_lit_text(&mut scratch, t.kind, t.hashes, sym, t.suffix.as_deref());
-                    let aux = t.suffix.as_ref().map_or(NO_SYM, |x| push_sym(out.len(), x.as_bytes()));
+                    let aux = t.suffix.as_ref().map_or(NO_SYM, |x| push_sym(w, x.as_bytes()));
                     let (lo, hi) = pm_stage_text(
                         src,
                         pm,
@@ -392,7 +430,7 @@ impl Expander {
                         t.spacing,
                         &mut last_ext,
                     );
-                    out.push(tok_kind(t.kind), 0, lo, hi, aux, ctx);
+                    push_tok!(tok_kind(t.kind), 0, lo, hi, aux, ctx);
                 }
                 tag::OP => {
                     let bytes = t.text.as_bytes();
@@ -411,7 +449,7 @@ impl Expander {
                             t.spacing,
                             &mut last_ext,
                         );
-                        out.push(kind::PUNCT, if joint { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
+                        push_tok!(kind::PUNCT, if joint { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
                     } else {
                         let whole = t.span.lo <= t.span.hi && (t.span.hi - t.span.lo) as usize == n;
                         for (i, &ch) in bytes.iter().enumerate() {
@@ -436,7 +474,7 @@ impl Expander {
                                 if last { t.spacing } else { spacing::JOINT },
                                 &mut last_ext,
                             );
-                            out.push(kind::PUNCT, if joint { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
+                            push_tok!(kind::PUNCT, if joint { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
                         }
                     }
                 }
@@ -462,7 +500,7 @@ impl Expander {
                             &mut last_ext,
                         )
                     };
-                    out.push(k, if invis { F_INVIS } else { 0 }, lo, hi, text.as_bytes()[0] as u32, ctx);
+                    push_tok!(k, if invis { F_INVIS } else { 0 }, lo, hi, text.as_bytes()[0] as u32, ctx);
                     open.push((k, invis));
                 }
                 tag::CLOSE => {
@@ -487,7 +525,7 @@ impl Expander {
                             &mut last_ext,
                         )
                     };
-                    out.push(ck, if invis { F_INVIS } else { 0 }, lo, hi, text.as_bytes()[0] as u32, ctx);
+                    push_tok!(ck, if invis { F_INVIS } else { 0 }, lo, hi, text.as_bytes()[0] as u32, ctx);
                 }
                 _ => {
                     scratch.clear();
@@ -514,13 +552,16 @@ impl Expander {
                     );
                     let fl = (if t.raw { concorde_lex::TokenFlags::DOC_INNER } else { 0 })
                         | (if t.block { concorde_lex::TokenFlags::DOC_BLOCK } else { 0 });
-                    out.push(kind::DOC, fl, lo, hi, 0, ctx);
+                    push_tok!(kind::DOC, fl, lo, hi, 0, ctx);
                 }
             }
         }
         if !open.is_empty() {
             return Err("proc macro output: unbalanced delimiters".into());
         }
+        debug_assert_eq!(w, add);
+        // SAFETY: `0..w` was fully initialized across all 6 columns.
+        unsafe { out.set_len(w) };
         let ed = self.crates.get(krate as usize).map_or(2021, |c| c.edition);
         concorde_lex::mark_edition(&out.kind, &mut out.flags, &out.aux, ed);
         Ok(StagedPmOut { toks: out, ext_bytes, ext_pos, new_syms, new_sym_buf, local_base })
@@ -631,7 +672,7 @@ impl Expander {
         let mut last_ext: (u32, Option<PmSpan>) = (u32::MAX, None);
         let mut sym_cache: [(&'a [u8], u32); 256] = [(&[], NO_SYM); 256];
         let mut intern_sym = |syms: &mut Symbols, src: &mut Source, _j: usize, bytes: &'a [u8]| -> u32 {
-            let slot = sym_cache_slot(bytes);
+            let slot = sym_cache_hash(bytes) & 255;
             let cached = sym_cache[slot];
             if cached.1 != NO_SYM && cached.0 == bytes {
                 return cached.1;

@@ -256,5 +256,19 @@ mod tests {
         assert_eq!(eval_cfg("any(windows, feature = \"missing\")", &cfgs, TargetSpec::HOST), Some(false));
         assert_eq!(eval_cfg("unknown_fn(a)", &cfgs, TargetSpec::HOST), None);
         assert_eq!(eval_cfg("feature = \"std\" trailing", &cfgs, TargetSpec::HOST), None);
+        assert_eq!(
+            eval_cfg(
+                "all(target_arch = \"aarch64\", target_feature = \"neon\", target_endian = \"little\")",
+                &cfgs,
+                TargetSpec::HOST,
+            ),
+            Some(true),
+        );
+        assert_eq!(
+            eval_cfg("all(target_arch = \"x86_64\", target_feature = \"sse2\")", &cfgs, TargetSpec::X86_64_UNKNOWN_LINUX_GNU),
+            Some(true),
+        );
+        let extra = vec!["target_feature=avx2".to_string()];
+        assert_eq!(eval_cfg("target_feature = \"avx2\"", &extra, TargetSpec::X86_64_UNKNOWN_LINUX_GNU), Some(true));
     }
 }

@@ -479,7 +479,8 @@ impl<'m> Interp<'m> {
                     self.wr(TY_I8, d + size(ty) as u32, o as u128)?;
                 }
                 OP_ICMP_EQ..=OP_ICMP_SLE => {
-                    let (x, y) = (self.rd(ty, a)?, self.rd(ty, b)?);
+                    let x = self.rd(ty, a)?;
+                    let y = if sub == 1 { b as u128 } else { self.rd(ty, b)? };
                     self.wr(TY_I8, d, icmp(op.code - OP_ICMP_EQ, ty, x, y) as u128)?;
                 }
                 OP_BITOP => {
@@ -504,6 +505,30 @@ impl<'m> Interp<'m> {
                     };
                     self.wr(ty, d, r)?;
                 }
+                OP_SIMD64 => {
+                    let r: u64 = match sub {
+                        0 => {
+                            let x = (self.rd(TY_I8, a)? as u8) as u64;
+                            x * 0x0101_0101_0101_0101
+                        }
+                        1 | 2 | 3 => {
+                            let xa = (self.rd(TY_I64, a)? as u64).to_le_bytes();
+                            let xb = (self.rd(TY_I64, b)? as u64).to_le_bytes();
+                            let mut out = [0u8; 8];
+                            for i in 0..8 {
+                                let hit = match sub {
+                                    1 => xa[i] == xb[i],
+                                    2 => (xa[i] as i8) < (xb[i] as i8),
+                                    _ => (xa[i] as i8) >= (xb[i] as i8),
+                                };
+                                out[i] = if hit { 0xFF } else { 0x00 };
+                            }
+                            u64::from_le_bytes(out)
+                        }
+                        _ => return Err(format!("const eval: unsupported OP_SIMD64 sub={sub} ty={ty}")),
+                    };
+                    self.wr(TY_I64, d, r as u128)?;
+                }
                 OP_FADD..=OP_FSQRT | OP_FCMP_EQ..=OP_FPTRUNC => self.float(op)?,
                 OP_BR => self.s.pc = self.block_pc(a),
                 OP_JMPNZ | OP_JMPZ => {
@@ -513,7 +538,8 @@ impl<'m> Interp<'m> {
                     }
                 }
                 OP_JMP_EQ..=OP_JMP_SLE => {
-                    let (x, y) = (self.rd(ty, a)?, self.rd(ty, b)?);
+                    let x = self.rd(ty, a)?;
+                    let y = if sub == 1 { b as u128 } else { self.rd(ty, b)? };
                     if icmp(op.code - OP_JMP_EQ, ty, x, y) {
                         self.s.pc = self.block_pc(d);
                     }
@@ -983,5 +1009,79 @@ mod tests {
         assert_eq!(arith_op(OP_SHL, TY_I64, 1, 63), Ok(1u128 << 63));
         assert_eq!(arith_op(OP_LSHR, TY_I128, 1u128 << 127, 127), Ok(1));
         assert_eq!(arith_op(OP_ASHR, TY_I8, 0x80, 7), Ok(0xFF));
+    }
+
+    #[test]
+    fn interp_executes_imm12_jmp_cmp_and_icmp_sub1_exact() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 8 }).unwrap();
+        let f = m.declare_func();
+        let mut b = FuncBuilder::new(&mut m, f, 0);
+        let x = b.param(TY_I64, 0);
+        let lt_blk = b.new_block();
+        let eq_blk = b.new_block();
+        // Immediate `sub = 1` compare-and-branch (`x < 5` -> 10, `x == 5` -> 20, else `x == 6 ? 31 : 30`).
+        b.op(OP_JMP_ULT, TY_I64, 1, lt_blk.0, x, 5);
+        b.op(OP_JMP_EQ, TY_I64, 1, eq_blk.0, x, 5);
+        let is6 = b.slot(TY_I8);
+        b.op(OP_ICMP_EQ, TY_I64, 1, is6, x, 6);
+        let is6_64 = b.slot(TY_I64);
+        b.op(OP_ZEXT, TY_I8, 0, is6_64, is6, TY_I64 as u32);
+        let thirty = b.konst_new(TY_I64, 30);
+        let r_gt = b.slot(TY_I64);
+        b.op(OP_ADD, TY_I64, 0, r_gt, thirty, is6_64);
+        b.ret_val(TY_I64, r_gt);
+        b.place(lt_blk);
+        let r_lt = b.konst_new(TY_I64, 10);
+        b.ret_val(TY_I64, r_lt);
+        b.place(eq_blk);
+        let r_eq = b.konst_new(TY_I64, 20);
+        b.ret_val(TY_I64, r_eq);
+        b.finish();
+
+        let ready = |_: u32| true;
+        for (arg, want) in [(0u64, 10u64), (4, 10), (5, 20), (6, 31), (999, 30)] {
+            let mut st = State::new(f.0, &[arg]);
+            let mut ip = Interp::new(&m, &mut st, &ready);
+            match ip.run().unwrap() {
+                Outcome::Done(v, _) => assert_eq!(v, want, "x={arg}"),
+                Outcome::Need(need) => panic!("unexpected Need({need})"),
+            }
+        }
+    }
+
+    #[test]
+    fn interp_executes_op_simd64_sub0_to_sub3_exact() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 8 }).unwrap();
+        let ctrl: u64 = u64::from_le_bytes([0x80, 0xFF, 0x00, 0x42, 0x7F, 0xFE, 0x42, 0x01]);
+        let mut run_sub = |sub: u16, a: u64, b_val: u64| -> u64 {
+            let f = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, f, 0);
+            let sa = fb.param(if sub == 0 { TY_I8 } else { TY_I64 }, 0);
+            let sb = if sub == 0 { 0 } else { fb.param(TY_I64, 1) };
+            let d = fb.slot(TY_I64);
+            fb.op(OP_SIMD64, TY_I64, sub, d, sa, sb);
+            fb.ret_val(TY_I64, d);
+            fb.finish();
+            let ready = |_: u32| true;
+            let mut st = if sub == 0 { State::new(f.0, &[a]) } else { State::new(f.0, &[a, b_val]) };
+            match Interp::new(&m, &mut st, &ready).run().unwrap() {
+                Outcome::Done(v, _) => v,
+                Outcome::Need(need) => panic!("unexpected Need({need})"),
+            }
+        };
+        assert_eq!(run_sub(0, 0x42, 0), 0x4242_4242_4242_4242);
+        assert_eq!(
+            run_sub(1, ctrl, 0x4242_4242_4242_4242),
+            u64::from_le_bytes([0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0xFF, 0x00])
+        );
+        let lt0 = u64::from_le_bytes([0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00]);
+        assert_eq!(run_sub(2, ctrl, 0), lt0);
+        assert_eq!(run_sub(3, ctrl, 0), !lt0);
     }
 }

@@ -193,6 +193,8 @@ pub const FN_HINT_INLINE: u8 = 1 << 0;
 pub const FN_HINT_INLINE_ALWAYS: u8 = 1 << 1;
 pub const FN_HINT_INLINE_NEVER: u8 = 1 << 2;
 pub const FN_HINT_COLD: u8 = 1 << 3;
+/// Hidden `sret` return pointer passed as `OP_PARAM(TY_PTR, sub=0)` (`AbiReg::Gpr(0)`).
+pub const FN_HINT_SRET: u8 = 1 << 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {

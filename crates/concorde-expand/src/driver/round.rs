@@ -323,7 +323,7 @@ impl Expander {
                             !(held_from != u16::MAX && self.crate_of(node) >= held_from)
                                 && self.has_docs(call.args.0, call.args.1)
                         });
-                        let is_held = no_rules_attrs && self.pm_in_held(node, &pre_held);
+                        let is_held = no_rules_attrs && pre_held.contains_ancestor(&self.arena, node);
                         let res = (no_rules_attrs && !is_held).then(|| self.resolve_call_memo(node, memo)).flatten();
                         (meta, docs, is_held, res)
                     },
@@ -366,14 +366,14 @@ impl Expander {
             None
         } else {
             self.prescan_uses();
-            Some(self.resolve_calls(&calls, &|n| self.dead[n as usize] == 0 && !self.pm_in_held(n, &held)))
+            Some(self.resolve_calls(&calls, &|n| self.dead[n as usize] == 0 && !held.contains_ancestor(&self.arena, n)))
         };
         for (idx, (&node, &(meta, _, is_held, pre))) in calls.iter().zip(&prepped).enumerate() {
             let m = resolved.as_ref().map_or(pre, |r| r[idx]);
             if self.dead[node as usize] != 0 {
                 continue;
             }
-            if if no_rules_attrs { is_held } else { self.pm_in_held(node, &held) } {
+            if if no_rules_attrs { is_held } else { held.contains_ancestor(&self.arena, node) } {
                 still.push(node);
                 continue;
             }
@@ -420,7 +420,7 @@ impl Expander {
         let (derives, mut derive_still): (Vec<u32>, Vec<u32>) = derives
             .into_iter()
             .filter(|&n| self.dead[n as usize] == 0 && !self.exp_of.contains_key(&n) && !replaced.contains(&n))
-            .partition(|&n| !self.pm_in_held(n, &held));
+            .partition(|&n| !held.contains_ancestor(&self.arena, n));
         let (derives, custom, mut pm_derives) = self.classify_derives(derives);
         if !derives.is_empty() {
             let before = outs.len();
@@ -443,7 +443,7 @@ impl Expander {
                         if self.dead[n as usize] != 0 || self.exp_of.contains_key(&n) || replaced.contains(&n) {
                             continue;
                         }
-                        if self.pm_in_held(n, &held) {
+                        if held.contains_ancestor(&self.arena, n) {
                             derive_still.push(n);
                         } else {
                             all_pm.push(n);
@@ -648,7 +648,7 @@ impl Expander {
                 args: o.args,
             });
             if o.chain_of == NONE || !self.exp_of.contains_key(&o.node) {
-                self.exp_of.insert(o.node, idx);
+                self.insert_exp_of(o.node, idx);
             }
         }
         for o in outs.iter_mut().filter(|o| !o.defers.is_empty() || !o.derive_defers.is_empty()) {

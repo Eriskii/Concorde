@@ -351,39 +351,46 @@ pub fn identity(f: &Facts, w: &World, tcx: &mut Tcx, d: u32, impl_sym: u32) -> V
 /// A fn with `impl Trait` in its signature: `(def, outermost TY_IMPL nodes of the parameters, of the return type)`.
 pub type Site = (u32, Vec<u32>, Vec<u32>);
 
-/// The fns whose signature has `impl Trait` (a scan of the arena only, so it can run before the tables exist).
-pub fn impl_trait_sites(dump: &Dump<'_>) -> Vec<Site> {
-    let size = dump.c.parsed.ast.size.as_slice();
-    let mut out = vec![];
-    let (mut impls, mut ret_impls) = (vec![], vec![]);
-    for def in &dump.defs {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
-            continue;
-        }
-        // The `PARAMS` child and the one after it (the return type), found by skipping subtrees.
-        let (mut c, end) = (def.node + 1, def.node + size[def.node as usize]);
-        while c < end && dump.kind(c) != k::PARAMS {
-            c += size[c as usize].max(1);
-        }
-        if c >= end {
-            continue;
-        }
-        let pn = c;
-        impl_nodes(dump, pn, &mut impls);
-        let rn = pn + size[pn as usize].max(1);
-        let has_ret = dump.flags(def.node) & k::F_HAS_RET != 0 && rn < end;
-        if has_ret && (k::TY_PATH..=k::TY_TYPEOF).contains(&dump.kind(rn)) {
-            if dump.kind(rn) == k::TY_IMPL {
+/// Records `def_id` into `out` if its fn signature at `node` (header word `head_word`) contains `impl Trait`
+/// (called per `FN | ASSOC_FN` during the fused single-pass def scan `tail::collect_def_sites`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_impl_trait_fn(
+    dump: &Dump<'_>,
+    head: &[u32],
+    size: &[u32],
+    def_id: u32,
+    node: u32,
+    head_word: u32,
+    impls: &mut Vec<u32>,
+    ret_impls: &mut Vec<u32>,
+    out: &mut Vec<Site>,
+) {
+    // The `PARAMS` child and the one after it (the return type), found by skipping subtrees.
+    let (mut c, end) = (node + 1, node + size[node as usize]);
+    while c < end && k::kind_of(head[c as usize]) != k::PARAMS {
+        c += size[c as usize].max(1);
+    }
+    if c >= end {
+        return;
+    }
+    let pn = c;
+    impl_nodes(dump, pn, impls);
+    let rn = pn + size[pn as usize].max(1);
+    let has_ret = k::flags_of(head_word) & k::F_HAS_RET != 0 && rn < end;
+    if has_ret {
+        let rkd = k::kind_of(head[rn as usize]);
+        if (k::TY_PATH..=k::TY_TYPEOF).contains(&rkd) {
+            if rkd == k::TY_IMPL {
                 ret_impls.push(rn);
             } else {
-                impl_nodes(dump, rn, &mut ret_impls);
+                impl_nodes(dump, rn, ret_impls);
             }
         }
-        if !impls.is_empty() || !ret_impls.is_empty() {
-            out.push((def.id, std::mem::take(&mut impls), std::mem::take(&mut ret_impls)));
-        }
     }
-    out
+    if !impls.is_empty() || !ret_impls.is_empty() {
+        out.push((def_id, std::mem::take(impls), std::mem::take(ret_impls)));
+    }
 }
 
 /// Formats the AST tokens of a `TY_IMPL` node (`impl FnOnce(T) -> U`, `impl [const] Iterator<Item = T>`, ...)
@@ -704,21 +711,23 @@ pub(super) fn synth_async_with(
 
 /// `#[rustc_splat]` inputs (`feature(splat)`): in the crates that enable the feature, a fn whose parameter (or `self`)
 /// carries the attribute gets that input's index in its signature's header (`fnh::SPLAT_SHIFT`), which calls read
-/// (`call_args`, lowering's `splat_args`). The header kernel leaves parameter attributes alone. `sites`:
-/// `tail::input_attr_sites(dump)`.
-pub fn synth_splat(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx, sites: &[(u32, u32, u32)]) {
+/// (`call_args`, lowering's `splat_args`). The header kernel leaves parameter attributes alone.
+pub fn synth_splat(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx) {
     let crates: Vec<u32> = (0..f.crate_features.len() as u32)
         .filter(|&k| f.crate_features[k as usize].iter().any(|x| x == "splat"))
         .collect();
     if crates.is_empty() {
         return;
     }
-    let is_splat = |sym: u32| f.syms.get(sym as usize).is_some_and(|s| s == "rustc_splat");
+    let Some(splat_sym) = f.syms.iter().position(|s| s == "rustc_splat").map(|i| i as u32) else {
+        return;
+    };
+    let sites = super::tail::input_attr_sites_for_crates(dump, &crates, splat_sym);
     // The first splatted input of each fn (the sites are in def order, inputs ascending).
     let mut last = u32::MAX;
-    for &(di, i, sym) in sites {
+    for (di, i, _) in sites {
         let def = &dump.defs[di as usize];
-        if di == last || !crates.contains(&def.krate) || !is_splat(sym) {
+        if di == last {
             continue;
         }
         last = di;
@@ -739,41 +748,81 @@ pub fn synth_splat(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mut Tcx, sit
 /// arena only, so it can run before the tables exist.
 pub fn assoc_bound_sites(dump: &Dump<'_>) -> Vec<u32> {
     let a = &dump.c.parsed.ast;
-    let (head, parent) = (&a.head.as_slice()[..a.n_nodes], a.parent.as_slice());
-    let kind = |n: u32| k::kind_of(head[n as usize]);
-    let mut out = vec![];
-    for (n, &h) in head.iter().enumerate() {
-        if k::kind_of(h) != k::ASSOC_BINDING {
-            continue;
-        }
-        if k::flags_of(h) & k::F_ASSOC_BOUND == 0 && assoc_impl_child(dump, n as u32).is_none() {
-            continue;
-        }
-        // binding -> segment -> bound, and out through bindings (or `Item = impl Trait` wrappers) of enclosing bounds.
-        let mut b = parent[parent[n] as usize];
-        for _ in 0..MAX_ASSOC_BOUND_DEPTH {
-            let p = parent[b as usize];
-            if p == NONE {
-                break;
+    let (head, parent, size) = (&a.head.as_slice()[..a.n_nodes], a.parent.as_slice(), a.size.as_slice());
+    let scan_range = |lo: usize, hi: usize| -> Vec<u32> {
+        let kind = |n: u32| k::kind_of(head[n as usize]);
+        let has_impl_child = |n: u32| {
+            let (mut c, end) = (n as usize + 1, n as usize + size[n as usize] as usize);
+            while c < end {
+                if k::kind_of(head[c]) == k::TY_IMPL {
+                    return true;
+                }
+                c += size[c].max(1) as usize;
             }
-            let ab = if kind(p) == k::ASSOC_BINDING {
-                p
-            } else if kind(p) == k::TY_IMPL && parent[p as usize] != NONE && kind(parent[p as usize]) == k::ASSOC_BINDING
-            {
-                parent[p as usize]
-            } else {
-                break;
-            };
-            b = parent[parent[ab as usize] as usize];
+            false
+        };
+        let mut out = vec![];
+        for (off, &h) in head[lo..hi].iter().enumerate() {
+            if k::kind_of(h) != k::ASSOC_BINDING {
+                continue;
+            }
+            let n = lo + off;
+            if k::flags_of(h) & k::F_ASSOC_BOUND == 0 && !has_impl_child(n as u32) {
+                continue;
+            }
+            // binding -> segment -> bound, and out through bindings (or `Item = impl Trait` wrappers) of enclosing bounds.
+            let mut b = parent[parent[n] as usize];
+            for _ in 0..MAX_ASSOC_BOUND_DEPTH {
+                let p = parent[b as usize];
+                if p == NONE {
+                    break;
+                }
+                let ab = if kind(p) == k::ASSOC_BINDING {
+                    p
+                } else if kind(p) == k::TY_IMPL && parent[p as usize] != NONE && kind(parent[p as usize]) == k::ASSOC_BINDING
+                {
+                    parent[p as usize]
+                } else {
+                    break;
+                };
+                b = parent[parent[ab as usize] as usize];
+            }
+            if b == NONE || kind(b) != k::TRAIT_BOUND {
+                continue;
+            }
+            let p = parent[b as usize];
+            if p != NONE && matches!(kind(p), k::TYPE_PARAM | k::WHERE_TYPE | k::TRAIT | k::TYPE_ALIAS) {
+                out.push(b);
+            }
         }
-        if b == NONE || kind(b) != k::TRAIT_BOUND {
-            continue;
+        out
+    };
+    let cpu_threads = concorde_cpu::Capabilities::global().cpu_threads;
+    let mut out = if cpu_threads > 2 && head.len() >= 131_072 {
+        let pieces = cpu_threads.clamp(1, 4);
+        let per = head.len().div_ceil(pieces);
+        let parts = std::thread::scope(|sc| {
+            let mut hs = Vec::with_capacity(pieces - 1);
+            let mut last = None;
+            for p in 0..pieces {
+                let (lo, hi) = ((p * per).min(head.len()), ((p + 1) * per).min(head.len()));
+                if p + 1 == pieces {
+                    last = Some(scan_range(lo, hi));
+                } else {
+                    hs.push(sc.spawn(move || scan_range(lo, hi)));
+                }
+            }
+            hs.into_iter().map(|h| h.join().expect("assoc_bound_sites worker")).chain(last).collect::<Vec<_>>()
+        });
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let mut merged = Vec::with_capacity(total);
+        for p in parts {
+            merged.extend(p);
         }
-        let p = parent[b as usize];
-        if p != NONE && matches!(kind(p), k::TYPE_PARAM | k::WHERE_TYPE | k::TRAIT | k::TYPE_ALIAS) {
-            out.push(b);
-        }
-    }
+        merged
+    } else {
+        scan_range(0, head.len())
+    };
     out.sort_unstable();
     out.dedup();
     out

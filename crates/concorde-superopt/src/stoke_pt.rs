@@ -15,10 +15,9 @@ use std::time::{Duration, Instant};
 use concorde_cpu::FxSet;
 
 use crate::gpu_eval::{
-    GPU_MIN_BATCH, GPU_STOKE_TRIALS_DENSE, GPU_STOKE_TRIALS_FAST, GpuScore, GpuStokeHit, GpuStokeParams,
-    GpuSuperCand, MAX_GPU_STOKE_CANDS, MAX_GPU_STOKE_DENSE_CANDS, MAX_GPU_STOKE_SEEDS, N_FAST_VECS,
-    ScoreTicket, SharedEvaluator, StokeMutTicket, collect_score_super_unlocked,
-    collect_stoke_mutate_unlocked,
+    GPU_MIN_BATCH, GPU_STOKE_TRIALS_FAST, GpuScore, GpuStokeHit, GpuStokeParams, GpuSuperCand,
+    MAX_GPU_STOKE_CANDS, MAX_GPU_STOKE_SEEDS, N_FAST_VECS, ScoreTicket, SharedEvaluator, StokeMutTicket,
+    collect_score_super_unlocked, collect_stoke_mutate_unlocked, score_super_batch_unlocked,
 };
 use crate::isa::{
     AppleCost, AppleCostModel, MAX_CONST_POOL, MAX_SUPER_OPS, NEON_SEARCH_OPS, SCALAR_SEARCH_OPS, SuperInst,
@@ -63,7 +62,10 @@ impl Default for StokePtCfg {
             betas: DEFAULT_BETAS.to_vec(),
             swap_interval: 64,
             crossover_interval: 256,
-            eval_vecs: 32,
+            // 16 adversarial/CEGIS vectors on GPU = 2× candidate throughput (~4-6ms/786k dispatch),
+            // dynamically escalating up to 32 if `bank.cegis_count > 16`; every zero-error hit is still
+            // checked against the full 64..1024-vec `VecBank` and formally CDCL-SAT proven before acceptance!
+            eval_vecs: 16,
             seed: 0x570C_E977_2026_0001,
             cost_model: AppleCostModel::SPEED,
             sat_conflict_budget: crate::prover::DEFAULT_CONFLICT_BUDGET,
@@ -287,14 +289,44 @@ impl ParallelTemperingStoke {
             stats: StokePtReport::default(),
         };
 
-        // Seed half the islands from `spec` (cold/warm refinement) and half from fresh compact random programs
-        // (hot exploration capable of discovering totally alien instruction sequences!).
+        // Diverse multi-basin island seeding across the inverse-temperature ladder:
+        // - Coldest 2 islands (`idx >= n - 2`): exact `clean` (`0`-dist peephole fusion & refinement)
+        // - Warm islands (`n/2 .. n - 2`): valid 1-op-deleted `.dce()` variants of `clean` (distinct `n-1` basins!)
+        // - Mid-hot islands (`n/4 .. n/2`): valid 2-op-deleted `.dce()` variants when `clean.len() >= 4`
+        // - Hottest islands (`0 .. n/4`): compact random programs for totally alien global search!
+        let n_betas = betas.len();
+        let mut scratch = SuperProg::new(clean.ty, clean.n_inputs, Vec::with_capacity(MAX_SUPER_OPS), 0);
+        let mut scratch2 = SuperProg::new(clean.ty, clean.n_inputs, Vec::with_capacity(MAX_SUPER_OPS), 0);
         for (idx, &beta) in betas.iter().enumerate() {
-            let prog = if idx < betas.len() / 2 {
+            let prog = if idx >= n_betas.saturating_sub(2) {
+                clean.clone()
+            } else if idx >= n_betas / 2 && clean.insts.len() >= 3 {
+                if eng.mutate_into(&clean, &mut scratch, 4, bank, true) && scratch.is_valid() {
+                    let pruned = scratch.dce();
+                    if pruned.is_valid() && !pruned.insts.is_empty() { pruned } else { clean.clone() }
+                } else {
+                    clean.clone()
+                }
+            } else if idx >= n_betas / 4 && clean.insts.len() >= 4 {
+                if eng.mutate_into(&clean, &mut scratch, 4, bank, true)
+                    && scratch.is_valid()
+                    && eng.mutate_into(&scratch, &mut scratch2, 4, bank, true)
+                    && scratch2.is_valid()
+                {
+                    let pruned = scratch2.dce();
+                    if pruned.is_valid() && !pruned.insts.is_empty() {
+                        pruned
+                    } else {
+                        let len = clean.insts.len().clamp(1, eng.cfg.max_ops.min(4));
+                        eng.random_program(len)
+                    }
+                } else {
+                    let len = clean.insts.len().clamp(1, eng.cfg.max_ops.min(4));
+                    eng.random_program(len)
+                }
+            } else {
                 let len = clean.insts.len().clamp(1, eng.cfg.max_ops.min(4));
                 eng.random_program(len)
-            } else {
-                clean.clone()
             };
             let (dist, cost, energy) = eng.evaluate_energy(&prog, bank);
             eng.islands.push(Island { beta, prog, dist, cost, energy });
@@ -424,6 +456,7 @@ impl ParallelTemperingStoke {
         &mut self,
         bank: &VecBank,
         proposals_per_island: usize,
+        deadline: Instant,
         gpu_cands: &mut Vec<GpuSuperCand>,
         gpu_meta: &mut Vec<(u8, u8)>,
         cpu_fallback: &mut Vec<(u8, u8, GpuScore, SuperProg)>,
@@ -438,6 +471,9 @@ impl ParallelTemperingStoke {
         let arm_lut = self.bandit.build_arm_lut();
 
         for idx in 0..n_islands {
+            if Instant::now() >= deadline {
+                break;
+            }
             base_prog.ty = self.islands[idx].prog.ty;
             base_prog.n_inputs = self.islands[idx].prog.n_inputs;
             base_prog.out_reg = self.islands[idx].prog.out_reg;
@@ -447,6 +483,9 @@ impl ParallelTemperingStoke {
 
             let multi_step_start = (proposals_per_island * 3) / 4;
             for k in 0..proposals_per_island {
+                if (k & 255) == 0 && Instant::now() >= deadline {
+                    break;
+                }
                 let arm = arm_lut[(self.rng.next_u64() as usize) & 63] as usize;
                 if !self.mutate_into(base_prog, mut_scratch, arm, bank, true) {
                     self.bandit.record(arm, 0.0);
@@ -461,7 +500,7 @@ impl ParallelTemperingStoke {
                 if let Some(gc) = pack_super_cand(mut_scratch, &self.const_pool) {
                     gpu_cands.push(gc);
                     gpu_meta.push((idx as u8, arm as u8));
-                } else {
+                } else if cpu_fallback.len() < 1024 {
                     let d = hamming_arith_distance(mut_scratch, bank, self.eval_vecs);
                     cpu_fallback.push((
                         idx as u8,
@@ -472,6 +511,8 @@ impl ParallelTemperingStoke {
                         },
                         mut_scratch.clone(),
                     ));
+                } else {
+                    break;
                 }
             }
         }
@@ -646,19 +687,177 @@ impl ParallelTemperingStoke {
         let mask = self.ty.scalar_mask();
         let sm = self.ty.shift_mask();
 
-        // Build compact 32-op palette prioritizing ops present in `self.spec` + top ARM64 scalar ops!
-        let mut pal: Vec<u32> = Vec::with_capacity(32);
-        for inst in &self.spec.insts {
-            let code = inst.op.as_u8() as u32;
-            if !pal.contains(&code) && pal.len() < 32 {
+        // Build a context-focused `<= 36`-op high-yield palette inside the 64-slot GPU ABI:
+        // 1) spec ops -> 2) 12 essential core 1-cycle ALU/imm ops (NEVER starved!) ->
+        // 3) matched context family fused ARM64 super-ops -> 4) remaining top universal super-ops up to 36.
+        const MAX_CONE_PALETTE: usize = 36;
+        let mut pal: Vec<u32> = Vec::with_capacity(MAX_CONE_PALETTE);
+        let mut push_op = |op: SuperOp| {
+            let code = op.as_u8() as u32;
+            if !pal.contains(&code) && pal.len() < MAX_CONE_PALETTE {
                 pal.push(code);
+            }
+        };
+        let mut has_cmp_or_sel = false;
+        let mut has_bit_or_shift = false;
+        let mut has_mul_or_arith = false;
+        for inst in &self.spec.insts {
+            push_op(inst.op);
+            if matches!(
+                inst.op,
+                SuperOp::Add
+                    | SuperOp::Sub
+                    | SuperOp::Mul
+                    | SuperOp::MAdd
+                    | SuperOp::MSub
+                    | SuperOp::AddImm
+                    | SuperOp::SubImm
+                    | SuperOp::AddLsl
+                    | SuperOp::SubLsl
+                    | SuperOp::AddLsr
+                    | SuperOp::SubLsr
+                    | SuperOp::Neg
+            ) {
+                has_mul_or_arith = true;
+            }
+            if matches!(
+                inst.op,
+                SuperOp::CSel
+                    | SuperOp::CSInc
+                    | SuperOp::CSInv
+                    | SuperOp::CSNeg
+                    | SuperOp::ICmpEq
+                    | SuperOp::ICmpNe
+                    | SuperOp::ICmpULt
+                    | SuperOp::ICmpULe
+                    | SuperOp::ICmpSLt
+                    | SuperOp::ICmpSLe
+                    | SuperOp::ICmpEq0
+                    | SuperOp::ICmpSGe0
+            ) {
+                has_cmp_or_sel = true;
+            }
+            if matches!(
+                inst.op,
+                SuperOp::And
+                    | SuperOp::Or
+                    | SuperOp::Xor
+                    | SuperOp::Not
+                    | SuperOp::AndImm
+                    | SuperOp::OrImm
+                    | SuperOp::XorImm
+                    | SuperOp::ShlImm
+                    | SuperOp::LShrImm
+                    | SuperOp::AShrImm
+                    | SuperOp::RorImm
+                    | SuperOp::Ubfx
+                    | SuperOp::Sbfx
+                    | SuperOp::Bfi
+                    | SuperOp::Ctz
+                    | SuperOp::Clz
+            ) {
+                has_bit_or_shift = true;
             }
         }
-        for &op in &self.palette {
-            let code = op.as_u8() as u32;
-            if !pal.contains(&code) && pal.len() < 32 {
-                pal.push(code);
+        // Priority 2: Essential 1-cycle ALU/imm primitives guaranteed in every cone.
+        for op in [
+            SuperOp::Add,
+            SuperOp::Sub,
+            SuperOp::And,
+            SuperOp::Or,
+            SuperOp::Xor,
+            SuperOp::Not,
+            SuperOp::AddImm,
+            SuperOp::AndImm,
+            SuperOp::ShlImm,
+            SuperOp::LShrImm,
+            SuperOp::Const,
+            SuperOp::Copy,
+        ] {
+            push_op(op);
+        }
+        // Priority 3: Matched context family fused ARM64 super-ops.
+        if has_mul_or_arith {
+            for op in [
+                SuperOp::AddLsl,
+                SuperOp::SubLsl,
+                SuperOp::AddLsr,
+                SuperOp::SubLsr,
+                SuperOp::MAdd,
+                SuperOp::MSub,
+                SuperOp::Mul,
+                SuperOp::SubImm,
+                SuperOp::Neg,
+                SuperOp::Abs,
+            ] {
+                push_op(op);
             }
+        }
+        if has_cmp_or_sel {
+            for op in [
+                SuperOp::CSel,
+                SuperOp::CSInc,
+                SuperOp::CSInv,
+                SuperOp::CSNeg,
+                SuperOp::ICmpEq0,
+                SuperOp::ICmpSGe0,
+                SuperOp::MinS,
+                SuperOp::MaxS,
+                SuperOp::MinU,
+                SuperOp::MaxU,
+                SuperOp::SatSubU,
+                SuperOp::Abs,
+            ] {
+                push_op(op);
+            }
+        }
+        if has_bit_or_shift {
+            for op in [
+                SuperOp::Bic,
+                SuperOp::Orn,
+                SuperOp::Eon,
+                SuperOp::Ubfx,
+                SuperOp::Sbfx,
+                SuperOp::Bfi,
+                SuperOp::RorImm,
+                SuperOp::AndLsl,
+                SuperOp::OrLsl,
+                SuperOp::XorLsl,
+                SuperOp::Ctz,
+                SuperOp::Clz,
+            ] {
+                push_op(op);
+            }
+        }
+        // Priority 4: Fill remaining slots up to `MAX_CONE_PALETTE` with top universal super-ops.
+        for op in [
+            SuperOp::AddLsl,
+            SuperOp::SubLsl,
+            SuperOp::AddLsr,
+            SuperOp::Bic,
+            SuperOp::Orn,
+            SuperOp::Eon,
+            SuperOp::Ubfx,
+            SuperOp::Sbfx,
+            SuperOp::RorImm,
+            SuperOp::CSel,
+            SuperOp::CSInc,
+            SuperOp::CSInv,
+            SuperOp::CSNeg,
+            SuperOp::MinS,
+            SuperOp::MaxS,
+            SuperOp::MinU,
+            SuperOp::MaxU,
+            SuperOp::MAdd,
+            SuperOp::MSub,
+            SuperOp::Abs,
+            SuperOp::ICmpEq0,
+            SuperOp::ICmpEq,
+            SuperOp::ICmpNe,
+            SuperOp::ICmpULt,
+            SuperOp::ICmpSLt,
+        ] {
+            push_op(op);
         }
         if pal.is_empty() {
             pal.push(SuperOp::Add.as_u8() as u32);
@@ -686,6 +885,20 @@ impl ParallelTemperingStoke {
                 shifts.push(sv);
             }
         }
+        // Seed bitfield `lsb` hints from spec `Ubfx`/`Sbfx` and shifted bitmasks (`AndImm` trailing zeros).
+        for inst in &self.spec.insts {
+            let hint = match inst.op {
+                SuperOp::Ubfx | SuperOp::Sbfx | SuperOp::Bfi => (inst.imm as u32) & sm,
+                SuperOp::AndImm | SuperOp::OrImm | SuperOp::XorImm => {
+                    let v = inst.imm & mask;
+                    if v != 0 { v.trailing_zeros() & sm } else { 0 }
+                }
+                _ => 0,
+            };
+            if hint > 0 && !shifts.contains(&hint) && shifts.len() < 16 {
+                shifts.push(hint);
+            }
+        }
         if shifts.is_empty() {
             shifts.push(1);
         }
@@ -699,11 +912,7 @@ impl ParallelTemperingStoke {
 
         let mut params = GpuStokeParams {
             n_seeds: n_islands as u32,
-            n_cands: if self.eval_vecs > 32 {
-                MAX_GPU_STOKE_DENSE_CANDS as u32
-            } else {
-                MAX_GPU_STOKE_CANDS as u32
-            },
+            n_cands: MAX_GPU_STOKE_CANDS as u32,
             max_ops: eff_max_ops as u32,
             max_keep_dist: 256,
             palette_len: pal.len() as u32,
@@ -711,6 +920,7 @@ impl ParallelTemperingStoke {
             shifts_len: shifts.len() as u32,
             n_const_pool,
             rng_seed: self.rng.next_u64(),
+            n_trials: GPU_STOKE_TRIALS_FAST,
             ..Default::default()
         };
         for (i, &op) in pal.iter().enumerate() {
@@ -723,12 +933,18 @@ impl ParallelTemperingStoke {
             params.shifts[i] = sh;
         }
 
-        let mut gpu_vecs = pack_super_vecs(bank, &self.const_pool, self.eval_vecs);
+        // Wave 90/91 2-stage in-kernel register filter: guarantee a full `64`-vector bank before GPU dispatch
+        // (`9.3 KB`, zero extra upload!) so Stage 1 scores `16` vecs at full 16-vec speed and Stage 2 ALWAYS
+        // confirms all `64` vectors in registers before claiming any Tier-0/Tier-1 slot (zero 16-vec false positives!).
+        if bank.len() < N_FAST_VECS {
+            bank.grow(&self.spec, N_FAST_VECS, self.cfg.seed ^ 0x9100_0064);
+        }
+        let gpu_n_vecs = bank.len().clamp(1, N_FAST_VECS);
+        let mut gpu_vecs = pack_super_vecs(bank, &self.const_pool, gpu_n_vecs);
         let mut seeds: Vec<GpuSuperCand> = Vec::with_capacity(n_islands);
         let mut hits: Vec<GpuStokeHit> = Vec::with_capacity(512);
-        let mut best_for_island: Vec<Option<(SuperProg, u64, AppleCost, f64)>> = vec![None; n_islands];
         let mut seen_zero: FxSet<u64> = FxSet::default();
-        let mut zero_hits: Vec<SuperProg> = Vec::with_capacity(64);
+        let mut zero_hits: Vec<(AppleCost, SuperProg)> = Vec::with_capacity(64);
         let mut in_flight: Option<StokeMutTicket> = None;
 
         let pack_seeds = |islands: &[Island], const_pool: &[Val128; MAX_CONST_POOL], out: &mut Vec<GpuSuperCand>| {
@@ -740,51 +956,39 @@ impl ParallelTemperingStoke {
             }
         };
 
-        let process_hits = |this: &mut Self,
-                                hits: &[GpuStokeHit],
-                                bank: &mut VecBank,
-                                sat_deadline: Instant,
-                                best_for_island: &mut [Option<(SuperProg, u64, AppleCost, f64)>],
-                                seen_zero: &mut FxSet<u64>,
-                                zero_hits: &mut Vec<SuperProg>|
-         -> bool {
-            for slot in best_for_island.iter_mut() {
-                *slot = None;
-            }
-            seen_zero.clear();
-            zero_hits.clear();
-
-            for h in hits {
+        // Phase A (`< 50µs`, zero-bubble!): scan `hits` in integer registers ONLY to pick the single best
+        // hit per island (`<= 8` unpacks total!), Metropolis-accept, and replica-exchange so `next_tk` submits
+        // FRESH evolved seeds to Metal GPU within `< 80µs` of `collect` with ZERO CPU bubble!
+        let evolve_islands_fast = |this: &mut Self, hits: &[GpuStokeHit]| {
+            let mut best_idx: [Option<(usize, u32, u32)>; MAX_GPU_STOKE_SEEDS] = [None; MAX_GPU_STOKE_SEEDS];
+            for (hi, h) in hits.iter().enumerate() {
                 let idx = (h.seed_idx as usize).min(n_islands.saturating_sub(1));
                 let dist = h.bit_err as u64;
                 if dist < this.best_dist {
                     this.best_dist = dist;
                     this.stats.best_distance = dist;
                 }
-                let Some(cand) = unpack_super_cand(&h.cand, this.ty, this.spec.n_inputs, &this.const_pool) else {
-                    continue;
-                };
-                let (cost, energy) = this.energy_from_dist(&cand, dist);
-                let better = match best_for_island[idx] {
+                let better = match best_idx[idx] {
                     None => true,
-                    Some((_, _, _, best_e)) => energy < best_e,
+                    Some((_, bd, bw)) => (h.bit_err, h.approx_words) < (bd, bw),
                 };
                 if better {
-                    best_for_island[idx] = Some((cand.clone(), dist, cost, energy));
-                }
-                if h.vec_mismatches == 0 && this.is_pareto_candidate(cost) {
-                    let ch = cand.canonical_hash();
-                    if seen_zero.insert(ch) {
-                        zero_hits.push(cand);
-                    }
+                    best_idx[idx] = Some((hi, h.bit_err, h.approx_words));
                 }
             }
 
-            // Metropolis-Hastings acceptance per island from its best on-GPU mutated hit.
+            // Unpack ONLY the `<= n_islands` (`<= 8`) winning candidates and run Metropolis-Hastings!
             for idx in 0..n_islands {
-                let Some((prog, dist, cost, energy)) = best_for_island[idx].take() else {
+                let Some((hi, bit_err, _)) = best_idx[idx] else {
                     continue;
                 };
+                let h = &hits[hi];
+                let Some(raw_cand) = unpack_super_cand(&h.cand, this.ty, this.spec.n_inputs, &this.const_pool) else {
+                    continue;
+                };
+                let prog = if h.vec_mismatches == 0 { raw_cand.dce() } else { raw_cand };
+                let dist = bit_err as u64;
+                let (cost, energy) = this.energy_from_dist(&prog, dist);
                 let cur_energy = this.islands[idx].energy;
                 let beta = this.islands[idx].beta;
                 let delta = energy - cur_energy;
@@ -797,84 +1001,143 @@ impl ParallelTemperingStoke {
                 }
             }
 
-            // Formally CEGIS/CDCL-SAT verify Tier-0/Tier-1 zero-error GPU hits (always granting a clean
-            // SAT verification window so newly discovered shorter hits are never dropped at deadline!).
+            if n_islands >= 2 {
+                this.attempt_replica_exchange((this.round & 1) as usize);
+            }
+        };
+
+        // Phase B (overlapped IN PARALLEL while Metal GPU executes `next_tk`!):
+        // unpack + `.dce()` every `vec_mismatches == 0` hit BEFORE `is_pareto_candidate` (catching every
+        // rewire/fusion/retarget dead-code win!), sort cheapest-first top-20, formally CDCL-SAT verify, and crossover!
+        let harvest_and_verify_zero_hits = |this: &mut Self,
+                                            hits: &[GpuStokeHit],
+                                            bank: &mut VecBank,
+                                            sat_deadline: Instant,
+                                            seen_zero: &mut FxSet<u64>,
+                                            zero_hits: &mut Vec<(AppleCost, SuperProg)>|
+         -> bool {
+            seen_zero.clear();
+            zero_hits.clear();
+            for h in hits {
+                if h.vec_mismatches != 0 {
+                    continue;
+                }
+                let Some(raw_cand) = unpack_super_cand(&h.cand, this.ty, this.spec.n_inputs, &this.const_pool) else {
+                    continue;
+                };
+                let cand = raw_cand.dce();
+                let cost = this.cfg.cost_model.cost(&cand);
+                if this.is_pareto_candidate(cost) {
+                    let ch = cand.canonical_hash();
+                    if seen_zero.insert(ch) {
+                        zero_hits.push((cost, cand));
+                    }
+                }
+            }
+            zero_hits.sort_by(|a, b| {
+                a.0.score
+                    .cmp(&b.0.score)
+                    .then_with(|| a.1.insts.len().cmp(&b.1.insts.len()))
+                    .then_with(|| a.1.canonical_hash().cmp(&b.1.canonical_hash()))
+            });
+            zero_hits.truncate(20);
+
             let ce_before = this.stats.counterexamples_found;
-            for cand in zero_hits.drain(..) {
+            for (_, cand) in zero_hits.drain(..) {
                 if Instant::now() >= sat_deadline {
                     break;
                 }
                 let _ = this.try_verify_candidate(cand, bank);
             }
-
-            if n_islands >= 2 {
-                this.attempt_replica_exchange((this.round & 1) as usize);
-                if this.round % 2 == 0 {
-                    this.attempt_crossover(bank);
-                }
+            if n_islands >= 2 && this.round % 2 == 0 && Instant::now() < sat_deadline {
+                this.attempt_crossover(bank);
             }
             this.stats.counterexamples_found > ce_before
         };
 
-        // Depth-1 per worker across 8 shared Metal ring slots (`524k` fast / `131k` dense cands/dispatch,
-        // `~4-8 ms`/dispatch): zero GPU queue backlog across 16 workers, 15-20 PT evolution rounds per cone,
-        // and clean zero-overshoot completion across all 4 window tiers!
+        // Zero-bubble fresh-seed pipelined overlap across the 6-slot Metal ring (`1.05M` fast / `590k` wide
+        // cands/dispatch at `~5-6 ms`/dispatch): fast island evolve (`< 50µs`, `<= 8` unpacks) -> submit FRESH
+        // evolved seeds immediately -> overlap zero-hit `.dce()` + CDCL-SAT verification + crossover with Metal GPU!
         while Instant::now() < deadline {
             self.round += 1;
-            pack_seeds(&self.islands, &self.const_pool, &mut seeds);
-            if seeds.is_empty() {
-                break;
-            }
-            params.n_seeds = seeds.len() as u32;
-            if self.eval_vecs > 32 {
-                params.n_cands = MAX_GPU_STOKE_DENSE_CANDS as u32;
-                params.n_trials = GPU_STOKE_TRIALS_DENSE;
-            } else {
-                params.n_cands = MAX_GPU_STOKE_CANDS as u32;
-                params.n_trials = GPU_STOKE_TRIALS_FAST;
-            }
-            // Dynamically tighten Tier-0 strictly-shorter threshold as STOKE finds shorter proven programs!
-            let cur_best_ops = self
-                .best_prog
-                .as_ref()
-                .map_or(self.spec.insts.len(), |p| p.insts.len())
-                .min(eff_max_ops)
-                .max(1);
-            params.target_max_words = cur_best_ops as u32;
-            let island_best = self.islands.iter().map(|i| i.dist).min().unwrap_or(self.best_dist);
-            params.max_keep_dist = (island_best.min(u32::MAX as u64) as u32).saturating_add(96).clamp(64, 4096);
-            params.rng_seed = self.rng.next_u64();
-
             if let Some(prev_ticket) = in_flight.take() {
                 let prev_n = prev_ticket.n_cands as u64;
                 let ok = collect_stoke_mutate_unlocked(gpu_ref, prev_ticket, &mut hits).is_ok();
-                if deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(6) {
-                    let next_tk = gpu_ref
-                        .lock()
-                        .ok()
-                        .and_then(|mut ev| ev.try_submit_stoke_mutate_score(&seeds, &gpu_vecs, &params));
-                    if let Some(tk) = next_tk {
-                        in_flight = Some(tk);
-                    }
-                }
                 if ok {
                     self.stats.proposals += prev_n;
-                    let sat_dl = deadline.max(Instant::now() + Duration::from_millis(12));
-                    let ce_grew = process_hits(
+                    evolve_islands_fast(self, &hits);
+                }
+
+                // Pack FRESH evolved `self.islands` and submit `next_tk` IMMEDIATELY (`< 80µs` gap)!
+                if deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(5) {
+                    pack_seeds(&self.islands, &self.const_pool, &mut seeds);
+                    if !seeds.is_empty() {
+                        params.n_seeds = seeds.len() as u32;
+                        if eff_max_ops > 12 {
+                            params.n_cands = crate::gpu_eval::MAX_GPU_STOKE_WIDE_CANDS as u32;
+                            params.n_trials = 3;
+                        } else {
+                            params.n_cands = MAX_GPU_STOKE_CANDS as u32;
+                            params.n_trials = GPU_STOKE_TRIALS_FAST;
+                        }
+                        let cur_best_ops = self
+                            .best_prog
+                            .as_ref()
+                            .map_or(self.spec.insts.len(), |p| p.insts.len())
+                            .min(eff_max_ops)
+                            .max(1);
+                        params.target_max_words = cur_best_ops as u32;
+                        let island_best = self.islands.iter().map(|i| i.dist).min().unwrap_or(self.best_dist);
+                        params.max_keep_dist = (island_best.min(u32::MAX as u64) as u32).saturating_add(96).clamp(64, 4096);
+                        params.rng_seed = self.rng.next_u64();
+                        let next_tk = gpu_ref
+                            .lock()
+                            .ok()
+                            .and_then(|mut ev| ev.try_submit_stoke_mutate_score(&seeds, &gpu_vecs, &params));
+                        if let Some(tk) = next_tk {
+                            in_flight = Some(tk);
+                        }
+                    }
+                }
+
+                if ok {
+                    let sat_dl = deadline.min(Instant::now() + Duration::from_millis(16));
+                    let ce_grew = harvest_and_verify_zero_hits(
                         self,
                         &hits,
                         bank,
                         sat_dl,
-                        &mut best_for_island,
                         &mut seen_zero,
                         &mut zero_hits,
                     );
                     if ce_grew {
-                        self.eval_vecs = self.eval_vecs.min(bank.len().max(1));
-                        gpu_vecs = pack_super_vecs(bank, &self.const_pool, self.eval_vecs);
+                        let gpu_n_vecs = bank.len().clamp(1, N_FAST_VECS);
+                        gpu_vecs = pack_super_vecs(bank, &self.const_pool, gpu_n_vecs);
                     }
                 }
             } else {
+                pack_seeds(&self.islands, &self.const_pool, &mut seeds);
+                if seeds.is_empty() {
+                    break;
+                }
+                params.n_seeds = seeds.len() as u32;
+                if eff_max_ops > 12 {
+                    params.n_cands = crate::gpu_eval::MAX_GPU_STOKE_WIDE_CANDS as u32;
+                    params.n_trials = 3;
+                } else {
+                    params.n_cands = MAX_GPU_STOKE_CANDS as u32;
+                    params.n_trials = GPU_STOKE_TRIALS_FAST;
+                }
+                let cur_best_ops = self
+                    .best_prog
+                    .as_ref()
+                    .map_or(self.spec.insts.len(), |p| p.insts.len())
+                    .min(eff_max_ops)
+                    .max(1);
+                params.target_max_words = cur_best_ops as u32;
+                let island_best = self.islands.iter().map(|i| i.dist).min().unwrap_or(self.best_dist);
+                params.max_keep_dist = (island_best.min(u32::MAX as u64) as u32).saturating_add(96).clamp(64, 4096);
+                params.rng_seed = self.rng.next_u64();
                 let submitted = gpu_ref
                     .lock()
                     .ok()
@@ -882,23 +1145,25 @@ impl ParallelTemperingStoke {
                 if let Some(tk) = submitted {
                     in_flight = Some(tk);
                 } else {
-                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_micros(50));
                 }
             }
         }
 
-        // Drain the final in-flight on-GPU STOKE dispatch and SAT-verify its Tier-0/1 zero-error hits!
+        // Drain the final in-flight on-GPU STOKE dispatch cleanly and SAT-verify any 64-vec-confirmed
+        // Tier-0/1 zero-error hits within a tight bounded grace window!
         if let Some(last_ticket) = in_flight.take() {
             let last_n = last_ticket.n_cands as u64;
             if collect_stoke_mutate_unlocked(gpu_ref, last_ticket, &mut hits).is_ok() {
                 self.stats.proposals += last_n;
-                let sat_dl = Instant::now() + Duration::from_millis(20);
-                let _ = process_hits(
+                evolve_islands_fast(self, &hits);
+                let now = Instant::now();
+                let sat_dl = (deadline + Duration::from_millis(10)).max(now + Duration::from_millis(6));
+                let _ = harvest_and_verify_zero_hits(
                     self,
                     &hits,
                     bank,
                     sat_dl,
-                    &mut best_for_island,
                     &mut seen_zero,
                     &mut zero_hits,
                 );
@@ -917,21 +1182,21 @@ impl ParallelTemperingStoke {
         deadline: Instant,
         gpu_ref: &SharedEvaluator,
     ) -> StokePtReport {
-        // Wave 84/85 Breakthrough: route all scalar cones fitting `tg_insts[128][12]` / `ulong regs[16]` to the
-        // multi-trial zero-copy on-GPU `superopt_stoke_mutate_score` kernel (`1.048M` cands/dispatch, 25M–60M+ cands/s!).
+        // Route all scalar cones fitting `tg_insts[128][16]` / `ulong regs[20]` (`<= 16` ops, covering Tier 4,
+        // Tier 8, Tier 12, AND Tier 16!) to the multi-trial zero-copy on-GPU `superopt_stoke_mutate_score` kernel!
         if self.ty.is_scalar()
             && self.spec.n_inputs >= 1
             && (self.spec.n_inputs as usize) <= 8
-            && self.spec.insts.len() <= 12
-            && (self.spec.n_inputs as usize) + self.spec.insts.len() <= 16
+            && self.spec.insts.len() <= 16
+            && (self.spec.n_inputs as usize) + self.spec.insts.len() <= 20
             && pack_super_cand(&self.spec, &self.const_pool).is_some()
         {
             let eff_max = self
                 .cfg
                 .max_ops
                 .min(self.spec.insts.len().saturating_add(2))
-                .min(12)
-                .min(16 - self.spec.n_inputs as usize);
+                .min(16)
+                .min(20 - self.spec.n_inputs as usize);
             if eff_max >= self.spec.insts.len().max(1) {
                 return self.run_gpu_on_device_until(bank, eff_max, deadline, gpu_ref);
             }
@@ -939,16 +1204,14 @@ impl ParallelTemperingStoke {
 
         let n_islands = self.islands.len();
         let rem = deadline.saturating_duration_since(Instant::now());
-        // Saturate Apple Silicon Metal GPU with double-buffered 65k (`eval_vecs <= 32`) / 32k (`eval_vecs > 32`)
-        // proposals/dispatch (~3–12 ms << 40 ms << 100 ms Rule-0 budget) overlapping CPU mutation & Metal GPU!
-        let target_batch: usize = if self.eval_vecs > 32 {
-            if rem >= Duration::from_millis(15) { 32_768 } else { 16_384 }
-        } else if rem >= Duration::from_millis(15) {
-            65_536
+        // Keep legacy CPU-mutated fallback (`> 12`-op / `V128` / `> 8`-const cones) nimble (`<= 16,384`
+        // proposals/batch) with strict deadline checks and unlocked Metal GPU scoring so it NEVER stalls workers!
+        let target_batch: usize = if rem >= Duration::from_millis(15) {
+            16_384
         } else {
-            32_768
+            8_192
         }
-        .clamp(GPU_MIN_BATCH, 65_536);
+        .clamp(GPU_MIN_BATCH, 16_384);
         let proposals_per_island = target_batch.div_ceil(n_islands).max(16);
         let total_cap = proposals_per_island * n_islands;
 
@@ -988,10 +1251,11 @@ impl ParallelTemperingStoke {
             let bi = next_bi;
             next_bi = 1 - bi;
 
-            // 1. CPU generates `32,768` zero-alloc mutations into `bufs[bi]` WHILE Metal GPU runs `in_flight`!
+            // 1. CPU generates bounded mutations into `bufs[bi]` WHILE Metal GPU runs `in_flight`!
             self.generate_gpu_batch(
                 bank,
                 proposals_per_island,
+                deadline,
                 &mut bufs[bi].gpu_cands,
                 &mut bufs[bi].gpu_meta,
                 &mut bufs[bi].cpu_fallback,
@@ -1011,7 +1275,8 @@ impl ParallelTemperingStoke {
                     gpu_scores.extend(crate::gpu_eval::score_super_batch_cpu(&bufs[prev_bi].gpu_cands, &gpu_vecs));
                 }
                 // Immediately enqueue `bufs[bi]` BEFORE running CPU Metropolis/SAT on `bufs[prev_bi]`!
-                if !bufs[bi].gpu_cands.is_empty()
+                if Instant::now() < deadline
+                    && !bufs[bi].gpu_cands.is_empty()
                     && let Ok(mut ev) = gpu_ref.lock()
                     && let Some(t) = ev.try_submit_score_super(&bufs[bi].gpu_cands, &gpu_vecs)
                 {
@@ -1033,18 +1298,11 @@ impl ParallelTemperingStoke {
                     self.eval_vecs = self.eval_vecs.min(bank.len().max(1));
                     gpu_vecs = pack_super_vecs(bank, &self.const_pool, self.eval_vecs);
                 }
-                // If `bufs[bi]` could not be queued asynchronously (e.g. ring temporarily full), score now.
-                if in_flight.is_none() {
+                // If `bufs[bi]` could not be queued asynchronously, score unlocked (NEVER holding `gpu_ref.lock()`!).
+                if in_flight.is_none() && Instant::now() < deadline {
                     gpu_scores.clear();
                     if !bufs[bi].gpu_cands.is_empty() {
-                        match gpu_ref.lock() {
-                            Ok(mut ev) => {
-                                ev.score_super_batch_into(&bufs[bi].gpu_cands, &gpu_vecs, &mut gpu_scores);
-                            }
-                            Err(_) => {
-                                gpu_scores.extend(crate::gpu_eval::score_super_batch_cpu(&bufs[bi].gpu_cands, &gpu_vecs));
-                            }
-                        }
+                        score_super_batch_unlocked(gpu_ref, &bufs[bi].gpu_cands, &gpu_vecs, &mut gpu_scores);
                     }
                     let ce_grew2 = self.process_scored_batch(
                         &bufs[bi].gpu_cands,
@@ -1064,25 +1322,18 @@ impl ParallelTemperingStoke {
                     }
                 }
             } else {
-                // Prime the double-buffered pipeline on generation 1 (or synchronous fallback when GPU is off).
-                let submitted = if !bufs[bi].gpu_cands.is_empty() {
+                // Prime the double-buffered pipeline on generation 1 (or unlocked fallback when ring full).
+                let submitted = if Instant::now() < deadline && !bufs[bi].gpu_cands.is_empty() {
                     gpu_ref.lock().ok().and_then(|mut ev| ev.try_submit_score_super(&bufs[bi].gpu_cands, &gpu_vecs))
                 } else {
                     None
                 };
                 if let Some(t) = submitted {
                     in_flight = Some((bi, t));
-                } else {
+                } else if Instant::now() < deadline {
                     gpu_scores.clear();
                     if !bufs[bi].gpu_cands.is_empty() {
-                        match gpu_ref.lock() {
-                            Ok(mut ev) => {
-                                ev.score_super_batch_into(&bufs[bi].gpu_cands, &gpu_vecs, &mut gpu_scores);
-                            }
-                            Err(_) => {
-                                gpu_scores.extend(crate::gpu_eval::score_super_batch_cpu(&bufs[bi].gpu_cands, &gpu_vecs));
-                            }
-                        }
+                        score_super_batch_unlocked(gpu_ref, &bufs[bi].gpu_cands, &gpu_vecs, &mut gpu_scores);
                     }
                     let ce_grew = self.process_scored_batch(
                         &bufs[bi].gpu_cands,
@@ -1934,5 +2185,37 @@ mod tests {
         assert_eq!(unpacked.insts, prog.insts);
         assert_eq!(unpacked.out_reg, prog.out_reg);
         assert_eq!(prove_super_equiv(&prog, &unpacked, crate::prover::DEFAULT_CONFLICT_BUDGET), SuperProveResult::Proven);
+    }
+
+    #[test]
+    fn wave91_vecbank_seeds_spec_boundary_constants_and_rejects_needle_const_zero() {
+        // Needle-in-a-haystack predicate: `x == 0x1234_5678`. Without spec-constant seeding in `VecBank`,
+        // `Const(0)` passes all 64 random+adversarial vectors and leaks a false positive to SAT!
+        let needle = 0x1234_5678u64;
+        let spec = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::konst(needle),
+                SuperInst::binary(SuperOp::ICmpEq, 0, 1),
+            ],
+            2,
+        );
+        let bank = VecBank::generate_for(&spec, N_FAST_VECS, 0x91A1_u64);
+        assert_eq!(bank.len(), N_FAST_VECS);
+        assert!(
+            bank.inputs.iter().any(|row| row[0].lo == needle),
+            "VecBank must seed exact spec constant `needle` into the 64-vector fast bank"
+        );
+        assert!(
+            bank.inputs.iter().any(|row| row[0].lo == needle - 1)
+                && bank.inputs.iter().any(|row| row[0].lo == needle + 1),
+            "VecBank must seed `needle - 1` and `needle + 1` boundary inputs"
+        );
+        let const_zero = SuperProg::new(SuperType::I64, 1, vec![SuperInst::konst(0)], 1);
+        assert!(
+            !matches_bank(&const_zero, &bank),
+            "Const(0) must be rejected immediately by the 64-vector fast bank without needing SAT"
+        );
     }
 }

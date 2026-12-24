@@ -87,6 +87,12 @@ numbered! {
     // - `sub = 2`: `rev` (`swap_bytes`, `ty in [I16, I32, I64]`, unary `a`)
     // - `sub = 3`: `ror` (`rotate_right` by slot `b`, `ty in [I32, I64]`, binary `a, b`)
     OP_BITOP = 125,
+    // 64-bit packed 8x8-bit SIMD lane ops (`ty = TY_I64`, ARM64 NEON `.8b` + x86_64 SSE2):
+    // - `sub = 0`: `d: I64 = splat_u8x8(a: I8)` (`vdup_n_u8`)
+    // - `sub = 1`: `d: I64 = cmpeq_u8x8(a: I64, b: I64)` (`vceq_u8`, per-byte `0xFF` or `0x00`)
+    // - `sub = 2`: `d: I64 = cmplt_s8x8(a: I64, b: I64)` (`vclt_s8` / `vcltz_s8`)
+    // - `sub = 3`: `d: I64 = cmpge_s8x8(a: I64, b: I64)` (`vcge_s8` / `vcgez_s8`)
+    OP_SIMD64 = 126,
 }
 
 // Memory orderings, the `sub` of every atomic op. AcqRel and SeqCst both use `ORD_ACQREL`.

@@ -177,9 +177,33 @@ impl<'m> Fx<'_, '_, 'm> {
 
     /// The value of argument `a`. One passed by pointer that is no place (a call, an aggregate, a block) is made in
     /// an object of its own (`expr_dest`), which then is the callee's copy (`built_args`, `emit_call`).
+    /// Also marks a single-use unaliased `Abi::Ind` parameter/local (at `inline_depth == 0`) as directly reusable in
+    /// `built_args`, eliminating prologue/forwarding copies (e.g. `intern_ty(kind)` -> `self.type_.intern(kind, ...)`).
     fn arg_value(&mut self, a: u32) -> R<(crate::expr::V, u32)> {
         use crate::expr::V;
-        if self.in_coro() || !self.takes_dest(a) {
+        if self.in_coro() {
+            return self.expr_t(a);
+        }
+        if !self.takes_dest(a) {
+            if self.inline_depth == 0
+                && self.coro.is_none()
+                && let Some(v) = self.single_use_ind_local(a)
+                && let Some(&(pl, lt)) = self.locals.get(&v)
+                && pl.meta.is_none()
+            {
+                let t = self.nty(a)?;
+                let tl = self.tl(t)?;
+                if lt == t
+                    && (self.loops.is_empty() || self.cx.needs_drop(t))
+                    && crate::abi::Abi::of(&tl) == crate::abi::Abi::Ind
+                {
+                    let (val, vt) = self.expr_t(a)?;
+                    if let V::Mem(q) = val && crate::expr::same_pl(pl, q) {
+                        self.built_args.push(pl);
+                    }
+                    return Ok((val, vt));
+                }
+            }
             return self.expr_t(a);
         }
         let t = self.nty(a)?;
@@ -195,6 +219,39 @@ impl<'m> Fx<'_, '_, 'm> {
             self.built_args.push(p);
         }
         Ok((v, t))
+    }
+
+    /// Returns binding node `v` when `a` is an unadjusted plain path to local/param `v` (`binding_root(v) == v`)
+    /// that is referenced exactly once in the entire body and never captured by any closure.
+    fn single_use_ind_local(&self, a: u32) -> Option<u32> {
+        use concorde_check::ast::k;
+        use concorde_resolve::consts::res;
+        let mut e = a;
+        for _ in 0..8 {
+            if self.tb.adj.get(&e).is_some_and(|x| !x.is_empty()) || self.tb.coerce_to.contains_key(&e) {
+                return None;
+            }
+            if self.nk(e) == k::E_PAREN {
+                e = self.kids(e)[0];
+                continue;
+            }
+            break;
+        }
+        if self.nk(e) != k::E_PATH {
+            return None;
+        }
+        let r = self.tb.body.res[e as usize];
+        if res::class(r) != res::LOCAL {
+            return None;
+        }
+        let v = res::payload(r);
+        if self.binding_root(v) != v {
+            return None;
+        }
+        if self.tb.closures.iter().any(|c| c.caps.iter().any(|cap| cap.var == v)) {
+            return None;
+        }
+        is_single_use_local(&self.tb.body, v).then_some(v)
     }
 
     /// A part of an aggregate being built (a field of a struct literal or tuple, an array element), stored at `pl`:
@@ -354,5 +411,72 @@ impl<'m> Fx<'_, '_, 'm> {
             _ => return None,
         };
         self.cx.f.def(path)
+    }
+}
+
+/// Returns `true` iff local/param binding `v` has no or-pattern alias and is referenced by `E_PATH`/`E_FIELD_INIT`
+/// exactly once in `body` (bounded at 2048 nodes to keep cold `-O0` lowering O(1) on giant tables).
+fn is_single_use_local(body: &concorde_check::ast::Body, v: u32) -> bool {
+    use concorde_check::ast::{NONE, k};
+    use concorde_resolve::consts::res;
+    if body.kind.len() > 2048 || body.alias.get(v as usize).copied().unwrap_or(NONE) != NONE {
+        return false;
+    }
+    let mut uses = 0u32;
+    for (i, &kd) in body.kind.iter().enumerate() {
+        if body.alias.get(i).copied() == Some(v) {
+            return false;
+        }
+        if matches!(kd, k::E_PATH | k::E_FIELD_INIT) {
+            let r = body.res[i];
+            if res::class(r) == res::LOCAL && res::payload(r) == v {
+                uses += 1;
+                if uses > 1 {
+                    return false;
+                }
+            }
+        }
+    }
+    uses == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_single_use_local;
+    use concorde_check::ast::{Body, NONE, k};
+    use concorde_resolve::consts::res;
+
+    fn mk_body(items: &[(u16, u32, u32)]) -> Body {
+        let mut b = Body::default();
+        for &(kind, r, alias) in items {
+            b.kind.push(kind);
+            b.res.push(r);
+            b.alias.push(alias);
+        }
+        b
+    }
+
+    #[test]
+    fn is_single_use_local_accepts_unique_use_and_rejects_multi_or_alias() {
+        let local_0 = res::make(res::LOCAL, 0);
+        // Unique `E_PATH` reference to binding 0 -> true.
+        let b1 = mk_body(&[(k::PAT_IDENT, 0, NONE), (k::E_PATH, local_0, NONE)]);
+        assert!(is_single_use_local(&b1, 0));
+
+        // Two `E_PATH` references -> false.
+        let b2 = mk_body(&[(k::PAT_IDENT, 0, NONE), (k::E_PATH, local_0, NONE), (k::E_PATH, local_0, NONE)]);
+        assert!(!is_single_use_local(&b2, 0));
+
+        // `E_PATH` + shorthand `E_FIELD_INIT` -> false.
+        let b3 = mk_body(&[(k::PAT_IDENT, 0, NONE), (k::E_PATH, local_0, NONE), (k::E_FIELD_INIT, local_0, NONE)]);
+        assert!(!is_single_use_local(&b3, 0));
+
+        // Or-pattern alias pointing at binding 0 -> false.
+        let b4 = mk_body(&[(k::PAT_IDENT, 0, NONE), (k::PAT_IDENT, 0, 0), (k::E_PATH, local_0, NONE)]);
+        assert!(!is_single_use_local(&b4, 0));
+
+        // Zero references -> false.
+        let b0 = mk_body(&[(k::PAT_IDENT, 0, NONE)]);
+        assert!(!is_single_use_local(&b0, 0));
     }
 }

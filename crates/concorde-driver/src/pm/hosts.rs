@@ -229,7 +229,8 @@ fn macro_weight(name: &str) -> usize {
     match name {
         "Logos" => 32,
         "ShaderType" | "Reflect" | "FromBytes" | "IntoBytes" | "TryFromBytes" | "Pod" | "Deserialize" | "Serialize"
-        | "Bundle" | "Component" => 8,
+        | "Bundle" | "Component" | "TypeFoldable" | "TypeVisitable" | "TyEncodable" | "TyDecodable" | "HashStable"
+        | "HashStable_Generic" | "Diagnostic" | "Subdiagnostic" | "LintDiagnostic" | "Lift" => 8,
         _ => 1,
     }
 }

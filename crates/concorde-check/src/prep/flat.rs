@@ -16,11 +16,37 @@ use concorde_ty::solve_cpu::World as SWorld;
 use concorde_ty::solve_cpu::world::DefInfo;
 use std::time::Instant;
 
-/// Where `prepare_world_tables_beside` puts, before the tables' serial tail, the solver world's defs as they are then
-/// (their kinds, parents and nodes are final: the tail only appends stand-in defs) with what its `pick` made of them
-/// and the facts (also final for `pick`: the crates, symbols and kinds), for work the caller does beside the tail (the
-/// bodies' take, `prepare_flat_ahead`). `None` if the tables' thread failed before.
-pub type Picked<T> = std::sync::OnceLock<Option<(Vec<concorde_ty::solve_cpu::world::DefInfo>, T)>>;
+/// Minimal per-def metadata (`kind`, `parent`, `node`) needed by body picking and flattening, implemented for both
+/// `DefInfo` (`World::defs`) and `concorde_resolve::output::Def` (`Dump::defs`) so `prepare_flat_ahead` reads
+/// `dump.defs` directly with zero `Vec<DefInfo>` cloning.
+pub trait DefMeta: Sync {
+    fn def_kind(&self) -> u32;
+    fn def_parent(&self) -> u32;
+    fn def_node(&self) -> u32;
+}
+
+impl DefMeta for DefInfo {
+    #[inline]
+    fn def_kind(&self) -> u32 { self.kind }
+    #[inline]
+    fn def_parent(&self) -> u32 { self.parent }
+    #[inline]
+    fn def_node(&self) -> u32 { self.node }
+}
+
+impl DefMeta for concorde_resolve::output::Def {
+    #[inline]
+    fn def_kind(&self) -> u32 { self.kind }
+    #[inline]
+    fn def_parent(&self) -> u32 { self.parent }
+    #[inline]
+    fn def_node(&self) -> u32 { self.node }
+}
+
+/// Where `prepare_world_tables_beside` puts, before the tables' serial tail, what its `pick` made of the solver world
+/// and facts (whose kinds, parents and nodes already live immutably in `dump.defs`), for work the caller does beside
+/// the tail (the bodies' take, `prepare_flat_ahead`). `None` if the tables' thread failed before.
+pub type Picked<T> = std::sync::OnceLock<Option<T>>;
 
 /// Sets a `Picked` cell to `None` unless it was set (a panic of the tables' thread must not leave a waiter blocked).
 pub(super) struct PickedGuard<'a, T>(pub(super) Option<&'a Picked<T>>);
@@ -78,7 +104,7 @@ pub fn prepare_flat_ahead(
     ex: &Expander,
     w: &WorldRefs<'_>,
     src: &BodySrc,
-    defs_info: &[DefInfo],
+    defs_info: &[impl DefMeta],
     defs: &[u32],
     threads: usize,
     records: Option<Records<'_>>,
@@ -135,7 +161,7 @@ fn pick(
     ex: &Expander,
     w: &WorldRefs<'_>,
     fn_by_tok: &concorde_cpu::FxMap<u32, u32>,
-    defs_info: &[DefInfo],
+    defs_info: &[impl DefMeta],
     defs: &[u32],
     threads: usize,
 ) -> Picks {
@@ -148,17 +174,17 @@ fn pick(
         Deleg,
         Leaf(u32, u32, bool),
     }
-    let kind = |d: u32| defs_info.get(d as usize).map_or(0, |x| x.kind);
+    let kind = |d: u32| defs_info.get(d as usize).map_or(0, DefMeta::def_kind);
     let (tok_lo, arena, roots) = (w.corpus.parsed.ast.tok_lo.as_slice(), &ex.arena, &ex.body_root);
     let found = par_blocks_on(own, defs, threads, PICK_BLOCK, |&d| {
         let kd = kind(d);
-        let parent = defs_info.get(d as usize).map_or(crate::ast::NONE, |x| x.parent);
+        let parent = defs_info.get(d as usize).map_or(crate::ast::NONE, DefMeta::def_parent);
         if !matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD)
             || kind(parent) == dk::FOREIGN_MOD
         {
             return Pick::NoBody;
         }
-        let node = defs_info[d as usize].node;
+        let node = defs_info[d as usize].def_node();
         let Some(&fnode) = fn_by_tok.get(&tok_lo[node as usize]) else {
             return if kd == dk::FIELD { Pick::NoBody } else { Pick::NoNode };
         };
@@ -274,7 +300,7 @@ fn take(
     own: bool,
     exr: &Expander,
     pre: Option<&super::preflat::PreFlat>,
-    defs_info: &[DefInfo],
+    defs_info: &[impl DefMeta],
     p: Picks,
     bad: &[bool],
     threads: usize,
@@ -283,7 +309,7 @@ fn take(
     let t = Instant::now();
     let span = concorde_cpu::trace::span("prep: flatten (or take)");
     let fresh = |&(d, fnode, leaf): &(u32, u32, u32)| {
-        if matches!(defs_info.get(d as usize).map_or(0, |x| x.kind), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) {
+        if matches!(defs_info.get(d as usize).map_or(0, DefMeta::def_kind), dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) {
             flatten::flatten_const(exr, fnode, leaf, d)
         } else {
             flatten::flatten_fn(exr, fnode, leaf, d)
@@ -295,9 +321,9 @@ fn take(
         let spare = SendPtr(bodies.as_mut_ptr().cast::<u8>());
         let bytes = picked.len() * std::mem::size_of::<Body>();
         // Up to four parts: on one thread the faults (22 MB on the std graph) took longer than the take itself on the
-        // pool (2.2 ms each under load), and the scope waits for them.
+        // pool (2.2 ms each under load); skip spawning prefault threads for small batches (< 256 KiB, e.g. `build.rs`).
         let parts = threads.clamp(1, 4);
-        if parts > 1 && bytes > 0 {
+        if parts > 1 && bytes >= (256 << 10) {
             let page = concorde_cpu::page_size();
             let per = bytes.div_ceil(parts).next_multiple_of(page);
             for part in 0..parts {

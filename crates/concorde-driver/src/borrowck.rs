@@ -136,11 +136,17 @@ pub(crate) fn start(
     let which: Vec<bool> = if check_all {
         verdicts.iter().map(|v| matches!(v, Verdict::Clean)).collect()
     } else {
+        let max_k = own.iter().copied().max().map_or(0, |k| k as usize + 1);
+        let mut own_mask = vec![false; max_k];
+        for &k in &own {
+            own_mask[k as usize] = true;
+        }
         ordered
             .iter()
             .zip(verdicts)
             .map(|(tb, v)| {
-                matches!(v, Verdict::Clean) && facts.krate.get(tb.def as usize).is_some_and(|k| own.contains(k))
+                matches!(v, Verdict::Clean)
+                    && facts.krate.get(tb.def as usize).is_some_and(|&k| own_mask.get(k as usize).copied().unwrap_or(false))
             })
             .collect()
     };

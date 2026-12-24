@@ -184,7 +184,8 @@ pub fn missing_of(names: &[String]) -> Vec<bool> {
         (0..names.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
     let chunk = 32usize;
     let n_chunks = names.len().div_ceil(chunk);
-    concorde_cpu::shared_pool().for_each_claimed(n_chunks, 2, |ci| {
+    let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 8);
+    concorde_cpu::shared_pool().for_each_claimed(n_chunks, workers, |ci| {
         let lo = ci * chunk;
         let hi = (lo + chunk).min(names.len());
         for i in lo..hi {
@@ -259,7 +260,8 @@ pub fn check_imports(
                 (0..miss_idx.len()).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
             let chunk = 32usize;
             let n_chunks = miss_idx.len().div_ceil(chunk);
-            concorde_cpu::shared_pool().for_each_claimed(n_chunks, 2, |ci| {
+            let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 8);
+            concorde_cpu::shared_pool().for_each_claimed(n_chunks, workers, |ci| {
                 let lo = ci * chunk;
                 let hi = (lo + chunk).min(miss_idx.len());
                 for j in lo..hi {

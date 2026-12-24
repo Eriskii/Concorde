@@ -70,13 +70,15 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
     let (tok_lo, t_tok_lo) = upload::pending_col(ld.tok_lo(), node_cap);
     let (tok_hi, t_tok_hi) = upload::pending_col(ld.tok_hi(), node_cap);
     let (payload, t_payload) = upload::pending_col(ld.payload(), node_cap);
-    let (ctx, t_ctx) = upload::pending_zero::<u32>(n, tok_cap);
+    // Demand-zero `calloc` (`vec![0u32; tok_cap]`, truncated to `n`): loaded tokens start in context 0, so reading
+    // them hits the shared OS zero page with zero `write_bytes` traffic or physical page faults during `adapt`.
+    let mut ctx = vec![0u32; tok_cap];
+    ctx.truncate(n);
     let tasks = upload::interleave(vec![
         (ld.src().len(), t_src),
         (n * 4, t_lo),
         (n * 4, t_hi),
         (n * 4, t_aux),
-        (n * 4, t_ctx),
         (na * 4, t_head),
         (na * 4, t_parent),
         (na * 4, t_size),
@@ -136,7 +138,7 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
         lo: lo.finish(),
         hi: hi.finish(),
         aux: aux.finish(),
-        ctx: ctx.finish(),
+        ctx,
     };
     let mut src = Source::new(Vec::new());
     src.base = src_base.finish();

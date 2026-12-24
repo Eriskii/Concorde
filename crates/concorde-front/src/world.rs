@@ -160,11 +160,13 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     let need = splice_need(&ex);
     let n_crates_res = limit.unwrap_or(ex.crates.len()).min(ex.crates.len()) + 1;
-    let resolve_reserve = concorde_resolve::reserve::Reserve::new(&ctx, need, n_crates_res)?;
-    let resolve_warm = if defer_gpu_lock {
-        None
+    let (resolve_reserve, resolve_warm) = if defer_gpu_lock {
+        // Without residency overlap, let `resolve_headers_begin_reserved` allocate tight `merged.n`-sized tables once.
+        (None, None)
     } else {
-        Some(upload::make_resident(&ctx, &[], &[], resolve_reserve.buffers())?)
+        let rr = concorde_resolve::reserve::Reserve::new(&ctx, need, n_crates_res)?;
+        let rw = upload::make_resident(&ctx, &[], &[], rr.buffers())?;
+        (Some(rr), Some(rw))
     };
     let mut tb = tb.fit(&ctx, &ex)?;
     let tasks = tb.tasks(&ex);
@@ -211,7 +213,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     let body_on = opts.bodies && std::env::var_os("CONCORDE_FRONT_BODY_PATHS").is_none_or(|v| v != "0");
     let body_paths_deferred = body_on && opts.defer_body_paths;
     let (resolved, lowered, body_paths, body_paths_pending) = if body_paths_deferred {
-        let reserves = (Some(resolve_reserve), reserve.take().unwrap());
+        let reserves = (resolve_reserve, reserve.take().unwrap());
         let c =
             crate::chain::resolve_and_collect(&ctx, &staged, &merged, path_leaves.as_deref(), reserves, awake, &mut tm)?;
         trace_resolve(&ex, &merged, &c.resolved, tm.resolve);
@@ -355,14 +357,22 @@ impl WorldRest {
         let (corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred) = *self.0;
         let (a, b, c, d, e) = (Part(corpus), Part(resolved), Part(lowered), Part(ex), Part(ld));
         let rest = (bodies, merged_old, deferred);
-        std::thread::scope(|s| {
-            s.spawn(move || drop(a));
-            s.spawn(move || drop(b));
-            s.spawn(move || drop(c));
-            s.spawn(move || drop(d));
-            s.spawn(move || drop(e));
-            drop(rest);
-        });
+        let caps = concorde_cpu::Capabilities::global();
+        if caps.pinned && caps.cpu_threads <= 2 {
+            std::thread::scope(|s| {
+                s.spawn(move || drop((a, b, c)));
+                drop((d, e, rest));
+            });
+        } else {
+            std::thread::scope(|s| {
+                s.spawn(move || drop(a));
+                s.spawn(move || drop(b));
+                s.spawn(move || drop(c));
+                s.spawn(move || drop(d));
+                s.spawn(move || drop(e));
+                drop(rest);
+            });
+        }
     }
 
     /// The expander and the loader's output, which the front of a shared build goes on with (`run_shared`); the rest

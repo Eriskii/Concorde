@@ -88,9 +88,15 @@ impl Syn {
             let out = if threads <= 1 {
                 let pool = Pool::new(1);
                 parser.parse_deep(&pool, &toks, &opts)?.0
+            } else if threads <= 6 {
+                static BG_POOL_NARROW: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+                let pool = BG_POOL_NARROW.get_or_init(|| Pool::new(threads));
+                parser.parse_deep(pool, &toks, &opts)?.0
             } else {
-                static BG_POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
-                let pool = BG_POOL.get_or_init(|| Pool::new(threads));
+                // Separate wide pool so Pass-2 `EarlyCpu` (`pm_cpu_threads = 8`) is never pinned down to Pass-1's
+                // narrower `BG_POOL_NARROW` (`5` threads on 16-core hosts).
+                static BG_POOL_WIDE: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+                let pool = BG_POOL_WIDE.get_or_init(|| Pool::new(threads));
                 parser.parse_deep(pool, &toks, &opts)?.0
             };
             let errors = out

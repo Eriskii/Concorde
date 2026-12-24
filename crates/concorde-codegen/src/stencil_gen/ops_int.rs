@@ -492,4 +492,35 @@ pub fn define(g: &mut Gen) {
         stv(&mut a, TY_I16, 0, S_D);
         g.def(OP_BITOP, TY_I16, 2, a);
     }
+
+    // 64-bit packed 8x8-bit NEON SIMD lane ops (`OP_SIMD64`, `ty = TY_I64`):
+    // sub 0 = splat_u8x8(a: I8), sub 1 = cmpeq_u8x8(a, b), sub 2 = cmplt_s8x8(a, b), sub 3 = cmpge_s8x8(a, b).
+    {
+        let mut a = Asm::new();
+        ldv(&mut a, TY_I8, Ext::Zero, 0, S_A);
+        a.raw(0x0E01_0C00, "dup v0.8b, w0");
+        a.stf(3, 0, 31, S_D);
+        g.def(OP_SIMD64, TY_I64, 0, a);
+
+        let mut a = Asm::new();
+        a.ldf(3, 0, 31, S_A);
+        a.ldf(3, 1, 31, S_B);
+        a.raw(0x2E21_8C00, "cmeq v0.8b, v0.8b, v1.8b");
+        a.stf(3, 0, 31, S_D);
+        g.def(OP_SIMD64, TY_I64, 1, a);
+
+        let mut a = Asm::new();
+        a.ldf(3, 0, 31, S_A);
+        a.ldf(3, 1, 31, S_B);
+        a.raw(0x0E20_3420, "cmgt v0.8b, v1.8b, v0.8b");
+        a.stf(3, 0, 31, S_D);
+        g.def(OP_SIMD64, TY_I64, 2, a);
+
+        let mut a = Asm::new();
+        a.ldf(3, 0, 31, S_A);
+        a.ldf(3, 1, 31, S_B);
+        a.raw(0x0E21_3C00, "cmge v0.8b, v0.8b, v1.8b");
+        a.stf(3, 0, 31, S_D);
+        g.def(OP_SIMD64, TY_I64, 3, a);
+    }
 }

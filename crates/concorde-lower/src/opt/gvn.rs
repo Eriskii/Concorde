@@ -248,6 +248,10 @@ impl<'a> GvnState<'a> {
                         get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn)
                             .map(|va| ExprKey::Unary(op.code, op.ty, op.flags & 7, va))
                     }
+                    OP_SIMD64 if (op.flags & 7) == 0 => {
+                        get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn)
+                            .map(|va| ExprKey::Unary(op.code, op.ty, 0, va))
+                    }
                     OP_ADDI..=OP_ASHRI | OP_XORI => {
                         get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn)
                             .map(|va| ExprKey::BinaryImm(op.code, op.ty, op.flags & 7, va, op.b))
@@ -258,13 +262,15 @@ impl<'a> GvnState<'a> {
                     }
                     OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_SHL | OP_LSHR | OP_ASHR | OP_PTRIDX
                     | OP_MULHU | OP_MULHS | OP_ICMP_EQ..=OP_ICMP_SLE
-                    | OP_BITOP => {
+                    | OP_BITOP | OP_SIMD64 => {
                         match (
                             get_vn(op.a, &self.sc.bb_vn, &self.sc.ssa_vn),
                             get_vn(op.b, &self.sc.bb_vn, &self.sc.ssa_vn),
                         ) {
                             (Some(mut va), Some(mut vb)) => {
-                                if is_commutative(op.code) && va > vb {
+                                if (is_commutative(op.code) || (op.code == OP_SIMD64 && (op.flags & 7) == 1))
+                                    && va > vb
+                                {
                                     std::mem::swap(&mut va, &mut vb);
                                 }
                                 Some(ExprKey::Binary(op.code, op.ty, op.flags & 7, va, vb))
@@ -428,6 +434,27 @@ fn fold_or_simplify_op(
                     return Some(mk_copy_or_nop(ty, op.d, op.a));
                 }
                 None
+            }
+            _ => None,
+        },
+        OP_SIMD64 => match sub {
+            0 => {
+                let va = (get_const(op.a, TY_I8)? as u8) as u64;
+                Some(mk_const(TY_I64, op.d, va * 0x0101_0101_0101_0101))
+            }
+            1 | 2 | 3 => {
+                let xa = get_const(op.a, TY_I64)?.to_le_bytes();
+                let xb = get_const(op.b, TY_I64)?.to_le_bytes();
+                let mut out = [0u8; 8];
+                for i in 0..8 {
+                    let hit = match sub {
+                        1 => xa[i] == xb[i],
+                        2 => (xa[i] as i8) < (xb[i] as i8),
+                        _ => (xa[i] as i8) >= (xb[i] as i8),
+                    };
+                    out[i] = if hit { 0xFF } else { 0x00 };
+                }
+                Some(mk_const(TY_I64, op.d, u64::from_le_bytes(out)))
             }
             _ => None,
         },

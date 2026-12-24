@@ -61,6 +61,43 @@ fn drop_bodies_parallel<'s>(
     }
 }
 
+/// Background resolution of already-known Mach-O native dylibs, frameworks, and static-archive wrappers overlapped
+/// with `lower_all` (`None` with zero thread spawn when no native libraries or frameworks are linked).
+pub(crate) struct PreNativeLibs {
+    handle: std::thread::JoinHandle<Result<crate::native::NativeLibs, String>>,
+    names: Vec<String>,
+    dirs: Vec<String>,
+    frameworks: Vec<String>,
+    fw_dirs: Vec<String>,
+}
+
+/// Starts resolving already-known Mach-O native libraries & frameworks on a background thread before `lower_all` so
+/// `libLLVM.dylib` export-trie disk reads, `dlopen_shared`, and static-archive `clang -dynamiclib` wrapper builds
+/// overlap 100% with lowering.
+pub(crate) fn start_pre_native(cfg: &Cfg, cr: &Crates<'_>, link_frameworks: &[String]) -> Option<PreNativeLibs> {
+    if cfg.output_kind == crate::pipeline::OutputKind::Staticlib || !cfg.target.is_macho() || cfg.in_memory {
+        return None;
+    }
+    let names = dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)));
+    let frameworks =
+        dedup_strs(cfg.frameworks.iter().chain(cr.libs.iter().flat_map(|m| &m.1.frameworks)).chain(link_frameworks));
+    if names.is_empty() && frameworks.is_empty() {
+        return None;
+    }
+    let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
+    let fw_dirs = dedup_strs(cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)));
+    let target = cfg.target;
+    let (n, d, f, fd) = (names.clone(), dirs.clone(), frameworks.clone(), fw_dirs.clone());
+    let handle = std::thread::Builder::new()
+        .name("native-libs".into())
+        .spawn(move || {
+            let _sp = trace::span("native: NativeLibs::find_for_target (beside lower)");
+            crate::native::NativeLibs::find_for_target(target, &n, &d, &f, &fd)
+        })
+        .ok()?;
+    Some(PreNativeLibs { handle, names, dirs, frameworks, fw_dirs })
+}
+
 /// What lowering hands code generation: the merged module, lowering's stats, whether each root is a const or static
 /// initializer (by root in `Stats::root_fids` order, for the scoreboard), and the answer to which imports libSystem
 /// lacks, asked beside the merge (`Opts::import_check`).
@@ -70,6 +107,7 @@ pub(crate) struct Lowered {
     pub root_const: Vec<bool>,
     pub missing: Option<(std::thread::JoinHandle<Vec<bool>>, Vec<u32>, usize)>,
     pub link_frameworks: Vec<String>,
+    pub pre_native: Option<PreNativeLibs>,
     /// True when incremental binary `PatchMap` emission (`compile_incremental_patch_map`) is active for this build.
     pub use_patch_map: bool,
 }
@@ -257,10 +295,11 @@ pub(crate) fn codegen(
 ) -> Result<(), String> {
     let use_patch_map = lowered.use_patch_map;
     let (m, ls) = (&mut lowered.m, &lowered.ls);
-    let (root_const, missing, link_frameworks) = (
+    let (root_const, missing, link_frameworks, pre_native) = (
         std::mem::take(&mut lowered.root_const),
         lowered.missing.take(),
         std::mem::take(&mut lowered.link_frameworks),
+        lowered.pre_native.take(),
     );
     let t = Instant::now();
     let span = trace::span("codegen");
@@ -284,16 +323,47 @@ pub(crate) fn codegen(
         let cg = || {
             let is_staticlib = cfg.output_kind == crate::pipeline::OutputKind::Staticlib;
             let mut rejected = if !is_staticlib && (cfg.target.is_macho() || cfg.target.is_elf()) {
-                let names = dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
-                let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
                 if cfg.target.is_macho() {
-                    let frameworks = dedup_strs(
-                        cfg.frameworks.iter().chain(cr.libs.iter().flat_map(|m| &m.1.frameworks)).chain(&link_frameworks),
-                    );
-                    let fw_dirs = dedup_strs(cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)));
-                    let libs = crate::native::NativeLibs::find_for_target(cfg.target, &names, &dirs, &frameworks, &fw_dirs)?;
+                    let libs = if let Some(pre) = pre_native {
+                        let mut libs =
+                            pre.handle.join().map_err(|_| "native library discovery thread panicked".to_string())??;
+                        let extra: Vec<String> = dedup_strs(
+                            ls.link_libs.iter().filter(|n| !pre.names.iter().any(|p| p == *n)),
+                        );
+                        if !extra.is_empty()
+                            && !libs.extend_for_target(cfg.target, &extra, &pre.dirs, &[], &pre.fw_dirs)?
+                        {
+                            let mut all = pre.names;
+                            all.extend(extra);
+                            libs = crate::native::NativeLibs::find_for_target(
+                                cfg.target,
+                                &all,
+                                &pre.dirs,
+                                &pre.frameworks,
+                                &pre.fw_dirs,
+                            )?;
+                        }
+                        libs
+                    } else {
+                        let names =
+                            dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
+                        let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
+                        let frameworks = dedup_strs(
+                            cfg.frameworks
+                                .iter()
+                                .chain(cr.libs.iter().flat_map(|m| &m.1.frameworks))
+                                .chain(&link_frameworks),
+                        );
+                        let fw_dirs = dedup_strs(
+                            cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)),
+                        );
+                        crate::native::NativeLibs::find_for_target(cfg.target, &names, &dirs, &frameworks, &fw_dirs)?
+                    };
                     crate::codegen::check_imports(m, cfg.target, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?
                 } else {
+                    let names =
+                        dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
+                    let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
                     if !names.is_empty() && !dirs.is_empty() {
                         m.static_archives = crate::native::find_elf_static_archives(&names, &dirs);
                     }

@@ -164,6 +164,10 @@ pub struct Expander {
     pub names: Names,
     pub expansions: Vec<Exp>,
     pub exp_of: concorde_cpu::FxMap<u32, u32>,
+    /// Non-macro statement/expression nodes (`arena::is_non_macro_stmt_or_expr`) present in `exp_of` (e.g. replaced
+    /// by a proc-macro attribute on a statement or expression). Almost always empty, letting body flattening skip
+    /// probing the multi-MiB `exp_of` table on millions of plain AST nodes.
+    pub body_attr_exps: concorde_cpu::FxSet<u32>,
     pub diags: Vec<Diag>,
     /// The parse errors among `diags`: a unit that fails to parse leaves nodes whose subtree sizes are not
     /// consistent, so an arena with any of these must not be spliced (`concorde-front` stops).
@@ -208,6 +212,9 @@ pub struct Expander {
     by_name: concorde_cpu::FxMap<u32, Vec<u32>>,
     /// Definitions per `(crate_id, name)` so local resolution avoids scanning every crate in `by_name`.
     local_defs: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
+    /// Single-cache-line 512-bit bloom filter over `(crate_id, name)` keys in `local_defs` so the ~98% of bare macro
+    /// lookups with no crate-local `macro_rules!`/`macro` 2.0 skip the `FxMap` hash probe before hitting L1 memo.
+    local_defs_bloom: [u64; 8],
     exports: concorde_cpu::FxMap<(u16, u32), u32>,
     pub(crate) pending: Vec<u32>,
     pub(crate) derive_pending: Vec<u32>,
@@ -324,6 +331,7 @@ impl Expander {
             names,
             expansions: vec![],
             exp_of: Default::default(),
+            body_attr_exps: Default::default(),
             diags: vec![],
             syntax_errors: vec![],
             stats: vec![],
@@ -348,6 +356,7 @@ impl Expander {
             crate_by_name,
             by_name: Default::default(),
             local_defs: Default::default(),
+            local_defs_bloom: [0u64; 8],
             exports: Default::default(),
             pending: vec![],
             derive_pending: vec![],
@@ -376,6 +385,17 @@ impl Expander {
     #[inline]
     pub(crate) fn bump_item_epoch(&mut self) {
         self.item_epoch = self.item_epoch.wrapping_add(1);
+    }
+
+    /// Inserts `(node -> idx)` into `exp_of`, recording `node` in `body_attr_exps` when it is a non-macro statement
+    /// or expression (an attribute-macro replacement inside a body).
+    #[inline]
+    pub(crate) fn insert_exp_of(&mut self, node: u32, idx: u32) {
+        self.exp_of.insert(node, idx);
+        if (node as usize) < self.arena.len() && crate::arena::is_non_macro_stmt_or_expr(self.arena.kind(node as usize))
+        {
+            self.body_attr_exps.insert(node);
+        }
     }
 
     /// Registers a background helper thread (drop / prefault) to be joined before `front` completes (and on drop).
@@ -428,6 +448,7 @@ impl Expander {
             names: self.names,
             expansions: vec![],
             exp_of: Default::default(),
+            body_attr_exps: Default::default(),
             diags: vec![],
             syntax_errors: vec![],
             stats: vec![],
@@ -452,6 +473,7 @@ impl Expander {
             crate_by_name: self.crate_by_name.clone(),
             by_name: Default::default(),
             local_defs: Default::default(),
+            local_defs_bloom: [0u64; 8],
             exports: Default::default(),
             pending: vec![],
             derive_pending: vec![],
@@ -514,4 +536,20 @@ impl Expander {
             .take_while(|&c| self.arena.kind(c) == k::ATTR)
             .any(|c| self.arena.payload[c] == name)
     }
+
+    #[inline]
+    pub(super) fn local_defs_get(&self, krate: u16, name: u32) -> Option<&Vec<u32>> {
+        let (bw, bm) = local_def_bloom_bit(krate, name);
+        if (self.local_defs_bloom[bw] & bm) == 0 {
+            return None;
+        }
+        self.local_defs.get(&(krate, name))
+    }
+}
+
+#[inline]
+pub(super) fn local_def_bloom_bit(krate: u16, name: u32) -> (usize, u64) {
+    let h = ((krate as u32).wrapping_mul(0x9E37_79B1) ^ name).wrapping_mul(0x85EB_CA6B);
+    let bit = (h >> 23) & 511;
+    ((bit >> 6) as usize, 1u64 << (bit & 63))
 }

@@ -120,6 +120,27 @@ pub struct CoroFx {
     pub cty: u32,
 }
 
+/// Reusable per-inline-depth scratch collections pooled inside [`FxScratch`] so AST-inlined callees pay zero
+/// `FxMap`/`Vec` heap allocations per call site across `locals`, `args`, `tmemo`, `lflag`, and `loops`.
+#[derive(Default)]
+pub struct InlineScratch {
+    pub locals: FxMap<u32, (Pl, u32)>,
+    pub args: Vec<u32>,
+    pub tmemo: FxMap<u32, u32>,
+    pub lflag: FxMap<u32, Slot>,
+    pub loops: Vec<LoopCx>,
+}
+
+impl InlineScratch {
+    pub fn clear(&mut self) {
+        self.locals.clear();
+        self.args.clear();
+        self.tmemo.clear();
+        self.lflag.clear();
+        self.loops.clear();
+    }
+}
+
 /// Reusable per-shard heap collections pooled on [`Cx::fx_scratch`] across lowered functions.
 #[derive(Default)]
 pub struct FxScratch {
@@ -155,6 +176,7 @@ pub struct FxScratch {
     pub or_alias: FxMap<u32, u32>,
     pub level_stack: Vec<Option<u32>>,
     pub built_args: Vec<Pl>,
+    pub inline_scratch: [InlineScratch; 5],
 }
 
 macro_rules! for_scratch_fields {
@@ -177,6 +199,9 @@ impl FxScratch {
             ($($f:ident),*) => { $(self.$f.clear();)* };
         }
         for_scratch_fields!(clear_all);
+        for isc in &mut self.inline_scratch {
+            isc.clear();
+        }
         while self.scopes.len() > 1 {
             let mut s = self.scopes.pop().unwrap();
             if self.free_scopes.len() < Self::MAX_FREE_SCOPES {
@@ -274,7 +299,10 @@ pub struct Fx<'c, 'a, 'm> {
     pub sc_dest: Option<(u32, Slot, u8)>,
     pub sret_dst: Option<(u32, Pl)>,
     pub sc_call_dst: Option<(u32, Slot)>,
+    /// Named-local tail NRVO target `(pat_node, dst_place)` armed by `block_expr` for a single simple `let`.
+    pub nrvo_local: Option<(u32, Pl)>,
     pub built_args: Vec<Pl>,
+    pub inline_scratch: [InlineScratch; 5],
     pub inline_frames: [InlineFrame; 5],
     pub inline_depth: u8,
     pub inline_root_user: bool,
@@ -405,7 +433,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             sc_dest: None,
             sret_dst: None,
             sc_call_dst: None,
+            nrvo_local: None,
             built_args: sc.built_args,
+            inline_scratch: sc.inline_scratch,
             inline_frames: [InlineFrame::EMPTY; 5],
             inline_depth: 0,
             inline_root_user,
@@ -553,20 +583,30 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
     }
 
     fn lower_key_dispatch(cx: &mut Cx<'a>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        if !cx.ceval.mode && cx.opt_policy().mid_opt.any() && key.kind == kind::ITEM {
-            let mut hints = 0u8;
-            if cx.item_attr(key.def, "inline_always") {
-                hints |= concorde_codegen::ir::FN_HINT_INLINE_ALWAYS | concorde_codegen::ir::FN_HINT_INLINE;
-            } else if cx.item_attr(key.def, "inline_never") {
-                hints |= concorde_codegen::ir::FN_HINT_INLINE_NEVER;
-            } else if cx.item_attr(key.def, "inline") {
-                hints |= concorde_codegen::ir::FN_HINT_INLINE;
-            }
-            if cx.item_attr(key.def, "cold") || crate::merge::is_cold_def_path(cx.path_str(key.def)) {
-                hints |= concorde_codegen::ir::FN_HINT_COLD;
-            }
-            if hints != 0 {
-                m.set_fn_hint(fid.0, hints);
+        if !cx.ceval.mode && cx.opt_policy().mid_opt.any() {
+            match key.kind {
+                kind::ITEM => {
+                    use crate::shared::ab;
+                    let hb = cx.header_bits(key.def);
+                    let mut hints = 0u8;
+                    if (hb & ab::H_INLINE_ALWAYS) != 0 {
+                        hints |= concorde_codegen::ir::FN_HINT_INLINE_ALWAYS | concorde_codegen::ir::FN_HINT_INLINE;
+                    } else if (hb & ab::H_INLINE_NEVER) != 0 {
+                        hints |= concorde_codegen::ir::FN_HINT_INLINE_NEVER;
+                    } else if (hb & ab::H_INLINE) != 0 {
+                        hints |= concorde_codegen::ir::FN_HINT_INLINE;
+                    }
+                    if (hb & ab::H_COLD) != 0 || crate::merge::is_cold_def_path(cx.path_str(key.def)) {
+                        hints |= concorde_codegen::ir::FN_HINT_COLD;
+                    }
+                    if hints != 0 {
+                        m.set_fn_hint(fid.0, hints);
+                    }
+                }
+                kind::CTOR | kind::ONCE | kind::REIFY | kind::TRACK | kind::CLOSURE => {
+                    m.set_fn_hint(fid.0, concorde_codegen::ir::FN_HINT_INLINE);
+                }
+                _ => {}
             }
         }
         match key.kind {
@@ -651,6 +691,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 op.a = u32::try_from(base + op.a as u64).map_err(|_| "a frame address past 4 GiB")?;
             }
         }
+        if self.sret.is_some() && !self.cx.ceval.mode && self.cx.opt_policy().mid_opt.any() {
+            self.b.m.set_fn_hint(self.b.id.0, concorde_codegen::ir::FN_HINT_SRET);
+        }
         if self.colouring() {
             self.b.discard_frame_objs();
             self.colour_finish()?;
@@ -712,6 +755,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 FxScratch {
                     scopes: std::mem::take(&mut self.scopes),
                     free_scopes: std::mem::take(&mut self.free_scopes),
+                    inline_scratch: std::mem::take(&mut self.inline_scratch),
                     $($f: std::mem::take(&mut self.$f),)*
                 }
             };
@@ -974,12 +1018,21 @@ mod tests {
         sc.or_alias.insert(12, 13);
         sc.level_stack.push(Some(1));
         sc.built_args.push(pl);
+        sc.inline_scratch[0].locals.insert(1, (pl, 2));
+        sc.inline_scratch[0].args.push(42);
+        sc.inline_scratch[0].tmemo.insert(1, 2);
+        sc.inline_scratch[0].lflag.insert(1, 8);
 
         let locals_cap = sc.locals.capacity();
         let flags_cap = sc.flags.capacity();
+        let ilocals_cap = sc.inline_scratch[0].locals.capacity();
+        let iargs_cap = sc.inline_scratch[0].args.capacity();
         sc.clear_for_reuse();
 
         assert!(sc.locals.is_empty() && sc.locals.capacity() >= locals_cap);
+        assert!(sc.inline_scratch[0].locals.is_empty() && sc.inline_scratch[0].locals.capacity() >= ilocals_cap);
+        assert!(sc.inline_scratch[0].args.is_empty() && sc.inline_scratch[0].args.capacity() >= iargs_cap);
+        assert!(sc.inline_scratch[0].tmemo.is_empty() && sc.inline_scratch[0].lflag.is_empty());
         assert!(sc.lflag.is_empty() && sc.temps.is_empty() && sc.or_sel.is_empty() && sc.or_force.is_empty());
         assert!(sc.guard_ptrs.is_empty() && sc.guard_aliased.is_empty() && sc.guard_refs.is_empty());
         assert!(sc.cap_ents.is_empty() && sc.loops.is_empty() && sc.panics.is_empty());

@@ -107,6 +107,18 @@ impl Expander {
         for (i, c) in p.crates.iter().enumerate() {
             crate_by_name.entry(c.name.clone()).or_insert(i as u16);
         }
+        let mut local_defs_bloom = [0u64; 8];
+        for &(cr, name) in p.local_defs.keys() {
+            let (bw, bm) = super::local_def_bloom_bit(cr, name);
+            local_defs_bloom[bw] |= bm;
+        }
+        let mut body_attr_exps = FxSet::default();
+        let n_arena = p.arena.len();
+        for &node in p.exp_of.keys() {
+            if (node as usize) < n_arena && crate::arena::is_non_macro_stmt_or_expr(p.arena.kind(node as usize)) {
+                body_attr_exps.insert(node);
+            }
+        }
         Expander {
             toks: p.toks,
             src: p.src,
@@ -120,6 +132,7 @@ impl Expander {
             names: p.names,
             expansions: p.expansions,
             exp_of: p.exp_of,
+            body_attr_exps,
             diags: p.diags,
             syntax_errors: p.syntax_errors,
             stats: vec![],
@@ -144,6 +157,7 @@ impl Expander {
             crate_by_name,
             by_name: p.by_name,
             local_defs: p.local_defs,
+            local_defs_bloom,
             exports: p.exports,
             pending: p.pending,
             derive_pending: p.derive_pending,

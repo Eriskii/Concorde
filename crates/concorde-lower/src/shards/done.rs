@@ -265,7 +265,7 @@ pub(super) fn merged(
             })
         })
         .sum();
-    let sync_drop = cx.w.defs.len() > SYNC_DROP_MIN_DEFS || shard_buf_bytes >= SYNC_DROP_MIN_SHARD_BYTES;
+    let sync_drop = need_sync_drop(cx.opt_policy().mid_opt.any(), cx.w.defs.len(), shard_buf_bytes);
     let is_x86 = cx.target.arch == concorde_load::Arch::X86_64;
     let (merged, (reached, statics, init_of, lowered)) =
         merge::merge_for_arch(m, Some(ctx), is_x86, base, &apps, &order, ro, opts.import_check, replay)?;
@@ -351,7 +351,7 @@ pub(super) fn merged(
     all_statics.extend(prior.iter().flat_map(|p| &p.statics).filter(|x| x.1 & crate::item::TLV == 0).map(|x| *x.0));
     st.all_statics = all_statics.len();
     let t_reach = t0.elapsed().as_secs_f64() * 1e3;
-    let mut names = Vec::with_capacity(rest.iter().map(|r| r.names.len()).sum());
+    let mut names: Vec<(Names, Shift)> = Vec::with_capacity(rest.len());
     st.shard_ms = rest.iter().map(|r| r.ms).collect();
     st.claims = [0; 3];
     for r in &rest {
@@ -370,7 +370,9 @@ pub(super) fn merged(
             let fid = sh.func(x.fid);
             Stub { fid, reachable: reached[fid as usize], ..x }
         }));
-        names.extend(n.into_iter().map(|(f, what, user)| (sh.func(f), what, user)));
+        if !n.is_empty() {
+            names.push((n, sh.clone()));
+        }
         logs.push(refs);
         spans.push(s);
     }
@@ -659,51 +661,161 @@ impl Namer {
             }
         }
         let names_ptr = NamesPtr(names.as_mut_ptr(), names.len());
-        // Order shards by total key count (descending, O(1)) and claim 1-by-1 so all P-cores share the heaviest
-        // shards simultaneously without pre-scanning 400k+ keys serially.
-        let mut ranked = shards;
-        ranked.sort_unstable_by(|a, b| b.0.2.len().cmp(&a.0.2.len()));
-        let sync_drop = cx.w.defs.len() > SYNC_DROP_MIN_DEFS;
+        let sync_drop = need_sync_drop(cx.opt_policy().mid_opt.any(), cx.w.defs.len(), 0);
         let shared = SymShared::of(cx);
-        let slots: Vec<Mutex<Option<(NamerShard, Shift)>>> =
-            ranked.into_iter().map(|s| Mutex::new(Some(s))).collect();
-        concorde_cpu::shared_pool().for_each_claimed(slots.len(), 1, |i| {
-            let (mut sh, shift) = {
-                let mut g = slots[i].lock().unwrap_or_else(|e| e.into_inner());
-                let Some(pair) = g.take() else { return };
-                pair
-            };
-            shared.name_with(
-                &mut sh,
-                |f| {
-                    let mf = shift.func(f);
-                    ((mf as usize) < names_ptr.len() && kept.get(mf as usize) == Some(&true)).then_some(mf)
-                },
-                |mf, sym| {
-                    // SAFETY: `mf < names_ptr.len()` and lowered merged function ids are strictly disjoint across shards.
-                    unsafe { names_ptr.set(mf as usize, sym) };
-                },
-            );
-            // On large worlds, drop each shard's interner + mangle cache + key table in parallel right here so
-            // hundreds of MiB are reclaimed before `concorde-opt` + `concorde-codegen`.
-            if !sync_drop {
-                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some((sh, shift));
-            }
-        });
-        if sync_drop {
-            return;
-        }
-        let mut dead_vec = Vec::with_capacity(slots.len());
-        for slot in slots {
-            if let Some(pair) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                dead_vec.push(pair);
-            }
-        }
-        // Free shard interners, mangle caches, and key tables off the critical path.
+        let pool = concorde_cpu::shared_pool();
+        let total_keys: usize = shards.iter().map(|s| s.0.2.len()).sum();
+
+        // Free shard interners, mangle caches, and key tables off the critical path when `!sync_drop`.
         #[allow(dead_code)]
         struct DeadShards(Vec<(NamerShard, Shift)>);
-        // SAFETY: `dead_vec` is exclusively owned and no references remain after `for_each_claimed` completes.
+        // SAFETY: `dead_vec` is exclusively owned and no references remain after parallel naming completes.
         unsafe impl Send for DeadShards {}
+
+        let dead_vec = if total_keys >= 8192 && pool.threads() >= 2 {
+            // Large builds (`rustc-main`, `selfhost`, `bevy`): freeze each shard's `Tcx` + filter kept `(mf, key_idx)`
+            // in parallel, then dispatch `256`-key dynamic chunks across `shared_pool()` so all P-cores share the
+            // heaviest shards evenly with zero single-shard straggler stalls while reusing one world-invariant
+            // `mangle::Cache` per worker thread.
+            let mut ranked = shards;
+            ranked.sort_unstable_by(|a, b| b.0.2.len().cmp(&a.0.2.len()));
+            let n_sh = ranked.len();
+            let mut kept_lists: Vec<Vec<(u32, u32)>> = (0..n_sh).map(|_| Vec::new()).collect();
+            #[derive(Clone, Copy)]
+            struct ShardPtr(*mut (NamerShard, Shift));
+            #[derive(Clone, Copy)]
+            struct KeptPtr(*mut Vec<(u32, u32)>);
+            // SAFETY: each worker accesses a disjoint shard index `i` during parallel freeze+filter.
+            unsafe impl Send for ShardPtr {}
+            unsafe impl Sync for ShardPtr {}
+            unsafe impl Send for KeptPtr {}
+            unsafe impl Sync for KeptPtr {}
+            impl ShardPtr {
+                #[inline]
+                unsafe fn get_mut(self, i: usize) -> &'static mut (NamerShard, Shift) {
+                    // SAFETY: caller guarantees `i < n_sh` and disjoint ownership for duration of closure.
+                    unsafe { &mut *self.0.add(i) }
+                }
+            }
+            impl KeptPtr {
+                #[inline]
+                unsafe fn set(self, i: usize, v: Vec<(u32, u32)>) {
+                    // SAFETY: caller guarantees `i < n_sh` and disjoint ownership.
+                    unsafe { *self.0.add(i) = v };
+                }
+            }
+            let sp = ShardPtr(ranked.as_mut_ptr());
+            let kp = KeptPtr(kept_lists.as_mut_ptr());
+            pool.for_each_claimed(n_sh, 1, |i| {
+                // SAFETY: `i < n_sh` is claimed exclusively by this worker.
+                let ((tcx, _, keys), shift) = unsafe { sp.get_mut(i) };
+                tcx.freeze();
+                let mut out = Vec::new();
+                for (ki, (f, _)) in keys.iter().enumerate() {
+                    let mf = shift.func(*f);
+                    if (mf as usize) < names_ptr.len() && kept.get(mf as usize) == Some(&true) {
+                        out.push((mf, ki as u32));
+                    }
+                }
+                // SAFETY: `i < n_sh` is claimed exclusively by this worker.
+                unsafe { kp.set(i, out) };
+            });
+
+            const CHUNK: usize = 256;
+            let mut order: Vec<usize> = (0..n_sh).filter(|&i| !kept_lists[i].is_empty()).collect();
+            order.sort_unstable_by(|&a, &b| kept_lists[b].len().cmp(&kept_lists[a].len()));
+            let mut work: Vec<(u32, u32, u32)> = Vec::new();
+            for s in order {
+                let len = kept_lists[s].len();
+                let mut lo = 0usize;
+                while lo < len {
+                    let hi = (lo + CHUNK).min(len);
+                    work.push((s as u32, lo as u32, hi as u32));
+                    lo = hi;
+                }
+            }
+            if !work.is_empty() {
+                struct FrozenShards<'b>(&'b [(NamerShard, Shift)]);
+                // SAFETY: every shard's `Tcx` was frozen above (O(1) shared `Arc` clone) and `keys` is read-only.
+                unsafe impl Sync for FrozenShards<'_> {}
+                let fsh = FrozenShards(&ranked);
+                let fsh_ref = &fsh;
+                let kept_ref = &kept_lists;
+                let work_ref = &work;
+                let next = AtomicUsize::new(0);
+                pool.run(&|_| {
+                    let mut mangle = crate::mangle::Cache::default();
+                    let mut cur_shard = u32::MAX;
+                    let mut cur_tcx: Option<Tcx> = None;
+                    loop {
+                        let wi = next.fetch_add(1, Ordering::Relaxed);
+                        if wi >= work_ref.len() {
+                            break;
+                        }
+                        let (si, lo, hi) = work_ref[wi];
+                        let sh = &fsh_ref.0[si as usize].0;
+                        if si != cur_shard {
+                            cur_tcx = Some(sh.0.clone());
+                            cur_shard = si;
+                        }
+                        let tcx = cur_tcx.as_mut().unwrap();
+                        let mut sc = shared.sym_cx(tcx, &mut mangle);
+                        for &(mf, ki) in &kept_ref[si as usize][lo as usize..hi as usize] {
+                            let sym = sc.symbol(&sh.2[ki as usize].1);
+                            // SAFETY: `mf < names_ptr.len()` and kept merged function ids are strictly disjoint.
+                            unsafe { names_ptr.set(mf as usize, sym) };
+                        }
+                    }
+                    drop((cur_tcx, mangle));
+                });
+            }
+            drop(kept_lists);
+            if sync_drop {
+                let slots: Vec<Mutex<Option<(NamerShard, Shift)>>> =
+                    ranked.into_iter().map(|s| Mutex::new(Some(s))).collect();
+                pool.for_each_claimed(slots.len(), 1, |i| {
+                    let _ = slots[i].lock().unwrap_or_else(|e| e.into_inner()).take();
+                });
+                return;
+            }
+            ranked
+        } else {
+            let mut ranked = shards;
+            ranked.sort_unstable_by(|a, b| b.0.2.len().cmp(&a.0.2.len()));
+            let slots: Vec<Mutex<Option<(NamerShard, Shift)>>> =
+                ranked.into_iter().map(|s| Mutex::new(Some(s))).collect();
+            pool.for_each_claimed(slots.len(), 1, |i| {
+                let (mut sh, shift) = {
+                    let mut g = slots[i].lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(pair) = g.take() else { return };
+                    pair
+                };
+                shared.name_with(
+                    &mut sh,
+                    |f| {
+                        let mf = shift.func(f);
+                        ((mf as usize) < names_ptr.len() && kept.get(mf as usize) == Some(&true)).then_some(mf)
+                    },
+                    |mf, sym| {
+                        // SAFETY: `mf < names_ptr.len()` and lowered merged function ids are strictly disjoint across shards.
+                        unsafe { names_ptr.set(mf as usize, sym) };
+                    },
+                );
+                if !sync_drop {
+                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some((sh, shift));
+                }
+            });
+            if sync_drop {
+                return;
+            }
+            let mut v = Vec::with_capacity(slots.len());
+            for slot in slots {
+                if let Some(pair) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    v.push(pair);
+                }
+            }
+            v
+        };
         let dead = DeadShards(dead_vec);
         let _ = std::thread::Builder::new().name("concorde-lower-drop-namer".into()).spawn(move || {
             concorde_cpu::Qos::Utility.set_current();
@@ -735,6 +847,15 @@ pub(super) struct ClaimOrder {
 }
 
 impl ClaimOrder {
+    /// Background incremental pull while shards are running: only merges once enough new claims have accumulated
+    /// (`>= max(4096, sorted.len() / 4)`), avoiding hundreds of quadratic `O(N)` full-vector merges every 1 ms.
+    pub(super) fn pull_batch(&mut self, pool: &Pool) {
+        let avail = pool.claims.len().saturating_sub(self.forms.len());
+        if avail >= (self.sorted.len() / 4).max(4096) {
+            self.pull(pool);
+        }
+    }
+
     /// Takes in the claims made since the last call.
     pub(super) fn pull(&mut self, pool: &Pool) {
         let new = pool.forms_from(self.forms.len());

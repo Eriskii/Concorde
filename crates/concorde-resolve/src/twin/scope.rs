@@ -588,13 +588,25 @@ pub const NAME_CACHE: usize = 16;
 /// the innermost block with items (whose ancestors with items are the rest of the stack); module and crate are the
 /// body's.
 pub struct NameCache<const N: usize = NAME_CACHE> {
+    epoch: u32,
+    slot_epoch: [u32; N],
     key: [[u32; 4]; N],
     val: [[u32; 2]; N],
 }
 
 impl<const N: usize> NameCache<N> {
     pub fn new() -> Self {
-        NameCache { key: [[NONE; 4]; N], val: [[0; 2]; N] }
+        NameCache { epoch: 1, slot_epoch: [0; N], key: [[NONE; 4]; N], val: [[0; 2]; N] }
+    }
+
+    /// O(1) epoch reset so a worker-persistent `NameCache` can be reused across bodies without a 1.5 KiB memset per body.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slot_epoch = [0; N];
+            self.epoch = 1;
+        }
     }
 }
 
@@ -626,7 +638,7 @@ fn scope_first<const N: usize>(
     let x = ns0 | (single_ty as u32) << 2;
     let top = blocks.last().map_or(NONE, |b| b.0);
     let slot = (w0 ^ dd.wrapping_mul(7) ^ top.wrapping_mul(13)) as usize & (N - 1);
-    if nc.key[slot] == [w0, x, dd, top] {
+    if nc.slot_epoch[slot] == nc.epoch && nc.key[slot] == [w0, x, dd, top] {
         *flags |= nc.val[slot][1];
         return nc.val[slot][0];
     }
@@ -664,6 +676,7 @@ fn scope_first<const N: usize>(
     if first == 0 {
         first = first_named_cached(t, a, d0, dd, mm, cr, w0, ns0, ns_last, n, &mut fl, o, m, d_no_generics, mc);
     }
+    nc.slot_epoch[slot] = nc.epoch;
     nc.key[slot] = [w0, x, dd, top];
     nc.val[slot] = [first, fl];
     *flags |= fl;

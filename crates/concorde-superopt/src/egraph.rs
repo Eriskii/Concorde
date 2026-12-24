@@ -2332,6 +2332,17 @@ impl EGraph {
                                     self.emit(251, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::RorImm, self.find_const(aa[0]), s2 as u64)));
                                 }
                             }
+                            // Wave 93 Rule 269: `(p + c) + (i << s) -> AddLsl(p, i, s) + c` (exposes constant offset folding!).
+                            (
+                                ENode::Op { op: SuperOp::AddImm, args: aa, imm: c_raw, .. },
+                                ENode::Op { op: SuperOp::ShlImm, args: ba, imm: s_raw, .. },
+                            ) if cfg.enable_reassoc => {
+                                let s = (s_raw as u32) & sm;
+                                self.emit(269, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::BinaryImm(SuperOp::AddLsl, RefId::Class(self.find_const(aa[0])), RefId::Class(self.find_const(ba[0])), s as u64),
+                                    BuildStep::UnaryImm(SuperOp::AddImm, RefId::Temp(0), c_raw & mask),
+                                ]));
+                            }
                             _ => {}
                         }
                     }
@@ -2366,6 +2377,16 @@ impl EGraph {
                                 self.emit(232, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
                                     BuildStep::UnaryImm(SuperOp::AddImm, RefId::Class(x), k >> s),
                                     BuildStep::UnaryImm(SuperOp::ShlImm, RefId::Temp(0), s as u64),
+                                ]));
+                            }
+                        }
+                        // Wave 88 Rule 261: `MAdd(p, q, c) + k -> MAdd(p, q, c + k)` & `MSub(p, q, c) + k -> MSub(p, q, c + k)` when `c` const!
+                        ENode::Op { op: mop @ (SuperOp::MAdd | SuperOp::MSub), args: aa, .. } => {
+                            let (p, q, mc) = (self.find_const(aa[0]), self.find_const(aa[1]), self.find_const(aa[2]));
+                            if let Some(c0) = self.const_u64(mc) {
+                                self.emit(261, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::Const(c0.wrapping_add(k) & mask),
+                                    BuildStep::Ternary(mop, RefId::Class(p), RefId::Class(q), RefId::Temp(0)),
                                 ]));
                             }
                         }
@@ -2540,15 +2561,39 @@ impl EGraph {
                                 BuildStep::UnaryImm(SuperOp::AddImm, RefId::Temp(0), c1 & mask),
                             ]));
                         }
+                        // Wave 88 Rule 261: `(p * q + b) - b -> p * q`!
+                        ENode::Op { op: SuperOp::MAdd, args: aa, .. } if self.find_const(aa[2]) == b => {
+                            self.emit(261, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Mul, self.find_const(aa[0]), self.find_const(aa[1]))));
+                        }
+                        // Wave 93 Rule 269: `slice::Iter` pointer-distance cancellation:
+                        // `AddLsl(p, i, s) - p -> ShlImm(i, s)` & `AddLsr(p, i, s) - p -> LShrImm(i, s)`!
+                        ENode::Op { op: SuperOp::AddLsl, args: aa, imm: s_raw, .. } if self.find_const(aa[0]) == b => {
+                            self.emit(269, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::ShlImm, self.find_const(aa[1]), ((s_raw as u32) & sm) as u64)));
+                        }
+                        ENode::Op { op: SuperOp::AddLsr, args: aa, imm: s_raw, .. } if self.find_const(aa[0]) == b => {
+                            self.emit(269, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::LShrImm, self.find_const(aa[1]), ((s_raw as u32) & sm) as u64)));
+                        }
                         _ => {}
                     }
                 }
                 // Stride & scaled-shift subtraction factoring:
                 // `(x * k1) - (x * k2) -> x * (k1 - k2)`, `(p << s) - (q << s) -> (p - q) << s`,
-                // `(x + c1) - (y + c2) -> (x - y) + (c1 - c2)`!
+                // `AddLsl(p, i, s) - AddLsl(p, j, s) -> (i - j) << s`, `(x + c1) - (y + c2) -> (x - y) + (c1 - c2)`!
                 for an in self.nodes_of(a) {
                     for bn in self.nodes_of(b) {
                         match (*an, *bn) {
+                            (
+                                ENode::Op { op: SuperOp::AddLsl, args: aa, imm: s1_raw, .. },
+                                ENode::Op { op: SuperOp::AddLsl, args: ba, imm: s2_raw, .. },
+                            ) if self.find_const(aa[0]) == self.find_const(ba[0])
+                                && ((s1_raw as u32) & sm) == ((s2_raw as u32) & sm) =>
+                            {
+                                let s = ((s1_raw as u32) & sm) as u64;
+                                self.emit(269, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::Binary(SuperOp::Sub, RefId::Class(self.find_const(aa[1])), RefId::Class(self.find_const(ba[1]))),
+                                    BuildStep::UnaryImm(SuperOp::ShlImm, RefId::Temp(0), s),
+                                ]));
+                            }
                             (
                                 ENode::Op { op: SuperOp::Mul, args: aa, .. },
                                 ENode::Op { op: SuperOp::Mul, args: ba, .. },
@@ -2619,6 +2664,16 @@ impl EGraph {
                         ENode::Op { op: SuperOp::Neg, args: aa, .. } if k == 1 => {
                             let x = self.find_const(aa[0]);
                             self.emit(58, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::Not, x)));
+                        }
+                        // Wave 88 Rule 261: `MAdd/MSub(p, q, c) - k -> MAdd/MSub(p, q, c - k)` when `c` const!
+                        ENode::Op { op: mop @ (SuperOp::MAdd | SuperOp::MSub), args: aa, .. } => {
+                            let (p, q, mc) = (self.find_const(aa[0]), self.find_const(aa[1]), self.find_const(aa[2]));
+                            if let Some(c0) = self.const_u64(mc) {
+                                self.emit(261, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::Const(c0.wrapping_sub(k) & mask),
+                                    BuildStep::Ternary(mop, RefId::Class(p), RefId::Class(q), RefId::Temp(0)),
+                                ]));
+                            }
                         }
                         _ => {}
                     }
@@ -2757,6 +2812,17 @@ impl EGraph {
                 } else if self.const_u64(a) == Some(mask) {
                     self.emit(73, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Sub, c, b)));
                 }
+                // Wave 88 Rule 261: `MAdd(a, -b, c) -> MSub(a, b, c)` & `MAdd(-a, b, c) -> MSub(a, b, c)`!
+                for an in self.nodes_of(a) {
+                    if let ENode::Op { op: SuperOp::Neg, args: aa, .. } = *an {
+                        self.emit(261, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::MSub, self.find_const(aa[0]), b, c)));
+                    }
+                }
+                for bn in self.nodes_of(b) {
+                    if let ENode::Op { op: SuperOp::Neg, args: ba, .. } = *bn {
+                        self.emit(261, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::MSub, a, self.find_const(ba[0]), c)));
+                    }
+                }
             }
             SuperOp::MSub => {
                 if let Some(0) = self.const_u64(a) {
@@ -2787,6 +2853,17 @@ impl EGraph {
                     self.emit(76, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Add, c, a)));
                 } else if self.const_u64(a) == Some(mask) {
                     self.emit(76, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Add, c, b)));
+                }
+                // Wave 88 Rule 261: `MSub(a, -b, c) -> MAdd(a, b, c)` & `MSub(-a, b, c) -> MAdd(a, b, c)`!
+                for an in self.nodes_of(a) {
+                    if let ENode::Op { op: SuperOp::Neg, args: aa, .. } = *an {
+                        self.emit(261, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::MAdd, self.find_const(aa[0]), b, c)));
+                    }
+                }
+                for bn in self.nodes_of(b) {
+                    if let ENode::Op { op: SuperOp::Neg, args: ba, .. } = *bn {
+                        self.emit(261, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::MAdd, a, self.find_const(ba[0]), c)));
+                    }
                 }
             }
             // Granlund-Montgomery Exact Unsigned Division & Lemire/GM Modulo!
@@ -2958,7 +3035,8 @@ impl EGraph {
                                     self.emit(102, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Bic, x, z)));
                                 }
                             }
-                            // Absorption: x & (x | z) = x; x & (!x | z) = x & z
+                            // Absorption: x & (x | z) = x; x & (!x | z) = x & z;
+                            // Wave 93 Rule 268: `m & ((u & m) | v) = m & (u | v)` (strips redundant inner mask!).
                             ENode::Op { op: SuperOp::Or, args: ya, .. } => {
                                 let y0 = self.find_const(ya[0]);
                                 let y1 = self.find_const(ya[1]);
@@ -2967,10 +3045,49 @@ impl EGraph {
                                 }
                                 for (p, q) in [(y0, y1), (y1, y0)] {
                                     for pn in self.nodes_of(p) {
-                                        if let ENode::Op { op: SuperOp::Not, args: pa, .. } = *pn
-                                            && self.find_const(pa[0]) == x
-                                        {
-                                            self.emit(104, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::And, x, q)));
+                                        match *pn {
+                                            ENode::Op { op: SuperOp::Not, args: pa, .. }
+                                                if self.find_const(pa[0]) == x =>
+                                            {
+                                                self.emit(104, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::And, x, q)));
+                                            }
+                                            ENode::Op { op: SuperOp::And, args: pa, .. } => {
+                                                let (p0, p1) = (self.find_const(pa[0]), self.find_const(pa[1]));
+                                                if p0 == x {
+                                                    self.emit(268, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                                        BuildStep::Binary(SuperOp::Or, RefId::Class(p1), RefId::Class(q)),
+                                                        BuildStep::Binary(SuperOp::And, RefId::Temp(0), RefId::Class(x)),
+                                                    ]));
+                                                } else if p1 == x {
+                                                    self.emit(268, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                                        BuildStep::Binary(SuperOp::Or, RefId::Class(p0), RefId::Class(q)),
+                                                        BuildStep::Binary(SuperOp::And, RefId::Temp(0), RefId::Class(x)),
+                                                    ]));
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            // Wave 93 Rule 268: `m & ((u & m) ^ v) = m & (u ^ v)`.
+                            ENode::Op { op: SuperOp::Xor, args: ya, .. } => {
+                                let (y0, y1) = (self.find_const(ya[0]), self.find_const(ya[1]));
+                                for (p, q) in [(y0, y1), (y1, y0)] {
+                                    for pn in self.nodes_of(p) {
+                                        if let ENode::Op { op: SuperOp::And, args: pa, .. } = *pn {
+                                            let (p0, p1) = (self.find_const(pa[0]), self.find_const(pa[1]));
+                                            if p0 == x {
+                                                self.emit(268, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                                    BuildStep::Binary(SuperOp::Xor, RefId::Class(p1), RefId::Class(q)),
+                                                    BuildStep::Binary(SuperOp::And, RefId::Temp(0), RefId::Class(x)),
+                                                ]));
+                                            } else if p1 == x {
+                                                self.emit(268, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                                    BuildStep::Binary(SuperOp::Xor, RefId::Class(p0), RefId::Class(q)),
+                                                    BuildStep::Binary(SuperOp::And, RefId::Temp(0), RefId::Class(x)),
+                                                ]));
+                                            }
                                         }
                                     }
                                 }
@@ -3297,33 +3414,77 @@ impl EGraph {
                                 }
                             }
                         }
-                        // Power-of-2 align-up idempotence & absorption:
-                        // If `k = !(2^s - 1)` (`lo = !k & mask = 2^s - 1`), and `u` already has low `s` bits known 0,
-                        // then for ANY `0 <= c <= lo`, `(u + c) & !lo == u` (zero carry into bit `s`!).
-                        // Collapses `align_up(align_up(x, 2^s), 2^s) -> align_up(x, 2^s)`,
-                        // `align_up(x & !(2^s - 1), 2^s) -> x & !(2^s - 1)`, and `align_up(x << s, 2^s) -> x << s`!
+                        // Power-of-2 align-up idempotence & absorption + Wave 93 Rule 268 modular `bucket_mask`:
                         ENode::Op { op: SuperOp::AddImm, args: aa, imm: c_raw, .. } if k != 0 => {
                             let lo = (!k) & mask;
                             let c = c_raw & mask;
+                            let u = self.find_const(aa[0]);
                             if lo != 0 && lo < mask && (lo + 1).is_power_of_two() && c <= lo {
-                                let u = self.find_const(aa[0]);
                                 if (self.class_data(u).known_zeros & lo) == lo {
                                     self.emit(222, iter, cfg, hits, out, cid, Action::UnionClass(u));
                                 }
                             }
+                            if low_mask_width(k, bits).is_some() {
+                                for xn in self.nodes_of(u) {
+                                    if let ENode::Op { op: SuperOp::AndImm, args: xa, imm: k2, .. } = *xn
+                                        && (k2 & k) == k
+                                    {
+                                        self.emit(268, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::UnaryImm(SuperOp::AddImm, RefId::Class(self.find_const(xa[0])), c),
+                                            BuildStep::UnaryImm(SuperOp::AndImm, RefId::Temp(0), k),
+                                        ]));
+                                    }
+                                }
+                            }
                         }
-                        // Demanded-bits through Add/Sub: `(x + y) & k` when `y`'s low `hi_bit(k)` bits are known 0 -> `x & k`!
-                        ENode::Op { op: SuperOp::Add | SuperOp::Sub, args: aa, .. } if k != 0 => {
-                            let hi = 64 - k.leading_zeros();
-                            let low_m = if hi >= 64 { u64::MAX } else { (1u64 << hi) - 1 };
+                        // Demanded-bits through Add/Sub + Wave 93 Rule 268 modular `bucket_mask` on Add/Sub/Mul:
+                        ENode::Op { op: bop @ (SuperOp::Add | SuperOp::Sub | SuperOp::Mul), args: aa, .. } if k != 0 => {
                             let a0 = self.find_const(aa[0]);
                             let a1 = self.find_const(aa[1]);
-                            if (self.class_data(a1).known_zeros & low_m) == low_m {
-                                self.emit(108, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, a0, k)));
-                            } else if matches!(*an, ENode::Op { op: SuperOp::Add, .. })
-                                && (self.class_data(a0).known_zeros & low_m) == low_m
-                            {
-                                self.emit(108, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, a1, k)));
+                            if matches!(bop, SuperOp::Add | SuperOp::Sub) {
+                                let hi = 64 - k.leading_zeros();
+                                let low_m = if hi >= 64 { u64::MAX } else { (1u64 << hi) - 1 };
+                                if (self.class_data(a1).known_zeros & low_m) == low_m {
+                                    self.emit(108, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, a0, k)));
+                                } else if bop == SuperOp::Add
+                                    && (self.class_data(a0).known_zeros & low_m) == low_m
+                                {
+                                    self.emit(108, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, a1, k)));
+                                }
+                            }
+                            if low_mask_width(k, bits).is_some() {
+                                for xn in self.nodes_of(a0) {
+                                    if let ENode::Op { op: SuperOp::AndImm, args: xa, imm: k2, .. } = *xn
+                                        && (k2 & k) == k
+                                    {
+                                        self.emit(268, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Binary(bop, RefId::Class(self.find_const(xa[0])), RefId::Class(a1)),
+                                            BuildStep::UnaryImm(SuperOp::AndImm, RefId::Temp(0), k),
+                                        ]));
+                                    }
+                                }
+                                for yn in self.nodes_of(a1) {
+                                    if let ENode::Op { op: SuperOp::AndImm, args: ya, imm: k2, .. } = *yn
+                                        && (k2 & k) == k
+                                    {
+                                        self.emit(268, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Binary(bop, RefId::Class(a0), RefId::Class(self.find_const(ya[0]))),
+                                            BuildStep::UnaryImm(SuperOp::AndImm, RefId::Temp(0), k),
+                                        ]));
+                                    }
+                                }
+                            }
+                        }
+                        // Demanded-bits through shifted ALU: `AddLsl/SubLsl/OrLsl/XorLsl(x, y, s) & k == x & k` when `k < (1 << s)`!
+                        ENode::Op {
+                            op: SuperOp::AddLsl | SuperOp::SubLsl | SuperOp::OrLsl | SuperOp::XorLsl,
+                            args: aa,
+                            imm: s_raw,
+                            ..
+                        } if k != 0 => {
+                            let s = (s_raw as u32) & sm;
+                            if s > 0 && (k >> s) == 0 {
+                                self.emit(108, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, self.find_const(aa[0]), k)));
                             }
                         }
                         _ => {}
@@ -4103,6 +4264,61 @@ impl EGraph {
                                 self.emit(177, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Ubfx, a1, lsb, fw)));
                             }
                         }
+                        // Wave 88 Rule 263: `Ubfx(LShrImm(x, s1), lsb, fw) -> Ubfx(x, s1 + lsb, fw)` &
+                        // `Ubfx(ShlImm(x, s1), lsb, fw) -> Ubfx(x, lsb - s1, fw)` & nested `Ubfx(Ubfx(..))`!
+                        ENode::Op { op: SuperOp::LShrImm, args: aa, imm: s1_raw, .. } => {
+                            let s1 = (s1_raw as u32) & sm;
+                            if s1 + lsb + fw <= bits {
+                                self.emit(263, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Ubfx, self.find_const(aa[0]), s1 + lsb, fw)));
+                            }
+                        }
+                        ENode::Op { op: SuperOp::ShlImm, args: aa, imm: s1_raw, .. } => {
+                            let s1 = (s1_raw as u32) & sm;
+                            if lsb >= s1 {
+                                self.emit(263, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Ubfx, self.find_const(aa[0]), lsb - s1, fw)));
+                            }
+                        }
+                        ENode::Op { op: SuperOp::Ubfx, args: aa, imm: bf1, .. } => {
+                            let lsb1 = ((bf1 & 63) as u32).min(bits - 1);
+                            let fw1 = (((bf1 >> 8) & 63) as u32).clamp(1, bits - lsb1);
+                            if lsb >= fw1 {
+                                self.emit(263, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(0)));
+                            } else if lsb + fw <= fw1 {
+                                self.emit(263, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Ubfx, self.find_const(aa[0]), lsb1 + lsb, fw)));
+                            } else {
+                                self.emit(263, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Ubfx, self.find_const(aa[0]), lsb1 + lsb, fw1 - lsb)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            SuperOp::Sbfx => {
+                let lsb = ((imm & 63) as u32).min(bits - 1);
+                let fw = (((imm >> 8) & 63) as u32).clamp(1, bits - lsb);
+                for an in self.nodes_of(a) {
+                    match *an {
+                        // Wave 88 Rule 263: `Sbfx(AShrImm(x, s1), lsb, fw) -> Sbfx(x, s1 + lsb, fw)` &
+                        // `Sbfx(ShlImm(x, s1), lsb, fw) -> Sbfx(x, lsb - s1, fw)` & nested `Sbfx(Sbfx(..))`!
+                        ENode::Op { op: SuperOp::AShrImm, args: aa, imm: s1_raw, .. } => {
+                            let s1 = (s1_raw as u32) & sm;
+                            if s1 + lsb + fw <= bits {
+                                self.emit(263, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Sbfx, self.find_const(aa[0]), s1 + lsb, fw)));
+                            }
+                        }
+                        ENode::Op { op: SuperOp::ShlImm, args: aa, imm: s1_raw, .. } => {
+                            let s1 = (s1_raw as u32) & sm;
+                            if lsb >= s1 {
+                                self.emit(263, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Sbfx, self.find_const(aa[0]), lsb - s1, fw)));
+                            }
+                        }
+                        ENode::Op { op: SuperOp::Sbfx, args: aa, imm: bf1, .. } => {
+                            let lsb1 = ((bf1 & 63) as u32).min(bits - 1);
+                            let fw1 = (((bf1 >> 8) & 63) as u32).clamp(1, bits - lsb1);
+                            if lsb + fw <= fw1 {
+                                self.emit(263, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Sbfx, self.find_const(aa[0]), lsb1 + lsb, fw)));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -4265,6 +4481,10 @@ impl EGraph {
                                     BuildStep::UnaryImm(SuperOp::SubImm, RefId::Temp(0), shifted_c),
                                 ]));
                             }
+                            // Wave 88 Rule 262: `AddLsl(a, -b, s) -> SubLsl(a, b, s)`!
+                            ENode::Op { op: SuperOp::Neg, args: ba, .. } => {
+                                self.emit(262, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary_imm(SuperOp::SubLsl, a, self.find_const(ba[0]), s as u64)));
+                            }
                             _ => {}
                         }
                     }
@@ -4282,12 +4502,72 @@ impl EGraph {
                     }
                 }
             }
-            SuperOp::AddLsr | SuperOp::AddAsr => {
+            SuperOp::AddLsr => {
+                let s = (imm as u32) & sm;
+                if s == 0 {
+                    self.emit(183, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Add, a, b)));
+                } else {
+                    if let Some(k) = self.const_u64(b) {
+                        self.emit(262, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AddImm, a, (k & mask) >> s)));
+                    }
+                    for bn in self.nodes_of(b) {
+                        if let ENode::Op { op: SuperOp::LShrImm, args: ba, imm: t_raw, .. } = *bn {
+                            let t = (t_raw as u32) & sm;
+                            if s + t < bits {
+                                self.emit(262, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary_imm(SuperOp::AddLsr, a, self.find_const(ba[0]), (s + t) as u64)));
+                            }
+                        }
+                    }
+                }
+            }
+            SuperOp::AddAsr => {
                 if ((imm as u32) & sm) == 0 {
                     self.emit(183, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Add, a, b)));
                 }
             }
-            SuperOp::SubLsl | SuperOp::SubLsr | SuperOp::SubAsr => {
+            SuperOp::SubLsl => {
+                let s = (imm as u32) & sm;
+                if s == 0 {
+                    self.emit(183, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Sub, a, b)));
+                } else {
+                    if let Some(k) = self.const_u64(b) {
+                        self.emit(262, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::SubImm, a, k.wrapping_shl(s) & mask)));
+                    }
+                    for bn in self.nodes_of(b) {
+                        match *bn {
+                            ENode::Op { op: SuperOp::ShlImm, args: ba, imm: t_raw, .. } => {
+                                let t = (t_raw as u32) & sm;
+                                if s + t < bits {
+                                    self.emit(262, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary_imm(SuperOp::SubLsl, a, self.find_const(ba[0]), (s + t) as u64)));
+                                }
+                            }
+                            ENode::Op { op: SuperOp::Neg, args: ba, .. } => {
+                                self.emit(262, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary_imm(SuperOp::AddLsl, a, self.find_const(ba[0]), s as u64)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            SuperOp::SubLsr => {
+                let s = (imm as u32) & sm;
+                if s == 0 {
+                    self.emit(183, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Sub, a, b)));
+                } else {
+                    if let Some(k) = self.const_u64(b) {
+                        self.emit(262, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::SubImm, a, (k & mask) >> s)));
+                    }
+                    for bn in self.nodes_of(b) {
+                        if let ENode::Op { op: SuperOp::LShrImm, args: ba, imm: t_raw, .. } = *bn {
+                            let t = (t_raw as u32) & sm;
+                            if s + t < bits {
+                                self.emit(262, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary_imm(SuperOp::SubLsr, a, self.find_const(ba[0]), (s + t) as u64)));
+                            }
+                        }
+                    }
+                }
+            }
+            SuperOp::SubAsr => {
                 if ((imm as u32) & sm) == 0 {
                     self.emit(183, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Sub, a, b)));
                 }
@@ -4319,6 +4599,80 @@ impl EGraph {
                     self.emit(143, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpEq0, a)));
                 } else if let Some(0) = self.const_u64(a) {
                     self.emit(143, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpEq0, b)));
+                } else {
+                    // Single-bit equality + Wave 88 Rule 264 2-input ICmp fusion:
+                    // `(x + k1) == k2 -> x == (k2 - k1)`, `(x - k1) == k2 -> x == (k2 + k1)`, `(x ^ k1) == k2 -> x == (k1 ^ k2)`,
+                    // `(x + y) == x -> y == 0`, `(x - y) == x -> y == 0`, `(x ^ y) == x -> y == 0`, `(!x == !y) / (-x == -y) -> x == y`!
+                    for (lhs, rhs) in [(a, b), (b, a)] {
+                        if let Some(kc) = self.const_u64(rhs) {
+                            let is_pow2 = kc.is_power_of_two();
+                            let s = kc.trailing_zeros();
+                            for ln in self.nodes_of(lhs) {
+                                match *ln {
+                                    ENode::Op { op: SuperOp::AndImm, args: la, imm: m_raw, .. }
+                                        if is_pow2 && (m_raw & mask) == kc =>
+                                    {
+                                        let x = self.find_const(la[0]);
+                                        if s == 0 {
+                                            self.emit(259, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, x, 1)));
+                                        } else if s < bits {
+                                            self.emit(259, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Ubfx, x, s, 1)));
+                                        }
+                                    }
+                                    ENode::Op { op: SuperOp::AddImm, args: la, imm: k1, .. } => {
+                                        let diff = kc.wrapping_sub(k1) & mask;
+                                        self.emit(264, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const(diff),
+                                            BuildStep::Binary(SuperOp::ICmpEq, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                    ENode::Op { op: SuperOp::SubImm, args: la, imm: k1, .. } => {
+                                        let sum = kc.wrapping_add(k1) & mask;
+                                        self.emit(264, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const(sum),
+                                            BuildStep::Binary(SuperOp::ICmpEq, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                    ENode::Op { op: SuperOp::XorImm, args: la, imm: k1, .. } => {
+                                        let xr = (kc ^ k1) & mask;
+                                        self.emit(264, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const(xr),
+                                            BuildStep::Binary(SuperOp::ICmpEq, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else {
+                            for ln in self.nodes_of(lhs) {
+                                match *ln {
+                                    ENode::Op { op: SuperOp::Add | SuperOp::Xor, args: la, .. } => {
+                                        let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                        if l0 == rhs {
+                                            self.emit(264, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpEq0, l1)));
+                                        } else if l1 == rhs {
+                                            self.emit(264, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpEq0, l0)));
+                                        }
+                                    }
+                                    ENode::Op { op: SuperOp::Sub, args: la, .. } if self.find_const(la[0]) == rhs => {
+                                        self.emit(264, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpEq0, self.find_const(la[1]))));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    for an in self.nodes_of(a) {
+                        for bn in self.nodes_of(b) {
+                            match (*an, *bn) {
+                                (ENode::Op { op: SuperOp::Not, args: aa, .. }, ENode::Op { op: SuperOp::Not, args: ba, .. })
+                                | (ENode::Op { op: SuperOp::Neg, args: aa, .. }, ENode::Op { op: SuperOp::Neg, args: ba, .. }) => {
+                                    self.emit(264, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpEq, self.find_const(aa[0]), self.find_const(ba[0]))));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
             SuperOp::ICmpNe => {
@@ -4371,6 +4725,50 @@ impl EGraph {
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                } else {
+                    // Wave 88 Rule 264: `(x + k1) != k2 -> x != (k2 - k1)`, `(x - k1) != k2 -> x != (k2 + k1)`,
+                    // `(x ^ k1) != k2 -> x != (k1 ^ k2)`, `(!x != !y) / (-x != -y) -> x != y`!
+                    for (lhs, rhs) in [(a, b), (b, a)] {
+                        if let Some(kc) = self.const_u64(rhs) {
+                            for ln in self.nodes_of(lhs) {
+                                match *ln {
+                                    ENode::Op { op: SuperOp::AddImm, args: la, imm: k1, .. } => {
+                                        let diff = kc.wrapping_sub(k1) & mask;
+                                        self.emit(264, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const(diff),
+                                            BuildStep::Binary(SuperOp::ICmpNe, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                    ENode::Op { op: SuperOp::SubImm, args: la, imm: k1, .. } => {
+                                        let sum = kc.wrapping_add(k1) & mask;
+                                        self.emit(264, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const(sum),
+                                            BuildStep::Binary(SuperOp::ICmpNe, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                    ENode::Op { op: SuperOp::XorImm, args: la, imm: k1, .. } => {
+                                        let xr = (kc ^ k1) & mask;
+                                        self.emit(264, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const(xr),
+                                            BuildStep::Binary(SuperOp::ICmpNe, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    for an in self.nodes_of(a) {
+                        for bn in self.nodes_of(b) {
+                            match (*an, *bn) {
+                                (ENode::Op { op: SuperOp::Not, args: aa, .. }, ENode::Op { op: SuperOp::Not, args: ba, .. })
+                                | (ENode::Op { op: SuperOp::Neg, args: aa, .. }, ENode::Op { op: SuperOp::Neg, args: ba, .. }) => {
+                                    self.emit(264, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpNe, self.find_const(aa[0]), self.find_const(ba[0]))));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -4576,6 +4974,18 @@ impl EGraph {
                         ENode::Op { op: SuperOp::ICmpSLe, args: aa, .. } => {
                             self.emit(236, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpSLt, self.find_const(aa[1]), self.find_const(aa[0]))));
                         }
+                        // `ICmpEq0(Ubfx(x, s, 1)) -> ICmpEq0(AndImm(x, 1 << s))` (fuses straight into ARM64 `tst`/`tbz`!)
+                        ENode::Op { op: SuperOp::Ubfx, args: aa, imm: bf, .. } => {
+                            let lsb = ((bf & 63) as u32).min(bits - 1);
+                            let fw = (((bf >> 8) & 63) as u32).clamp(1, bits - lsb);
+                            if fw == 1 && lsb > 0 && lsb < bits {
+                                let x = self.find_const(aa[0]);
+                                self.emit(259, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::UnaryImm(SuperOp::AndImm, RefId::Class(x), (1u64 << lsb) & mask),
+                                    BuildStep::Unary(SuperOp::ICmpEq0, RefId::Temp(0)),
+                                ]));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -4625,6 +5035,24 @@ impl EGraph {
                             cid,
                             Action::AddNode(ENode::unary_imm(SuperOp::SubImm, a, 1)),
                         );
+                    }
+                }
+                // Wave 88 Rule 264: redundant select over equality (`(x == y) ? x : y -> y`, `(x != y) ? x : y -> x`)!
+                for an in self.nodes_of(a) {
+                    match *an {
+                        ENode::Op { op: SuperOp::ICmpEq, args: aa, .. } => {
+                            let (a0, a1) = (self.find_const(aa[0]), self.find_const(aa[1]));
+                            if (a0 == b && a1 == c) || (a0 == c && a1 == b) {
+                                self.emit(264, iter, cfg, hits, out, cid, Action::UnionClass(c));
+                            }
+                        }
+                        ENode::Op { op: SuperOp::ICmpNe, args: aa, .. } => {
+                            let (a0, a1) = (self.find_const(aa[0]), self.find_const(aa[1]));
+                            if (a0 == b && a1 == c) || (a0 == c && a1 == b) {
+                                self.emit(264, iter, cfg, hits, out, cid, Action::UnionClass(b));
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 // Fuse CSel -> CSInc / CSInv / CSNeg + boolean arithmetic/bitwise idioms + nested CSel collapse!
@@ -4752,16 +5180,33 @@ impl EGraph {
                                         BuildStep::Binary(SuperOp::Add, RefId::Class(b), RefId::Temp(0)),
                                     ]));
                                 }
+                            } else if x == b && k > 1 && k.is_power_of_two() {
+                                // Wave 93 Rule 270: mirrored `slice::Iter` stride advance
+                                // `CSel(cond, b, b + 2^s) -> AddLsl(b, ICmpEq0(cond), s)`!
+                                let s = k.trailing_zeros() as u64;
+                                self.emit(270, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::Unary(SuperOp::ICmpEq0, RefId::Class(a)),
+                                    BuildStep::BinaryImm(SuperOp::AddLsl, RefId::Class(b), RefId::Temp(0), s),
+                                ]));
                             }
                         }
                         ENode::Op { op: SuperOp::SubImm, args: ca, imm: k_raw, .. } => {
                             let x = self.find_const(ca[0]);
                             let k = k_raw & mask;
-                            if k == 1 && x == b {
-                                self.emit(228, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
-                                    BuildStep::Unary(SuperOp::ICmpEq0, RefId::Class(a)),
-                                    BuildStep::Binary(SuperOp::Sub, RefId::Class(b), RefId::Temp(0)),
-                                ]));
+                            if x == b {
+                                if k == 1 {
+                                    self.emit(228, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::Unary(SuperOp::ICmpEq0, RefId::Class(a)),
+                                        BuildStep::Binary(SuperOp::Sub, RefId::Class(b), RefId::Temp(0)),
+                                    ]));
+                                } else if k > 1 && k.is_power_of_two() {
+                                    // Wave 93 Rule 270: `CSel(cond, b, b - 2^s) -> SubLsl(b, ICmpEq0(cond), s)`!
+                                    let s = k.trailing_zeros() as u64;
+                                    self.emit(270, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::Unary(SuperOp::ICmpEq0, RefId::Class(a)),
+                                        BuildStep::BinaryImm(SuperOp::SubLsl, RefId::Class(b), RefId::Temp(0), s),
+                                    ]));
+                                }
                             }
                         }
                         ENode::Op { op: SuperOp::Not, args: ca, .. } => {
@@ -4896,19 +5341,73 @@ impl EGraph {
                                 }
                             }
                         }
+                        // `CSel(Ubfx(x, s, 1), b, c) -> CSel(AndImm(x, 1 << s), b, c)` (fuses straight into ARM64 `tst + csel`!)
+                        ENode::Op { op: SuperOp::Ubfx, args: aa, imm: bf, .. } => {
+                            let lsb = ((bf & 63) as u32).min(bits - 1);
+                            let fw = (((bf >> 8) & 63) as u32).clamp(1, bits - lsb);
+                            if fw == 1 && lsb > 0 && lsb < bits {
+                                let x = self.find_const(aa[0]);
+                                self.emit(259, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::UnaryImm(SuperOp::AndImm, RefId::Class(x), (1u64 << lsb) & mask),
+                                    BuildStep::Ternary(SuperOp::CSel, RefId::Temp(0), RefId::Class(b), RefId::Class(c)),
+                                ]));
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
-            SuperOp::CSNeg => {
-                // CSNeg(ICmpSGe0(x), x, x) = Abs(x)
-                if b == c {
+            SuperOp::CSInc | SuperOp::CSInv | SuperOp::CSNeg => {
+                if op == SuperOp::CSNeg && b == c {
+                    // CSNeg(ICmpSGe0(x), x, x) = Abs(x)
                     for an in self.nodes_of(a) {
                         if let ENode::Op { op: SuperOp::ICmpSGe0, args: aa, .. } = *an
                             && self.find_const(aa[0]) == b
                         {
                             self.emit(152, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::Abs, b)));
                         }
+                    }
+                }
+                if let Some(0) = self.const_u64(a) {
+                    let fallback = match op {
+                        SuperOp::CSInc => ENode::unary_imm(SuperOp::AddImm, c, 1),
+                        SuperOp::CSInv => ENode::unary(SuperOp::Not, c),
+                        SuperOp::CSNeg => ENode::unary(SuperOp::Neg, c),
+                        _ => unreachable!(),
+                    };
+                    self.emit(260, iter, cfg, hits, out, cid, Action::AddNode(fallback));
+                } else if da.is_non_zero() {
+                    self.emit(260, iter, cfg, hits, out, cid, Action::UnionClass(b));
+                } else if op == SuperOp::CSInc && self.const_u64(b) == Some(0) && self.const_u64(c) == Some(0) {
+                    self.emit(260, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpEq0, a)));
+                } else if op == SuperOp::CSInv && self.const_u64(b) == Some(0) && self.const_u64(c) == Some(mask) {
+                    self.emit(260, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(0)));
+                } else if op == SuperOp::CSNeg && self.const_u64(b) == Some(0) && self.const_u64(c) == Some(0) {
+                    self.emit(260, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(0)));
+                }
+                // Strip redundant `ICmpNe(x, 0)` and fold `Ubfx(x, s, 1) -> AndImm(x, 1 << s)` feeding `CSInc`/`CSInv`/`CSNeg`!
+                for an in self.nodes_of(a) {
+                    match *an {
+                        ENode::Op { op: SuperOp::ICmpNe, args: aa, .. } => {
+                            let (a0, a1) = (self.find_const(aa[0]), self.find_const(aa[1]));
+                            if self.const_u64(a1) == Some(0) {
+                                self.emit(260, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(op, a0, b, c)));
+                            } else if self.const_u64(a0) == Some(0) {
+                                self.emit(260, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(op, a1, b, c)));
+                            }
+                        }
+                        ENode::Op { op: SuperOp::Ubfx, args: aa, imm: bf, .. } => {
+                            let lsb = ((bf & 63) as u32).min(bits - 1);
+                            let fw = (((bf >> 8) & 63) as u32).clamp(1, bits - lsb);
+                            if fw == 1 && lsb > 0 && lsb < bits {
+                                let x = self.find_const(aa[0]);
+                                self.emit(260, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::UnaryImm(SuperOp::AndImm, RefId::Class(x), (1u64 << lsb) & mask),
+                                    BuildStep::Ternary(op, RefId::Temp(0), RefId::Class(b), RefId::Class(c)),
+                                ]));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -5285,14 +5784,65 @@ impl EGraph {
                     self.emit(215, iter, cfg, hits, out, cid, Action::UnionClass(a));
                 }
                 for (x, y) in [(a, b), (b, a)] {
+                    let cx = self.const_v128(x);
                     for yn in self.nodes_of(y) {
-                        if let ENode::Op { op: SuperOp::VecNot, args: ya, .. } = *yn {
-                            let z = self.find_const(ya[0]);
-                            if z == x {
-                                self.emit(216, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst_vec(0, 0)));
-                            } else {
-                                self.emit(217, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::VecBic, x, z)));
+                        match *yn {
+                            ENode::Op { op: SuperOp::VecNot, args: ya, .. } => {
+                                let z = self.find_const(ya[0]);
+                                if z == x {
+                                    self.emit(216, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst_vec(0, 0)));
+                                } else {
+                                    self.emit(217, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::VecBic, x, z)));
+                                }
                             }
+                            // Wave 93 Rule 266: NEON Boolean absorption `x & (x | z) == x`!
+                            ENode::Op { op: SuperOp::VecOr, args: ya, .. } => {
+                                let (y0, y1) = (self.find_const(ya[0]), self.find_const(ya[1]));
+                                if y0 == x || y1 == x {
+                                    self.emit(266, iter, cfg, hits, out, cid, Action::UnionClass(x));
+                                }
+                            }
+                            // Wave 93 Rule 266: `VecAnd(VecAnd(u, K1), K2) -> VecAnd(u, K1 & K2)` (collapses double hashbrown masks!).
+                            ENode::Op { op: SuperOp::VecAnd, args: ya, .. } => {
+                                if let Some(k2) = cx {
+                                    let (y0, y1) = (self.find_const(ya[0]), self.find_const(ya[1]));
+                                    for (u, kc) in [(y0, y1), (y1, y0)] {
+                                        if let Some(k1) = self.const_v128(kc) {
+                                            self.emit(266, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                                BuildStep::ConstVec(k1.lo & k2.lo, k1.hi & k2.hi),
+                                                BuildStep::Binary(SuperOp::VecAnd, RefId::Class(u), RefId::Temp(0)),
+                                            ]));
+                                        }
+                                    }
+                                }
+                            }
+                            // Wave 93 Rule 266: `VecAnd(VecBic(u, K1), K2) -> VecAnd(u, K2 & !K1)`.
+                            ENode::Op { op: SuperOp::VecBic, args: ya, .. } => {
+                                if let Some(k2) = cx
+                                    && let Some(k1) = self.const_v128(self.find_const(ya[1]))
+                                {
+                                    self.emit(266, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::ConstVec(k2.lo & !k1.lo, k2.hi & !k1.hi),
+                                        BuildStep::Binary(SuperOp::VecAnd, RefId::Class(self.find_const(ya[0])), RefId::Temp(0)),
+                                    ]));
+                                }
+                            }
+                            // Wave 93 Rule 267: `VecAnd(VecXor(u, K), M) -> VecAnd(u, M)` when `K & M == 0`
+                            // (kills dead low-bit tag XORs before `0x80` sign extraction in hashbrown NEON!).
+                            ENode::Op { op: SuperOp::VecXor, args: ya, .. } => {
+                                if let Some(m) = cx {
+                                    let (y0, y1) = (self.find_const(ya[0]), self.find_const(ya[1]));
+                                    for (u, kc) in [(y0, y1), (y1, y0)] {
+                                        if let Some(k) = self.const_v128(kc)
+                                            && (k.lo & m.lo) == 0
+                                            && (k.hi & m.hi) == 0
+                                        {
+                                            self.emit(267, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::VecAnd, u, x)));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -5307,23 +5857,59 @@ impl EGraph {
                 } else if ca == Some(Val128::ALL_ONES) || cb == Some(Val128::ALL_ONES) {
                     self.emit(220, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst_vec(u64::MAX, u64::MAX)));
                 }
-                // NEON `vbsl` fusion & consensus: `(m & b) | VecBic(c, m) -> VecBsl(m, b, c)` and `(p & q) | VecBic(p, q) -> p`!
+                // NEON `vbsl` fusion, consensus, Boolean absorption & constant-mask associativity!
                 for (l, r) in [(a, b), (b, a)] {
+                    let cr = self.const_v128(r);
                     for ln in self.nodes_of(l) {
-                        if let ENode::Op { op: SuperOp::VecAnd, args: la, .. } = *ln {
-                            let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
-                            for rn in self.nodes_of(r) {
-                                if let ENode::Op { op: SuperOp::VecBic, args: ra, .. } = *rn {
-                                    let (rc_val, rm) = (self.find_const(ra[0]), self.find_const(ra[1]));
-                                    if (l0 == rc_val && l1 == rm) || (l1 == rc_val && l0 == rm) {
-                                        self.emit(221, iter, cfg, hits, out, cid, Action::UnionClass(rc_val));
-                                    } else if l0 == rm {
-                                        self.emit(221, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, rm, l1, rc_val)));
-                                    } else if l1 == rm {
-                                        self.emit(221, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, rm, l0, rc_val)));
+                        match *ln {
+                            ENode::Op { op: SuperOp::VecAnd, args: la, .. } => {
+                                let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                // Wave 93 Rule 266: NEON Boolean absorption `r | (r & z) == r`!
+                                if l0 == r || l1 == r {
+                                    self.emit(266, iter, cfg, hits, out, cid, Action::UnionClass(r));
+                                }
+                                for rn in self.nodes_of(r) {
+                                    if let ENode::Op { op: SuperOp::VecBic, args: ra, .. } = *rn {
+                                        let (rc_val, rm) = (self.find_const(ra[0]), self.find_const(ra[1]));
+                                        if (l0 == rc_val && l1 == rm) || (l1 == rc_val && l0 == rm) {
+                                            self.emit(221, iter, cfg, hits, out, cid, Action::UnionClass(rc_val));
+                                        } else if l0 == rm {
+                                            self.emit(221, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, rm, l1, rc_val)));
+                                        } else if l1 == rm {
+                                            self.emit(221, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, rm, l0, rc_val)));
+                                        }
                                     }
                                 }
                             }
+                            // Wave 93 Rule 266: `VecOr(VecOr(u, K1), K2) -> VecOr(u, K1 | K2)`.
+                            ENode::Op { op: SuperOp::VecOr, args: la, .. } => {
+                                if let Some(k2) = cr {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    for (u, kc) in [(l0, l1), (l1, l0)] {
+                                        if let Some(k1) = self.const_v128(kc) {
+                                            self.emit(266, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                                BuildStep::ConstVec(k1.lo | k2.lo, k1.hi | k2.hi),
+                                                BuildStep::Binary(SuperOp::VecOr, RefId::Class(u), RefId::Temp(0)),
+                                            ]));
+                                        }
+                                    }
+                                }
+                            }
+                            // Wave 93 Rule 267: `VecOr(VecXor(u, K), M) -> VecOr(u, M)` when `(K & !M) == 0`.
+                            ENode::Op { op: SuperOp::VecXor, args: la, .. } => {
+                                if let Some(m) = cr {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    for (u, kc) in [(l0, l1), (l1, l0)] {
+                                        if let Some(k) = self.const_v128(kc)
+                                            && (k.lo & !m.lo) == 0
+                                            && (k.hi & !m.hi) == 0
+                                        {
+                                            self.emit(267, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::VecOr, u, r)));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -5341,15 +5927,31 @@ impl EGraph {
                     self.emit(224, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::VecNot, a)));
                 }
                 for (x, y) in [(a, b), (b, a)] {
+                    let cx = self.const_v128(x);
                     for yn in self.nodes_of(y) {
                         match *yn {
-                            // Apple Silicon 1-cycle `eor3`: `(p ^ q) ^ x -> VecEor3(p, q, x)` + cancellation!
+                            // Apple Silicon 1-cycle `eor3`: `(p ^ q) ^ x -> VecEor3(p, q, x)` + cancellation + const folding!
                             ENode::Op { op: SuperOp::VecXor, args: ya, .. } => {
                                 let (p, q) = (self.find_const(ya[0]), self.find_const(ya[1]));
                                 if p == x {
                                     self.emit(225, iter, cfg, hits, out, cid, Action::UnionClass(q));
                                 } else if q == x {
                                     self.emit(225, iter, cfg, hits, out, cid, Action::UnionClass(p));
+                                } else if let Some(k2) = cx {
+                                    // Wave 93 Rule 267: `VecXor(VecXor(u, K1), K2) -> VecXor(u, K1 ^ K2)`!
+                                    if let Some(k1) = self.const_v128(q) {
+                                        self.emit(267, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::ConstVec(k1.lo ^ k2.lo, k1.hi ^ k2.hi),
+                                            BuildStep::Binary(SuperOp::VecXor, RefId::Class(p), RefId::Temp(0)),
+                                        ]));
+                                    } else if let Some(k1) = self.const_v128(p) {
+                                        self.emit(267, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::ConstVec(k1.lo ^ k2.lo, k1.hi ^ k2.hi),
+                                            BuildStep::Binary(SuperOp::VecXor, RefId::Class(q), RefId::Temp(0)),
+                                        ]));
+                                    } else {
+                                        self.emit(226, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecEor3, p, q, x)));
+                                    }
                                 } else {
                                     self.emit(226, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecEor3, p, q, x)));
                                 }
@@ -5420,6 +6022,33 @@ impl EGraph {
                         self.emit(231, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::VecAnd, a, self.find_const(ba[0]))));
                     }
                 }
+                // Wave 93 Rule 266: `VecBic(VecAnd(u, K1), K2) -> VecAnd(u, K1 & !K2)` & `VecBic(VecBic(u, K1), K2) -> VecBic(u, K1 | K2)`.
+                if let Some(k2) = cb {
+                    for an in self.nodes_of(a) {
+                        match *an {
+                            ENode::Op { op: SuperOp::VecAnd, args: aa, .. } => {
+                                let (a0, a1) = (self.find_const(aa[0]), self.find_const(aa[1]));
+                                for (u, kc) in [(a0, a1), (a1, a0)] {
+                                    if let Some(k1) = self.const_v128(kc) {
+                                        self.emit(266, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::ConstVec(k1.lo & !k2.lo, k1.hi & !k2.hi),
+                                            BuildStep::Binary(SuperOp::VecAnd, RefId::Class(u), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                }
+                            }
+                            ENode::Op { op: SuperOp::VecBic, args: aa, .. } => {
+                                if let Some(k1) = self.const_v128(self.find_const(aa[1])) {
+                                    self.emit(266, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::ConstVec(k1.lo | k2.lo, k1.hi | k2.hi),
+                                        BuildStep::Binary(SuperOp::VecBic, RefId::Class(self.find_const(aa[0])), RefId::Temp(0)),
+                                    ]));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             SuperOp::VecEor3 => {
                 if a == b {
@@ -5457,17 +6086,32 @@ impl EGraph {
                     self.emit(233, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::VecAnd, a, b)));
                 }
                 for bn in self.nodes_of(b) {
-                    if let ENode::Op { op: SuperOp::VecBsl, args: ba, .. } = *bn
-                        && self.find_const(ba[0]) == a
-                    {
-                        self.emit(234, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, a, self.find_const(ba[1]), c)));
+                    match *bn {
+                        ENode::Op { op: SuperOp::VecBsl, args: ba, .. } if self.find_const(ba[0]) == a => {
+                            self.emit(234, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, a, self.find_const(ba[1]), c)));
+                        }
+                        // Wave 93 Rule 267: `VecBsl(m, VecAnd(m, x), y) -> VecBsl(m, x, y)`.
+                        ENode::Op { op: SuperOp::VecAnd, args: ba, .. } => {
+                            let (b0, b1) = (self.find_const(ba[0]), self.find_const(ba[1]));
+                            if b0 == a {
+                                self.emit(267, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, a, b1, c)));
+                            } else if b1 == a {
+                                self.emit(267, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, a, b0, c)));
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 for cn in self.nodes_of(c) {
-                    if let ENode::Op { op: SuperOp::VecBsl, args: ca_args, .. } = *cn
-                        && self.find_const(ca_args[0]) == a
-                    {
-                        self.emit(234, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, a, b, self.find_const(ca_args[2]))));
+                    match *cn {
+                        ENode::Op { op: SuperOp::VecBsl, args: ca_args, .. } if self.find_const(ca_args[0]) == a => {
+                            self.emit(234, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, a, b, self.find_const(ca_args[2]))));
+                        }
+                        // Wave 93 Rule 267: `VecBsl(m, x, VecBic(y, m)) -> VecBsl(m, x, y)`.
+                        ENode::Op { op: SuperOp::VecBic, args: ca_args, .. } if self.find_const(ca_args[1]) == a => {
+                            self.emit(267, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::VecBsl, a, b, self.find_const(ca_args[0]))));
+                        }
+                        _ => {}
                     }
                 }
                 for an in self.nodes_of(a) {
@@ -5653,6 +6297,63 @@ impl EGraph {
             SuperOp::VecCmEq16B | SuperOp::VecCmEq4S => {
                 if a == b {
                     self.emit(241, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst_vec(u64::MAX, u64::MAX)));
+                }
+                // Wave 93 Rule 265 (`hashbrown` NEON tag-probe collapse):
+                // `VecCmEq*(VecXor(x, y), 0) -> VecCmEq*(x, y)`, `VecCmEq*(VecSub*(x, y), 0) -> VecCmEq*(x, y)`,
+                // `VecCmEq*(VecXor(x, K1), K2) -> VecCmEq*(x, K1 ^ K2)`,
+                // `VecCmEq*(VecAdd*(x, K1), K2) -> VecCmEq*(x, K2 - K1)`, `VecCmEq*(VecSub*(x, K1), K2) -> VecCmEq*(x, K2 + K1)`!
+                let (add_op, sub_op) = if op == SuperOp::VecCmEq16B {
+                    (SuperOp::VecAdd16B, SuperOp::VecSub16B)
+                } else {
+                    (SuperOp::VecAdd4S, SuperOp::VecSub4S)
+                };
+                for (lhs, rhs) in [(a, b), (b, a)] {
+                    if let Some(k2) = self.const_v128(rhs) {
+                        for ln in self.nodes_of(lhs) {
+                            match *ln {
+                                ENode::Op { op: SuperOp::VecXor, args: la, .. } => {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    if k2 == Val128::ZERO {
+                                        self.emit(265, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(op, l0, l1)));
+                                    } else {
+                                        for (u, kc) in [(l0, l1), (l1, l0)] {
+                                            if let Some(k1) = self.const_v128(kc) {
+                                                self.emit(265, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                                    BuildStep::ConstVec(k1.lo ^ k2.lo, k1.hi ^ k2.hi),
+                                                    BuildStep::Binary(op, RefId::Class(u), RefId::Temp(0)),
+                                                ]));
+                                            }
+                                        }
+                                    }
+                                }
+                                ENode::Op { op: lop, args: la, .. } if lop == sub_op => {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    if k2 == Val128::ZERO {
+                                        self.emit(265, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(op, l0, l1)));
+                                    } else if let Some(k1) = self.const_v128(l1) {
+                                        let folded = eval_super_inst(&SuperInst::binary(add_op, 0, 1), &[k2, k1], SuperType::V128);
+                                        self.emit(265, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::ConstVec(folded.lo, folded.hi),
+                                            BuildStep::Binary(op, RefId::Class(l0), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                }
+                                ENode::Op { op: lop, args: la, .. } if lop == add_op => {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    for (u, kc) in [(l0, l1), (l1, l0)] {
+                                        if let Some(k1) = self.const_v128(kc) {
+                                            let folded = eval_super_inst(&SuperInst::binary(sub_op, 0, 1), &[k2, k1], SuperType::V128);
+                                            self.emit(265, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                                BuildStep::ConstVec(folded.lo, folded.hi),
+                                                BuildStep::Binary(op, RefId::Class(u), RefId::Temp(0)),
+                                            ]));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
             SuperOp::VecCmGt4S | SuperOp::VecCmGt2D => {
@@ -7666,5 +8367,298 @@ mod tests {
         let (best_us, _) = optimize_prog(&ubfx_shr, AppleCostModel::SPEED, &cfg, &[]);
         assert_equiv_and_cheaper(&ubfx_shr, &best_us, "ubfx_shr_narrow");
         assert_eq!(best_us.insts, vec![SuperInst::bitfield(SuperOp::Ubfx, 0, 8, 8)]);
+    }
+
+    #[test]
+    fn wave87_csinc_csinv_csneg_and_bittest_rules() {
+        let cfg = SaturationCfg::deep(120);
+
+        // 1. `(x & 0x10) == 0x10 -> Ubfx(x, 4, 1)` (1-insn bitfield extract vs `and + cmp + cset`!)
+        let bt_eq = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::AndImm, 0, 0x10),
+                SuperInst::konst(0x10),
+                SuperInst::binary(SuperOp::ICmpEq, 1, 2),
+            ],
+            3,
+        );
+        let (best_bt, _) = optimize_prog(&bt_eq, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&bt_eq, &best_bt, "bittest_eq_bit");
+        assert_eq!(best_bt.insts, vec![SuperInst::bitfield(SuperOp::Ubfx, 0, 4, 1)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv(&bt_eq, &best_bt, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 2. `CSInc(ICmpNe(c, 0), a, b) -> CSInc(c, a, b)` (kills redundant compare against 0!)
+        let csinc_ne = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![
+                SuperInst::konst(0),
+                SuperInst::binary(SuperOp::ICmpNe, 0, 3),
+                SuperInst::ternary(SuperOp::CSInc, 4, 1, 2),
+            ],
+            5,
+        );
+        let (best_ci, _) = optimize_prog(&csinc_ne, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&csinc_ne, &best_ci, "csinc_strip_ne0");
+        assert_eq!(best_ci.insts, vec![SuperInst::ternary(SuperOp::CSInc, 0, 1, 2)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv(&csinc_ne, &best_ci, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 3. `CSel(c, a, !b) -> CSInv(c, a, b)` and `CSel(c, a, -b) -> CSNeg(c, a, b)`
+        let csinv_p = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![SuperInst::unary(SuperOp::Not, 2), SuperInst::ternary(SuperOp::CSel, 0, 1, 3)],
+            4,
+        );
+        let (best_inv, _) = optimize_prog(&csinv_p, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&csinv_p, &best_inv, "csel_not_to_csinv");
+        assert_eq!(best_inv.insts, vec![SuperInst::ternary(SuperOp::CSInv, 0, 1, 2)]);
+
+        let csneg_p = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![SuperInst::unary(SuperOp::Neg, 2), SuperInst::ternary(SuperOp::CSel, 0, 1, 3)],
+            4,
+        );
+        let (best_neg, _) = optimize_prog(&csneg_p, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&csneg_p, &best_neg, "csel_neg_to_csneg");
+        assert_eq!(best_neg.insts, vec![SuperInst::ternary(SuperOp::CSNeg, 0, 1, 2)]);
+    }
+
+    #[test]
+    fn wave88_madd_shifted_alu_bitfield_and_icmp_select_rules() {
+        let cfg = SaturationCfg::deep(120);
+
+        // 1. `MAdd(a, -b, c) -> MSub(a, b, c)` (eliminates `Neg`! Verified on 64-bit + formal SAT proof on 8-bit!)
+        let madd_neg = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![SuperInst::unary(SuperOp::Neg, 1), SuperInst::ternary(SuperOp::MAdd, 0, 3, 2)],
+            4,
+        );
+        let (best_mn, _) = optimize_prog(&madd_neg, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&madd_neg, &best_mn, "madd_neg_to_msub");
+        assert_eq!(best_mn.insts, vec![SuperInst::ternary(SuperOp::MSub, 0, 1, 2)]);
+        let madd_neg8 = SuperProg::new(
+            SuperType::I8,
+            3,
+            vec![SuperInst::unary(SuperOp::Neg, 1), SuperInst::ternary(SuperOp::MAdd, 0, 3, 2)],
+            4,
+        );
+        let (best_mn8, _) = optimize_prog(&madd_neg8, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_mn8.insts, vec![SuperInst::ternary(SuperOp::MSub, 0, 1, 2)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv(&madd_neg8, &best_mn8, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 2. `AddLsl(a, -b, 3) -> SubLsl(a, b, 3)` and `AddLsr(a, LShrImm(b, 2), 3) -> AddLsr(a, b, 5)`
+        let addlsl_neg = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![SuperInst::unary(SuperOp::Neg, 1), SuperInst::shifted(SuperOp::AddLsl, 0, 2, 3)],
+            3,
+        );
+        let (best_al, _) = optimize_prog(&addlsl_neg, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&addlsl_neg, &best_al, "addlsl_neg_to_sublsl");
+        assert_eq!(best_al.insts, vec![SuperInst::shifted(SuperOp::SubLsl, 0, 1, 3)]);
+
+        let addlsr_merge = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::LShrImm, 1, 2),
+                SuperInst::shifted(SuperOp::AddLsr, 0, 2, 3),
+            ],
+            3,
+        );
+        let (best_lsr, _) = optimize_prog(&addlsr_merge, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&addlsr_merge, &best_lsr, "addlsr_shift_merge");
+        assert_eq!(best_lsr.insts, vec![SuperInst::shifted(SuperOp::AddLsr, 0, 1, 5)]);
+
+        // 3. Nested `Ubfx(Ubfx(x, 8, 16), 4, 8) -> Ubfx(x, 12, 8)` and `Sbfx(AShrImm(x, 4), 4, 8) -> Sbfx(x, 8, 8)`
+        let ubfx_nest = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::bitfield(SuperOp::Ubfx, 0, 8, 16),
+                SuperInst::bitfield(SuperOp::Ubfx, 1, 4, 8),
+            ],
+            2,
+        );
+        let (best_un, _) = optimize_prog(&ubfx_nest, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&ubfx_nest, &best_un, "ubfx_nested_merge");
+        assert_eq!(best_un.insts, vec![SuperInst::bitfield(SuperOp::Ubfx, 0, 12, 8)]);
+
+        let sbfx_ashr = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::AShrImm, 0, 4),
+                SuperInst::bitfield(SuperOp::Sbfx, 1, 4, 8),
+            ],
+            2,
+        );
+        let (best_sb, _) = optimize_prog(&sbfx_ashr, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&sbfx_ashr, &best_sb, "sbfx_ashr_merge");
+        assert_eq!(best_sb.insts, vec![SuperInst::bitfield(SuperOp::Sbfx, 0, 8, 8)]);
+
+        // 4. 2-input `ICmp` / `CSel` fusion: `(x + 5) == 12 -> x == 7` and `(x == y) ? x : y -> y`!
+        let icmp_add = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::AddImm, 0, 5),
+                SuperInst::konst(12),
+                SuperInst::binary(SuperOp::ICmpEq, 1, 2),
+            ],
+            3,
+        );
+        let (best_ia, _) = optimize_prog(&icmp_add, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&icmp_add, &best_ia, "icmp_eq_addimm_fold");
+        assert_eq!(
+            crate::synth::prove_super_equiv(&icmp_add, &best_ia, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let csel_eq = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::ICmpEq, 0, 1),
+                SuperInst::ternary(SuperOp::CSel, 2, 0, 1),
+            ],
+            3,
+        );
+        let (best_ce, _) = optimize_prog(&csel_eq, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&csel_eq, &best_ce, "csel_icmp_eq_identity");
+        assert!(best_ce.insts.is_empty() && best_ce.out_reg == 1);
+    }
+
+    #[test]
+    fn wave93_neon_hashbrown_probe_and_slice_iter_stride_rules() {
+        let cfg = SaturationCfg::deep(120);
+
+        // 1. Rule 265 (`hashbrown` NEON tag match): `VecCmEq16B(VecXor(ctrl, h2), 0) -> VecCmEq16B(ctrl, h2)`!
+        let neon_tag = SuperProg::new(
+            SuperType::V128,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::VecXor, 0, 1),
+                SuperInst::konst_vec(0, 0),
+                SuperInst::binary(SuperOp::VecCmEq16B, 2, 3),
+            ],
+            4,
+        );
+        let (best_nt, _) = optimize_prog(&neon_tag, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&neon_tag, &best_nt, "neon_cmeq16b_xor_zero");
+        assert_eq!(best_nt.insts, vec![SuperInst::binary(SuperOp::VecCmEq16B, 0, 1)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv(&neon_tag, &best_nt, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 2. Rule 266 & 267 (`hashbrown` NEON sign-bit mask): `VecAnd(VecXor(x, 0x7F..), 0x80..) -> VecAnd(x, 0x80..)`
+        //    and `VecBsl(m, VecAnd(m, x), VecBic(y, m)) -> VecBsl(m, x, y)`!
+        let neon_dead_xor = SuperProg::new(
+            SuperType::V128,
+            1,
+            vec![
+                SuperInst::konst_vec(0x7F7F_7F7F_7F7F_7F7F, 0x7F7F_7F7F_7F7F_7F7F),
+                SuperInst::binary(SuperOp::VecXor, 0, 1),
+                SuperInst::konst_vec(0x8080_8080_8080_8080, 0x8080_8080_8080_8080),
+                SuperInst::binary(SuperOp::VecAnd, 2, 3),
+            ],
+            4,
+        );
+        let (best_dx, _) = optimize_prog(&neon_dead_xor, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&neon_dead_xor, &best_dx, "neon_dead_xor_before_mask");
+        assert_eq!(best_dx.insts.len(), 2, "must eliminate dead VecXor: {:?}", best_dx.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv(&neon_dead_xor, &best_dx, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let neon_bsl_clean = SuperProg::new(
+            SuperType::V128,
+            3,
+            vec![
+                SuperInst::binary(SuperOp::VecAnd, 0, 1),
+                SuperInst::binary(SuperOp::VecBic, 2, 0),
+                SuperInst::ternary(SuperOp::VecBsl, 0, 3, 4),
+            ],
+            5,
+        );
+        let (best_bsl, _) = optimize_prog(&neon_bsl_clean, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&neon_bsl_clean, &best_bsl, "neon_bsl_strip_redundant_masks");
+        assert_eq!(best_bsl.insts, vec![SuperInst::ternary(SuperOp::VecBsl, 0, 1, 2)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv(&neon_bsl_clean, &best_bsl, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 3. Rule 268 (`hashbrown` modular `bucket_mask`): `((pos & 0x3F) + stride) & 0x3F -> (pos + stride) & 0x3F`!
+        let probe_mod = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::AndImm, 0, 0x3F),
+                SuperInst::binary(SuperOp::Add, 2, 1),
+                SuperInst::reg_imm(SuperOp::AndImm, 3, 0x3F),
+            ],
+            4,
+        );
+        let (best_pm, _) = optimize_prog(&probe_mod, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&probe_mod, &best_pm, "hashbrown_modular_bucket_mask");
+        assert!(best_pm.insts.len() <= 2, "must strip redundant inner bucket mask: {:?}", best_pm.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv(&probe_mod, &best_pm, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 4. Rule 269 (`slice::Iter` pointer diff): `AddLsl(p, i, 3) - p -> ShlImm(i, 3)`!
+        let ptr_diff = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::shifted(SuperOp::AddLsl, 0, 1, 3),
+                SuperInst::binary(SuperOp::Sub, 2, 0),
+            ],
+            3,
+        );
+        let (best_pd, _) = optimize_prog(&ptr_diff, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&ptr_diff, &best_pd, "slice_iter_addlsl_sub_base");
+        assert_eq!(best_pd.insts, vec![SuperInst::reg_imm(SuperOp::ShlImm, 1, 3)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv(&ptr_diff, &best_pd, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 5. Rule 270 (mirrored `slice::Iter` stride advance): `CSel(ICmpEq(p, end), p, p + 8) -> AddLsl(p, ICmpNe(p, end), 3)`!
+        let iter_step = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::ICmpEq, 0, 1),
+                SuperInst::reg_imm(SuperOp::AddImm, 0, 8),
+                SuperInst::ternary(SuperOp::CSel, 2, 0, 3),
+            ],
+            4,
+        );
+        let (best_is, _) = optimize_prog(&iter_step, AppleCostModel::SPEED, &cfg, &[]);
+        assert_equiv_and_cheaper(&iter_step, &best_is, "slice_iter_mirrored_csel_addlsl");
+        assert_eq!(best_is.insts.len(), 2, "must collapse 3-op CSel into ICmpNe + AddLsl: {:?}", best_is.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv(&iter_step, &best_is, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
     }
 }

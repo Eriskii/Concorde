@@ -241,9 +241,9 @@ impl SymPlan {
 }
 
 /// Plans the symbol table of the functions `funcs` keeps (100% deterministic code order, smallest id per function).
-fn plan_symbols(m: &ModuleBuf, funcs: &Funcs) -> SymPlan {
+fn plan_symbols(m: &ModuleBuf, funcs: &Funcs, parallel: bool) -> SymPlan {
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs.min(m.names.len())];
-    plan_symbols_raw(&m.names, ffo, funcs, true)
+    plan_symbols_raw(&m.names, ffo, funcs, parallel)
 }
 
 fn plan_symbols_raw(names: &[Box<str>], ffo: &[u32], funcs: &Funcs, parallel: bool) -> SymPlan {
@@ -1060,28 +1060,70 @@ pub(crate) fn plan_image_with_far(
     may_be_far: bool,
     shape: &mut dyn FnMut(Shape, u64),
 ) -> ImagePlan {
+    plan_image_with_far_inner(m, ident, funcs, may_be_far, m.n_funcs >= 4096, shape)
+}
+
+fn plan_image_with_far_inner(
+    m: &ModuleBuf,
+    ident: &str,
+    funcs: Option<&Funcs>,
+    may_be_far: bool,
+    overlap_unwind: bool,
+    shape: &mut dyn FnMut(Shape, u64),
+) -> ImagePlan {
     assert!(ident.len() < IDENT_MAX);
     let mut regions = Vec::with_capacity(6);
     let mut patches = Vec::new();
     // Every function when the caller did not say which the image keeps (only looked for when needed).
     let all = (funcs.is_none() && (m.personality.is_some() || !m.names.is_empty())).then(|| Funcs::all(m));
     let fs = funcs.or(all.as_ref());
-    // Fixups first: its length is needed by the header.
-    let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    let sp = concorde_cpu::trace::span("image: imports, plan data");
-    let it = import_table(m);
-    let plan = plan_data(m, &it, fs);
-    fixups(m, &plan, &it, &mut wf);
-    drop(sp);
-    let fixups_len = wf.buf.len() as u32;
-    let ex = export_trie(m, fs, fixups_len);
-    let exports_len = ex.bytes.len() as u32;
-
     // The unwind tables follow the rodata in its region (`LF_RO_OFF`), so the layout does not change shape.
     let ubase = (m.rodata.len() as u32 + 15) & !15;
-    let sp = concorde_cpu::trace::span("image: unwind plan");
-    let uplan = m.personality.zip(fs).map(|((_, at), f)| crate::unwind::plan_with_far(m, ubase, at, f, may_be_far));
-    drop(sp);
+    let plan_linkedit = |m: &ModuleBuf, fs: Option<&Funcs>, par_syms: bool| {
+        let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+        let sp = concorde_cpu::trace::span("image: imports, plan data");
+        let it = import_table(m);
+        let plan = plan_data(m, &it, fs);
+        fixups(m, &plan, &it, &mut wf);
+        drop(sp);
+        let fixups_len = wf.buf.len() as u32;
+        let ex = export_trie(m, fs, fixups_len);
+        let exports_len = ex.bytes.len() as u32;
+        let sp = concorde_cpu::trace::span("image: symbols");
+        let sym_plan = match fs {
+            Some(f) if !m.names.is_empty() => plan_symbols(m, f, par_syms),
+            _ => SymPlan::empty(),
+        };
+        drop(sp);
+        (it.ordinal, plan, wf, fixups_len, ex, exports_len, sym_plan)
+    };
+    // Overlap unwind planning (`unwind::plan_with_far`, which uses `shared_pool`) with imports/data/fixups/exports/
+    // symbols planning on large modules; pass `par_syms = false` while overlapped so `unwind` gets uncontended pool use.
+    let ((got_ordinals, plan, mut wf, fixups_len, ex, exports_len, sym_plan), uplan) =
+        if overlap_unwind && let Some(((_, at), f)) = m.personality.zip(fs) {
+            #[derive(Clone, Copy)]
+            struct ModRef<'a>(&'a ModuleBuf);
+            // SAFETY: both tasks only read immutable CPU-side slices of `m` while no GPU batch accesses `m`.
+            unsafe impl Send for ModRef<'_> {}
+            unsafe impl Sync for ModRef<'_> {}
+            let mr = ModRef(m);
+            std::thread::scope(|s| {
+                let h = s.spawn(move || {
+                    let mr = mr;
+                    let _sp = concorde_cpu::trace::span("image: unwind plan");
+                    crate::unwind::plan_with_far(mr.0, ubase, at, f, may_be_far)
+                });
+                let le = plan_linkedit(m, fs, false);
+                (le, Some(h.join().expect("macho unwind plan panicked")))
+            })
+        } else {
+            let le = plan_linkedit(m, fs, true);
+            let sp = concorde_cpu::trace::span("image: unwind plan");
+            let uplan =
+                m.personality.zip(fs).map(|((_, at), f)| crate::unwind::plan_with_far(m, ubase, at, f, may_be_far));
+            drop(sp);
+            (le, uplan)
+        };
     let error = uplan.as_ref().and_then(|p| p.bad_pad).map(|i| {
         format!(
             "codegen error at op {i} ({:?}): its landing pad names a block that does not exist",
@@ -1093,31 +1135,17 @@ pub(crate) fn plan_image_with_far(
         info_len: p.info_len,
         lsda_len: p.bytes.len() as u32 - p.info_len,
     });
-    // The header's length does not depend on the symbols (its load commands have fixed sizes): the shape is known.
+    let le_len = fixups_len + exports_len + sym_plan.total_bytes as u32;
+    let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, exports_len, &plan, usects, 0, 0);
+    header(m, &mut wh, fixups_len, exports_len, &plan, usects, sym_plan.nsyms, sym_plan.strsize);
     let text_off = ((wh.buf.len() as u32) + 15) & !15;
     let ro_pad = match &uplan {
         Some(u) => (ubase + u.bytes.len() as u32 + 15) & !15,
         None => ubase,
     };
     let got_size = got_pages(m) * PAGE;
-    // (`symbols`: 16 bytes and the name with its NUL per named function, the string table's first two bytes, padding.)
-    let le_bound =
-        fixups_len as u64 + exports_len as u64 + 48 + m.names.iter().map(|n| 17 + n.len() as u64).sum::<u64>();
-    shape(Shape { text_off, ro_pad, data_pad: plan.total, got_size, tvars_rel: plan.tvars_off }, le_bound);
-
-    let sp = concorde_cpu::trace::span("image: symbols");
-    let sym_plan = match fs {
-        Some(f) if !m.names.is_empty() => plan_symbols(m, f),
-        _ => SymPlan::empty(),
-    };
-    drop(sp);
-    let le_len = fixups_len + exports_len + sym_plan.total_bytes as u32;
-    let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
-    let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, exports_len, &plan, usects, sym_plan.nsyms, sym_plan.strsize);
-    assert_eq!(((wh.buf.len() as u32) + 15) & !15, text_off, "the header's length depends on the symbols");
+    shape(Shape { text_off, ro_pad, data_pad: plan.total, got_size, tvars_rel: plan.tvars_off }, le_len as u64);
     wh.pad_to(4);
 
     // Pre-compute every region's exact offset so callers can materialize straight into their destination buffer.
@@ -1166,7 +1194,7 @@ pub(crate) fn plan_image_with_far(
         wf_buf: wf.buf,
         wc_buf: wc.buf,
         ex,
-        got_ordinals: it.ordinal,
+        got_ordinals,
         data_plan: plan,
         uplan,
         sym_plan,
@@ -1205,6 +1233,323 @@ pub(crate) fn build_image_with_far(
 
 /// Builds a Mach-O static image template for the native/reordered ARM64 linker (`native.rs`), using prebuilt
 /// `uplan` (sorted in exact `layout.order` address order) and direct word-offset `R_SYM`/`R_EXPORT` records.
+/// Unwind-independent Mach-O data/fixups/exports/symbols pre-plan that runs in parallel with `build_native_unwind`.
+pub(crate) struct NativePrePlan {
+    it_ordinal: Vec<u32>,
+    plan: DataPlan,
+    wf: W,
+    ex: ExportTrie,
+    sym_items: Vec<(u32, u32)>,
+    nsyms: u32,
+    strsize: u32,
+    sym_total_bytes: usize,
+}
+
+/// Zero-blob native Mach-O image plan: writes header, `__const`, `__unwind_info`, `__DATA`, `__got`, `__LINKEDIT`
+/// (fixups, exports, symbol table), and `CodeDirectory` directly into the final output buffer without allocating or
+/// copying an intermediate `Image::blob`.
+pub(crate) struct NativeImagePlan {
+    pre: NativePrePlan,
+    uplan: Option<crate::unwind::Plan>,
+    wh: W,
+    wc: W,
+    ubase: u32,
+    text_off: u32,
+    ro_pad: u32,
+    data_pad: u32,
+    fixups_len: u32,
+    le_len: u32,
+    hash_off: u32,
+    got_size: u32,
+}
+
+/// Builds the unwind-independent parts of a native Mach-O image (import table, `__DATA` plan, chained fixups, export
+/// trie, and sorted live symbol list). Safe to run in parallel with `build_native_unwind`.
+pub(crate) fn prepare_native_pre_plan(
+    m: &ModuleBuf,
+    funcs: Option<&Funcs>,
+    live_ids: &[bool],
+    fn_word_off: &[u32],
+) -> NativePrePlan {
+    let mut wf = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+    let it = import_table(m);
+    let plan = plan_data(m, &it, funcs);
+    fixups(m, &plan, &it, &mut wf);
+    let fixups_len = wf.buf.len() as u32;
+    let it_ordinal = it.ordinal;
+
+    // Export trie using direct `fn_word_off[fid]` values in `R_EXPORT` records.
+    let ex = {
+        let mut items: Vec<(&[u8], u32)> = Vec::new();
+        for (name, f) in &m.exports {
+            let f = *f;
+            let b = name.as_bytes();
+            if b.is_empty() || b.contains(&0) {
+                continue;
+            }
+            if live_ids.get(f as usize).copied().unwrap_or(false)
+                && let Some(&w) = fn_word_off.get(f as usize).filter(|&&o| o != u32::MAX)
+            {
+                items.push((b, w));
+            }
+        }
+        if items.is_empty() {
+            ExportTrie { bytes: Vec::new(), recs: Vec::new() }
+        } else {
+            items.sort_unstable();
+            items.dedup_by_key(|x| x.0);
+            let mut nodes = Vec::with_capacity(items.len() * 2);
+            build_trie_node(&mut nodes, &items, 0);
+            let n = nodes.len();
+            let mut offs = vec![0u32; n];
+            let mut term_sizes = vec![0usize; n];
+            for (i, nd) in nodes.iter().enumerate() {
+                if nd.op.is_some() {
+                    term_sizes[i] = 6;
+                }
+            }
+            loop {
+                let mut changed = false;
+                let mut cur = 0u32;
+                for i in 0..n {
+                    if offs[i] != cur {
+                        offs[i] = cur;
+                        changed = true;
+                    }
+                    let ts = term_sizes[i];
+                    cur += (uleb_len(ts as u64) + ts + 1) as u32;
+                    for &(label, child) in &nodes[i].edges {
+                        cur += (label.len() + 1 + uleb_len(offs[child] as u64)) as u32;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let total = offs.last().copied().unwrap_or(0) as usize + 64;
+            let mut bytes = Vec::with_capacity(total);
+            let mut recs = Vec::with_capacity(items.len());
+            let push_uleb = |b: &mut Vec<u8>, mut v: u64| loop {
+                let x = (v & 0x7F) as u8;
+                v >>= 7;
+                if v == 0 {
+                    b.push(x);
+                    return;
+                }
+                b.push(x | 0x80);
+            };
+            for (i, nd) in nodes.iter().enumerate() {
+                let ts = term_sizes[i];
+                push_uleb(&mut bytes, ts as u64);
+                if let Some(word_off) = nd.op {
+                    bytes.push(0);
+                    let pos = fixups_len + bytes.len() as u32;
+                    recs.push([pos, crate::unwind::R_EXPORT | (5 << 8), word_off, 0]);
+                    bytes.extend_from_slice(&[0; 5]);
+                }
+                bytes.push(nd.edges.len() as u8);
+                for &(label, child) in &nd.edges {
+                    bytes.extend_from_slice(label);
+                    bytes.push(0);
+                    push_uleb(&mut bytes, offs[child] as u64);
+                }
+            }
+            bytes.resize(bytes.len().next_multiple_of(8), 0);
+            ExportTrie { bytes, recs }
+        }
+    };
+
+    // Symbol table (`LC_SYMTAB`) using direct `fn_word_off[fid]` in `R_SYM` records, ordered by ascending word offset.
+    let mut sym_items: Vec<(u32, u32)> = Vec::with_capacity(m.names.len().min(m.n_funcs));
+    for (fid, name) in m.names.iter().enumerate().take(m.n_funcs) {
+        if !name.is_empty()
+            && live_ids.get(fid).copied().unwrap_or(false)
+            && let Some(&w) = fn_word_off.get(fid).filter(|&&o| o != u32::MAX)
+        {
+            sym_items.push((w, fid as u32));
+        }
+    }
+    sym_items.sort_unstable();
+    sym_items.dedup_by_key(|x| x.0);
+    let nsyms = sym_items.len() as u32;
+    let strlen = if nsyms == 0 {
+        16usize
+    } else {
+        2 + sym_items.iter().map(|&(_, fid)| m.names[fid as usize].len() + 1).sum::<usize>()
+    };
+    let strsize = if nsyms == 0 { 16u32 } else { ((strlen + 15) & !15) as u32 };
+    let sym_total_bytes = if nsyms == 0 { 16usize } else { (nsyms as usize) * 16 + strsize as usize };
+
+    NativePrePlan { it_ordinal, plan, wf, ex, sym_items, nsyms, strsize, sym_total_bytes }
+}
+
+/// Combines `pre` and `uplan` into a zero-blob [`NativeImagePlan`].
+pub(crate) fn plan_image_for_native(
+    m: &ModuleBuf,
+    ident: &str,
+    pre: NativePrePlan,
+    uplan: Option<crate::unwind::Plan>,
+) -> NativeImagePlan {
+    assert!(ident.len() < IDENT_MAX);
+    let fixups_len = pre.wf.buf.len() as u32;
+    let exports_len = pre.ex.bytes.len() as u32;
+    let ubase = (m.rodata.len() as u32 + 15) & !15;
+    let usects = uplan.as_ref().map(|p| UnwindSects {
+        base: ubase,
+        info_len: p.info_len,
+        lsda_len: p.bytes.len() as u32 - p.info_len,
+    });
+    let ro_pad = match &uplan {
+        Some(u) => (ubase + u.bytes.len() as u32 + 15) & !15,
+        None => ubase,
+    };
+    let got_size = got_pages(m) * PAGE;
+    let le_len = fixups_len + exports_len + pre.sym_total_bytes as u32;
+    let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
+    let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+    header(m, &mut wh, fixups_len, exports_len, &pre.plan, usects, pre.nsyms, pre.strsize);
+    let text_off = ((wh.buf.len() as u32) + 15) & !15;
+    wh.pad_to(4);
+    let mut wc = W { buf: Vec::new(), base: 0, patches: Vec::new() };
+    codedir(ident, hash_off, &mut wc);
+    let data_pad = pre.plan.total;
+    NativeImagePlan { pre, uplan, wh, wc, ubase, text_off, ro_pad, data_pad, fixups_len, le_len, hash_off, got_size }
+}
+
+impl NativeImagePlan {
+    pub(crate) fn layout(&self, total_words: u64, entry_off: u32) -> [u64; N_LAYOUT] {
+        let shape = Shape {
+            text_off: self.text_off,
+            ro_pad: self.ro_pad,
+            data_pad: self.data_pad,
+            got_size: self.got_size,
+            tvars_rel: self.pre.plan.tvars_off,
+        };
+        crate::cpu::link::layout_of(total_words, entry_off, &shape, self.le_len, self.hash_off, self.fixups_len)
+    }
+
+    /// Writes all static Mach-O sections directly into `out` (zero intermediate `blob` copy) and returns
+    /// `(data_relocs, unwind_recs)` ready for `reloc::apply` and `unwind::apply`.
+    pub(crate) fn write_into_out(self, m: &ModuleBuf, l: &[u64; N_LAYOUT], out: &mut [u8]) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
+        let Self { mut pre, uplan, mut wh, mut wc, ubase, ro_pad, data_pad, fixups_len, .. } = self;
+        let exports_len = pre.ex.bytes.len() as u32;
+
+        // 1. Mach-O header at file offset 0.
+        crate::cpu::link::image_patch(&mut wh.buf, &wh.patches, l);
+        out[..wh.buf.len()].copy_from_slice(&wh.buf);
+
+        // 2. `__LINKEDIT`: chained fixups, export trie, and local symbol table.
+        let le_off = l[LF_LE_OFF as usize] as usize;
+        crate::cpu::link::image_patch(&mut pre.wf.buf, &pre.wf.patches, l);
+        out[le_off..le_off + fixups_len as usize].copy_from_slice(&pre.wf.buf);
+        if !pre.ex.bytes.is_empty() {
+            let ex_off = le_off + fixups_len as usize;
+            out[ex_off..ex_off + exports_len as usize].copy_from_slice(&pre.ex.bytes);
+        }
+        if pre.nsyms > 0 {
+            let sym_le_at = fixups_len + exports_len;
+            let sym_out_off = le_off + sym_le_at as usize;
+            let str_out_off = sym_out_off + (pre.nsyms as usize) * 16;
+            out[str_out_off] = b' ';
+            out[str_out_off + 1] = 0;
+            let text_off = l[LF_TEXT_OFF as usize];
+            let vm_hi = ((VM_BASE >> 32) as u32).to_le_bytes();
+            let build_nlist = |sx: u32, word_off: u32| -> [u8; 16] {
+                let mut e = [0u8; 16];
+                e[0..4].copy_from_slice(&sx.to_le_bytes());
+                e[4] = 0x0E; // N_SECT
+                e[5] = 1; // __text
+                let n_val_lo = (text_off + 4 * word_off as u64) as u32;
+                e[8..12].copy_from_slice(&n_val_lo.to_le_bytes());
+                e[12..16].copy_from_slice(&vm_hi);
+                e
+            };
+            if pre.nsyms >= 2048 {
+                let mut str_offs = Vec::with_capacity(pre.sym_items.len());
+                let mut strx = 2u32;
+                for &(_, fid) in &pre.sym_items {
+                    str_offs.push(strx);
+                    strx += m.names[fid as usize].len() as u32 + 1;
+                }
+                let out_ptr = out.as_mut_ptr() as usize;
+                let names = &m.names;
+                let sym_items = &pre.sym_items;
+                par_chunks(concorde_cpu::shared_pool(), sym_items.len(), 1024, &|lo, hi| {
+                    let bp = out_ptr as *mut u8;
+                    for idx in lo..hi {
+                        let (word_off, fid) = sym_items[idx];
+                        let sx = str_offs[idx];
+                        let name = names[fid as usize].as_bytes();
+                        let ent = sym_out_off + idx * 16;
+                        let str_at = str_out_off + sx as usize;
+                        let nlist = build_nlist(sx, word_off);
+                        // SAFETY: each `idx` owns a disjoint 16-byte `nlist_64` and disjoint string slice.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(nlist.as_ptr(), bp.add(ent), 16);
+                            std::ptr::copy_nonoverlapping(name.as_ptr(), bp.add(str_at), name.len());
+                            *bp.add(str_at + name.len()) = 0;
+                        }
+                    }
+                });
+            } else {
+                let mut strx = 2usize;
+                for (idx, &(word_off, fid)) in pre.sym_items.iter().enumerate() {
+                    let name = m.names[fid as usize].as_bytes();
+                    let ent = sym_out_off + idx * 16;
+                    let nlist = build_nlist(strx as u32, word_off);
+                    out[ent..ent + 16].copy_from_slice(&nlist);
+                    out[str_out_off + strx..str_out_off + strx + name.len()].copy_from_slice(name);
+                    out[str_out_off + strx + name.len()] = 0;
+                    strx += name.len() + 1;
+                }
+            }
+        }
+
+        // 3. Ad-hoc `CodeDirectory` template at `LF_SIG_OFF`.
+        let sig_off = l[LF_SIG_OFF as usize] as usize;
+        crate::cpu::link::image_patch(&mut wc.buf, &wc.patches, l);
+        out[sig_off..sig_off + wc.buf.len()].copy_from_slice(&wc.buf);
+
+        // 4. `__DATA_CONST,__got`.
+        if !pre.it_ordinal.is_empty() {
+            let got_off = l[LF_GOT_OFF as usize] as usize;
+            let n = pre.it_ordinal.len() as u64;
+            for i in 0..n {
+                let next = if i + 1 < n && (i + 1) % GOT_PER_PAGE != 0 { 2u64 } else { 0 };
+                let off = got_off + (i as usize) * 8;
+                out[off..off + 8].copy_from_slice(&(pre.it_ordinal[i as usize] as u64 | next << 51 | 1u64 << 63).to_le_bytes());
+            }
+        }
+
+        // 5. `__TEXT,__const` + `__unwind_info` / `__gcc_except_tab`.
+        let ro_off = l[LF_RO_OFF as usize] as usize;
+        if let Some(u) = &uplan {
+            par_copy_bytes(&mut out[ro_off..ro_off + m.rodata.len()], &m.rodata);
+            let u_off = ro_off + ubase as usize;
+            par_copy_bytes(&mut out[u_off..u_off + u.bytes.len()], &u.bytes);
+            crate::cpu::link::image_patch(&mut out[u_off..u_off + u.bytes.len()], &u.patches, l);
+        } else if ro_pad > 0 {
+            par_copy_bytes(&mut out[ro_off..ro_off + m.rodata.len()], &m.rodata);
+        }
+
+        // 6. `__DATA` (`__data`, `__thread_vars`, `__thread_data`, `__thread_bss`).
+        if data_pad > 0 {
+            let data_off = l[LF_DATA_OFF as usize] as usize;
+            pre.plan.write_into(m, &mut out[data_off..data_off + data_pad as usize]);
+        }
+
+        let mut unwind_recs = uplan.map_or_else(Vec::new, |u| u.recs);
+        if !pre.ex.recs.is_empty() {
+            unwind_recs.extend_from_slice(&pre.ex.recs);
+        }
+        (pre.plan.relocs, unwind_recs)
+    }
+}
+
+/// Builds a Mach-O image template directly from `NativeLayout`'s final per-function word offsets (`fn_word_off`)
+/// and exact `NativeUnwind` plan (`uplan`). Used by unit tests; `compile_native_macho` uses [`NativeImagePlan`]
+/// to write directly into the final output buffer without an intermediate `blob`.
+#[cfg(test)]
 pub(crate) fn build_image_for_native(
     m: &ModuleBuf,
     ident: &str,
@@ -1544,5 +1889,39 @@ mod tests {
             assert_eq!(par_bytes, ref_bytes);
             assert_eq!(par_recs, ref_recs);
         }
+    }
+
+    #[test]
+    fn overlapped_plan_image_matches_serial_bit_for_bit() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = crate::demos::landing_pads(&ctx).expect("landing_pads");
+        // Ensure names and exports are populated alongside personality + landing pads.
+        m.names = (0..m.n_funcs).map(|i| format!("_lp_fn_{i:03}").into_boxed_str()).collect();
+        m.exports.push(("_lp_entry".to_string(), 0));
+        let fs = Funcs::all(&m);
+
+        let mut ser_shape = None;
+        let ser = plan_image_with_far_inner(&m, "test_img", Some(&fs), false, false, &mut |sh, le| {
+            ser_shape = Some((sh, le));
+        })
+        .into_image(&m, Some(&fs));
+
+        let mut par_shape = None;
+        let par = plan_image_with_far_inner(&m, "test_img", Some(&fs), false, true, &mut |sh, le| {
+            par_shape = Some((sh, le));
+        })
+        .into_image(&m, Some(&fs));
+
+        assert_eq!(par_shape, ser_shape);
+        assert_eq!(par_shape.unwrap().1, ser.le_len as u64);
+        assert_eq!(par.blob, ser.blob);
+        assert_eq!(par.regions, ser.regions);
+        assert_eq!(par.patches, ser.patches);
+        assert_eq!(par.relocs, ser.relocs);
+        assert_eq!(par.unwind_recs, ser.unwind_recs);
+        assert_eq!(
+            (par.text_off, par.ro_pad, par.data_pad, par.fixups_len, par.le_len, par.hash_off, par.got_size),
+            (ser.text_off, ser.ro_pad, ser.data_pad, ser.fixups_len, ser.le_len, ser.hash_off, ser.got_size),
+        );
     }
 }

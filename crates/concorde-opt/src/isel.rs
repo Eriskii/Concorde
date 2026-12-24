@@ -335,6 +335,10 @@ pub enum MInst {
     LdpImm { dst1: VReg, dst2: VReg, size: MemSize, base: VReg, off: i32 },
     /// Post-index pair load fused by `peep_a64` (`ldp r1, r2, [base], #inc`, writes `base += inc`).
     LdpPost { dst1: VReg, dst2: VReg, size: MemSize, base: VReg, inc: i32 },
+    /// Post-index single load fused by `peep_a64` (`ldr r, [base], #inc`, writes `base += inc`).
+    LdrPost { dst: VReg, size: MemSize, base: VReg, inc: i32 },
+    /// Post-index single store fused by `peep_a64` (`str r, [base], #inc`, writes `base += inc`).
+    StrPost { src: VReg, size: MemSize, base: VReg, inc: i32 },
     StpImm { src1: VReg, src2: VReg, size: MemSize, base: VReg, off: i32 },
     /// Bulk copy between two `StackSlot`s or two pointer registers (uses `x16`/`x17` scratch only!).
     SlotCopy { dst_slot: SlotId, dst_off: u32, src_slot: SlotId, src_off: u32, len: u32 },
@@ -344,7 +348,7 @@ pub enum MInst {
     AtomicLoad { dst: VReg, ty: Ty, ord: AtomicOrd, ptr: VReg },
     AtomicStore { ty: Ty, ord: AtomicOrd, ptr: VReg, val: VReg },
     AtomicRmw { dst: VReg, ty: Ty, op: AtomicRmwOp, ord: AtomicOrd, ptr: VReg, val: VReg },
-    AtomicCas { dst_old: VReg, dst_ok: VReg, ty: Ty, ord: AtomicOrd, ptr: VReg, expected: VReg, desired: VReg },
+    AtomicCas { dst_old: VReg, dst_ok: VReg, ty: Ty, ord: AtomicOrd, ptr: VReg, expected: VReg, desired: VReg, exp_imm: Option<u16> },
     Fence { ord: AtomicOrd },
 
     // ---- 128-bit ARM64 NEON SIMD ----
@@ -768,6 +772,38 @@ impl<'a> SelCx<'a> {
         None
     }
 
+    /// Helper: returns `Some((op, base_opt))` if `inst` can be folded directly into ARM64 `csel`/`csinc`/`csinv`/`csneg`
+    /// (`None` base denotes `xzr`/`wzr`, e.g. `0`, `1` via `csinc xzr`, or `-1` via `csinv xzr`).
+    #[inline]
+    fn fusible_csel_arm(inst: &Inst, ty: Ty) -> Option<(CsOp, Option<Val>)> {
+        let full_w = matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr);
+        match *inst {
+            Inst::Const { ty: cty, val, .. } if cty == ty => {
+                let mask = ty.mask_u64();
+                let v = val & mask;
+                if v == 0 {
+                    Some((CsOp::Csel, None))
+                } else if v == 1 {
+                    Some((CsOp::Csinc, None))
+                } else if full_w && v == mask {
+                    Some((CsOp::Csinv, None))
+                } else {
+                    None
+                }
+            }
+            Inst::IntBinImm { ty: ity, op: IntBinOp::Add, lhs, imm: 1, .. } if full_w && ity == ty => {
+                Some((CsOp::Csinc, Some(lhs)))
+            }
+            Inst::IntUn { ty: ity, op: IntUnOp::Not, src, .. } if full_w && ity == ty => {
+                Some((CsOp::Csinv, Some(src)))
+            }
+            Inst::IntUn { ty: ity, op: IntUnOp::Neg, src, .. } if full_w && ity == ty => {
+                Some((CsOp::Csneg, Some(src)))
+            }
+            _ => None,
+        }
+    }
+
     fn mark_fused(&mut self, bi: usize, idx: usize) {
         self.fused[bi][idx] = true;
     }
@@ -1042,8 +1078,8 @@ impl<'a> SelCx<'a> {
                 {
                     self.premark_bit_test_lhs(bi, *lhs, *ty);
                 }
-                // `Select(ICmp/ICmpImm/FCmp, tv, fv)` -> `Cmp + Csel`!
-                Inst::Select { ty, cond, .. } if *ty != Ty::I128 && *ty != Ty::V128 => {
+                // `Select(ICmp/ICmpImm/FCmp, tv, fv)` -> `Cmp + Csel`/`Csinc`/`Csinv`/`Csneg`!
+                Inst::Select { ty, cond, tval, fval, .. } if *ty != Ty::I128 && *ty != Ty::V128 => {
                     if let Some(di) = self.single_use_in_block(*cond, bi) {
                         match blk.insts[di] {
                             Inst::ICmp { ty: cty, rhs, .. } if cty != Ty::I128 => {
@@ -1062,6 +1098,23 @@ impl<'a> SelCx<'a> {
                             }
                             Inst::FCmp { .. } => self.mark_fused(bi, di),
                             _ => {}
+                        }
+                    }
+                    if ty.is_scalar_gpr() && *tval != *fval {
+                        let mut used_non_csel = false;
+                        if let Some(fi) = self.single_use_in_block(*fval, bi)
+                            && let Some((op, _)) = Self::fusible_csel_arm(&blk.insts[fi], *ty)
+                        {
+                            self.mark_fused(bi, fi);
+                            if op != CsOp::Csel {
+                                used_non_csel = true;
+                            }
+                        }
+                        if let Some(ti) = self.single_use_in_block(*tval, bi)
+                            && let Some((op, _)) = Self::fusible_csel_arm(&blk.insts[ti], *ty)
+                            && (!used_non_csel || op == CsOp::Csel)
+                        {
+                            self.mark_fused(bi, ti);
                         }
                     }
                 }
@@ -1943,14 +1996,52 @@ impl<'a> SelCx<'a> {
                         fval: self.vreg(fval),
                     });
                 } else {
-                    out.push(MInst::CSel {
-                        dst: self.vreg(dst),
-                        is64: ty.is_64(),
-                        op: CsOp::Csel,
-                        cond: cc,
-                        tval: self.vreg(tval),
-                        fval: self.vreg(fval),
-                    });
+                    let is64 = ty.is_64();
+                    let full_w = matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr);
+                    let mask = ty.mask_u64();
+                    let const_arm = |v: Val| -> Option<CsOp> {
+                        let (b, i) = self.def_loc[v.index()]?;
+                        if let Inst::Const { ty: cty, val, .. } = self.f.blocks[b].insts[i]
+                            && cty == ty
+                        {
+                            let c = val & mask;
+                            if c == 0 {
+                                return Some(CsOp::Csel);
+                            }
+                            if c == 1 {
+                                return Some(CsOp::Csinc);
+                            }
+                            if full_w && c == mask {
+                                return Some(CsOp::Csinv);
+                            }
+                        }
+                        None
+                    };
+                    let f_fused = self.def_loc[fval.index()]
+                        .filter(|&(b, i)| b == bi && self.fused[b][i])
+                        .and_then(|(b, i)| Self::fusible_csel_arm(&self.f.blocks[b].insts[i], ty));
+                    let t_fused = self.def_loc[tval.index()]
+                        .filter(|&(b, i)| b == bi && self.fused[b][i])
+                        .and_then(|(b, i)| Self::fusible_csel_arm(&self.f.blocks[b].insts[i], ty));
+                    let vreg_or_xzr = |v: Val, fused: Option<(CsOp, Option<Val>)>| -> VReg {
+                        if fused == Some((CsOp::Csel, None)) || const_arm(v) == Some(CsOp::Csel) {
+                            VReg::phys(31)
+                        } else {
+                            self.vreg(v)
+                        }
+                    };
+                    let (op, out_cc, t_reg, f_reg) = if let Some((op, base_opt)) = f_fused.filter(|&(op, _)| op != CsOp::Csel) {
+                        (op, cc, vreg_or_xzr(tval, t_fused), base_opt.map_or(VReg::phys(31), |x| self.vreg(x)))
+                    } else if let Some((op, base_opt)) = t_fused.filter(|&(op, _)| op != CsOp::Csel) {
+                        (op, cc.invert(), vreg_or_xzr(fval, f_fused), base_opt.map_or(VReg::phys(31), |x| self.vreg(x)))
+                    } else if let Some(op) = const_arm(fval).filter(|&op| op != CsOp::Csel) {
+                        (op, cc, vreg_or_xzr(tval, t_fused), VReg::phys(31))
+                    } else if let Some(op) = const_arm(tval).filter(|&op| op != CsOp::Csel) {
+                        (op, cc.invert(), vreg_or_xzr(fval, f_fused), VReg::phys(31))
+                    } else {
+                        (CsOp::Csel, cc, vreg_or_xzr(tval, t_fused), vreg_or_xzr(fval, f_fused))
+                    };
+                    out.push(MInst::CSel { dst: self.vreg(dst), is64, op, cond: out_cc, tval: t_reg, fval: f_reg });
                 }
             }
             Inst::ZExt { dst, dst_ty, src_ty, src } => {
@@ -2338,14 +2429,33 @@ impl<'a> SelCx<'a> {
                 if !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr) {
                     return None;
                 }
+                let exp_const = self
+                    .def_loc
+                    .get(expected.index())
+                    .copied()
+                    .flatten()
+                    .and_then(|(db, di)| match self.f.blocks[db].insts[di] {
+                        Inst::Const { val, .. } => {
+                            let masked = val & ty.mask_u64();
+                            (masked <= 4095).then_some(masked as u16)
+                        }
+                        _ => None,
+                    });
+                let des_is_zero = self
+                    .def_loc
+                    .get(desired.index())
+                    .copied()
+                    .flatten()
+                    .is_some_and(|(db, di)| matches!(self.f.blocks[db].insts[di], Inst::Const { val: 0, .. }));
                 out.push(MInst::AtomicCas {
                     dst_old: self.vreg(dst_old),
                     dst_ok: self.vreg(dst_ok),
                     ty,
                     ord,
                     ptr: self.vreg(ptr),
-                    expected: self.vreg(expected),
-                    desired: self.vreg(desired),
+                    expected: if exp_const.is_some() { VReg::phys(31) } else { self.vreg(expected) },
+                    desired: if des_is_zero { VReg::phys(31) } else { self.vreg(desired) },
+                    exp_imm: exp_const,
                 });
             }
             Inst::Fence { ord } => out.push(MInst::Fence { ord }),
@@ -2576,6 +2686,67 @@ impl<'a> SelCx<'a> {
         split_id
     }
 
+    fn build_sparse_switch_block(
+        &mut self,
+        cases: &[(u64, u32)],
+        v: VReg,
+        is64: bool,
+        d_id: u32,
+        loop_depth: u16,
+        is_cold: bool,
+    ) -> u32 {
+        let mut insts = Vec::new();
+        let mut succs = Vec::new();
+        self.emit_sparse_switch_bsearch(cases, v, is64, d_id, loop_depth, is_cold, &mut insts, &mut succs);
+        let blk_id = self.mf.blocks.len() as u32;
+        self.mf.blocks.push(MBlock { insts, succs, loop_depth, is_cold });
+        blk_id
+    }
+
+    fn emit_sparse_switch_bsearch(
+        &mut self,
+        cases: &[(u64, u32)],
+        v: VReg,
+        is64: bool,
+        d_id: u32,
+        loop_depth: u16,
+        is_cold: bool,
+        out: &mut Vec<MInst>,
+        succs: &mut Vec<u32>,
+    ) {
+        if cases.len() <= 3 {
+            for &(cv, t_id) in cases {
+                if cv == 0 {
+                    out.push(MInst::Cbz { reg: v, is64, nonzero: false, target: t_id });
+                } else {
+                    self.emit_cmp_imm(out, is64, v, cv);
+                    out.push(MInst::BCond { cond: Cond::Eq, target: t_id });
+                }
+                if !succs.contains(&t_id) {
+                    succs.push(t_id);
+                }
+            }
+            out.push(MInst::Jump(d_id));
+            if !succs.contains(&d_id) {
+                succs.push(d_id);
+            }
+            return;
+        }
+        let mid = cases.len() / 2;
+        let (mid_cv, mid_tgt) = cases[mid];
+        let lo_id = self.build_sparse_switch_block(&cases[..mid], v, is64, d_id, loop_depth, is_cold);
+        let hi_id = self.build_sparse_switch_block(&cases[mid + 1..], v, is64, d_id, loop_depth, is_cold);
+        self.emit_cmp_imm(out, is64, v, mid_cv);
+        out.push(MInst::BCond { cond: Cond::Eq, target: mid_tgt });
+        out.push(MInst::BCond { cond: Cond::Lo, target: lo_id });
+        out.push(MInst::Jump(hi_id));
+        for t in [mid_tgt, lo_id, hi_id] {
+            if !succs.contains(&t) {
+                succs.push(t);
+            }
+        }
+    }
+
     fn select_term(
         &mut self,
         bi: usize,
@@ -2691,7 +2862,8 @@ impl<'a> SelCx<'a> {
                     } else {
                         ((s_min as u64) & mask, s_span, true)
                     };
-                    let max_span = ((uniq.len() as u64) * 2).min(512);
+                    let density_mult = if uniq.len() >= 8 { 3 } else { 2 };
+                    let max_span = ((uniq.len() as u64) * density_mult).min(512);
                     if span >= 4 && span <= max_span {
                         Some((base, span, wrapped_signed))
                     } else {
@@ -2782,6 +2954,27 @@ impl<'a> SelCx<'a> {
                             succs.push(t_id);
                         }
                     }
+                } else if uniq.len() >= 6 {
+                    // Sparse `>= 6`-case switch (e.g. `TyKind::super_fold_with`, `Symbol`/`char` matches):
+                    // emit a balanced O(log N) unsigned binary search tree (`cmp + b.eq + b.lo + b`) instead of an
+                    // O(N) linear comparison chain!
+                    let d_id = self.resolve_cond_edge(bi, *default, preds);
+                    let mut edge_cache: Vec<(BlockId, u32)> = Vec::new();
+                    let mut resolved: Vec<(u64, u32)> = Vec::with_capacity(uniq.len());
+                    for &(cv, bb) in &uniq {
+                        let t_id = if let Some(&(_, cached)) = edge_cache.iter().find(|&&(b, _)| b == bb) {
+                            cached
+                        } else {
+                            let id = self.resolve_cond_edge(bi, bb, preds);
+                            edge_cache.push((bb, id));
+                            id
+                        };
+                        resolved.push((cv, t_id));
+                    }
+                    resolved.sort_unstable_by_key(|&(cv, _)| cv);
+                    let loop_depth = self.f.blocks[bi].loop_depth;
+                    let is_cold = self.f.blocks[bi].is_cold;
+                    self.emit_sparse_switch_bsearch(&resolved, v, is64, d_id, loop_depth, is_cold, out, succs);
                 } else {
                     for &(cv, bb) in &uniq {
                         let t_id = self.resolve_cond_edge(bi, bb, preds);

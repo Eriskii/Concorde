@@ -118,6 +118,10 @@ pub fn is_cold_def_path(path: &str) -> bool {
         || path.starts_with("core::str::slice_error_")
         || path.starts_with("std::backtrace_rs::")
         || path.starts_with("std::sys::backtrace::")
+        || path.starts_with("std::thread::local::panic_access_error")
+        || path == "rustc_arena::outline"
+        || path == "rustc_data_structures::outline"
+        || path.ends_with("::MemDecoder::decoder_exhausted")
 }
 
 /// What a shard hands to the merge: its module, the functions it lowered (in the order of their ops), those it only
@@ -614,7 +618,12 @@ struct Copied {
 /// addresses, recording each function's landing-pad flag and outgoing references (`Measured`).
 fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
     let CopyCx { base, funcs, pl, sf, imports, src, ffo, seq, shard } = *cx;
-    let (mut addrs, mut addr_refs, mut exts, mut refs) = (vec![], vec![], vec![], vec![]);
+    let (mut addrs, mut addr_refs, mut exts, mut refs) = (
+        Vec::with_capacity(funcs.len()),
+        Vec::with_capacity(funcs.len()),
+        Vec::new(),
+        Vec::with_capacity(funcs.len().saturating_mul(2)),
+    );
     // Each lowered function by its blocks, for references to a block outside the function being copied.
     let mut by_block: Vec<(u32, u32)> = funcs.iter().enumerate().map(|(r, f)| (f.blocks.0, r as u32)).collect();
     if !by_block.is_sorted_by_key(|x| x.0) {
@@ -640,15 +649,35 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
         };
         let shift = |p: u32| p.wrapping_sub(rec.ops.0).wrapping_add(new_op);
         let (refs0, mut pads) = (refs.len() as u32, false);
-        for (k, s) in ops[rec.ops.0 as usize..rec.ops.1 as usize].iter().enumerate() {
-            let mut op = *s;
-            // A call's landing pad (block + 1, `LPAD_CATCH`).
-            if matches!(op.code, OP_CALL | OP_CALLIND | OP_CALLEXT) && op.b & !LPAD_CATCH != 0 {
-                op.b = (block((op.b & !LPAD_CATCH) - 1) + 1) | (op.b & LPAD_CATCH);
-                pads = true;
-            }
+        let src_ops = &ops[rec.ops.0 as usize..rec.ops.1 as usize];
+        // SAFETY: see `Cols`; each shard function owns a disjoint `[new_op..new_op + src_ops.len())` slice.
+        let dst_ops = unsafe { std::slice::from_raw_parts_mut(cols.ops.add(new_op as usize), src_ops.len()) };
+        for (k, (&s, dst)) in src_ops.iter().zip(dst_ops.iter_mut()).enumerate() {
+            let mut op = s;
             match op.code {
-                OP_CALL | OP_TAILCALL | OP_FUNCADDR => {
+                OP_CALL => {
+                    if op.b & !LPAD_CATCH != 0 {
+                        op.b = (block((op.b & !LPAD_CATCH) - 1) + 1) | (op.b & LPAD_CATCH);
+                        pads = true;
+                    }
+                    op.a = sf.func(op.a);
+                    refs.push(op.a);
+                }
+                OP_CALLIND => {
+                    if op.b & !LPAD_CATCH != 0 {
+                        op.b = (block((op.b & !LPAD_CATCH) - 1) + 1) | (op.b & LPAD_CATCH);
+                        pads = true;
+                    }
+                }
+                OP_CALLEXT => {
+                    if op.b & !LPAD_CATCH != 0 {
+                        op.b = (block((op.b & !LPAD_CATCH) - 1) + 1) | (op.b & LPAD_CATCH);
+                        pads = true;
+                    }
+                    op.a = imports[op.a as usize];
+                    exts.push(new_op + k as u32);
+                }
+                OP_TAILCALL | OP_FUNCADDR => {
                     op.a = sf.func(op.a);
                     refs.push(op.a);
                 }
@@ -670,15 +699,10 @@ fn copy_ops(cols: Cols, cx: &CopyCx<'_>) -> Copied {
                         addr_refs.push(u32::MAX);
                     }
                 }
-                OP_CALLEXT => {
-                    op.a = imports[op.a as usize];
-                    exts.push(new_op + k as u32);
-                }
                 OP_TLSADDR => refs.push(REF_TLV | op.a),
                 _ => {}
             }
-            // SAFETY: see `Cols`.
-            unsafe { *cols.ops.add(new_op as usize + k) = op };
+            *dst = op;
         }
         // `words = 0` (`!= u32::MAX`) marks the function as measured; codegen measures exact stencil words per op.
         let mf_rec = MeasuredFn { first: new_op, id: mf, words: 0, pads, refs: (shard, refs0, refs.len() as u32) };
@@ -716,7 +740,7 @@ fn point_data(cols: Cols, base: &Base, mp: &Maps, addrs: &[u32], addr_refs: &[u3
 mod tests {
     use super::is_cold_def_path;
     use concorde_codegen::ir::{
-        Caps, FN_HINT_COLD, FN_HINT_INLINE, FN_HINT_INLINE_ALWAYS, FN_HINT_INLINE_NEVER, ModuleBuf,
+        Caps, FN_HINT_COLD, FN_HINT_INLINE, FN_HINT_INLINE_ALWAYS, FN_HINT_INLINE_NEVER, FN_HINT_SRET, ModuleBuf,
     };
     use concorde_gpu::MetalContext;
 
@@ -730,9 +754,10 @@ mod tests {
         assert_eq!(m.fn_hint(2), 0);
 
         m.set_fn_hint(1, FN_HINT_INLINE_ALWAYS | FN_HINT_INLINE);
+        m.set_fn_hint(1, FN_HINT_SRET);
         m.set_fn_hint(3, FN_HINT_INLINE_NEVER | FN_HINT_COLD);
         assert_eq!(m.fn_hint(0), 0);
-        assert_eq!(m.fn_hint(1), FN_HINT_INLINE_ALWAYS | FN_HINT_INLINE);
+        assert_eq!(m.fn_hint(1), FN_HINT_INLINE_ALWAYS | FN_HINT_INLINE | FN_HINT_SRET);
         assert_eq!(m.fn_hint(2), 0);
         assert_eq!(m.fn_hint(3), FN_HINT_INLINE_NEVER | FN_HINT_COLD);
         assert_eq!(m.fn_hint(99), 0);
@@ -747,6 +772,10 @@ mod tests {
         assert!(is_cold_def_path("core::str::slice_error_fail"));
         assert!(is_cold_def_path("std::backtrace_rs::symbolize::resolve"));
         assert!(is_cold_def_path("std::sys::backtrace::__rust_begin_short_backtrace"));
+        assert!(is_cold_def_path("std::thread::local::panic_access_error"));
+        assert!(is_cold_def_path("rustc_arena::outline"));
+        assert!(is_cold_def_path("rustc_data_structures::outline"));
+        assert!(is_cold_def_path("rustc_serialize::opaque::MemDecoder::decoder_exhausted"));
         assert!(!is_cold_def_path("core::slice::<impl [T]>::binary_search_by"));
         assert!(!is_cold_def_path("alloc::collections::btree::map::BTreeMap::get"));
         assert!(!is_cold_def_path("hashbrown::raw::RawTable::find"));

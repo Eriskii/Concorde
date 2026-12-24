@@ -222,17 +222,26 @@ impl Solver<'_> {
         // are alias-bound candidates in rustc and never apply to a concrete non-projection goal (`ActorRefMarker: Send`),
         // where speculatively normalizing them can cycle back through `ActorRefMarker: Component -> ActorRefMarker: Send`.
         if !matches!(self.tcx.kind(goal[0]), tk::ALIAS_PROJ | tk::INFER | tk::ERROR) && !a.cands.is_empty() {
-            let proj_args: Vec<u32> = {
+            let has_proj_env = {
                 let cl = super::solver::env_clauses(self.table.envs, &self.envs, env);
-                a.cands
-                    .iter()
-                    .map(|c| match cl[c.id as usize] {
-                        Clause::Trait { args, .. } if self.tcx.kind(self.tcx.list(args)[0]) == tk::ALIAS_PROJ => args,
-                        _ => 0,
-                    })
-                    .collect()
+                a.cands.iter().any(|c| {
+                    matches!(
+                        cl[c.id as usize],
+                        Clause::Trait { args, .. } if self.tcx.kind(self.tcx.list(args)[0]) == tk::ALIAS_PROJ
+                    )
+                })
             };
-            if proj_args.iter().any(|&l| l != 0) {
+            if has_proj_env {
+                let proj_args: Vec<u32> = {
+                    let cl = super::solver::env_clauses(self.table.envs, &self.envs, env);
+                    a.cands
+                        .iter()
+                        .map(|c| match cl[c.id as usize] {
+                            Clause::Trait { args, .. } if self.tcx.kind(self.tcx.list(args)[0]) == tk::ALIAS_PROJ => args,
+                            _ => 0,
+                        })
+                        .collect()
+                };
                 let drop: Vec<bool> = proj_args.iter().map(|&l| l != 0 && self.is_alias_bound(tr, l)).collect();
                 let mut k = 0;
                 a.cands.retain(|_| {

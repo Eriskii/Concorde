@@ -174,54 +174,68 @@ impl Expander {
         also: &(dyn Fn() + Sync),
     ) -> Vec<Planned> {
         let n = jobs.len();
-        let mut slots: Vec<Option<Planned>> = (0..n).map(|_| None).collect();
+        let mut slots: Vec<Planned> = Vec::with_capacity(n);
         let slot_ptr = SyncSlotPtr::new(slots.as_mut_ptr());
         let next = AtomicUsize::new(0);
-        // Big arguments first: the longest jobs then do not start last.
+        // Big arguments first: the longest jobs then do not start last. Claim the largest 256 jobs one-by-one for
+        // tight load balance, then claim tiny tail jobs in chunks of 8 to cut 16-core atomic contention.
         let mut order: Vec<u32> = (0..n as u32).collect();
         order.sort_unstable_by_key(|&j| std::cmp::Reverse(jobs[j as usize].call.args.1 - jobs[j as usize].call.args.0));
+        const SINGLE_HEAD: usize = 256;
+        const TAIL_CHUNK: usize = 8;
         let (prog, toks, src) = (&self.prog, &self.toks, &self.src);
         let work = |_id: usize| {
             with_worker_scratch(|scr| {
                 loop {
-                    let k = next.fetch_add(1, Ordering::Relaxed);
-                    if k >= n {
+                    let cur = next.load(Ordering::Relaxed);
+                    if cur >= n {
                         break;
                     }
-                    let j = order[k] as usize;
-                    let job = &jobs[j];
-                    let caps = ExpandCaps::default();
-                    let transparent = prog.macros[job.m as usize][2] & crate::program::MF_TRANSPARENT != 0;
-                    let r = plan_rules_with(
-                        prog,
-                        job.m,
-                        toks,
-                        src,
-                        job.call.args,
-                        job.ctx_base,
-                        scr,
-                        caps,
-                        None,
-                        defer && !transparent,
-                    );
-                    let p = match r {
-                        Ok((arm, mut plan)) => {
-                            if transparent {
-                                plan.make_transparent(toks.ctx[job.call.path_tok as usize]);
+                    let step = if cur < SINGLE_HEAD { 1 } else { TAIL_CHUNK };
+                    let k0 = next.fetch_add(step, Ordering::Relaxed);
+                    if k0 >= n {
+                        break;
+                    }
+                    let k1 = (k0 + step).min(n);
+                    for k in k0..k1 {
+                        let j = order[k] as usize;
+                        let job = &jobs[j];
+                        let caps = ExpandCaps::default();
+                        let transparent = prog.macros[job.m as usize][2] & crate::program::MF_TRANSPARENT != 0;
+                        let r = plan_rules_with(
+                            prog,
+                            job.m,
+                            toks,
+                            src,
+                            job.call.args,
+                            job.ctx_base,
+                            scr,
+                            caps,
+                            None,
+                            defer && !transparent,
+                        );
+                        let p = match r {
+                            Ok((arm, mut plan)) => {
+                                if transparent {
+                                    plan.make_transparent(toks.ctx[job.call.path_tok as usize]);
+                                }
+                                Planned::Done { arm, plan }
                             }
-                            Planned::Done { arm, plan }
-                        }
-                        Err(ExpandError::Plan(PS_NEEDS_HOST)) => Planned::Host,
-                        Err(e) => Planned::Fail(error_message(e)),
-                    };
-                    // SAFETY: `order` is a permutation of `0..n` and each `k` is claimed once, so slot `j` is unique.
-                    unsafe { slot_ptr.write(j, Some(p)) };
+                            Err(ExpandError::Plan(PS_NEEDS_HOST)) => Planned::Host,
+                            Err(e) => Planned::Fail(error_message(e)),
+                        };
+                        // SAFETY: `order` is a permutation of `0..n` and each `k` in `k0..k1` is claimed once, so
+                        // uninitialized slot `j` in `slots`'s reserved capacity is uniquely initialized here.
+                        unsafe { slot_ptr.init(j, p) };
+                    }
                 }
             });
             also();
         };
         self.par(n + also_n, &work);
-        slots.into_iter().map(Option::unwrap).collect()
+        // SAFETY: every index `0..n` was claimed and initialized by exactly one worker above.
+        unsafe { slots.set_len(n) };
+        slots
     }
 
     /// Writes the planned expansions at the end of the token buffer, in job order. Returns the first token of each

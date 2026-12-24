@@ -5,7 +5,7 @@
 //! `OP_PARAMADDR`, huge `>= 16 MiB` frames, or non-Darwin TLS variants) so `concorde-codegen` falls back seamlessly
 //! to stencil emission for those functions.
 
-use concorde_codegen::ir::{LPAD_CATCH, ModuleBuf, Op};
+use concorde_codegen::ir::{FN_HINT_SRET, LPAD_CATCH, ModuleBuf, Op};
 use concorde_codegen::opcodes::*;
 use concorde_cpu::{FxMap, FxSet};
 
@@ -33,6 +33,8 @@ pub struct LiftView<'a> {
     pub frame_objs: &'a [(u32, u32)],
     /// Per `func_id`: `(start, len, orig_frame)` slice into `frame_objs` (`(0, 0, 0)` when unavailable).
     pub func_frame_objs: &'a [(u32, u32, u32)],
+    /// Per `func_id`: true iff EVERY ICF alias mapped to `func_id` carries `FN_HINT_SRET` (100% ICF-safe NRVO!).
+    pub sret_safe: Vec<bool>,
 }
 
 impl<'a> LiftView<'a> {
@@ -114,13 +116,24 @@ impl<'a> LiftView<'a> {
             }
         }
 
-        // Map every ICF-folded alias `fid` sharing `st` to its canonical lifted `FuncId`.
+        // Map every ICF-folded alias `fid` sharing `st` to its canonical lifted `FuncId`, and compute ICF-safe
+        // `sret_safe[canon]`: true ONLY when every real function sharing `canon`'s `OP_PROLOGUE` carries `FN_HINT_SRET`.
         let mut canon_of: Vec<u32> = (0..m.n_funcs as u32).collect();
+        let mut sret_safe = vec![false; m.n_funcs];
+        for &(_, fid) in &unique_starts {
+            if (m.fn_hints.get(fid as usize).copied().unwrap_or(0) & FN_HINT_SRET) != 0 {
+                sret_safe[fid as usize] = true;
+            }
+        }
         for (fid, &st) in func_first_op.iter().enumerate() {
             if is_real_fn(fid, st)
                 && let Ok(pos) = unique_starts.binary_search_by_key(&st, |&(u_st, _)| u_st)
             {
-                canon_of[fid] = unique_starts[pos].1;
+                let canon = unique_starts[pos].1;
+                canon_of[fid] = canon;
+                if (m.fn_hints.get(fid).copied().unwrap_or(0) & FN_HINT_SRET) == 0 {
+                    sret_safe[canon as usize] = false;
+                }
             }
         }
 
@@ -151,6 +164,7 @@ impl<'a> LiftView<'a> {
             live,
             frame_objs: &m.frame_objs,
             func_frame_objs: &m.func_frame_objs,
+            sret_safe,
         }
     }
 }
@@ -582,6 +596,18 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 rec(op.b, ts, &mut intervals, &mut max_byte)?;
                 rec(op.b.checked_add(ts)?, ts, &mut intervals, &mut max_byte)?;
             }
+            OP_SIMD64 => {
+                if op.ty != TY_I64 || sub > 3 {
+                    return None;
+                }
+                rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                if sub == 0 {
+                    rec(op.a, 1, &mut intervals, &mut max_byte)?;
+                } else {
+                    rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                    rec(op.b, 8, &mut intervals, &mut max_byte)?;
+                }
+            }
             _ => return None,
         }
     }
@@ -778,6 +804,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
     let name = v.names.get(fi).map(|s| s.to_string()).unwrap_or_default();
     let mut f = SsaFn::new(func_id, name);
     f.is_exported = v.exported.contains(&func_id);
+    f.has_sret = v.sret_safe.get(fi).copied().unwrap_or(false);
 
     // Exact per-object frame partitioning: when `concorde-lower` recorded per-local `(off, size)` boundaries
     // for this function and no frame compaction moved offsets, isolate ONLY the individual objects targeted by
@@ -1495,6 +1522,73 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     let dst = f.new_val(ty);
                     f.blocks[cur_bb].insts.push(Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub: op.code == OP_MSUB });
                     emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_SIMD64 => {
+                    let vec_res = if sub == 0 {
+                        let a = emit_slot_load(&mut f, cur_bb, op.a, Ty::I8)?;
+                        let v = f.new_val(Ty::V128);
+                        f.blocks[cur_bb].insts.push(Inst::VecSplat { dst: v, elem: VecElem::I8, src: a });
+                        v
+                    } else {
+                        let a = emit_slot_load(&mut f, cur_bb, op.a, Ty::I64)?;
+                        let b = emit_slot_load(&mut f, cur_bb, op.b, Ty::I64)?;
+                        let va = f.new_val(Ty::V128);
+                        let vb = f.new_val(Ty::V128);
+                        f.blocks[cur_bb].insts.push(Inst::VecSplat { dst: va, elem: VecElem::I64, src: a });
+                        f.blocks[cur_bb].insts.push(Inst::VecSplat { dst: vb, elem: VecElem::I64, src: b });
+                        match sub {
+                            1 => {
+                                let r = f.new_val(Ty::V128);
+                                f.blocks[cur_bb].insts.push(Inst::VecBin {
+                                    dst: r,
+                                    elem: VecElem::I8,
+                                    op: VecBinOp::CmEq,
+                                    lhs: va,
+                                    rhs: vb,
+                                });
+                                r
+                            }
+                            2 => {
+                                let r = f.new_val(Ty::V128);
+                                f.blocks[cur_bb].insts.push(Inst::VecBin {
+                                    dst: r,
+                                    elem: VecElem::I8,
+                                    op: VecBinOp::CmLtS,
+                                    lhs: va,
+                                    rhs: vb,
+                                });
+                                r
+                            }
+                            3 => {
+                                let lt = f.new_val(Ty::V128);
+                                let ge = f.new_val(Ty::V128);
+                                f.blocks[cur_bb].insts.push(Inst::VecBin {
+                                    dst: lt,
+                                    elem: VecElem::I8,
+                                    op: VecBinOp::CmLtS,
+                                    lhs: va,
+                                    rhs: vb,
+                                });
+                                f.blocks[cur_bb].insts.push(Inst::VecUn {
+                                    dst: ge,
+                                    elem: VecElem::I8,
+                                    op: VecUnOp::Not,
+                                    src: lt,
+                                });
+                                ge
+                            }
+                            _ => return None,
+                        }
+                    };
+                    let dst = f.new_val(Ty::I64);
+                    f.blocks[cur_bb].insts.push(Inst::VecExtract {
+                        dst,
+                        dst_ty: Ty::I64,
+                        elem: VecElem::I64,
+                        vec: vec_res,
+                        lane: 0,
+                    });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::I64, dst)?;
                 }
                 OP_PARAM => {
                     if cur_bb != 0 {
@@ -2664,6 +2758,112 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn wave93_lift_op_simd64_and_icf_safe_sret_flag_live_jit() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::ir::{Caps, FN_HINT_SRET, ModuleBuf};
+        use concorde_codegen::opcodes::*;
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 16 }).unwrap();
+
+        // Func 0: `hashbrown` NEON `OP_SIMD64` probe (`splat_u8x8`, `cmpeq_u8x8`, `cmplt_s8x8`, `cmpge_s8x8`).
+        // Computes: `cmpeq_u8x8(a, splat_u8x8(byte)) ^ cmplt_s8x8(a, 0) ^ cmpge_s8x8(a, 0)`!
+        // Note: `cmplt_s8x8(a, 0) ^ cmpge_s8x8(a, 0) == u64::MAX`, so result == `!cmpeq_u8x8(a, splat(byte))`!
+        let f_simd = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f_simd, 0);
+            let a = b.slot(TY_I64);
+            let byte = b.slot(TY_I8);
+            let zero = b.konst_new(TY_I64, 0);
+            let spl = b.slot(TY_I64);
+            let eq = b.slot(TY_I64);
+            let lt = b.slot(TY_I64);
+            let ge = b.slot(TY_I64);
+            let x1 = b.slot(TY_I64);
+            let x2 = b.slot(TY_I64);
+            b.op(OP_PARAM, TY_I64, 0, a, 0, 0);
+            b.op(OP_PARAM, TY_I8, 1, byte, 0, 0);
+            b.op(OP_SIMD64, TY_I64, 0, spl, byte, 0);
+            b.op(OP_SIMD64, TY_I64, 1, eq, a, spl);
+            b.op(OP_SIMD64, TY_I64, 2, lt, a, zero);
+            b.op(OP_SIMD64, TY_I64, 3, ge, a, zero);
+            b.op(OP_XOR, TY_I64, 0, x1, eq, lt);
+            b.op(OP_XOR, TY_I64, 0, x2, x1, ge);
+            b.ret_val(TY_I64, x2);
+            b.finish();
+        }
+
+        // Funcs 1 & 2: ICF-aliased `sret` vs non-`sret` check!
+        let f_sret_ok = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f_sret_ok, 0);
+            let p = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, p, 0, 0);
+            b.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            b.finish();
+        }
+        let f_sret_alias_bad = m.declare_func();
+        m.func_first_op.as_mut_slice()[f_sret_alias_bad.0 as usize] =
+            m.func_first_op.as_slice()[f_sret_ok.0 as usize];
+        let f_sret_clean = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f_sret_clean, 0);
+            let p = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, p, 0, 0);
+            b.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            b.finish();
+        }
+        m.set_fn_hint(f_sret_ok.0, FN_HINT_SRET);
+        m.set_fn_hint(f_sret_clean.0, FN_HINT_SRET);
+        // `f_sret_alias_bad` does NOT have `FN_HINT_SRET` -> MUST clear `sret_safe` on `f_sret_ok`!
+        m.names = vec!["_w93_simd64".into(), "_sret_aliased".into(), "_non_sret_alias".into(), "_sret_clean".into()];
+
+        let view = LiftView::from_module(&m);
+        let ssa_aliased = lift_fn_from_view(&view, f_sret_ok.0).expect("lift aliased");
+        let ssa_clean = lift_fn_from_view(&view, f_sret_clean.0).expect("lift clean");
+        assert!(!ssa_aliased.has_sret, "ICF-aliased sret + non-sret function MUST NOT set has_sret!");
+        assert!(ssa_clean.has_sret, "unaliased FN_HINT_SRET function MUST set has_sret!");
+
+        let mut ssa_simd = lift_fn_from_view(&view, f_simd.0).expect("lift OP_SIMD64");
+        crate::mem2reg::run(&mut ssa_simd);
+        crate::gvn::run(&mut ssa_simd, 2);
+        ssa_simd.verify().expect("valid SSA after OP_SIMD64 + GVN");
+        // `splat_u8x8` -> `VecExtract(I64, 0)` -> `VecSplat(I64)` inside `cmpeq_u8x8` MUST fold away!
+        let n_splat_i64: usize = ssa_simd
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, Inst::VecSplat { elem: VecElem::I64, .. }))
+            .count();
+        assert!(
+            n_splat_i64 <= 2,
+            "GVN must fold VecSplat(I64, VecExtract(I64, splat_u8x8, 0)) -> splat_u8x8 (only `a` and `0` splats remain, got {n_splat_i64})"
+        );
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+
+            let nf = crate::emit_a64::compile_fn(&ssa_simd).expect("compile OP_SIMD64");
+            let mut m2 = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 1, blocks: 4 }).unwrap();
+            let fid = m2.declare_func();
+            let mut fb = FuncBuilder::new(&mut m2, fid, 0);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            m2.names = vec!["_w93_simd64".into()];
+            m2.native_fns = vec![Some(nf)];
+            let mut jit = JitImage::load(&m2, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+
+            let ctrl: u64 = 0x80_FF_00_42_7F_42_FE_01;
+            let want_eq: u64 = 0x00_00_00_FF_00_FF_00_00;
+            let got = jit.call_i64(sym_hash("_w93_simd64"), ctrl as i64, 0x42).unwrap() as u64;
+            assert_eq!(got, !want_eq, "OP_SIMD64 live NEON execution mismatch!");
         }
     }
 }

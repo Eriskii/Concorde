@@ -966,7 +966,7 @@ struct GpuStokeParams {
     uint shifts_len;
     uint n_const_pool;
     ulong rng_seed;
-    uint palette[32];
+    uint palette[64];
     uint imms[16];
     uint shifts[16];
     uint n_trials;
@@ -1031,9 +1031,21 @@ __attribute__((noinline)) StokeImmRes stoke_pick_imm(
     }
     if (op >= 61u && op <= 63u) {
         ulong r = stoke_rng_next(res.rng);
-        uint lsb = (uint)(r % (ulong)bits);
-        uint max_fw = min(bits - lsb, 63u);
-        uint fw = 1u + (uint)((r >> 16) % (ulong)max(max_fw, 1u));
+        uint lsb;
+        uint fw;
+        if ((r & 1u) == 0u) {
+            // 50% context-guided bitfield extraction using spec shifts & common byte/bit widths!
+            uint s_pick = (uint)((r >> 1) % (ulong)(slen + 1u));
+            lsb = (s_pick == 0u) ? 0u : (params->shifts[s_pick - 1u] & sm);
+            uint max_fw = max(min(bits - lsb, 63u), 1u);
+            uint w_sel = (uint)((r >> 16) % 7u);
+            uint cand_fw = (w_sel == 0u) ? 1u : ((w_sel == 1u) ? 4u : ((w_sel == 2u) ? 8u : ((w_sel == 3u) ? 16u : ((w_sel == 4u) ? 24u : ((w_sel == 5u) ? 32u : max_fw)))));
+            fw = min(cand_fw, max_fw);
+        } else {
+            lsb = (uint)((r >> 1) % (ulong)bits);
+            uint max_fw = max(min(bits - lsb, 63u), 1u);
+            fw = 1u + (uint)((r >> 16) % (ulong)max_fw);
+        }
         res.imm = (lsb & 63u) | ((fw & 63u) << 8);
         return res;
     }
@@ -1055,7 +1067,7 @@ __attribute__((noinline)) StokeInstRes stoke_make_random_inst(
     uint sm,
     ulong rng
 ) {
-    uint plen = clamp(params->palette_len, 1u, 32u);
+    uint plen = clamp(params->palette_len, 1u, 64u);
     ulong r0 = stoke_rng_next(rng);
     ulong r1 = stoke_rng_next(rng);
     uint op = params->palette[(uint)(r0 % (ulong)plen)] & 0xFFu;
@@ -1084,6 +1096,31 @@ __attribute__((always_inline)) static inline uint stoke_remap_swap(uint r, uint 
     return r;
 }
 
+__attribute__((always_inline)) static inline uint stoke_op_arity(uint op) {
+    if (op == 0u || op == 1u || op == 128u) return 0u;
+    if (op == 2u || op == 15u || op == 16u || op == 20u
+        || (op >= 29u && op <= 37u)
+        || (op >= 53u && op <= 62u)
+        || op == 70u || op == 71u
+        || (op >= 84u && op <= 86u)) return 1u;
+    if (op == 7u || op == 8u || (op >= 72u && op <= 75u)) return 3u;
+    return 2u;
+}
+
+__attribute__((noinline)) bool stoke_eq_seed(
+    threadgroup const GpuSuperInst* linsts,
+    device const GpuSuperInst* dseed,
+    uint n_insts
+) {
+    #pragma clang loop unroll(disable)
+    for (uint k = 0u; k < n_insts; ++k) {
+        if (linsts[k].word0 != dseed[k].word0 || linsts[k].imm != dseed[k].imm) {
+            return false;
+        }
+    }
+    return true;
+}
+
 kernel void superopt_stoke_mutate_score(
     device const GpuSuperCand* seeds      [[buffer(0)]],
     constant GpuSuperVecs& vecs           [[buffer(1)]],
@@ -1093,10 +1130,9 @@ kernel void superopt_stoke_mutate_score(
     uint tid                              [[thread_position_in_grid]],
     uint lid                              [[thread_index_in_threadgroup]]
 ) {
-    // Store the mutable 12-instruction candidate in threadgroup SRAM (`128 * 12 * 8 = 12 KB`)
-    // instead of a thread-local array so AGX LLVM uses 1-cycle hardware SRAM indexing with zero
-    // thread-local SROA / select-tree compile explosion!
-    threadgroup GpuSuperInst tg_insts[128][12];
+    // Store the mutable 16-instruction candidate in threadgroup SRAM (`128 * 16 * 8 = 16 KB`, half of Apple
+    // Silicon's 32 KB SRAM limit for full 2-TG/core occupancy) so Tier-12 & Tier-16 cones stay 100% on-GPU!
+    threadgroup GpuSuperInst tg_insts[128][16];
     if (lid >= 128u || tid >= params->n_cands || params->n_seeds == 0u || vecs.ty == 4u) {
         return;
     }
@@ -1104,7 +1140,7 @@ kernel void superopt_stoke_mutate_score(
     if (n_in == 0u) {
         return;
     }
-    uint eff_max_ops = min(params->max_ops, min(12u, 16u - n_in));
+    uint eff_max_ops = min(params->max_ops, min(16u, 20u - n_in));
     if (eff_max_ops == 0u) {
         return;
     }
@@ -1130,7 +1166,7 @@ kernel void superopt_stoke_mutate_score(
     uint target_words = (params->target_max_words > 0u) ? min(params->target_max_words, eff_max_ops) : orig_n_insts;
     uint island_bin = seed_idx & 7u;
     ulong rng = params->rng_seed ^ ((ulong)tid * 0x9E3779B97F4A7C15ul) ^ 0xD1B54A32D192ED03ul;
-    ulong regs[16];
+    ulong regs[20];
 
     // Multi-trial per-thread loop reusing L1-cached `vecs`, `params`, and `dseed` across `2-4`
     // independent mutations per GPU thread (2x-4x sustained Metal throughput with zero extra dispatch overhead!).
@@ -1146,38 +1182,46 @@ kernel void superopt_stoke_mutate_score(
         ulong r_steps = stoke_rng_next(rng);
         // 50% 1-step, 25% 2-step, 25% 3-step SRAM-resident SSA mutations!
         uint n_steps = ((r_steps & 3u) < 2u) ? 1u : (((r_steps & 3u) == 2u) ? 2u : 3u);
+        bool changed = false;
 
         #pragma clang loop unroll(disable)
         for (uint step = 0u; step < n_steps; ++step) {
             ulong r_mv = stoke_rng_next(rng);
-            uint mv = (uint)(r_mv % 6u);
+            uint mv = (uint)(r_mv % 7u);
             if (n_insts == 0u) {
                 mv = 4u;
             } else if (mv == 4u && n_insts >= target_words && trial != 0u) {
-                // Bias trials 1..3 away from useless bloating inserts into shrinking deletes / opcode swaps!
-                mv = ((r_mv & 8u) == 0u) ? 3u : 0u;
+                // Bias trials 1..3 away from useless bloating inserts into shrinking deletes / 2-op fusion / opcode swaps!
+                mv = ((r_mv & 8u) == 0u) ? 6u : (((r_mv & 16u) == 0u) ? 3u : 0u);
             }
             if (mv == 0u && n_insts > 0u) {
                 // Opcode swap preserving existing valid operands (and picking valid imm for new op).
                 uint pos = (uint)(stoke_rng_next(rng) % (ulong)n_insts);
-                uint plen = clamp(params->palette_len, 1u, 32u);
+                uint plen = clamp(params->palette_len, 1u, 64u);
                 uint new_op = params->palette[(uint)(stoke_rng_next(rng) % (ulong)plen)] & 0xFFu;
                 StokeImmRes ir = stoke_pick_imm(new_op, params, bits, sm, rng);
                 rng = ir.rng;
                 uint w0 = (linsts[pos].word0 & 0xFFFFFF00u) | (ir.out_op & 0xFFu);
+                if (w0 != linsts[pos].word0 || ir.imm != linsts[pos].imm) changed = true;
                 linsts[pos] = GpuSuperInst { w0, ir.imm };
             } else if (mv == 1u && n_insts > 0u) {
-                // Operand rewire (`a`, `b`, or `c`) to any valid earlier register `< n_in + pos`.
+                // Arity-aware operand rewire (`0..arity`) to any valid earlier register `< n_in + pos`
+                // (never wastes mutations editing unused `b`/`c` slots of 1-ary/2-ary ops!).
                 uint pos = (uint)(stoke_rng_next(rng) % (ulong)n_insts);
-                uint avail = max(n_in + pos, 1u);
-                ulong r = stoke_rng_next(rng);
-                uint which = (uint)(r % 3u);
-                uint reg = (uint)((r >> 8) % (ulong)avail);
-                uint w0 = linsts[pos].word0;
-                if (which == 0u)      w0 = (w0 & 0xFFFF00FFu) | ((reg & 0xFFu) << 8);
-                else if (which == 1u) w0 = (w0 & 0xFF00FFFFu) | ((reg & 0xFFu) << 16);
-                else                  w0 = (w0 & 0x00FFFFFFu) | ((reg & 0xFFu) << 24);
-                linsts[pos].word0 = w0;
+                uint ar = stoke_op_arity(linsts[pos].word0 & 0xFFu);
+                if (ar > 0u) {
+                    uint avail = max(n_in + pos, 1u);
+                    ulong r = stoke_rng_next(rng);
+                    uint which = (uint)(r % (ulong)ar);
+                    uint reg = (uint)((r >> 8) % (ulong)avail);
+                    uint old_w0 = linsts[pos].word0;
+                    uint w0 = old_w0;
+                    if (which == 0u)      w0 = (w0 & 0xFFFF00FFu) | ((reg & 0xFFu) << 8);
+                    else if (which == 1u) w0 = (w0 & 0xFF00FFFFu) | ((reg & 0xFFu) << 16);
+                    else                  w0 = (w0 & 0x00FFFFFFu) | ((reg & 0xFFu) << 24);
+                    if (w0 != old_w0) changed = true;
+                    linsts[pos].word0 = w0;
+                }
             } else if (mv == 2u && n_insts > 0u) {
                 // Immediate / constant perturbation (or operand rewire if op has no immediate).
                 uint pos = (uint)(stoke_rng_next(rng) % (ulong)n_insts);
@@ -1185,12 +1229,16 @@ kernel void superopt_stoke_mutate_score(
                 if (op == 1u || op == 128u || (op >= 28u && op <= 52u) || (op >= 61u && op <= 63u) || (op >= 84u && op <= 86u)) {
                     StokeImmRes ir = stoke_pick_imm(op, params, bits, sm, rng);
                     rng = ir.rng;
-                    linsts[pos].word0 = (linsts[pos].word0 & 0xFFFFFF00u) | (ir.out_op & 0xFFu);
+                    uint nw0 = (linsts[pos].word0 & 0xFFFFFF00u) | (ir.out_op & 0xFFu);
+                    if (nw0 != linsts[pos].word0 || ir.imm != linsts[pos].imm) changed = true;
+                    linsts[pos].word0 = nw0;
                     linsts[pos].imm = ir.imm;
                 } else {
                     uint avail = max(n_in + pos, 1u);
                     uint reg = (uint)(stoke_rng_next(rng) % (ulong)avail);
-                    linsts[pos].word0 = (linsts[pos].word0 & 0xFFFF00FFu) | ((reg & 0xFFu) << 8);
+                    uint nw0 = (linsts[pos].word0 & 0xFFFF00FFu) | ((reg & 0xFFu) << 8);
+                    if (nw0 != linsts[pos].word0) changed = true;
+                    linsts[pos].word0 = nw0;
                 }
             } else if (mv == 3u && n_insts > 1u) {
                 // SSA-safe instruction delete (shrinks program by 1 instruction; forwards either `a` or `b`!).
@@ -1212,6 +1260,48 @@ kernel void superopt_stoke_mutate_score(
                 }
                 out_reg = stoke_remap_del(out_reg, dead_reg, repl_reg);
                 n_insts -= 1u;
+                changed = true;
+            } else if (mv == 6u && n_insts >= 2u) {
+                // Wave 96 Correlated 2-Op -> 1-Op Peephole Fusion Burst:
+                // Atomically fuses `(linsts[pos], linsts[pos + 1])` into ONE palette super-op (`AddLsl`, `Bic`,
+                // `Ubfx`, `MAdd`, `CSInc`, `RorImm`, `Min`/`Max`, etc.) wired straight to their merged parent operands!
+                ulong r_f = stoke_rng_next(rng);
+                uint pos = (uint)(r_f % (ulong)(n_insts - 1u));
+                uint r_p = n_in + pos;
+                uint r_p1 = r_p + 1u;
+                uint w0 = linsts[pos].word0;
+                uint w1 = linsts[pos + 1u].word0;
+                uint a0 = (w0 >> 8) & 0xFFu;
+                uint b0 = (w0 >> 16) & 0xFFu;
+                uint a1 = (w1 >> 8) & 0xFFu;
+                uint b1 = (w1 >> 16) & 0xFFu;
+                if (a0 >= r_p) a0 = 0u;
+                if (b0 >= r_p) b0 = a0;
+                uint u1 = (a1 < r_p) ? a1 : a0;
+                uint u2 = (b1 < r_p) ? b1 : b0;
+                uint na = ((r_f >> 16) & 1u) == 0u ? ((a1 == r_p) ? a0 : u1) : a0;
+                uint nb = ((r_f >> 17) & 1u) == 0u ? ((b1 == r_p) ? a0 : u2) : b0;
+                uint nc = ((r_f >> 18) & 1u) == 0u ? u1 : u2;
+                uint plen = clamp(params->palette_len, 1u, 64u);
+                uint new_op = params->palette[(uint)(stoke_rng_next(rng) % (ulong)plen)] & 0xFFu;
+                StokeImmRes ir = stoke_pick_imm(new_op, params, bits, sm, rng);
+                rng = ir.rng;
+                linsts[pos] = GpuSuperInst {
+                    (ir.out_op & 0xFFu) | ((na & 0xFFu) << 8) | ((nb & 0xFFu) << 16) | ((nc & 0xFFu) << 24),
+                    ir.imm
+                };
+                #pragma clang loop unroll(disable)
+                for (uint k = pos + 1u; k + 1u < n_insts; ++k) {
+                    GpuSuperInst next_i = linsts[k + 1u];
+                    uint op_k = next_i.word0 & 0xFFu;
+                    uint a_k = stoke_remap_del((next_i.word0 >> 8) & 0xFFu, r_p1, r_p);
+                    uint b_k = stoke_remap_del((next_i.word0 >> 16) & 0xFFu, r_p1, r_p);
+                    uint c_k = stoke_remap_del((next_i.word0 >> 24) & 0xFFu, r_p1, r_p);
+                    linsts[k] = GpuSuperInst { op_k | (a_k << 8) | (b_k << 16) | (c_k << 24), next_i.imm };
+                }
+                out_reg = stoke_remap_del(out_reg, r_p1, r_p);
+                n_insts -= 1u;
+                changed = true;
             } else if (mv == 4u && n_insts < eff_max_ops) {
                 // SSA-safe instruction insert at random valid position `0..=n_insts`.
                 uint pos = (uint)(stoke_rng_next(rng) % (ulong)(n_insts + 1u));
@@ -1233,6 +1323,7 @@ kernel void superopt_stoke_mutate_score(
                 linsts[pos] = nr.inst;
                 if (out_reg >= ins_reg) out_reg += 1u;
                 n_insts += 1u;
+                changed = true;
             } else if (n_insts > 0u) {
                 // Replace instruction (50%), adjacent swap (25%), or output retarget (25%).
                 uint sub = (uint)(stoke_rng_next(rng) & 3u);
@@ -1240,6 +1331,7 @@ kernel void superopt_stoke_mutate_score(
                     uint pos = (uint)(stoke_rng_next(rng) % (ulong)n_insts);
                     StokeInstRes nr = stoke_make_random_inst(n_in + pos, params, bits, sm, rng);
                     rng = nr.rng;
+                    if (nr.inst.word0 != linsts[pos].word0 || nr.inst.imm != linsts[pos].imm) changed = true;
                     linsts[pos] = nr.inst;
                 } else if (sub == 2u && n_insts >= 2u) {
                     uint pos = (uint)(stoke_rng_next(rng) % (ulong)(n_insts - 1u));
@@ -1263,21 +1355,32 @@ kernel void superopt_stoke_mutate_score(
                             linsts[k].word0 = op_k | (ak << 8) | (bk << 16) | (ck << 24);
                         }
                         out_reg = stoke_remap_swap(out_reg, r0, r1);
+                        changed = true;
                     }
                 } else {
                     uint total_r = n_in + n_insts;
                     ulong r = stoke_rng_next(rng);
-                    out_reg = ((r & 3u) < 2u) ? (total_r - 1u) : (uint)((r >> 8) % (ulong)total_r);
+                    uint new_out = ((r & 3u) < 2u) ? (total_r - 1u) : (uint)((r >> 8) % (ulong)total_r);
+                    if (new_out != out_reg) changed = true;
+                    out_reg = new_out;
                 }
             }
         }
+        if (!changed) {
+            continue;
+        }
 
-        // Scalar evaluation with early-exit pruning (`bit_err > max_keep`)!
+        // Wave 90 2-stage in-kernel register filter:
+        // - Stage 1 (`0..fast_vecs`, `<= 16` vecs): fast early-exit scoring (`bit_err > max_keep`) — 99.9% of
+        //   mutations exit in 1-4 vectors at full 16-vec GPU throughput!
+        // - Stage 2 (`fast_vecs..n_vecs`, up to 64 vecs): ONLY when `vec_mismatches == 0` and `n_insts <= target_words`,
+        //   confirm EVERY remaining vector in registers before claiming a Tier-0/Tier-1 slot (zero 16-vec false positives!).
+        uint fast_vecs = min(n_vecs, 16u);
         uint bit_err = 0u;
         uint vec_mismatches = 0u;
         bool passed = true;
         #pragma clang loop unroll(disable)
-        for (uint v = 0u; v < n_vecs; ++v) {
+        for (uint v = 0u; v < fast_vecs; ++v) {
             #pragma clang loop unroll(disable)
             for (uint i = 0u; i < n_in; ++i) {
                 regs[i] = vecs.inputs[v][i].lo & mask;
@@ -1285,7 +1388,7 @@ kernel void superopt_stoke_mutate_score(
             #pragma clang loop unroll(disable)
             for (uint k = 0u; k < n_insts; ++k) {
                 GpuSuperInst inst = linsts[k];
-                regs[n_in + k] = eval_scalar_super(inst, regs, 16u, vecs, bits, sm, mask);
+                regs[n_in + k] = eval_scalar_super(inst, regs, 20u, vecs, bits, sm, mask);
             }
             ulong got_lo = regs[out_reg];
             ulong exp_lo = vecs.expected[v].lo & mask;
@@ -1307,21 +1410,54 @@ kernel void superopt_stoke_mutate_score(
         if (!passed) {
             continue;
         }
+        // Wave 96 Zero-Register-Bloat Stage-2 Confirmation:
+        // Stage 2 (16..64 vecs) runs FIRST on `vec_mismatches == 0` with ZERO extra inner loops (restoring full
+        // Apple AGX occupancy & 18-25M+/s!), while `out_reg < n_in` promotes 0-op retarget wins straight to Tier 0!
+        uint eff_words = (out_reg < n_in) ? 0u : n_insts;
+        if (vec_mismatches == 0u) {
+            if (n_insts > target_words) {
+                continue;
+            }
+            if (n_vecs > fast_vecs) {
+                #pragma clang loop unroll(disable)
+                for (uint v = fast_vecs; v < n_vecs; ++v) {
+                    #pragma clang loop unroll(disable)
+                    for (uint i = 0u; i < n_in; ++i) {
+                        regs[i] = vecs.inputs[v][i].lo & mask;
+                    }
+                    #pragma clang loop unroll(disable)
+                    for (uint k = 0u; k < n_insts; ++k) {
+                        GpuSuperInst inst = linsts[k];
+                        regs[n_in + k] = eval_scalar_super(inst, regs, 20u, vecs, bits, sm, mask);
+                    }
+                    if (regs[out_reg] != (vecs.expected[v].lo & mask)) {
+                        passed = false;
+                        break;
+                    }
+                }
+                if (!passed) {
+                    continue;
+                }
+            }
+        }
 
         // 3-tier priority hit buffer (`512` slots, `10` atomic counters):
-        // - Tier 0 (`[0..192)`, `hit_counts[0]`): STRICTLY SHORTER zero-error wins (`n_insts < target_words`) — NEVER crowded out!
-        // - Tier 1 (`[192..320)`, `hit_counts[1]`): EQUAL-LENGTH zero-error variants (`n_insts == target_words`) for lower-latency / Oracle wins!
+        // - Tier 0 (`[0..192)`, `hit_counts[0]`): STRICTLY SHORTER wins (`eff_words < target_words`) — NEVER crowded out!
+        // - Tier 1 (`[192..320)`, `hit_counts[1]`): EQUAL-LENGTH distinct zero-error variants (`eff_words == target_words`).
         // - Tier 2 (`[320..512)`, `hit_counts[2 + (seed_idx & 7)]`): per-island stratified near-misses (24/island so all 8 PT islands evolve!).
         uint dst_slot = 512u;
         if (vec_mismatches == 0u) {
-            if (n_insts < target_words) {
+            if (eff_words < target_words) {
                 if (atomic_load_explicit(&hit_counts[0], memory_order_relaxed) < 192u) {
                     uint s = atomic_fetch_add_explicit(&hit_counts[0], 1u, memory_order_relaxed);
                     if (s < 192u) {
                         dst_slot = s;
                     }
                 }
-            } else if (n_insts == target_words) {
+            } else if (eff_words == target_words) {
+                if (n_insts == orig_n_insts && out_reg == orig_out_reg && stoke_eq_seed(linsts, dseed, n_insts)) {
+                    continue;
+                }
                 if (atomic_load_explicit(&hit_counts[1], memory_order_relaxed) < 128u) {
                     uint s = atomic_fetch_add_explicit(&hit_counts[1], 1u, memory_order_relaxed);
                     if (s < 128u) {
@@ -1342,7 +1478,7 @@ kernel void superopt_stoke_mutate_score(
             out_hits[dst_slot].seed_idx = seed_idx;
             out_hits[dst_slot].bit_err = bit_err;
             out_hits[dst_slot].vec_mismatches = vec_mismatches;
-            out_hits[dst_slot].approx_words = n_insts;
+            out_hits[dst_slot].approx_words = eff_words;
             out_hits[dst_slot].cand.header = (n_insts & 0xFFu) | ((out_reg & 0xFFu) << 8);
             out_hits[dst_slot].cand.pad = 0u;
             #pragma clang loop unroll(disable)

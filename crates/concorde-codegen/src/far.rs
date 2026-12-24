@@ -85,6 +85,8 @@ fn op_operands(op: &Op) -> ([Opnd; 3], usize) {
         OP_MADD | OP_MSUB => a3(o(0, t), Opnd { field: 1, size: 2 * t, input: true, lim: 4096 }, i(2, t)),
         OP_BITOP if sub == 3 => a3(o(0, t), i(1, t), i(2, t)),
         OP_BITOP => a2(o(0, t), i(1, t)),
+        OP_SIMD64 if sub == 0 => a2(o(0, 8), i(1, 1)),
+        OP_SIMD64 => a3(o(0, 8), i(1, 8), i(2, 8)),
         _ => ([z, z, z], 0),
     }
 }

@@ -238,7 +238,8 @@ where
                 mem_opt::lower_mem_intrinsics(&mut f, mem_ids, cfg.opt_mode);
             }
             if !bisect.skip_sroa {
-                for _ in 0..2 {
+                let sroa_rounds = if cfg.opt_mode == 1 { 1 } else { 2 };
+                for _ in 0..sroa_rounds {
                     let s = sroa::run(&mut f);
                     if s == 0 {
                         break;
@@ -282,11 +283,9 @@ where
         (a, p)
     };
 
-    // Stage 1.6: Whole-program sound read-only `m.data` constant folding BEFORE inlining!
-    // Folds immutable `const LAYOUT: Layout`, tables, and statics in `m.data` (in addition to `m.rodata`) so
-    // `Arena::alloc`, `Vec::with_capacity`, `RawVec`, and `Global::alloc` drop 40-100 dead instructions before
-    // `inline::run` measures callee costs!
-    let ro_data_init = (!bisect.skip_rodata && !bisect.skip_sccp).then(|| {
+    // Stage 1.6: Whole-program sound read-only `m.data` constant folding BEFORE inlining (`-O2`+ only; skipped at
+    // `-O1` for fast dev-opt builds!). Folds immutable `const LAYOUT: Layout`, tables, and statics in `m.data`.
+    let ro_data_init = (cfg.opt_mode >= 2 && !bisect.skip_rodata && !bisect.skip_sccp).then(|| {
         sccp::ReadOnlyData::analyze_with_ranges(m, &fns, (!bisect.skip_attrs).then_some(fn_attrs.as_slice()), fn_ranges_ref)
     });
     if let Some(ref ro_data) = ro_data_init
@@ -308,10 +307,10 @@ where
         });
     }
 
-    // Stage 2: Cold detection + Whole-Program Fat-LTO Cross-Crate Inlining.
-    // At `-O3`/`-O4`, run 2 iterative `inline -> simplify -> inline` rounds: Round 1 inlines tiny
-    // `Deref`/`Index`/`Option`/`Result`/`TyCtxt` wrappers -> mid-round SROA+SCCP(devirt)+MemOpt+Switch+GVN shrinks
-    // callees 2-3x and devirtualizes `FuncAddr`/vtable `eq` closures -> Round 2 inlines them straight into loops!
+    // Stage 2: Cold detection + Whole-Program Fat-LTO / Bottom-Up CGSCC Cross-Crate Inlining.
+    // At `-O3`/`-O4`, Round 1 runs true bottom-up CGSCC (`inline -> mem2reg -> sroa -> sccp -> gvn(1) -> resummarize`
+    // at every SCC level so collapsed atomics, `Sharded`, `RawTable`, `Option::decode`, `DroplessArena`, `leb128`
+    // cascade cleanly!), followed by root-simplification + Round 2 to inline newly devirtualized `eq` closures!
     let t_inl = Instant::now();
     inline::mark_cold_fns(&mut fns, m);
     let mut ran_mid_round = false;
@@ -319,21 +318,40 @@ where
     let mut inlined_r2: Vec<bool> = Vec::new();
     let mut pruned_post: Vec<bool> = Vec::new();
     if cfg.fat_lto_inline {
-        let (inl1, inlined_r1) = inline::run_with_ranges(&mut fns, m, &cfg, Some(fn_ranges_ref));
+        let ro_mid_opt = ro_data_init.as_ref().filter(|d| !d.is_empty());
+        let cgscc_r1 = inline::CgsccCtx {
+            vt_opt,
+            rodata_opt,
+            ro_data_opt: ro_mid_opt,
+            fn_attrs_opt: (!bisect.skip_attrs).then_some(fn_attrs.as_slice()),
+            mem_ids,
+            opt_mode: cfg.opt_mode,
+            full_cgscc: matches!(cfg.opt_mode, 3 | 4),
+            skip_mem2reg: bisect.skip_mem2reg,
+            skip_sroa: bisect.skip_sroa,
+            skip_sccp: bisect.skip_sccp,
+            skip_gvn: bisect.skip_gvn,
+            skip_mem_opt: bisect.skip_mem_opt,
+        };
+        let (inl1, inlined_r1, cgscc_simp) =
+            inline::run_with_cgscc(&mut fns, m, &cfg, Some(fn_ranges_ref), Some(&cgscc_r1));
         stats.inlined_calls = inl1;
         if inl1 > 0 && matches!(cfg.opt_mode, 3 | 4) {
             ran_mid_round = true;
-            // Reuse `ro_data_init` (Round-1 inlining does not create new writes to `m.data`)!
-            let ro_mid_opt = ro_data_init.as_ref().filter(|d| !d.is_empty());
+            // Simplify top-level roots (`inlined_r1 && !cgscc_simp`) and `pruned_s15` functions (skipping functions
+            // ALREADY simplified by bottom-up CGSCC during Round 1!) so Round 2 devirtualizes & inlines callbacks!
             let fn_attrs_opt = (!bisect.skip_attrs).then_some(fn_attrs.as_slice());
             let inlined_r1_ref: &[bool] = &inlined_r1;
+            let cgscc_simp_ref: &[bool] = &cgscc_simp;
             let pruned_s15_ref: &[bool] = &pruned_s15;
             let fns_raw = DisjointMut::new(&mut fns);
             pool.for_each_claimed(n_funcs, 8, |fid| {
                 // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
                 let slot = unsafe { fns_raw.get_mut(fid) };
                 let Some(f) = slot.as_mut() else { return };
-                let touched = inlined_r1_ref[fid] || pruned_s15_ref[fid];
+                let touched = ((inlined_r1_ref[fid] && !cgscc_simp_ref[fid]) || pruned_s15_ref[fid])
+                    && !f.is_cold
+                    && !inline::is_cold_diag_caller_name(&f.name);
                 let mut mid_ch = false;
                 if touched {
                     let has_live_slots = f.slots.iter().any(|s| !s.dead);
@@ -368,20 +386,17 @@ where
                     if !bisect.skip_sccp {
                         mid_ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
                     }
-                }
-                if touched {
-                    if !bisect.skip_mem_opt {
-                        mid_ch |= mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
-                        mid_ch |= mem_opt::run_with_attrs(f, fn_attrs_opt);
-                    }
-                    if !bisect.skip_gvn {
-                        // Collapse dense `if/else` & `bsearch_tree` switches BEFORE Round-2 inlining perturbs arms!
-                        mid_ch |= gvn::fold_switch_chains(f);
-                        // Fast clean GVN+DCE (mode 1 skips branchy if-convert before round 2 inlining) + SCCP devirt/tag fold.
+                    let has_ind_call = f.blocks.iter().any(|b| {
+                        b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if matches!(ci.target, ir::CallTarget::Indirect(_))))
+                    });
+                    if !bisect.skip_gvn && (has_ind_call || f.inst_count() <= 384) {
+                        if f.blocks.len() >= 12 {
+                            mid_ch |= gvn::fold_switch_chains(f);
+                        }
                         mid_ch |= gvn::run_with_attrs(f, 1, fn_attrs_opt);
-                    }
-                    if mid_ch && !bisect.skip_sccp {
-                        sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
+                        if mid_ch && !bisect.skip_sccp {
+                            sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
+                        }
                     }
                 }
             });
@@ -391,7 +406,21 @@ where
                 let (mid_attrs, _, _) = attrs::analyze_and_prune_tracking_opts(&mut fns, m, false);
                 fn_attrs = mid_attrs;
             }
-            let (inl2, mod2) = inline::run_round2_with_ranges(&mut fns, m, &cfg, Some(fn_ranges_ref));
+            let cgscc_r2 = inline::CgsccCtx {
+                vt_opt,
+                rodata_opt,
+                ro_data_opt: ro_mid_opt,
+                fn_attrs_opt: (!bisect.skip_attrs).then_some(fn_attrs.as_slice()),
+                mem_ids,
+                opt_mode: cfg.opt_mode,
+                full_cgscc: false,
+                skip_mem2reg: bisect.skip_mem2reg,
+                skip_sroa: bisect.skip_sroa,
+                skip_sccp: bisect.skip_sccp,
+                skip_gvn: bisect.skip_gvn,
+                skip_mem_opt: bisect.skip_mem_opt,
+            };
+            let (inl2, mod2) = inline::run_round2_with_cgscc(&mut fns, m, &cfg, Some(fn_ranges_ref), Some(&cgscc_r2));
             stats.inlined_calls += inl2;
             inlined_r1_vec = inlined_r1;
             inlined_r2 = mod2;
@@ -399,9 +428,9 @@ where
     }
     stats.inline_ms = t_inl.elapsed().as_secs_f64() * 1000.0;
 
-    // Finalize full `FnAttrs` (including interprocedural `no_capture` + `sret_copy`) & prune newly-`NO_UNWIND` lpads!
+    // Finalize full `FnAttrs` (including interprocedural `no_capture` + `sret_copy` at `-O2`+) & prune dead lpads!
     if !bisect.skip_attrs {
-        let (post_attrs, _, p_post) = attrs::analyze_and_prune_tracking_opts(&mut fns, m, true);
+        let (post_attrs, _, p_post) = attrs::analyze_and_prune_tracking_opts(&mut fns, m, cfg.opt_mode >= 2);
         fn_attrs = post_attrs;
         pruned_post = p_post;
     }
@@ -420,6 +449,15 @@ where
     let pruned_s15_ref: &[bool] = &pruned_s15;
     let inlined_r2_ref: &[bool] = &inlined_r2;
     let pruned_post_ref: &[bool] = &pruned_post;
+    let cold_fns: Vec<bool> = (0..n_funcs)
+        .map(|i| {
+            fns[i].as_ref().is_some_and(|f| f.is_cold)
+                || (m.fn_hints.get(i).copied().unwrap_or(0) & concorde_codegen::ir::FN_HINT_COLD) != 0
+                || m.names.get(i).is_some_and(|s| inline::is_cold_symbol_name(s))
+        })
+        .collect();
+    let cold_fns_ref: &[bool] = &cold_fns;
+    let imports_ref: &[String] = &m.imports;
     let fns_raw = DisjointMut::new(&mut fns);
     pool.for_each_claimed(n_funcs, 4, |fid| {
         // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
@@ -432,6 +470,8 @@ where
         // post-Round-2 `FnAttrs` unlock copy-elision just like `-O2`!).
         let has_live_slots = f.slots.iter().any(|s| !s.dead);
         let touched_mid = ran_mid_round
+            && !f.is_cold
+            && !inline::is_cold_diag_caller_name(&f.name)
             && (inlined_r1_ref.get(fid).copied().unwrap_or(false)
                 || pruned_s15_ref.get(fid).copied().unwrap_or(false));
         let modified_after_mid = !touched_mid
@@ -471,7 +511,7 @@ where
                 prom_cnt.fetch_add(p_tot, Ordering::Relaxed);
             }
         }
-        let rounds = if cfg.opt_mode >= 3 { 2 } else { 1 };
+        let rounds = if cfg.opt_mode >= 3 && !f.is_cold { 2 } else { 1 };
         let mut need_final_cleanup = false;
         for r in 0..rounds {
             let mut ch = false;
@@ -487,7 +527,11 @@ where
             if !bisect.skip_gvn {
                 ch |= gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
             }
-            let mem_ch = if !bisect.skip_mem_opt { mem_opt::run_with_attrs(f, fn_attrs_opt) } else { false };
+            let mem_ch = if !bisect.skip_mem_opt && cfg.opt_mode >= 2 {
+                mem_opt::run_with_attrs(f, fn_attrs_opt)
+            } else {
+                false
+            };
             // When `mem_opt` forwards `sret_copy`/`field_once_written`/`RLE` loads in `r == 0`, fold & CSE them via
             // `sccp + gvn` BEFORE `loop_opt` runs `run_bce -> vectorize -> unroll -> loop_rotation` so `run_bce` and
             // `try_vectorize_loop` see 100% clean SSA bounds before loop shapes are rotated or unrolled!
@@ -501,7 +545,7 @@ where
                 }
             }
             let mut ls_changed = false;
-            if !bisect.skip_loop_opt {
+            if !bisect.skip_loop_opt && cfg.opt_mode >= 2 {
                 let ls = loop_opt::run_with_attrs(f, &cfg, fn_attrs_opt);
                 ls_changed = ls.changed;
                 vec_cnt.fetch_add(ls.vectorized_loops, Ordering::Relaxed);
@@ -524,7 +568,7 @@ where
             }
         }
         if !bisect.skip_layout {
-            layout::order_blocks(f);
+            layout::order_blocks_with_cold(f, cold_fns_ref, imports_ref);
         }
     });
     drop(ro_data_post);
@@ -551,7 +595,7 @@ where
     let nat_raw = DisjointMut::new(&mut native);
     let target = cfg.target;
     let run_peep = !bisect.skip_peep;
-    let run_sched = !bisect.skip_sched;
+    let run_sched = !bisect.skip_sched && cfg.opt_mode >= 2;
     pool.for_each_claimed(n_funcs, 4, |fid| {
         if !bisect.allow_native_fid(fid) {
             return;

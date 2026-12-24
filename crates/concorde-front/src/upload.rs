@@ -170,17 +170,28 @@ impl TokBufs {
         self.kind.truncate(n);
         self.flags.truncate(n);
         self.src.truncate(src);
-        self.sym_lo = Some(ctx.alloc_buffer(n_syms)?);
-        self.sym_hi = Some(ctx.alloc_buffer(n_syms)?);
+        match self.sym_lo.as_mut() {
+            Some(b) if b.len() >= n_syms => b.truncate(n_syms),
+            _ => self.sym_lo = Some(ctx.alloc_buffer(n_syms)?),
+        }
+        match self.sym_hi.as_mut() {
+            Some(b) if b.len() >= n_syms => b.truncate(n_syms),
+            _ => self.sym_hi = Some(ctx.alloc_buffer(n_syms)?),
+        }
         self.base_len = ex.src.base.len() as u32;
         Ok(self)
     }
 
     /// Touches the first `n` tokens and `src` source bytes on a single `Qos::Utility` helper thread (during item
     /// expansion and bodies), so copies after it do not fault pages in and background faults never preempt P-cores.
+    /// On pinned `<= 2`-thread concurrent builds (e.g. Cargo `build.rs`), skips spawning a background thread.
     pub fn prefault_async(self, n: usize, src: usize) -> PrefaultToks {
+        let caps = concorde_cpu::Capabilities::global();
+        if (n == 0 && src == 0) || (caps.pinned && caps.cpu_threads <= 2) {
+            return PrefaultToks(PrefaultToksInner::Ready(self));
+        }
         let t = SendToks(self);
-        PrefaultToks(std::thread::spawn(move || {
+        PrefaultToks(PrefaultToksInner::Bg(std::thread::spawn(move || {
             concorde_cpu::Qos::Utility.set_current();
             let mut t = t;
             let b = &mut t.0;
@@ -191,7 +202,7 @@ impl TokBufs {
             }
             touch(b.src.as_mut_slice(), src);
             t
-        }))
+        })))
     }
 
     /// The copies that fill the buffers from `ex` (tokens, sources, and symbols must not change until they are done).
@@ -266,12 +277,20 @@ struct SendToks(TokBufs);
 // SAFETY: Metal buffers are thread-safe objects; the memory is only touched by one thread at a time here.
 unsafe impl Send for SendToks {}
 
-/// `TokBufs::prefault_async` running on a thread of its own.
-pub struct PrefaultToks(std::thread::JoinHandle<SendToks>);
+enum PrefaultToksInner {
+    Ready(TokBufs),
+    Bg(std::thread::JoinHandle<SendToks>),
+}
+
+/// `TokBufs::prefault_async` running on a thread of its own (or already ready when skipped on low-core concurrent builds).
+pub struct PrefaultToks(PrefaultToksInner);
 
 impl PrefaultToks {
     pub fn join(self) -> TokBufs {
-        self.0.join().expect("prefault thread panicked").0
+        match self.0 {
+            PrefaultToksInner::Ready(t) => t,
+            PrefaultToksInner::Bg(h) => h.join().expect("prefault thread panicked").0,
+        }
     }
 }
 
@@ -293,7 +312,7 @@ impl<T> Pending<T> {
 /// (up to 16 MiB) on one exclusive worker eliminates XNU per-VM-object lock contention during first-touch page faults.
 const COL_CHUNK_BYTES: usize = 16 << 20;
 
-/// Page-aligned element chunk size for `pending_col` / `pending_zero`.
+/// Page-aligned element chunk size for `pending_col`.
 fn col_chunk_elems<T>(len: usize) -> usize {
     let elem = std::mem::size_of::<T>().max(1);
     let bytes = len * elem;
@@ -331,17 +350,6 @@ pub fn pending_col<'a, T: Copy + Send + Sync + 'a>(src: &'a [T], cap: usize) -> 
             let dst = dst;
             // SAFETY: chunks cover disjoint ranges below `src.len() <= capacity`.
             unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), dst.0.add(at), s.len()) };
-        })
-    })
-}
-
-/// A zero-initialized `Vec<T>` of length `len` with room for `cap` elements, returning page-aligned chunk tasks.
-pub fn pending_zero<'a, T: Copy + Send + Sync + 'a>(len: usize, cap: usize) -> (Pending<T>, Vec<Task<'a>>) {
-    pending_chunks(len, cap, |dst: Dst<T>, at, n| {
-        Box::new(move || {
-            let dst = dst;
-            // SAFETY: chunks cover disjoint ranges in `0..len <= capacity`.
-            unsafe { std::ptr::write_bytes(dst.0.add(at), 0, n) };
         })
     })
 }

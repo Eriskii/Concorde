@@ -333,6 +333,8 @@ fn clone_cfg_for_jit(
         keep_going: cfg.keep_going,
         edition: cfg.edition,
         cfgs: cfg.cfgs.clone(),
+        target_features_on: cfg.target_features_on.clone(),
+        target_features_off: cfg.target_features_off.clone(),
         test: cfg.test,
         lib_dirs: cfg.lib_dirs.clone(),
         libs: cfg.libs.clone(),

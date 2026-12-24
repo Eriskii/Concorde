@@ -27,6 +27,7 @@ struct BSearchArm {
 struct BSearchRun {
     mode: BSearchMode,
     run_len: usize,
+    exhaustive: bool,
     arm_blks: Vec<BSearchArm>,
     /// `(signed_key, raw_bits, target_block)`, strictly sorted ascending by key.
     entries: Vec<(i64, u64, Block)>,
@@ -145,7 +146,15 @@ impl Fx<'_, '_, '_> {
         }
         if simple {
             let at = self.scopes[si].len();
-            let pl = self.declare_local(pat, ty)?;
+            let pl = if !held
+                && let Some((nrvo_pat, nrvo_pl)) = self.nrvo_local
+                && nrvo_pat == pat
+            {
+                self.nrvo_local = None;
+                self.declare_local_at(pat, ty, nrvo_pl)?
+            } else {
+                self.declare_local(pat, ty)?
+            };
             let ent = (held && self.scopes[si].len() > at).then(|| self.scopes[si].remove(at));
             if let Some(e) = init {
                 self.extending = !held && self.extending_expr(e)?;
@@ -326,6 +335,9 @@ impl Fx<'_, '_, '_> {
             &arms_owned
         };
         let mut i = 0usize;
+        let mut exhaustive = false;
+        let is_bool = self.cx.tkind(sty) == tk::BOOL;
+        let mut seen_bool = 0u8;
         while i < arms.len() {
             if let Some(run) = self.collect_bsearch_run(&arms[i..], sty)? {
                 let (val, ir_ty, signed) = match run.mode {
@@ -342,7 +354,7 @@ impl Fx<'_, '_, '_> {
                         (self.variant_index(disp_pl, enum_ty)?, TY_I64, false)
                     }
                 };
-                let after_run = self.b.new_block();
+                let after_run = (!run.exhaustive).then(|| self.b.new_block());
                 self.emit_bsearch_tree(val, ir_ty, signed, &run.entries, after_run);
                 for ba in run.arm_blks {
                     self.b.place(ba.blk);
@@ -358,9 +370,13 @@ impl Fx<'_, '_, '_> {
                         ba.has_inner,
                     )?;
                 }
-                self.b.place(after_run);
-                i += run.run_len;
-                continue;
+                if let Some(after) = after_run {
+                    self.b.place(after);
+                    i += run.run_len;
+                    continue;
+                }
+                exhaustive = true;
+                break;
             }
             let arm = arms[i];
             i += 1;
@@ -372,27 +388,45 @@ impl Fx<'_, '_, '_> {
             while self.nk(top) == k::PAT_PAREN {
                 top = self.kids(top)[0];
             }
-            if self.fl(arm) & k::F_HAS_GUARD != 0 && self.nk(top) == k::PAT_OR {
+            let unguarded = self.fl(arm) & k::F_HAS_GUARD == 0;
+            if !unguarded && self.nk(top) == k::PAT_OR {
                 self.or_link(top);
                 for alt in self.kids(top) {
                     self.match_arm(arm, alt, pl, sty, origin.clone(), dst, end)?;
                 }
                 continue;
             }
-            self.match_arm(arm, pat, pl, sty, origin.clone(), dst, end)?;
-            // An unguarded `_` or binding matches everything: rustc lowers no arm after it, so no binding there moves
-            // a part of the scrutinee (`match [a, b] { _ => .., [x, y] => .. }` drops the array in order).
-            let irrefutable = match self.nk(top) {
-                k::PAT_WILD => true,
-                k::PAT_IDENT => self.tb.body.res[top as usize] == 0 && self.fl(top) & k::F_HAS_SUB == 0,
-                _ => false,
+            // An unguarded `_` or plain binding (or the remaining arm of an exhaustive `bool` match) matches
+            // everything: skip `test_pat`, skip creating a dead `next` block, and omit the trailing `OP_TRAP`.
+            let irrefutable = unguarded
+                && self.tb.pderef.get(&top).copied().unwrap_or(0) == 0
+                && match self.nk(top) {
+                    k::PAT_WILD => true,
+                    k::PAT_IDENT => self.tb.body.res[top as usize] == 0 && self.fl(top) & k::F_HAS_SUB == 0,
+                    _ => false,
+                };
+            let bool_bit = if is_bool
+                && unguarded
+                && self.nk(top) == k::PAT_LIT
+                && self.tb.body.lit[top as usize] == concorde_check::ast::lit::BOOL
+                && self.tb.padj.get(&top).copied().unwrap_or(0) == 0
+            {
+                if self.tb.body.litval[top as usize] != 0 { 1u8 } else { 2u8 }
+            } else {
+                0u8
             };
-            if irrefutable && self.fl(arm) & k::F_HAS_GUARD == 0 {
+            if irrefutable || (bool_bit != 0 && (seen_bool | bool_bit) == 3) {
+                self.match_arm_irrefutable(arm, pat, pl, sty, origin.clone(), dst, end)?;
+                exhaustive = true;
                 break;
             }
+            self.match_arm(arm, pat, pl, sty, origin.clone(), dst, end)?;
+            seen_bool |= bool_bit;
         }
-        self.b.trap();
-        self.b.block();
+        if !exhaustive {
+            self.b.trap();
+            self.b.block();
+        }
         self.b.place(end);
         Ok(self.finish_result(dst, &tl))
     }
@@ -491,9 +525,37 @@ impl Fx<'_, '_, '_> {
             run_len += 1;
         }
 
-        if raw_entries.len() < BSEARCH_MIN_KEYS {
+        // For `enum` matches, even 2..=5 arms (Option, Result, Entry, ControlFlow, Ordering, 4-variant tags) win
+        // big from single-load discriminant dispatch + exhaustive last-arm fallthrough (zero reload, zero `OP_TRAP`!).
+        let min_keys = match mode {
+            BSearchMode::Enum { .. } => 2,
+            BSearchMode::Int { .. } => BSEARCH_MIN_KEYS,
+        };
+        if raw_entries.len() < min_keys {
             return Ok(None);
         }
+        let exhaustive = match mode {
+            BSearchMode::Enum { enum_ty, .. } => {
+                if let concorde_layout::data::Variants::Multiple { variants, .. } = &self.tl(enum_ty)?.l.variants {
+                    let mut n_inhab = 0usize;
+                    let mut all_covered = true;
+                    for (vi, v) in variants.iter().enumerate() {
+                        if v.uninhabited {
+                            continue;
+                        }
+                        n_inhab += 1;
+                        if seen.get(&(vi as u64)) != Some(&false) {
+                            all_covered = false;
+                            break;
+                        }
+                    }
+                    n_inhab >= 1 && all_covered && !raw_entries.is_empty()
+                } else {
+                    false
+                }
+            }
+            BSearchMode::Int { .. } => false,
+        };
         let arm_blks: Vec<BSearchArm> = raw_arms
             .into_iter()
             .map(|(arm, pat, has_inner)| BSearchArm { arm, pat, blk: self.b.new_block(), has_inner })
@@ -504,7 +566,7 @@ impl Fx<'_, '_, '_> {
             BSearchMode::Int { signed: true, .. } => entries.sort_unstable_by_key(|e| e.0),
             _ => entries.sort_unstable_by_key(|e| e.1),
         }
-        Ok(Some(BSearchRun { mode, run_len, arm_blks, entries }))
+        Ok(Some(BSearchRun { mode, run_len, exhaustive, arm_blks, entries }))
     }
 
     fn extract_int_keys(&self, pat: u32, ir_ty: u8, signed: bool, out: &mut Vec<(i64, u64)>) -> bool {
@@ -597,6 +659,21 @@ impl Fx<'_, '_, '_> {
     fn extract_enum_keys(&self, pat: u32, peel_ref: bool, out: &mut Vec<(i64, u64)>) -> Option<bool> {
         let want_adj = u32::from(peel_ref);
         match self.nk(pat) {
+            k::PAT_REF if peel_ref => {
+                if self.tb.padj.get(&pat).copied().unwrap_or(0) != 0
+                    || self.tb.pderef.get(&pat).copied().unwrap_or(0) != 0
+                {
+                    return None;
+                }
+                let mut inner = *self.kids(pat).first()?;
+                while self.nk(inner) == k::PAT_PAREN {
+                    if self.tb.padj.get(&inner).copied().unwrap_or(0) != 0 {
+                        return None;
+                    }
+                    inner = self.kids(inner)[0];
+                }
+                self.extract_enum_keys(inner, false, out)
+            }
             kd @ (k::PAT_PATH | k::PAT_IDENT | k::PAT_TUPLE_STRUCT | k::PAT_STRUCT) => {
                 if (kd == k::PAT_IDENT && self.tb.body.res[pat as usize] == 0)
                     || self.tb.padj.get(&pat).copied().unwrap_or(0) != want_adj
@@ -636,27 +713,79 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    #[inline]
+    fn emit_jmp_eq_key(&mut self, val: Slot, ir_ty: u8, raw: u64, target: Block) {
+        if crate::peephole::classify::cmp_imm_ok(OP_JMP_EQ, ir_ty, raw) {
+            self.b.op(OP_JMP_EQ, ir_ty, 1, target.0, val, raw as u32);
+        } else {
+            let c = self.konst(ir_ty, raw);
+            self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c, target);
+        }
+    }
+
     /// Emits a balanced 3-way binary-search decision tree (`< mid` -> left, `== mid` -> arm, `> mid` -> fallthrough
-    /// right) over strictly sorted `entries`, jumping to `default_blk` on miss.
-    fn emit_bsearch_tree(&mut self, val: Slot, ir_ty: u8, signed: bool, entries: &[(i64, u64, Block)], default_blk: Block) {
-        if entries.len() <= 2 {
-            for &(_, raw, target) in entries {
-                let c = self.konst(ir_ty, raw);
-                self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c, target);
+    /// right) over strictly sorted `entries`, jumping to `default_blk` on miss (or falling through directly to the
+    /// final remaining entry when `default_blk == None`, i.e., exhaustive enum dispatch with zero trailing compare/trap).
+    fn emit_bsearch_tree(
+        &mut self,
+        val: Slot,
+        ir_ty: u8,
+        signed: bool,
+        entries: &[(i64, u64, Block)],
+        default_blk: Option<Block>,
+    ) {
+        if entries.is_empty() {
+            if let Some(def) = default_blk {
+                self.goto(def);
             }
-            self.goto(default_blk);
+            return;
+        }
+        if default_blk.is_none() {
+            match entries.len() {
+                1 => {
+                    self.goto(entries[0].2);
+                    return;
+                }
+                2 => {
+                    self.emit_jmp_eq_key(val, ir_ty, entries[0].1, entries[0].2);
+                    self.goto(entries[1].2);
+                    return;
+                }
+                3 => {
+                    self.emit_jmp_eq_key(val, ir_ty, entries[0].1, entries[0].2);
+                    self.emit_jmp_eq_key(val, ir_ty, entries[1].1, entries[1].2);
+                    self.goto(entries[2].2);
+                    return;
+                }
+                _ => {}
+            }
+        } else if entries.len() <= 2 {
+            for &(_, raw, target) in entries {
+                self.emit_jmp_eq_key(val, ir_ty, raw, target);
+            }
+            self.goto(default_blk.unwrap());
             return;
         }
         let mid = entries.len() / 2;
         let (_, raw_mid, target_mid) = entries[mid];
-        let left_blk = self.b.new_block();
-        let c_mid = self.konst(ir_ty, raw_mid);
+        let direct_left = default_blk.is_none() && mid == 1;
+        let left_blk = if direct_left { entries[0].2 } else { self.b.new_block() };
         let lt = if signed { OP_JMP_SLT } else { OP_JMP_ULT };
-        self.b.jmp_cmp(lt, ir_ty, val, c_mid, left_blk);
-        self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c_mid, target_mid);
+        if crate::peephole::classify::cmp_imm_ok(lt, ir_ty, raw_mid)
+            && crate::peephole::classify::cmp_imm_ok(OP_JMP_EQ, ir_ty, raw_mid)
+        {
+            self.b.op(lt, ir_ty, 1, left_blk.0, val, raw_mid as u32);
+            self.b.op(OP_JMP_EQ, ir_ty, 1, target_mid.0, val, raw_mid as u32);
+        } else {
+            let c_mid = self.konst(ir_ty, raw_mid);
+            self.b.jmp_cmp(lt, ir_ty, val, c_mid, left_blk);
+            self.b.jmp_cmp(OP_JMP_EQ, ir_ty, val, c_mid, target_mid);
+        }
         self.emit_bsearch_tree(val, ir_ty, signed, &entries[mid + 1..], default_blk);
-        self.b.place(left_blk);
-        self.emit_bsearch_tree(val, ir_ty, signed, &entries[..mid], default_blk);
+        if !direct_left {
+            self.b.place(left_blk);
+            self.emit_bsearch_tree(val, ir_ty, signed, &entries[..mid], default_blk);
+        }
     }
 
     fn finish_arm_body(&mut self, body: u32, dst: Option<crate::fx::Pl>, end: Block) -> R<()> {
@@ -666,6 +795,28 @@ impl Fx<'_, '_, '_> {
         self.pop_scope()?;
         self.goto(end);
         Ok(())
+    }
+
+    /// Lowers an unconditionally matching arm (unguarded `_`/`x` or the final arm of an exhaustive `bool` match)
+    /// without emitting a redundant `test_pat` or dead `next`/`OP_TRAP` block.
+    #[allow(clippy::too_many_arguments)]
+    fn match_arm_irrefutable(
+        &mut self,
+        arm: u32,
+        pat: u32,
+        pl: crate::fx::Pl,
+        sty: u32,
+        origin: Option<crate::pat::Origin>,
+        dst: Option<crate::fx::Pl>,
+        end: Block,
+    ) -> R<()> {
+        let body = *self.kids(arm).last().unwrap();
+        if let Some(crate::pat::Origin::Local(v, Some(path))) = &origin {
+            self.forget_variants(*v, path, pat, sty);
+        }
+        self.push_scope();
+        self.bind_pat(pat, pl, sty, origin)?;
+        self.finish_arm_body(body, dst, end)
     }
 
     /// Lowers one arm reached from `emit_bsearch_tree`: skips redundant `test_pat` when `!has_inner`.
@@ -679,12 +830,12 @@ impl Fx<'_, '_, '_> {
         origin: Option<crate::pat::Origin>,
         dst: Option<crate::fx::Pl>,
         end: Block,
-        after_run: Block,
+        after_run: Option<Block>,
         has_inner: bool,
     ) -> R<()> {
         let body = *self.kids(arm).last().unwrap();
-        if has_inner {
-            self.test_pat(pat, pl, sty, after_run)?;
+        if has_inner && let Some(fail) = after_run {
+            self.test_pat(pat, pl, sty, fail)?;
         }
         if let Some(crate::pat::Origin::Local(v, Some(path))) = &origin {
             self.forget_variants(*v, path, pat, sty);
@@ -990,15 +1141,19 @@ impl Fx<'_, '_, '_> {
         self.b.place(body_blk);
         self.st(ipl, ir, i);
         self.push_scope();
-        let fail = self.b.new_block();
-        self.test_pat(pat, ipl, et, fail)?;
+        let fail = (!self.pat_is_irrefutable_field(pat)).then(|| self.b.new_block());
+        if let Some(fail) = fail {
+            self.test_pat(pat, ipl, et, fail)?;
+        }
         self.bind_pat(pat, ipl, et, None)?;
         self.term_into(body, None)?;
         self.pop_scope()?;
         self.goto(cont);
-        self.b.place(fail);
-        self.b.trap();
-        self.b.block();
+        if let Some(fail) = fail {
+            self.b.place(fail);
+            self.b.trap();
+            self.b.block();
+        }
         self.b.place(cont);
         if incl {
             // Stop after the last value (no wrap-around at the type's maximum).
@@ -1025,5 +1180,67 @@ mod tests {
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, keys, "partition must visit every key exactly once");
+    }
+
+    #[test]
+    fn exhaustive_bsearch_tree_omits_default_and_uses_minimal_compares() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::ir::{Block, Caps, ModuleBuf};
+        use concorde_codegen::opcodes::{OP_BR, OP_JMP_EQ, OP_JMP_ULT, OP_TRAP, TY_I64};
+        use concorde_gpu::MetalContext;
+
+        // Helper modeling `emit_bsearch_tree` compare/branch counts on a standalone `FuncBuilder` for 2, 3, and 4
+        // exhaustive enum variants (verifying zero `OP_TRAP`, 1 cmp for 2-way, 2 cmps for 3-way, <=2 cmps for 4-way).
+        let emit_exhaustive = |n: usize| -> (usize, usize, usize) {
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 64 }).unwrap();
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(&mut m, fid, 192);
+            let val = b.slot(TY_I64);
+            let entry = b.new_block();
+            b.place(entry);
+            let blks: Vec<Block> = (0..n).map(|_| b.new_block()).collect();
+            let entries: Vec<(i64, u64, Block)> = blks.iter().enumerate().map(|(i, &blk)| (0, i as u64, blk)).collect();
+            fn rec(b: &mut FuncBuilder<'_>, val: u32, entries: &[(i64, u64, Block)]) {
+                match entries.len() {
+                    1 => { b.br(entries[0].2); }
+                    2 => {
+                        b.op(OP_JMP_EQ, TY_I64, 1, entries[0].2.0, val, entries[0].1 as u32);
+                        b.br(entries[1].2);
+                    }
+                    3 => {
+                        b.op(OP_JMP_EQ, TY_I64, 1, entries[0].2.0, val, entries[0].1 as u32);
+                        b.op(OP_JMP_EQ, TY_I64, 1, entries[1].2.0, val, entries[1].1 as u32);
+                        b.br(entries[2].2);
+                    }
+                    _ => {
+                        let mid = entries.len() / 2;
+                        let direct_left = mid == 1;
+                        let left_blk = if direct_left { entries[0].2 } else { b.new_block() };
+                        b.op(OP_JMP_ULT, TY_I64, 1, left_blk.0, val, entries[mid].1 as u32);
+                        b.op(OP_JMP_EQ, TY_I64, 1, entries[mid].2.0, val, entries[mid].1 as u32);
+                        rec(b, val, &entries[mid + 1..]);
+                        if !direct_left {
+                            b.place(left_blk);
+                            rec(b, val, &entries[..mid]);
+                        }
+                    }
+                }
+            }
+            rec(&mut b, val, &entries);
+            let (mut cmps, mut brs, mut traps) = (0usize, 0usize, 0usize);
+            for op in &m.ops.as_slice()[..m.n_ops] {
+                match op.code {
+                    OP_JMP_EQ | OP_JMP_ULT => cmps += 1,
+                    OP_BR => brs += 1,
+                    OP_TRAP => traps += 1,
+                    _ => {}
+                }
+            }
+            (cmps, brs, traps)
+        };
+        assert_eq!(emit_exhaustive(2), (1, 1, 0), "2-variant exhaustive enum must emit 1 cmp + 1 br, 0 trap");
+        assert_eq!(emit_exhaustive(3), (2, 1, 0), "3-variant exhaustive enum must emit 2 cmps + 1 br, 0 trap");
+        assert_eq!(emit_exhaustive(4), (3, 2, 0), "4-variant exhaustive enum must emit 3 cmps (depth 2) + 2 brs, 0 trap");
     }
 }

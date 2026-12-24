@@ -498,12 +498,19 @@ fn print(what: &str, args: &[String], cfg: &Cfg, name: &str, types: &[String], e
         "file-names" => types.iter().map(|t| file_name(t, name, extra, cfg.target) + "\n").collect(),
         "cfg" => {
             let mut v: Vec<String> = cfg.target.print_cfg().iter().map(|s| s.to_string()).collect();
+            for feat in &cfg.target_features_off {
+                let kv = format!("target_feature=\"{feat}\"");
+                v.retain(|x| x != &kv);
+            }
             v.push(format!("panic=\"{}\"", if cfg.panic_abort { "abort" } else { "unwind" }));
             if cfg.debug_assertions {
                 v.push("debug_assertions".into());
             }
             if cfg.static_pie {
                 v.push("target_feature=\"crt-static\"".into());
+            }
+            for feat in &cfg.target_features_on {
+                v.push(format!("target_feature=\"{feat}\""));
             }
             if types.iter().any(|t| t == "proc-macro") {
                 v.push("proc_macro".into());
@@ -900,9 +907,21 @@ mod tests {
         let linux_cfg = crate::cfg_of(&linux_args, 2021, TargetSpec::AARCH64_UNKNOWN_LINUX_GNU);
         let cfgs = print("cfg", &linux_args, &linux_cfg, "x", &["bin".into()], "").unwrap();
         assert!(cfgs.contains("target_arch=\"aarch64\"\n"), "{cfgs}");
+        assert!(cfgs.contains("target_feature=\"neon\"\n"), "{cfgs}");
         assert!(cfgs.contains("target_os=\"linux\"\n"), "{cfgs}");
         assert!(cfgs.contains("target_env=\"gnu\"\n"), "{cfgs}");
         assert!(!cfgs.contains("target_os=\"macos\""), "{cfgs}");
+        let x64_args = v(&["--target", "x86_64-unknown-linux-gnu", "-C", "target-feature=+avx2,-fxsr"]);
+        let x64_cfg = crate::cfg_of(&x64_args, 2021, TargetSpec::X86_64_UNKNOWN_LINUX_GNU);
+        let x64_cfgs = print("cfg", &x64_args, &x64_cfg, "x", &["bin".into()], "").unwrap();
+        assert!(x64_cfgs.contains("target_feature=\"sse2\"\n"), "{x64_cfgs}");
+        assert!(x64_cfgs.contains("target_feature=\"avx2\"\n"), "{x64_cfgs}");
+        assert!(!x64_cfgs.contains("target_feature=\"fxsr\"\n"), "{x64_cfgs}");
+        let musl_args = v(&["--target", "aarch64-unknown-linux-musl", "-C", "target-feature=-crt-static"]);
+        let musl_cfg = crate::cfg_of(&musl_args, 2021, TargetSpec::AARCH64_UNKNOWN_LINUX_MUSL);
+        let musl_cfgs = print("cfg", &musl_args, &musl_cfg, "x", &["bin".into()], "").unwrap();
+        assert!(musl_cfgs.contains("target_feature=\"neon\"\n"), "{musl_cfgs}");
+        assert!(!musl_cfgs.contains("target_feature=\"crt-static\"\n"), "{musl_cfgs}");
         let libdir = print("target-libdir", &linux_args, &linux_cfg, "x", &["bin".into()], "").unwrap();
         assert!(libdir.ends_with("/lib/rustlib/aarch64-unknown-linux-gnu/lib\n"), "{libdir}");
         assert_eq!(file_name("dylib", "foo", "", TargetSpec::AARCH64_UNKNOWN_LINUX_GNU), "libfoo.so");

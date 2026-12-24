@@ -526,6 +526,7 @@ impl<'w> Chk<'w> {
             let v = self.const_vars[i];
             if self.inf.ivar[v as usize] == concorde_ty::consts::UNSET {
                 self.inf.ivar[v as usize] = self.error_const();
+                self.inf.compressed = false;
             }
         }
         self.const_vars.clear();
@@ -535,8 +536,14 @@ impl<'w> Chk<'w> {
         for v in 0..self.inf.ivar.len() {
             if self.inf.ivar[v] == UNSET {
                 match self.inf.class[v] {
-                    1 => self.inf.ivar[v] = ty::INT0 + 2,
-                    2 => self.inf.ivar[v] = ty::FLOAT0 + 2,
+                    1 => {
+                        self.inf.ivar[v] = ty::INT0 + 2;
+                        self.inf.compressed = false;
+                    }
+                    2 => {
+                        self.inf.ivar[v] = ty::FLOAT0 + 2;
+                        self.inf.compressed = false;
+                    }
                     _ => {}
                 }
             }

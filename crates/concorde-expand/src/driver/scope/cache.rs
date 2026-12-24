@@ -3,8 +3,8 @@
 use crate::arena::NONE;
 
 const CACHE_SHARDS: usize = 32;
-const MEMO_BARE_SLOTS: usize = 64;
-const MEMO_QUAL_SLOTS: usize = 32;
+const MEMO_BARE_SLOTS: usize = 128;
+const MEMO_QUAL_SLOTS: usize = 64;
 
 /// Stack-backed small vector (zero heap allocations up to `N` elements).
 pub(super) struct SmallBuf<T: Copy + Default, const N: usize> {

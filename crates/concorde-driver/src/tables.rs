@@ -61,11 +61,12 @@ pub(crate) fn tables_and_sources(
             src.pre = pre.take();
             let ro = PrepRo(world, &*src);
             let picked_r = &picked;
+            let dump_defs = dump.defs.as_slice();
             let threads = cfg.threads;
-            let (bodies, flat_res) = std::thread::scope(|scope| {
+            let (bodies, flat_res, leaf_rec) = std::thread::scope(|scope| {
                 let h = scope.spawn(move || {
                     let (w, src_r) = ro.parts();
-                    let (info, (_, defs, _)) = picked_r.wait().as_ref()?;
+                    let (_, defs, _) = picked_r.wait().as_ref()?;
                     let _s = trace::span("bodies prep: beside body_paths & tables");
                     let refs = WorldRefs {
                         corpus: &w.corpus,
@@ -74,14 +75,26 @@ pub(crate) fn tables_and_sources(
                         bodies: None,
                         merged_old: &w.merged_old[..],
                     };
-                    prepare_flat_ahead(&w.ex, &refs, src_r, info, defs, threads, None)
+                    prepare_flat_ahead(&w.ex, &refs, src_r, dump_defs, defs, threads, None)
                 });
                 let bodies = world.body_paths();
                 if release_gpu_after_body_paths {
                     concorde_gpu::release_lock_when_idle();
                 }
-                (bodies, h.join().expect("prepare_flat_ahead thread"))
+                let leaf_rec = bodies
+                    .as_ref()
+                    .ok()
+                    .and_then(|o| o.as_ref())
+                    .or(world.bodies.as_ref())
+                    .map(|b| {
+                        let _s = trace::span("bodies prep: leaf_index (beside tables)");
+                        concorde_check::prep::records::leaf_index(b, &world.merged_old)
+                    });
+                (bodies, h.join().expect("prepare_flat_ahead thread"), leaf_rec)
             });
+            if let Some(ix) = leaf_rec {
+                src.leaf_rec = ix;
+            }
             flat_ahead = flat_res.map(|(f, _)| f);
             bodies
         } else {

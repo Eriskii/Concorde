@@ -316,8 +316,10 @@ pub fn splice(
             });
         }
         // The expansion order (`ranks`, about 1 ms on its threads) beside the dirty/expanded marks (`dirty_marks`, on
-        // the expander's pool), the files, and the nodes the walk keeps: pass 1 needs them all.
-        let h = s.spawn(|| ranks(ex));
+        // the expander's pool), the files, and the nodes the walk keeps: pass 1 needs them all. On 1-thread pinned
+        // builds, run `ranks` inline to avoid an extra OS thread spawn and context switch.
+        let inline_ranks = caps.pinned && caps.cpu_threads <= 1;
+        let h = (!inline_ranks).then(|| s.spawn(|| ranks(ex)));
         // Files by crate, in load order.
         let mut by_crate: Vec<Vec<u32>> = vec![vec![]; n_crates];
         for (fi, f) in ld.files.iter().enumerate() {
@@ -363,7 +365,10 @@ pub fn splice(
             let _span = concorde_cpu::trace::span("splice: dirty");
             dirty_marks(ex)
         };
-        let rank = h.join().expect("splice: ranks thread panicked");
+        let rank = match h {
+            Some(h) => h.join().expect("splice: ranks thread panicked"),
+            None => ranks(ex),
+        };
         let globs = deleg::Globs::new(ex, any_glob);
         let shared = (ex, &rank[..], &want[..], &dirty[..], &globs);
         // Biggest files first (by the loaded size; expansions only add to it).

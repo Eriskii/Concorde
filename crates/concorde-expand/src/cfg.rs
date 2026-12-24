@@ -172,3 +172,45 @@ fn parse_version(s: &str) -> Option<[u16; 3]> {
     }
     Some([major, minor, patch])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_lex::cpu::CpuLexer;
+
+    fn eval_pred(pred: &str, cfgs: &[&str]) -> bool {
+        let bytes = pred.as_bytes();
+        let lex = CpuLexer::new(1).lex_blocking(bytes, &[0, bytes.len() as u32]).unwrap();
+        let toks = Toks {
+            kind: lex.kind().to_vec(),
+            flags: lex.flags().to_vec(),
+            lo: lex.lo().to_vec(),
+            hi: lex.hi().to_vec(),
+            aux: lex.aux().to_vec(),
+            ctx: vec![0; lex.kind().len()],
+        };
+        let src = Source::new(bytes.to_vec());
+        let syms = Symbols::new(lex.sym_lo().to_vec(), lex.sym_hi().to_vec());
+        let set = CfgSet::from_lines(cfgs.iter().copied());
+        let cx = CfgCx { t: &toks, src: &src, syms: &syms };
+        cx.eval(&set, 0, toks.len()).expect("valid cfg predicate")
+    }
+
+    #[test]
+    fn hashbrown_neon_and_sse2_target_feature_predicates() {
+        let sse2_pred = r#"all(target_feature = "sse2", any(target_arch = "x86", target_arch = "x86_64"), not(miri),)"#;
+        let neon_pred = r#"all(target_arch = "aarch64", target_feature = "neon", target_endian = "little", not(miri),)"#;
+        let cfg_if_neon = format!("all(not({sse2_pred}), {neon_pred})");
+
+        let arm64 = ["target_arch=aarch64", "target_endian=little", "target_feature=neon"];
+        let x64 = ["target_arch=x86_64", "target_endian=little", "target_feature=sse2"];
+
+        assert!(!eval_pred(sse2_pred, &arm64));
+        assert!(eval_pred(neon_pred, &arm64));
+        assert!(eval_pred(&cfg_if_neon, &arm64));
+
+        assert!(eval_pred(sse2_pred, &x64));
+        assert!(!eval_pred(neon_pred, &x64));
+        assert!(!eval_pred(&cfg_if_neon, &x64));
+    }
+}

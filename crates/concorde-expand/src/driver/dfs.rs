@@ -490,11 +490,35 @@ impl Expander {
         debug_assert_eq!(self.toks.len(), base);
         let pool = self.pool;
         let cols = Cols::spare(&mut self.toks, end - base);
-        const COPY_BLOCK: usize = 16;
-        let n_blocks = copies.len().div_ceil(COPY_BLOCK);
-        Self::par_each_on(pool, n_blocks, copies.len(), |blk| {
-            let lo_j = blk * COPY_BLOCK;
-            let hi_j = (lo_j + COPY_BLOCK).min(copies.len());
+        let total_toks = end - base;
+        let copy_block = if total_toks >= 16_384 && copies.len() < 128 { (copies.len() / 16).max(1) } else { 16 };
+        let n_blocks = copies.len().div_ceil(copy_block);
+        let weight = copies.len().max(total_toks / 256);
+        // Schedule heaviest blocks first on multi-block parallel copies so giant macro outputs never tail-straggle.
+        let order: Option<Vec<usize>> = if n_blocks >= 4 && weight >= 64 {
+            let mut blk_weights: Vec<(usize, u32)> = (0..n_blocks)
+                .map(|blk| {
+                    let lo_j = blk * copy_block;
+                    let hi_j = (lo_j + copy_block).min(copies.len());
+                    let sum: u32 = copies[lo_j..hi_j]
+                        .iter()
+                        .map(|&(w, i)| {
+                            let s = &lanes[w].specs[i as usize];
+                            s.hi - s.lo
+                        })
+                        .sum();
+                    (blk, sum)
+                })
+                .collect();
+            blk_weights.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            Some(blk_weights.into_iter().map(|(blk, _)| blk).collect())
+        } else {
+            None
+        };
+        Self::par_each_on(pool, n_blocks, weight, |slot| {
+            let blk = order.as_ref().map_or(slot, |o| o[slot]);
+            let lo_j = blk * copy_block;
+            let hi_j = (lo_j + copy_block).min(copies.len());
             for &(w, i) in &copies[lo_j..hi_j] {
                 let s = &lanes[w].specs[i as usize];
                 let (from, to, n) =

@@ -50,6 +50,9 @@ pub fn run_with_attrs(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
         progress += 1;
         let (p1b, po2) = rewrite_stack_addr_derefs(f);
         progress += p1b;
+        if p1b == 0 {
+            dce_dead_pure_addr_ops(f, &po2);
+        }
         ptr_origin = po2;
     }
     progress += scalarize_slot_copies(f, &ptr_origin);
@@ -62,6 +65,9 @@ pub fn run_with_attrs(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
 /// intra-block `SlotStore` -> `SlotLoad` pointer temps emitted by `lift.rs`) into direct
 /// `SlotLoad`/`SlotStore`/`SlotCopy`, then eliminates dead pointer-temp stores and dead address calculations.
 fn rewrite_stack_addr_derefs(f: &mut SsaFn) -> (usize, Vec<Option<(SlotId, i64)>>) {
+    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::StackAddr { .. }))) {
+        return (0, Vec::new());
+    }
     let nv = f.val_ty.len();
     let mut const_val: Vec<Option<u64>> = vec![None; nv];
     let mut ptr_origin: Vec<Option<(SlotId, i64)>> = vec![None; nv];
@@ -263,11 +269,33 @@ fn rewrite_stack_addr_derefs(f: &mut SsaFn) -> (usize, Vec<Option<(SlotId, i64)>
                         }
                     }
                 }
-                Inst::SlotCopy { dst_slot, dst_off, len, .. } => {
+                Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+                    let slo = src_off;
+                    let shi = src_off.saturating_add(len);
+                    let snap_ptr: Vec<(u32, (SlotId, i64))> = slot_ptr
+                        .iter()
+                        .filter_map(|(&(s, o), &orig)| {
+                            (s == src_slot.0 && o >= slo && o.saturating_add(8) <= shi)
+                                .then_some((dst_off.saturating_add(o - slo), orig))
+                        })
+                        .collect();
+                    let snap_const: Vec<(u32, u64)> = slot_const
+                        .iter()
+                        .filter_map(|(&(s, o), &c)| {
+                            (s == src_slot.0 && o >= slo && o.saturating_add(8) <= shi)
+                                .then_some((dst_off.saturating_add(o - slo), c))
+                        })
+                        .collect();
                     let lo = dst_off;
                     let hi = dst_off.saturating_add(len);
                     slot_ptr.retain(|&(s, o), _| s != dst_slot.0 || o + 8 <= lo || o >= hi);
                     slot_const.retain(|&(s, o), _| s != dst_slot.0 || o + 8 <= lo || o >= hi);
+                    for (no, orig) in snap_ptr {
+                        slot_ptr.insert((dst_slot.0, no), orig);
+                    }
+                    for (no, c) in snap_const {
+                        slot_const.insert((dst_slot.0, no), c);
+                    }
                 }
                 Inst::Load { dst, ty, ptr, off } => {
                     if let Some((slot, base)) = ptr_origin[ptr.index()]
@@ -331,17 +359,39 @@ fn rewrite_stack_addr_derefs(f: &mut SsaFn) -> (usize, Vec<Option<(SlotId, i64)>
                         && (soff as u64).saturating_add(len as u64) <= f.slots[ss.index()].size as u64
                     {
                         let drel = doff as u32;
+                        let srel = soff as u32;
                         *inst = Inst::SlotCopy {
                             dst_slot: ds,
                             dst_off: drel,
                             src_slot: ss,
-                            src_off: soff as u32,
+                            src_off: srel,
                             len,
                         };
                         rewrites += 1;
+                        let shi = srel.saturating_add(len);
+                        let snap_ptr: Vec<(u32, (SlotId, i64))> = slot_ptr
+                            .iter()
+                            .filter_map(|(&(s, o), &orig)| {
+                                (s == ss.0 && o >= srel && o.saturating_add(8) <= shi)
+                                    .then_some((drel.saturating_add(o - srel), orig))
+                            })
+                            .collect();
+                        let snap_const: Vec<(u32, u64)> = slot_const
+                            .iter()
+                            .filter_map(|(&(s, o), &c)| {
+                                (s == ss.0 && o >= srel && o.saturating_add(8) <= shi)
+                                    .then_some((drel.saturating_add(o - srel), c))
+                            })
+                            .collect();
                         let hi = drel.saturating_add(len);
                         slot_ptr.retain(|&(s, o), _| s != ds.0 || o + 8 <= drel || o >= hi);
                         slot_const.retain(|&(s, o), _| s != ds.0 || o + 8 <= drel || o >= hi);
+                        for (no, orig) in snap_ptr {
+                            slot_ptr.insert((ds.0, no), orig);
+                        }
+                        for (no, c) in snap_const {
+                            slot_const.insert((ds.0, no), c);
+                        }
                     } else {
                         slot_ptr.clear();
                         slot_const.clear();
@@ -611,14 +661,24 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) {
             }
         }
 
-        // Now remove dead pointer-temp `SlotStore`s strictly below `min_real_esc[slot]` with 0 overlapping reads!
+        // Now remove dead unread `SlotStore`s strictly below `min_real_esc[slot]` with 0 overlapping reads!
+        // Clamp `min_real_esc[s] = 0` if any dynamic `IntBin`/`PtrIdx` uses a pointer into `s` (could step negatively).
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if matches!(inst, Inst::IntBin { .. } | Inst::PtrIdx { .. }) {
+                    inst.for_each_use(|v| {
+                        if let Some((s, _)) = ptr_origin.get(v.index()).copied().flatten() {
+                            min_real_esc[s.index()] = 0;
+                        }
+                    });
+                }
+            }
+        }
         for b in &mut f.blocks {
             let mut i = b.insts.len();
             while i > 0 {
                 i -= 1;
                 if let Inst::SlotStore { ty, slot, off, val } = b.insts[i]
-                    && ptr_origin.get(val.index()).is_some_and(|o| o.is_some())
-                    && !esc_val[val.index()]
                     && off.saturating_add(ty.bytes()) <= min_real_esc[slot.index()]
                     && !is_read(slot.index(), off, off.saturating_add(ty.bytes()))
                 {
@@ -761,7 +821,6 @@ fn scalarize_slot_copies(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) ->
     }
 
     let mut scalarized = 0usize;
-    let mut scalarized_memcpy = false;
     let nb = f.blocks.len();
     for bi in 0..nb {
         if !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::SlotCopy { .. } | Inst::MemCpy { .. })) {
@@ -825,7 +884,6 @@ fn scalarize_slot_copies(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) ->
                 Inst::MemCpy { dst, src, len } => {
                     if len == 0 {
                         scalarized += 1;
-                        scalarized_memcpy = true;
                         continue;
                     }
                     if len <= MAX_SCALARIZE_MEMCPY_BYTES {
@@ -864,7 +922,6 @@ fn scalarize_slot_copies(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) ->
                                         new_insts.push(Inst::Store { ty, ptr: dst, off: rel as i32, val: tmp });
                                     }
                                     scalarized += 1;
-                                    scalarized_memcpy = true;
                                     continue;
                                 }
                             }
@@ -897,7 +954,6 @@ fn scalarize_slot_copies(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) ->
                                         new_insts.push(Inst::SlotStore { ty, slot: ds, off: doff + rel, val: tmp });
                                     }
                                     scalarized += 1;
-                                    scalarized_memcpy = true;
                                     continue;
                                 }
                             }
@@ -912,8 +968,9 @@ fn scalarize_slot_copies(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) ->
         f.blocks[bi].insts = new_insts;
     }
 
-    if scalarized_memcpy {
-        // Delete now-unused `StackAddr`s from scalarized one-sided `MemCpy`s BEFORE Phase 3 checks `min_esc_off`!
+    if scalarized > 0 {
+        // Delete now-unused `StackAddr`s and dead unread `SlotStore`s from scalarized `SlotCopy`/`MemCpy`s
+        // BEFORE Phase 3/4 checks `min_esc_off`, unlocking immediate `mem2reg` promotion!
         dce_dead_pure_addr_ops(f, ptr_origin);
     }
 
@@ -1951,5 +2008,45 @@ mod tests {
         let promoted = crate::mem2reg::run(&mut f);
         assert!(promoted >= 1, "s_data[8] must promote in mem2reg after loop ptr-temp dissolves");
         f.verify().expect("valid SSA after mem2reg");
+    }
+
+    #[test]
+    fn wave91_sroa_propagates_ptr_origin_across_slotcopy_and_promotes_target() {
+        // Struct holding `(&local_data, tag)` copied via `SlotCopy(s_dst, 0, s_src, 0, 16)`:
+        // `sroa` must propagate `slot_ptr` across `SlotCopy` so `SlotLoad(s_dst, 0); Load(p, 0)` dissolves into
+        // `SlotLoad(s_data, 0)` and promotes cleanly to zero StackAddrs!
+        let mut f = SsaFn::new(0, "_w91_slotcopy_ptr_prop".into());
+        let b0 = f.new_block();
+        let s_data = f.new_slot(8, 8, 0);
+        let s_src = f.new_slot(16, 8, 8);
+        let s_dst = f.new_slot(16, 8, 24);
+        let x = f.new_val(Ty::I64);
+        let tag = f.new_val(Ty::I64);
+        let p_data = f.new_val(Ty::Ptr);
+        let p_loaded = f.new_val(Ty::Ptr);
+        let val = f.new_val(Ty::I64);
+        let out = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, x), (AbiReg::Gpr(1), Ty::I64, tag)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::SlotStore { ty: Ty::I64, slot: s_data, off: 0, val: x },
+            Inst::StackAddr { dst: p_data, slot: s_data, off: 0 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: s_src, off: 0, val: p_data },
+            Inst::SlotStore { ty: Ty::I64, slot: s_src, off: 8, val: tag },
+            Inst::SlotCopy { dst_slot: s_dst, dst_off: 0, src_slot: s_src, src_off: 0, len: 16 },
+            Inst::SlotLoad { dst: p_loaded, ty: Ty::Ptr, slot: s_dst, off: 0 },
+            Inst::Load { dst: val, ty: Ty::I64, ptr: p_loaded, off: 0 },
+            Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: val, rhs: tag },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+
+        assert!(run(&mut f) > 0);
+        f.verify().expect("valid SSA after SROA");
+        assert!(
+            !f.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::StackAddr { .. } | Inst::Load { .. })),
+            "SlotCopy must propagate ptr_origin so Load dissolves to SlotLoad and StackAddr vanishes: {:?}",
+            f.blocks[b0.index()].insts
+        );
     }
 }

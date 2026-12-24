@@ -343,10 +343,19 @@ pub(crate) fn scan_env_macros(src: &str, out: &mut Vec<String>) {
 
 /// Custom environment variable keys referenced by `env!`/`option_env!` in this library crate (supports `cargo:rustc-env`).
 fn crate_env_vars(root: &Path, src: &str, include_tests: bool) -> Vec<String> {
-    let mut out = Vec::new();
-    let _ = crate::modwalk::walk_crate_stream(root, src, include_tests, |_, text| {
-        scan_env_macros(text, &mut out);
+    let (_, _, per_file) = crate::modwalk::walk_crate_stream_par(root, src, include_tests, |_, text| {
+        let mut v = Vec::new();
+        scan_env_macros(text, &mut v);
+        v
     });
+    let mut out = Vec::new();
+    for v in per_file {
+        for k in v {
+            if !out.iter().any(|x| x == &k) {
+                out.push(k);
+            }
+        }
+    }
     out
 }
 
@@ -419,8 +428,9 @@ pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Ma
     Ok(build_manifest_with_env(cfg, ty, root, src, &extra_env))
 }
 
-/// Single-pass manifest + dep-info file discovery: walks the crate's source tree ONCE via `modwalk::walk_crate_stream`
-/// (reusing `src`, zero buffered file strings) to collect both `env!`/`option_env!` keys and `(source_files, data_files)`.
+/// Single-pass manifest + dep-info file discovery: walks the crate's source tree ONCE via `modwalk::walk_crate_stream_par`
+/// (reusing `src`, parallelizing waves of `>= 12` modules on giant crates like `rustc_middle`) to collect both
+/// `env!`/`option_env!` keys and `(source_files, data_files)`.
 pub fn manifest_of_src_with_files(
     cfg: &Cfg,
     ty: &str,
@@ -428,10 +438,19 @@ pub fn manifest_of_src_with_files(
     src: &str,
     include_tests: bool,
 ) -> Result<(Manifest, Vec<PathBuf>, Vec<PathBuf>), String> {
-    let mut extra_env = Vec::new();
-    let (files, data) = crate::modwalk::walk_crate_stream(root, src, include_tests, |_, text| {
-        scan_env_macros(text, &mut extra_env);
+    let (files, data, per_file) = crate::modwalk::walk_crate_stream_par(root, src, include_tests, |_, text| {
+        let mut v = Vec::new();
+        scan_env_macros(text, &mut v);
+        v
     });
+    let mut extra_env = Vec::new();
+    for v in per_file {
+        for k in v {
+            if !extra_env.iter().any(|x| x == &k) {
+                extra_env.push(k);
+            }
+        }
+    }
     let m = build_manifest_with_env(cfg, ty, root, src, &extra_env);
     Ok((m, files, data))
 }

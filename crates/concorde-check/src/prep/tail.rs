@@ -49,24 +49,95 @@ pub(super) fn ctor_sigs(f: &Facts, w: &mut SWorld, tcx: &mut Tcx, tuple_ctors: &
     }
 }
 
-/// The fns that are `async`, `gen` or both, as indices into `dump.defs` (a scan of the arena only, so it runs beside the
-/// solver world's build), for `synth_async`.
-pub fn async_sites(dump: &Dump<'_>) -> Vec<u32> {
-    let head = dump.c.parsed.ast.head.as_slice();
-    (0..dump.defs.len() as u32)
-        .filter(|&i| {
-            let def = &dump.defs[i as usize];
-            matches!(def.kind, dk::FN | dk::ASSOC_FN)
-                && def.node != NONE
-                && k::flags_of(head[def.node as usize]) & (k::F_ASYNC | k::F_GEN) != 0
-        })
-        .collect()
+/// Result of the fused single-pass def scan (`collect_def_sites`): `impl Trait` sites, `async`/`gen` fns, TAIT/ATPIT
+/// sites, delegated fn sites, and non-literal enum discriminant sites.
+pub(super) type DefSites = (
+    Vec<super::synth::Site>,
+    Vec<u32>,
+    super::tait::Sites,
+    Vec<super::deleg::DelegSite>,
+    Vec<(u32, u32)>,
+);
+
+/// Fused single-pass scan over `dump.defs` collecting `impl_trait_sites`, `async_sites`, `tait_sites` raw aliases,
+/// `deleg::find_sites`, and `anon::discriminant_sites` in one cache-friendly pass instead of 5 separate sweeps.
+pub(super) fn collect_def_sites(
+    dump: &Dump<'_>,
+    ex: &concorde_expand::driver::Expander,
+    merged_old: &[u32],
+) -> DefSites {
+    let p = &dump.c.parsed;
+    let ast = &p.ast;
+    let (head, parent, size, tok_lo, tok_hi) = (
+        ast.head.as_slice(),
+        ast.parent.as_slice(),
+        ast.size.as_slice(),
+        ast.tok_lo.as_slice(),
+        ast.tok_hi.as_slice(),
+    );
+    let (lex_lo, lex_hi, src) = (p.lex.lo.as_slice(), p.lex.hi.as_slice(), p.src());
+    let mut impl_s = Vec::new();
+    let mut async_s = Vec::new();
+    let mut tait_raw: Vec<super::tait::RawTait> = Vec::new();
+    let mut deleg_s = Vec::new();
+    let mut discr_s = Vec::new();
+    let (mut impls, mut ret_impls) = (Vec::new(), Vec::new());
+    let mut discr_toks = Vec::new();
+    for (i, def) in dump.defs.iter().enumerate() {
+        let n = def.node;
+        if n == NONE {
+            continue;
+        }
+        match def.kind {
+            dk::FN | dk::ASSOC_FN => {
+                let h = head[n as usize];
+                if k::flags_of(h) & (k::F_ASYNC | k::F_GEN) != 0 {
+                    async_s.push(i as u32);
+                }
+                super::deleg::check_fn_site(dump, ex, merged_old, parent, def.id, n, &mut deleg_s);
+                super::synth::check_impl_trait_fn(dump, head, size, def.id, n, h, &mut impls, &mut ret_impls, &mut impl_s);
+            }
+            dk::TY_ALIAS => {
+                let mut leaves = Vec::new();
+                super::synth::impl_nodes(dump, n, &mut leaves);
+                if !leaves.is_empty() {
+                    tait_raw.push((def.id, def.parent, def.name, leaves, false));
+                }
+            }
+            dk::ASSOC_TY if def.parent != NONE && dump.defs[def.parent as usize].kind == dk::IMPL => {
+                let mut leaves = Vec::new();
+                super::synth::impl_nodes(dump, n, &mut leaves);
+                if !leaves.is_empty() {
+                    tait_raw.push((def.id, def.parent, def.name, leaves, true));
+                }
+            }
+            dk::VARIANT => {
+                super::anon::check_variant_discriminants(
+                    dump,
+                    head,
+                    size,
+                    tok_lo,
+                    tok_hi,
+                    lex_lo,
+                    lex_hi,
+                    src,
+                    def.id,
+                    n as usize,
+                    &mut discr_toks,
+                    &mut discr_s,
+                );
+            }
+            _ => {}
+        }
+    }
+    let tait_s = super::tait::finish_tait_sites(dump, tait_raw);
+    (impl_s, async_s, tait_s, deleg_s, discr_s)
 }
 
-/// The attributes on the inputs of fns (`#[rustc_splat]` is one), in def order: (index into `dump.defs`, the input's
-/// index, the attribute's symbol). A scan of the arena only (every fn of every crate), so it runs beside the solver
-/// world's build, for `synth_splat`.
-pub fn input_attr_sites(dump: &Dump<'_>) -> Vec<(u32, u32, u32)> {
+/// Attributes matching `want_sym` on fn inputs in `crates` (`#[rustc_splat]`), in def order: `(index into
+/// `dump.defs`, input index, attribute symbol)`. Only called when at least one crate enables `#![feature(splat)]`,
+/// avoiding an unconditional 500k-def / 300k-param AST walk on normal builds.
+pub fn input_attr_sites_for_crates(dump: &Dump<'_>, crates: &[u32], want_sym: u32) -> Vec<(u32, u32, u32)> {
     let ast = &dump.c.parsed.ast;
     let (head, size, payload) = (ast.head.as_slice(), ast.size.as_slice(), ast.payload.as_slice());
     let kind = |n: usize| k::kind_of(head[n]);
@@ -84,12 +155,12 @@ pub fn input_attr_sites(dump: &Dump<'_>) -> Vec<(u32, u32, u32)> {
     };
     let mut out = vec![];
     for (i, def) in dump.defs.iter().enumerate() {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE {
+        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE || !crates.contains(&def.krate) {
             continue;
         }
         let Some(params) = kids(def.node as usize).find(|&c| kind(c) == k::PARAMS) else { continue };
         for (j, p) in kids(params).filter(|&c| matches!(kind(c), k::PARAM | k::SELF_PARAM)).enumerate() {
-            for a in kids(p).filter(|&a| kind(a) == k::ATTR) {
+            for a in kids(p).filter(|&a| kind(a) == k::ATTR && payload[a] == want_sym) {
                 out.push((i as u32, j as u32, payload[a]));
             }
         }

@@ -364,7 +364,7 @@ impl Expander {
         for &(node, m, arm, _) in &jobs {
             let idx = self.expansions.len() as u32;
             self.expansions.push(Exp { node, macro_id: m, lo: 0, hi: 0, root: NONE, arm, ctx_base: 0, args: (0, 0) });
-            self.exp_of.insert(node, idx);
+            self.insert_exp_of(node, idx);
         }
         // The roots are the nodes the parser gave no parent (collected during `append_parsed_roots`).
         let mut piece = super::body::Piece::default();
@@ -752,8 +752,19 @@ impl Expander {
         // Waking the pool costs tens of microseconds: small rounds are written here.
         const FLUSH_BLOCK: usize = 16;
         let n_blocks = list.len().div_ceil(FLUSH_BLOCK);
-        let weight = if end - base >= FLUSH_PAR_TOKENS { list.len() } else { 0 };
-        Self::par_each_on(pool, n_blocks, weight, |blk| {
+        let total_toks = end - base;
+        let weight = if total_toks >= FLUSH_PAR_TOKENS { total_toks / 256 } else { 0 };
+        let mut order: Vec<usize> = (0..n_blocks).collect();
+        if weight >= 64 && n_blocks >= 4 {
+            order.sort_unstable_by_key(|&blk| {
+                let lo_j = blk * FLUSH_BLOCK;
+                let hi_j = (lo_j + FLUSH_BLOCK).min(list.len());
+                let blk_end = if hi_j < list.len() { list[hi_j].0 } else { end };
+                std::cmp::Reverse(blk_end - list[lo_j].0)
+            });
+        }
+        Self::par_each_on(pool, n_blocks, weight, |k| {
+            let blk = order[k];
             let lo_j = blk * FLUSH_BLOCK;
             let hi_j = (lo_j + FLUSH_BLOCK).min(list.len());
             for (at, w) in &list[lo_j..hi_j] {

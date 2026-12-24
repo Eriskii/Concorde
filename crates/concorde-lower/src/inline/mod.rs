@@ -20,7 +20,6 @@ use concorde_check::cx::Adj;
 use concorde_check::typed::TypedBody;
 use concorde_codegen::ir::Block;
 use concorde_resolve::consts::{dk, res};
-use concorde_ty::solve_cpu::tcx::FxMap;
 
 
 mod closure;
@@ -596,11 +595,13 @@ impl Fx<'_, '_, '_> {
     }
 
     pub(super) fn bind_inline_arg(&mut self, snap: &mut InlineSnap, v: V, pt: u32, addr: bool) -> R<Pl> {
+        let mut was_built = false;
         if let V::Mem(q) = v
             && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q))
         {
             snap.removed_built[snap.n_removed_built] = Some(self.built_args.swap_remove(i));
             snap.n_removed_built += 1;
+            was_built = true;
         }
         let tl = self.tl(pt)?;
         if tl.size == 0 {
@@ -609,7 +610,10 @@ impl Fx<'_, '_, '_> {
         Ok(match v {
             V::Zst => Pl { b: Base::Fr(0), off: 0, meta: None },
             V::Sc(s, _) if !addr => Pl { b: Base::Fr(s), off: 0, meta: None },
-            V::Mem(p) if !addr && p.meta.is_none() && matches!(p.b, Base::Fr(_) | Base::Far(_)) => p,
+            // A `built_args` place is already an exclusively owned object (freshly built by `arg_value` or a
+            // single-use unaliased caller param/local), so even an addressed/mutated inlined param can reuse it
+            // directly without a redundant stack copy (`intern_ty(kind)` -> `Hash::hash(&kind)`!).
+            V::Mem(p) if p.meta.is_none() && (was_built || (!addr && matches!(p.b, Base::Fr(_) | Base::Far(_)))) => p,
             other => {
                 let p = self.obj(tl.size, tl.align);
                 self.store_v(p, other, &tl);
@@ -618,8 +622,10 @@ impl Fx<'_, '_, '_> {
         })
     }
 
-    /// Swaps per-body `Fx` state, pushes `InlineFrame` & scope, executes `emit`, restores all state, and rolls back
-    /// `snap` cleanly on `Err` so the caller can fall back to a normal `OP_CALL`.
+    /// Swaps per-body `Fx` state with pooled `self.inline_scratch[depth]` (zero `FxMap`/`Vec` heap allocations per
+    /// inlined call site), pushes `InlineFrame` & scope, executes `emit`, restores all state, and rolls back `snap`
+    /// cleanly on `Err` so the caller can fall back to a normal `OP_CALL`.
+    /// Callers pre-populate `self.inline_scratch[depth].locals` and `self.inline_scratch[depth].args`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_inlined_body(
         &mut self,
@@ -627,8 +633,6 @@ impl Fx<'_, '_, '_> {
         depth: usize,
         frame_def: u32,
         tb: std::sync::Arc<TypedBody>,
-        args: Vec<u32>,
-        callee_locals: FxMap<u32, (Pl, u32)>,
         clo: Option<CloEnv>,
         site: u32,
         tc_loc: Option<u32>,
@@ -639,11 +643,17 @@ impl Fx<'_, '_, '_> {
         emit: impl FnOnce(&mut Self, (usize, usize)) -> R<V>,
     ) -> R<Option<V>> {
         let saved_tb = std::mem::replace(&mut self.tb, tb);
-        let saved_args = std::mem::replace(&mut self.args, args);
-        let saved_locals = std::mem::replace(&mut self.locals, callee_locals);
-        let saved_tmemo = std::mem::take(&mut self.tmemo);
-        let saved_lflag = std::mem::take(&mut self.lflag);
-        let saved_loops = std::mem::take(&mut self.loops);
+        {
+            let isc = &mut self.inline_scratch[depth];
+            isc.tmemo.clear();
+            isc.lflag.clear();
+            isc.loops.clear();
+            std::mem::swap(&mut self.args, &mut isc.args);
+            std::mem::swap(&mut self.locals, &mut isc.locals);
+            std::mem::swap(&mut self.tmemo, &mut isc.tmemo);
+            std::mem::swap(&mut self.lflag, &mut isc.lflag);
+            std::mem::swap(&mut self.loops, &mut isc.loops);
+        }
         let saved_clo = std::mem::replace(&mut self.clo, clo);
         let saved_move_cands = self.move_cands.take();
         let saved_site = std::mem::replace(&mut self.site, site);
@@ -655,6 +665,7 @@ impl Fx<'_, '_, '_> {
         let saved_sc_dest = self.sc_dest.take();
         let saved_sret_dst = self.sret_dst.take();
         let saved_sc_call_dst = self.sc_call_dst.take();
+        let saved_nrvo_local = self.nrvo_local.take();
         let saved_ext = (
             self.extending, self.place_ext, self.term_block, self.super_ext,
             self.hold_temps, self.promote_base, self.tail_level.take(), self.ext_at.take(),
@@ -684,6 +695,7 @@ impl Fx<'_, '_, '_> {
             self.extending, self.place_ext, self.term_block, self.super_ext,
             self.hold_temps, self.promote_base, self.tail_level, self.ext_at,
         ) = saved_ext;
+        self.nrvo_local = saved_nrvo_local;
         self.sc_call_dst = saved_sc_call_dst;
         self.sret_dst = saved_sret_dst;
         self.sc_dest = saved_sc_dest;
@@ -695,11 +707,14 @@ impl Fx<'_, '_, '_> {
         self.site = saved_site;
         self.move_cands = saved_move_cands;
         self.clo = saved_clo;
-        self.loops = saved_loops;
-        self.lflag = saved_lflag;
-        self.tmemo = saved_tmemo;
-        self.locals = saved_locals;
-        self.args = saved_args;
+        {
+            let isc = &mut self.inline_scratch[depth];
+            std::mem::swap(&mut self.loops, &mut isc.loops);
+            std::mem::swap(&mut self.lflag, &mut isc.lflag);
+            std::mem::swap(&mut self.tmemo, &mut isc.tmemo);
+            std::mem::swap(&mut self.locals, &mut isc.locals);
+            std::mem::swap(&mut self.args, &mut isc.args);
+        }
         self.tb = saved_tb;
 
         match res {
@@ -928,10 +943,12 @@ impl Fx<'_, '_, '_> {
             && has_inline
             && !info.has_panic
             && self.cx.in_core_or_alloc(d)
-            && matches!(self.cx.name_str(d), "get_unchecked" | "get_unchecked_mut");
-        // Match rustc -O0 backtrace frames (`m9`): inline `#[track_caller]` callees only when explicitly `#[inline(always)]`
-        // (e.g. `Option::unwrap`), explicitly `#[inline]` on `is_pm_host`, or panic-free `core` `get_unchecked(_mut)`,
-        // forwarding caller `Location` (never inside Default `-O0` small `core`/`alloc` combinator elision).
+            && (!policy.inline_attr_tiny_only
+                || matches!(self.cx.name_str(d), "get_unchecked" | "get_unchecked_mut"));
+        // Match rustc -O0 backtrace frames (`m9`): at `-O0` (`inline_attr_tiny_only`), inline `#[track_caller]`
+        // callees only when `#[inline(always)]`, on `is_pm_host`, or panic-free `core` `get_unchecked(_mut)`; at
+        // `-O1+`, allow any panic-free `#[inline] #[track_caller]` `core`/`alloc` combinator (`Option::unwrap_or_else`,
+        // `Result::unwrap_or_else`, etc.), forwarding caller `Location` (`tc_loc`).
         if (callee_tc && (core_comb_only || !(has_inline && (self.cx.is_pm_host || has_inline_always || safe_tc_unchecked))))
             || (self.nounwind && !self.cx.cannot_unwind(d))
             || self.cx.legacy_const_generics(d).is_some()
@@ -1007,12 +1024,14 @@ impl Fx<'_, '_, '_> {
         let scan_root = single_tail.unwrap_or(block);
 
         let mut snap = self.snapshot_inline();
-        let mut callee_locals: FxMap<u32, (Pl, u32)> = FxMap::default();
+        self.inline_scratch[depth].locals.clear();
         for (&bnode, &(v, pt)) in param_nodes[..n_params].iter().zip(vals.iter()) {
             let addr = param_slot_addressed(&tb, scan_root, bnode);
             let pl = self.bind_inline_arg(&mut snap, v, pt, addr)?;
-            callee_locals.insert(bnode, (pl, pt));
+            self.inline_scratch[depth].locals.insert(bnode, (pl, pt));
         }
+        self.inline_scratch[depth].args.clear();
+        self.inline_scratch[depth].args.extend_from_slice(a);
 
         let dst = self.take_call_ret_dst(ret);
         let (rtl, ret_dst, exit_blk) = if has_return {
@@ -1026,7 +1045,7 @@ impl Fx<'_, '_, '_> {
         let edition = self.cx.edition_of(d);
 
         self.run_inlined_body(
-            snap, depth, d, tb, a.to_vec(), callee_locals, None, scan_root, tc_loc, edition, ret, ret_dst, exit_blk,
+            snap, depth, d, tb, None, scan_root, tc_loc, edition, ret, ret_dst, exit_blk,
             |fx, marks| {
                 let v = if let Some(tail) = single_tail {
                     fx.expr_dest(tail, ret_dst)?.0

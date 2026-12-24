@@ -23,7 +23,7 @@ pub use bodies::{
 };
 pub(crate) use bodies::par_map_threads;
 use flat::PickedGuard;
-pub use flat::{Flat, Picked, Records, prepare_flat, prepare_flat_ahead};
+pub use flat::{DefMeta, Flat, Picked, Records, prepare_flat, prepare_flat_ahead};
 
 use crate::ast::{Body, NONE};
 use crate::facts::Facts;
@@ -333,12 +333,13 @@ fn tables<
         u.globs.iter().map(|&(o, _, c)| (d.defs[o as usize].module, c)).collect::<Vec<(u32, u32)>>()
     };
     let (facts, own, fm, made, ix_later, local_traits) = std::thread::scope(|sc| {
-        let paths = sc.spawn(move || {
+        let low_threads = threads <= 2;
+        let run_paths = move || {
             let dump = dr;
             let _s = span("prepare_world: def paths (beside)");
             DefPaths::build(dump.0)
-        });
-        let scopes = sc.spawn(move || {
+        };
+        let run_scopes = move || {
             let (w, dump) = (wr, dr);
             let _s = span("prepare_world: scopes (beside)");
             let ix = facts_build::ScopeIndex::new(&w.0.resolved, dump.0);
@@ -349,47 +350,75 @@ fn tables<
             }
             let exported = uses.as_ref().map(|u| ix.exported(&globbed(u, dump.0)));
             (scopes, ix, uses, exported)
-        });
-        let tcx = sc.spawn(move || {
+        };
+        let run_tcx = move || {
             let _s = span("prepare_world: interner copy (beside)");
             Tcx::from_view(view, pool_words)
-        });
-        let syms_fm = sc.spawn(move || {
+        };
+        let run_syms_fm = move || {
             let w = wr;
             let _s = span("prepare_world: symbol texts + file map (beside)");
             let syms = facts_build::sym_texts(&w.0.corpus);
             let sym_of = |t: &str| syms.iter().position(|s| s == t).map_or(u32::MAX, |i| i as u32);
             let (sym_static, sym_anon) = (sym_of("static"), sym_of("_"));
             (syms, sym_static, sym_anon, file_map(w.0, strips))
-        });
-        let sites = sc.spawn(move || {
+        };
+        let run_sites = move || {
             let (w, dump) = (wr, dr);
             let _s = span("prepare_world: synth & tail sites (beside)");
-            (
-                synth::impl_trait_sites(dump.0),
-                synth::assoc_bound_sites(dump.0),
-                tail::input_attr_sites(dump.0),
-                tail::async_sites(dump.0),
-                tait::tait_sites(dump.0),
-                deleg::find_sites(dump.0, &w.0.ex, &w.0.merged_old),
-                anon::discriminant_sites(dump.0),
-            )
-        });
-        let facts = sc.spawn(move || {
+            let (impl_s, async_sites, tait_s, deleg_sites, discr_sites) =
+                tail::collect_def_sites(dump.0, &w.0.ex, &w.0.merged_old);
+            let bound_s = synth::assoc_bound_sites(dump.0);
+            (impl_s, bound_s, async_sites, tait_s, deleg_sites, discr_sites)
+        };
+        let run_facts = move || {
             let dump = dr;
             let _s = span("prepare_world: facts (beside)");
             facts_build::facts(dump.0)
-        });
-        let stability = sc.spawn(move || {
+        };
+        let run_stability = move || {
             let dump = dr;
             let _s = span("prepare_world: stability (beside)");
             facts_build::stability(dump.0)
-        });
-        let methods = sc.spawn(move || {
+        };
+        let run_methods = move || {
             let dump = dr;
             let _s = span("prepare_world: method indices (beside)");
             facts_build::method_indices(dump.0)
-        });
+        };
+
+        // On concurrent Cargo workers (`threads <= 2`, e.g. 16 parallel `build.rs` procs), pack all 8 auxiliary
+        // passes into 1 scoped thread + inline `world` passes (2 threads total instead of 9+) so XNU scheduler &
+        // `vm_map` page-fault contention vanish while solo multi-core builds (`threads > 2`) keep full 9-way overlap.
+        let (aux_tx, aux_rx) = if low_threads {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (paths_h, tcx_h, syms_h, sites_h, facts_h, stab_h, meth_h, scopes_h) = if low_threads {
+            let tx = aux_tx.unwrap();
+            let scopes_h = sc.spawn(move || {
+                let paths = run_paths();
+                let syms_fm = run_syms_fm();
+                let tcx = run_tcx();
+                let sites = run_sites();
+                let _ = tx.send((paths, syms_fm, tcx, sites));
+                run_scopes()
+            });
+            (None, None, None, None, None, None, None, scopes_h)
+        } else {
+            (
+                Some(sc.spawn(run_paths)),
+                Some(sc.spawn(run_tcx)),
+                Some(sc.spawn(run_syms_fm)),
+                Some(sc.spawn(run_sites)),
+                Some(sc.spawn(run_facts)),
+                Some(sc.spawn(run_stability)),
+                Some(sc.spawn(run_methods)),
+                sc.spawn(run_scopes),
+            )
+        };
         // The solver world and the serial tail, on this thread, or beside `later`.
         let world = move || {
             // The whole wrappers move in (a closure would capture only the fields it names).
@@ -401,21 +430,41 @@ fn tables<
             let mut sworld = SWorld::build(dump);
             drop(span_b);
             let span_f = span("prepare_world: wait for facts");
-            let (mut facts, tuple_ctors, local_traits) = facts.join().unwrap();
-            let st = stability.join().unwrap();
+            let (mut facts, tuple_ctors, local_traits) = match facts_h {
+                Some(h) => h.join().unwrap(),
+                None => run_facts(),
+            };
+            let st = match stab_h {
+                Some(h) => h.join().unwrap(),
+                None => run_stability(),
+            };
             (facts.unstable, facts.crate_features, facts.crate_edition, facts.legacy_const) =
                 (st.unstable, st.crate_features, st.crate_edition, st.legacy_const);
             drop(span_f);
             let _span = span("prepare_world: serial tail");
             let sp = span("prepare_world tail: facts_world");
-            let methods = methods.join().unwrap();
+            let methods = match meth_h {
+                Some(h) => h.join().unwrap(),
+                None => run_methods(),
+            };
             facts_build::facts_world(&mut facts, &sworld, methods);
             drop(sp);
             let sp = span("prepare_world tail: join paths, syms, tcx");
-            facts.paths = paths.join().unwrap();
-            let (syms, sym_static, sym_anon, fm) = syms_fm.join().unwrap();
+            let (paths_val, syms_fm_val, mut tcx, aux_sites) = match aux_rx {
+                Some(rx) => {
+                    let (p, sf, t, si) = rx.recv().expect("prepare_world aux thread");
+                    (p, sf, t, Some(si))
+                }
+                None => (
+                    paths_h.unwrap().join().unwrap(),
+                    syms_h.unwrap().join().unwrap(),
+                    tcx_h.unwrap().join().unwrap(),
+                    None,
+                ),
+            };
+            facts.paths = paths_val;
+            let (syms, sym_static, sym_anon, fm) = syms_fm_val;
             (facts.syms, facts.sym_static, facts.sym_anon) = (syms, sym_static, sym_anon);
-            let mut tcx = tcx.join().unwrap();
             drop(sp);
             // What `pick` makes of the defs does not depend on the tail (it adds only stand-in defs of kind 0): made
             // now, and handed out with the defs as they are for work beside the tail.
@@ -423,14 +472,15 @@ fn tables<
                 let sp = span("prepare_world: pick");
                 let t = pick(&facts, &sworld);
                 if let Some(c) = picked {
-                    let _ = c.set(Some((sworld.defs.clone(), t.clone())));
+                    let _ = c.set(Some(t.clone()));
                 }
                 drop(sp);
                 (cell, t)
             });
             drop(guard);
             let sp = span("prepare_world tail: join sites");
-            let (impl_s, bound_s, input_attrs, async_sites, tait_s, deleg_sites, discr_sites) = sites.join().unwrap();
+            let (impl_s, bound_s, async_sites, tait_s, deleg_sites, discr_sites) =
+                aux_sites.unwrap_or_else(|| sites_h.unwrap().join().unwrap());
             drop(sp);
             // Resolve all 11 well-known std paths needed by the serial tail in one single L1-Bloom scan
             // (`~0.1 ms`, never tripping `DefPaths::INDEX_AFTER` or scanning 220k defs 13 times).
@@ -456,7 +506,7 @@ fn tables<
             drop(sp);
             let sp = span("prepare_world tail: synth_async, synth_splat, synth_pin");
             synth::synth_async_with(dump, &mut facts, &mut sworld, &mut tcx, &async_sites, [td[4], td[5], td[6], td[7], td[8], td[9]]);
-            synth::synth_splat(dump, &facts, &mut sworld, &mut tcx, &input_attrs);
+            synth::synth_splat(dump, &facts, &mut sworld, &mut tcx);
             pin_sig::synth_pin_with(dump, &facts, &mut sworld, &mut tcx, td[10]);
             drop(sp);
             let sp = span("prepare_world tail: assoc_bounds");
@@ -503,7 +553,7 @@ fn tables<
             }
         };
         let _sp = span("prepare_world tail: join scopes, body_traits");
-        let (scopes, ix, uses, exported) = scopes.join().unwrap();
+        let (scopes, ix, uses, exported) = scopes_h.join().unwrap();
         if records_later {
             facts.scope_traits = scopes;
             return (facts, own, fm, made, Some(ix), local_traits);

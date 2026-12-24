@@ -253,7 +253,8 @@ impl Tcx {
         let base_pool: Arc<[u32]> = Arc::from(src_pool);
         let build_tmap = |ents: &[[u32; 4]]| {
             let mut tmap = FxMap::default();
-            tmap.reserve(ents.len());
+            // 1.25x headroom keeps hashbrown's load factor <= ~70% across ~500k–1M types & millions of `mk` probes.
+            tmap.reserve(ents.len().saturating_add(ents.len() >> 2));
             let mut has_infer = false;
             for (id, e) in ents.iter().enumerate().skip(1) {
                 if e[0] == tk::INFER {
@@ -266,7 +267,8 @@ impl Tcx {
         let build_lmap = |pool: &[u32]| {
             let mut lmap: FxMap<u64, u32> = FxMap::default();
             let mut lmore: FxMap<u64, Vec<u32>> = FxMap::default();
-            lmap.reserve((pool.len() / 3).max(16));
+            // Average list length is ~1.5–2.2 words (`[len, elems..]`); reserving `pool.len() / 2` avoids mid-build rehash.
+            lmap.reserve((pool.len() / 2).max(16));
             let mut p = 0usize;
             while p < pool.len() {
                 let len = pool[p] as usize;

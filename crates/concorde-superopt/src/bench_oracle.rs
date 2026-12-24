@@ -73,8 +73,8 @@ impl OracleConfig {
     /// Fast preset for per-window interactive superoptimization (~1-2 ms per candidate).
     pub fn fast() -> Self {
         Self {
-            iters: 4_096,
-            trials: 5,
+            iters: 2_048,
+            trials: 4,
             max_schedules: 2,
             unroll_factors: vec![1, 4],
             search_alignment: false,

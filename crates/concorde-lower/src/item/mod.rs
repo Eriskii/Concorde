@@ -243,7 +243,7 @@ impl<'a> Cx<'a> {
         self.ceval.stacks.extend(env.stacks.into_inner().unwrap_or_else(|e| e.into_inner()));
         let garbages = env.garbages.into_inner().unwrap_or_else(|e| e.into_inner());
         if !garbages.is_empty() {
-            if self.w.defs.len() > crate::shards::SYNC_DROP_MIN_DEFS {
+            if crate::shards::need_sync_drop(self.opt_policy().mid_opt.any(), self.w.defs.len(), 0) {
                 drop(garbages);
             } else {
                 std::thread::spawn(move || {
@@ -400,7 +400,9 @@ impl Fx<'_, '_, '_> {
             let tl = fx.tl(t)?;
             vals.push((fx.load_v(pl, &tl), t));
         }
+        fx.sret_dst = fx.ret_place()?.map(|d| (ret, d));
         let v = fx.call_def(def, vec![], vals, ret)?;
+        fx.sret_dst = None;
         fx.emit_return(Some((v, ret)))?;
         fx.finish()
     }
@@ -493,7 +495,8 @@ impl Fx<'_, '_, '_> {
             }
             v
         };
-        let r = fx.build_ctor(def, t, &vals)?;
+        let dst = fx.ret_place()?;
+        let r = fx.build_ctor_into(def, t, &vals, dst)?;
         fx.emit_return(Some((r, t)))?;
         fx.finish()?;
         Ok(())

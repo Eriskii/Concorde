@@ -1178,38 +1178,50 @@ impl<'a> Cx<'a> {
         false
     }
 
+    /// All cached header attribute bits (`shared::ab::H_*`) for item `def`, computed once per def per build.
+    #[inline]
+    pub(crate) fn header_bits(&self, def: u32) -> u32 {
+        use crate::shared::ab;
+        self.sh
+            .attr_bits(def, ab::HEADER, || {
+                let Some(p) = self.prov.as_ref() else { return 0 };
+                let mut v = 0;
+                let mut inline_never = false;
+                for c in self.item_attr_nodes(def, "") {
+                    if let Some(s) = self.f.syms.get(p.refs.corpus.parsed.ast.payload.as_slice()[c] as usize) {
+                        if s == "inline" {
+                            if self.attr_has_tok(c, b"never") {
+                                inline_never = true;
+                            } else {
+                                v |= ab::H_INLINE;
+                                if self.attr_has_tok(c, b"always") {
+                                    v |= ab::H_INLINE_ALWAYS;
+                                }
+                            }
+                        } else if s == "rustc_force_inline" {
+                            v |= ab::H_INLINE | ab::H_INLINE_ALWAYS;
+                        } else if let Some(b) = ab::header(s) {
+                            v |= b;
+                        }
+                    }
+                }
+                if inline_never {
+                    v &= !(ab::H_INLINE | ab::H_INLINE_ALWAYS);
+                    v |= ab::H_INLINE_NEVER;
+                }
+                v
+            })
+            .unwrap_or(0)
+    }
+
     /// Whether the item `def` carries the attribute `name` by the header's attribute bits (`shared.rs`), when `name` is
     /// one of them.
     fn header_bit(&self, def: u32, name: &str) -> Option<bool> {
-        use crate::shared::ab;
-        let bit = ab::header(name)?;
-        let v = self.sh.attr_bits(def, ab::HEADER, || {
-            let Some(p) = self.prov.as_ref() else { return 0 };
-            let mut v = 0;
-            let mut inline_never = false;
-            for c in self.item_attr_nodes(def, "") {
-                if let Some(s) = self.f.syms.get(p.refs.corpus.parsed.ast.payload.as_slice()[c] as usize) {
-                    if s == "inline" {
-                        if self.attr_has_tok(c, b"never") {
-                            inline_never = true;
-                        } else {
-                            v |= ab::H_INLINE;
-                            if self.attr_has_tok(c, b"always") {
-                                v |= ab::H_INLINE_ALWAYS;
-                            }
-                        }
-                    } else if let Some(b) = ab::header(s) {
-                        v |= b;
-                    }
-                }
-            }
-            if inline_never {
-                v &= !(ab::H_INLINE | ab::H_INLINE_ALWAYS);
-                v |= ab::H_INLINE_NEVER;
-            }
-            v
-        })?;
-        Some(v & bit != 0)
+        let bit = crate::shared::ab::header(name)?;
+        if (def as usize) >= self.w.defs.len() {
+            return None;
+        }
+        Some(self.header_bits(def) & bit != 0)
     }
 
     /// The `ATTR` node `name` of the item `def` in the spliced header AST, where `concorde-front` applied `cfg_attr`

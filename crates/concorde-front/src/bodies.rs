@@ -7,7 +7,6 @@ use crate::run::ms;
 use crate::upload::Dst;
 use concorde_expand::arena::{NONE, k};
 use concorde_expand::driver::{BodyStats, Expander};
-use concorde_expand::parse::FragParser;
 use concorde_expand::syntax_glue::Syn;
 
 /// Rounds of nested bodies: a fn declared inside a body declares its own body, and so on.
@@ -213,7 +212,8 @@ fn expand_round(
     // first-touch page faults serialize on one mapping (stage write and assemble: about 6k faults on the std graph):
     // their pages are faulted in on threads of their own while staging plans and the bodies parse.
     let (mut toks_room, nodes_room) = match room {
-        Some((t, n)) => (Some(crate::adapt::room(ex, t, 0)), Some(crate::adapt::room(ex, 0, n))),
+        // Plain bodies stay zero-copy in place; only deferred template/derive bodies append to `ex.toks`.
+        Some((t, n)) => (Some(crate::adapt::room(ex, t / 4, 0)), Some(crate::adapt::room(ex, 0, n))),
         None => (None, None),
     };
     let mut part = ex.stage_pieces(leaves, &mut || {
@@ -258,13 +258,14 @@ fn expand_round(
     let outs_room = |ex: &mut Expander| room.map(|(t, _)| crate::adapt::room(ex, t / 3, 0));
     if let (Some(early), Some(gpu)) = (early, gpu) {
         let copies = plan.copies();
-        let st = ex.write_stage(plan);
+        let (st, ranges) = ex.write_stage_deferred_only(plan);
         let outs = outs_room(ex);
         drop(span);
         let mut bs = BodyStats { bodies: st.order.len(), stage_ms: ms(t), ..Default::default() };
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("bodies: parse (early batch + late pieces)");
-        let (base, first_roots, errors, es) = early.parse_staged(ex, syn, gpu, &st, &copies, nodes_room, deferred)?;
+        let (base, first_roots, errors, es) =
+            early.parse_staged(ex, syn, gpu, &st, &ranges, &copies, nodes_room, deferred)?;
         drop(span);
         bs.parse_ms = ms(t);
         if concorde_cpu::trace::front("") {
@@ -284,45 +285,20 @@ fn expand_round(
         }
         return ex.expand_in_bodies(first_seg, syn, bs);
     }
-    let gpu = gpu.filter(|_| {
-        let n = plan.tokens();
-        n >= GPU_MIN_TOKENS && n <= crate::early::LATE_GPU_MAX_TOKENS
-    });
-    let mut g = gpu.map(|(ctx, parser)| concorde_expand::syntax_glue::GpuSyn::new(ctx, parser));
-    if let (Some(g), Some((ctx, parser))) = (g.as_mut(), gpu) {
-        g.scratch = Some(parser.frag_scratch(ctx, plan.tokens(), plan.units())?);
-    }
-    let st = ex.write_stage(plan);
+    let (st, ranges) = ex.write_stage_deferred_only(plan);
     let outs = outs_room(ex);
     drop(span);
     let n = st.order.len();
     let mut bs = BodyStats { bodies: n, stage_ms: ms(t), ..Default::default() };
     if n > 0 {
+        let (base, first_roots, errors, parse_ms, assemble_ms) =
+            crate::early::parse_ranges(ex, syn, gpu, &st, &ranges, nodes_room, on_gpu_idle)?;
+        bs.parse_ms = parse_ms;
         let t = std::time::Instant::now();
-        let _span = concorde_cpu::trace::span_with(|| format!("bodies: parse round ({} tokens)", st.hi - st.lo));
-        let parsed = match g.as_mut() {
-            Some(g) => {
-                let p = g.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?;
-                if std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1") {
-                    concorde_gpu::release_lock_when_idle();
-                }
-                p
-            }
-            None => syn.parse_fragments(&ex.toks, st.lo, st.hi, &st.starts, &st.entries)?,
-        };
-        bs.parse_ms = ms(t);
-        if let Some(g) = g.as_ref()
-            && concorde_cpu::trace::front("")
-        {
-            eprintln!("[front] gpu parse {:?}, {} tokens", g.stats, st.hi - st.lo);
-        }
-        on_gpu_idle()?;
-        let t = std::time::Instant::now();
-        if let Some(r) = nodes_room {
-            r.join();
-        }
-        ex.attach_bodies_owned(&st, parsed);
-        bs.attach_ms = ms(t);
+        ex.link_bodies_fast(&st, base, &errors, &first_roots);
+        bs.attach_ms = assemble_ms + ms(t);
+    } else if let Some(r) = nodes_room {
+        r.join();
     }
     let _span = concorde_cpu::trace::span("bodies: expand macro calls");
     if let Some(r) = outs {
@@ -356,13 +332,14 @@ pub fn expand_all_but(
     room: Option<(usize, usize)>,
     skip: &[bool],
 ) -> Result<BodyStats, String> {
-    expand_all_with_hook(ex, syn, gpu, early, room, skip, None, &[], &mut || Ok(()))
+    expand_all_with_hook(ex, syn, gpu, early, room, 0, skip, None, &[], &mut || Ok(()))
 }
 
 /// `expand_all_but` with an `on_gpu_idle` callback invoked right after each body round's GPU parse completes (before
-/// CPU linking & body macro expansion), allowing the caller to submit buffer residency on the idle GPU window, an
-/// optional `done_before` `(arena_len, crate_mask)` skipping leaves already handled before proc macros ran, and an
-/// optional `lazy_crates` mask skipping pure, macro-free, `#[cfg]`-free, item-free `FN_BODY` leaves of those crates.
+/// CPU linking & body macro expansion), allowing the caller to submit buffer residency on the idle GPU window, a
+/// `start_from` arena offset skipping prefix nodes already expanded in a `FrontSnapshot`, an optional `done_before`
+/// `(arena_len, crate_mask)` skipping leaves already handled before proc macros ran, and an optional `lazy_crates`
+/// mask skipping pure, macro-free, `#[cfg]`-free, item-free `FN_BODY` leaves of those crates.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn expand_all_with_hook(
     ex: &mut Expander,
@@ -370,6 +347,7 @@ pub(crate) fn expand_all_with_hook(
     gpu: Option<Gpu>,
     early: Option<Early>,
     room: Option<(usize, usize)>,
+    start_from: usize,
     skip: &[bool],
     done_before: Option<(usize, &[bool])>,
     lazy_crates: &[bool],
@@ -377,7 +355,7 @@ pub(crate) fn expand_all_with_hook(
 ) -> Result<BodyStats, String> {
     let (mut early, mut room) = (early, room);
     let mut total = BodyStats::default();
-    let mut from = 0;
+    let mut from = start_from;
     let lazy_filter = lazy_crates.iter().any(|&b| b).then(|| LazyFilter::new(ex, lazy_crates));
     for round in 0..MAX_NESTING {
         let span = concorde_cpu::trace::span("bodies: find leaves");
@@ -425,7 +403,8 @@ pub(crate) fn expand_all_with_hook(
 pub(crate) struct LazyFilter<'a> {
     lazy_crates: &'a [bool],
     eager_bloom: u64,
-    eager_syms: concorde_cpu::FxSet<u32>,
+    eager_syms: [u32; 20],
+    eager_len: usize,
     trace: bool,
     c_skipped: std::sync::atomic::AtomicUsize,
     c_in_body: std::sync::atomic::AtomicUsize,
@@ -435,9 +414,37 @@ pub(crate) struct LazyFilter<'a> {
     c_plain_eager: std::sync::atomic::AtomicUsize,
 }
 
+const fn eager_kw_mask() -> [u64; 3] {
+    use concorde_lex::sym;
+    // Unconditional item / `use` / macro keywords (`fn`, `extern`, `const`, and contextual `union` are checked
+    // separately so fn-pointer types `fn(...)`/`extern "C" fn(...)`, `*const T`/`const {}`, and `.union(...)` stay lazy).
+    const KWS: &[u32] = &[
+        sym::KW_IMPL,
+        sym::KW_TRAIT,
+        sym::KW_MOD,
+        sym::KW_STATIC,
+        sym::KW_STRUCT,
+        sym::KW_ENUM,
+        sym::KW_TYPE,
+        sym::KW_USE,
+        sym::KW_MACRO,
+        sym::MACRO_RULES,
+    ];
+    let mut m = [0u64; 3];
+    let mut i = 0;
+    while i < KWS.len() {
+        let s = KWS[i] as usize;
+        assert!(s < 192);
+        m[s >> 6] |= 1u64 << (s & 63);
+        i += 1;
+    }
+    m
+}
+
 impl<'a> LazyFilter<'a> {
     fn new(ex: &mut Expander, lazy_crates: &'a [bool]) -> Self {
-        let mut eager_syms = concorde_cpu::FxSet::default();
+        let mut eager_syms = [0u32; 20];
+        let mut eager_len = 0usize;
         let mut eager_bloom = 0u64;
         for name in [
             b"cfg".as_slice(),
@@ -461,13 +468,17 @@ impl<'a> LazyFilter<'a> {
         ] {
             if let Some(id) = ex.syms.find(&ex.src, name) {
                 eager_bloom |= 1u64 << (id & 63);
-                eager_syms.insert(id);
+                if !eager_syms[..eager_len].contains(&id) {
+                    eager_syms[eager_len] = id;
+                    eager_len += 1;
+                }
             }
         }
         Self {
             lazy_crates,
             eager_bloom,
             eager_syms,
+            eager_len,
             trace: concorde_cpu::trace::front(""),
             c_skipped: Default::default(),
             c_in_body: Default::default(),
@@ -508,64 +519,124 @@ impl<'a> LazyFilter<'a> {
     /// Returns `true` if token range `lo..hi` may contain any inner item, `use`, semantic attribute (`cfg`,
     /// `cfg_attr`, `rustc_inherit_overflow_checks`, `track_caller`, linker/lang attrs), or macro invocation
     /// `IDENT ! ( / [ / {`.
-    fn tokens_need_eager(&self, ex: &Expander, lo: usize, hi: usize) -> bool {
-        use concorde_expand::tok::{F_JOINT, kind};
+    ///
+    /// When `scoped_attrs` is `true` (standalone `FN_BODY` / `CONST_INIT`), `eager_syms` are only matched inside
+    /// `#[...]` / `#![...]` attribute brackets so ordinary locals/fields/methods named `used`, `cfg`, `lang`, etc.
+    /// stay lazy; when `false` (`DeferKind::Rules` template chunks/args where `#[$meta]` can split across `T_COPY`
+    /// and `T_VAR`), `eager_syms` match anywhere.
+    fn tokens_need_eager(&self, ex: &Expander, lo: usize, hi: usize, scoped_attrs: bool) -> bool {
+        use concorde_expand::tok::{F_JOINT, F_RAW, kind};
         use concorde_lex::sym;
+        const EAGER_KW: [u64; 3] = eager_kw_mask();
         let t = &ex.toks;
         let hi = hi.min(t.len());
+        let kinds = &t.kind;
+        let auxs = &t.aux;
+        let flags = &t.flags;
+        let eager_syms = &self.eager_syms[..self.eager_len];
+        let mut attr_depth = 0usize;
+        let mut attr_open_at = usize::MAX;
         for j in lo..hi {
-            if t.kind[j] != kind::IDENT {
+            let kd = kinds[j];
+            if scoped_attrs {
+                if kd == kind::PUNCT && auxs[j] == b'#' as u32 && attr_depth == 0 {
+                    if j + 1 < hi && kinds[j + 1] == kind::OPEN_BRACKET {
+                        attr_open_at = j + 1;
+                    } else if j + 2 < hi
+                        && kinds[j + 1] == kind::PUNCT
+                        && auxs[j + 1] == b'!' as u32
+                        && kinds[j + 2] == kind::OPEN_BRACKET
+                    {
+                        attr_open_at = j + 2;
+                    }
+                    continue;
+                } else if kd == kind::OPEN_BRACKET {
+                    if attr_depth > 0 {
+                        attr_depth += 1;
+                    } else if j == attr_open_at {
+                        attr_depth = 1;
+                    }
+                    continue;
+                } else if kd == kind::CLOSE_BRACKET {
+                    attr_depth = attr_depth.saturating_sub(1);
+                    continue;
+                }
+            }
+            if kd != kind::IDENT {
                 continue;
             }
-            let s = t.aux[j];
-            if matches!(
-                s,
-                sym::KW_IMPL
-                    | sym::KW_TRAIT
-                    | sym::KW_EXTERN
-                    | sym::KW_MOD
-                    | sym::KW_FN
-                    | sym::KW_STATIC
-                    | sym::KW_STRUCT
-                    | sym::KW_ENUM
-                    | sym::UNION
-                    | sym::KW_TYPE
-                    | sym::KW_USE
-                    | sym::KW_MACRO
-                    | sym::MACRO_RULES
-            ) {
-                return true;
+            let s = auxs[j];
+            let is_raw = (flags[j] & F_RAW) != 0;
+            if !is_raw {
+                if s < 192 && (EAGER_KW[(s >> 6) as usize] & (1u64 << (s & 63))) != 0 {
+                    return true;
+                }
+                match s {
+                    // Inner `fn name(...)`, skipping function pointer types `fn(...)`.
+                    sym::KW_FN if !(j + 1 < hi && kinds[j + 1] == kind::OPEN_PAREN) => return true,
+                    // `extern { ... }`, `extern crate`, `extern "ABI" fn name`, skipping fn-ptr types `extern ["ABI"] fn(...)`.
+                    sym::KW_EXTERN => {
+                        let is_fn_ptr = (j + 2 < hi
+                            && kinds[j + 1] == kind::IDENT
+                            && (flags[j + 1] & F_RAW) == 0
+                            && auxs[j + 1] == sym::KW_FN
+                            && kinds[j + 2] == kind::OPEN_PAREN)
+                            || (j + 3 < hi
+                                && matches!(kinds[j + 1], kind::LIT_STR | kind::LIT_RAW_STR)
+                                && kinds[j + 2] == kind::IDENT
+                                && (flags[j + 2] & F_RAW) == 0
+                                && auxs[j + 2] == sym::KW_FN
+                                && kinds[j + 3] == kind::OPEN_PAREN);
+                        if !is_fn_ptr {
+                            return true;
+                        }
+                    }
+                    // Local `const NAME: T = ...` or `const _: T = ...` (skip `*const T` and `const { ... }`).
+                    sym::KW_CONST
+                        if !(j > lo && kinds[j - 1] == kind::PUNCT && auxs[j - 1] == b'*' as u32)
+                            && j + 1 < hi
+                            && kinds[j + 1] == kind::IDENT =>
+                    {
+                        return true;
+                    }
+                    // Contextual `union Name { ... }` item (skip `.union(...)`, `::union`, `let union = ...`).
+                    sym::UNION
+                        if j + 1 < hi
+                            && kinds[j + 1] == kind::IDENT
+                            && !(j > lo
+                                && kinds[j - 1] == kind::PUNCT
+                                && (auxs[j - 1] == b'.' as u32 || auxs[j - 1] == b':' as u32)) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
             }
-            // Local `const NAME: T = ...` or `const _: T = ...` (skip `*const T` and `const { ... }`).
-            if s == sym::KW_CONST
-                && !(j > lo && t.kind[j - 1] == kind::PUNCT && t.aux[j - 1] == b'*' as u32)
-                && j + 1 < hi
-                && t.kind[j + 1] == kind::IDENT
+            if (!scoped_attrs || attr_depth > 0)
+                && (self.eager_bloom & (1u64 << (s & 63))) != 0
+                && eager_syms.contains(&s)
             {
                 return true;
             }
-            if (self.eager_bloom & (1u64 << (s & 63))) != 0 && self.eager_syms.contains(&s) {
-                return true;
-            }
-            // Any macro invocation `ident ! ( / [ / {` (ignores `!=` via `F_JOINT == 0`, `if !x` via `is_open`, and
-            // keyword prefix expressions like `if !(cond)` / `return !(x)` — raw idents like `r#match!(...)` stay eager).
-            if ((t.flags[j] & concorde_expand::tok::F_RAW) != 0
-                || !matches!(
-                    s,
-                    sym::KW_IF
-                        | sym::KW_WHILE
-                        | sym::KW_RETURN
-                        | sym::KW_MATCH
-                        | sym::KW_BREAK
-                        | sym::KW_ELSE
-                        | sym::KW_IN
-                        | sym::KW_MOVE
-                ))
-                && j + 2 < hi
-                && t.kind[j + 1] == kind::PUNCT
-                && t.aux[j + 1] == b'!' as u32
-                && (t.flags[j + 1] & F_JOINT) == 0
-                && kind::is_open(t.kind[j + 2])
+            // Any macro invocation `ident ! ( / [ / {`: check the rare `!` punctuation first so ~99.5% of idents
+            // skip the 8-keyword prefix exclusion check.
+            if j + 2 < hi
+                && kinds[j + 1] == kind::PUNCT
+                && auxs[j + 1] == b'!' as u32
+                && (flags[j + 1] & F_JOINT) == 0
+                && kind::is_open(kinds[j + 2])
+                && (is_raw
+                    || !matches!(
+                        s,
+                        sym::KW_IF
+                            | sym::KW_WHILE
+                            | sym::KW_RETURN
+                            | sym::KW_MATCH
+                            | sym::KW_BREAK
+                            | sym::KW_ELSE
+                            | sym::KW_IN
+                            | sym::KW_MOVE
+                    ))
             {
                 return true;
             }
@@ -587,7 +658,7 @@ impl<'a> LazyFilter<'a> {
             // struct/variant `field` items.
             let eager = owner == NONE
                 || !matches!(a.kind(owner as usize), k::CONST | k::STATIC | k::FIELD)
-                || self.tokens_need_eager(ex, lo, hi);
+                || self.tokens_need_eager(ex, lo, hi, true);
             if eager {
                 self.bump(&self.c_const_other);
             }
@@ -636,7 +707,7 @@ impl<'a> LazyFilter<'a> {
                                 if starts_bang_open
                                     || ends_const
                                     || ends_ident_bang
-                                    || self.tokens_need_eager(ex, dlo, dhi)
+                                    || self.tokens_need_eager(ex, dlo, dhi, false)
                                 {
                                     eager = true;
                                     break;
@@ -648,7 +719,7 @@ impl<'a> LazyFilter<'a> {
                                 // `use`, `#[cfg]`, or macro invocations.
                                 if !matches!(frag, FK_IDENT | FK_LIFETIME | FK_LITERAL | FK_VIS) && !checked_args {
                                     checked_args = true;
-                                    if self.tokens_need_eager(ex, e.args.0 as usize, e.args.1 as usize) {
+                                    if self.tokens_need_eager(ex, e.args.0 as usize, e.args.1 as usize, false) {
                                         eager = true;
                                         break;
                                     }
@@ -668,7 +739,7 @@ impl<'a> LazyFilter<'a> {
                 }
             };
         }
-        let eager = self.tokens_need_eager(ex, lo, hi);
+        let eager = self.tokens_need_eager(ex, lo, hi, true);
         if eager {
             self.bump(&self.c_plain_eager);
         }
@@ -746,5 +817,64 @@ pub struct S {
         for &leaf in &leaves {
             assert!(ex.body_root.contains_key(&leaf), "missing body_root for field default leaf {leaf}");
         }
+    }
+
+    #[test]
+    fn lazy_filter_scopes_attrs_fn_ptrs_raw_idents_and_contextual_union() {
+        let src = r#"
+pub fn lazy_used_local(cfg: usize, used: usize) -> usize { cfg + used }
+pub fn lazy_fn_ptr(f: fn(u8) -> bool, g: extern "C" fn(u8)) -> bool { let _ = g; let r#type = f(1); r#type }
+pub fn lazy_union_method(a: usize) -> usize { let union = a; a.union(union) }
+pub fn eager_cfg_attr_inner() -> usize { #[cfg(test)] { 1 } 0 }
+pub fn eager_inner_cfg_attr() -> usize { #![cfg(not(test))] 0 }
+pub fn eager_inner_fn() -> usize { fn helper() -> usize { 1 } helper() }
+pub fn eager_inner_union() -> usize { union U { a: u8 } 0 }
+pub fn eager_extern_block() { extern "C" { fn abort(); } }
+pub fn eager_macro_call() -> usize { assert!(true); 0 }
+"#;
+        let bytes = src.as_bytes().to_vec();
+        let out = CpuLexer::new(1).lex_blocking(&bytes, &[0, bytes.len() as u32]).unwrap();
+        let toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+        let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+        let mut syn = Syn::new(2).unwrap();
+        let parsed = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+        assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+        let arena = parsed.arena.into_arena();
+        let mut ex = Expander::new(ExpandInput {
+            toks,
+            src: Source::new(bytes),
+            syms,
+            arena,
+            crates: vec![CrateInfo {
+                name: "demo".into(),
+                edition: 2024,
+                root: 0,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            }],
+        });
+        ex.start();
+        let lazy = LazyFilter::new(&mut ex, &[true]);
+        let eager_leaves = unparsed_leaves_but(&ex, 0, &[], None, Some(&lazy));
+        let eager_names: Vec<String> = eager_leaves
+            .iter()
+            .map(|&leaf| {
+                let owner = ex.arena.parent[leaf as usize] as usize;
+                let sym = ex.arena.payload[owner];
+                String::from_utf8_lossy(ex.syms.text(&ex.src, sym)).into_owned()
+            })
+            .collect();
+        assert_eq!(
+            eager_names,
+            vec![
+                "eager_cfg_attr_inner",
+                "eager_inner_cfg_attr",
+                "eager_inner_fn",
+                "eager_inner_union",
+                "eager_extern_block",
+                "eager_macro_call",
+            ]
+        );
     }
 }

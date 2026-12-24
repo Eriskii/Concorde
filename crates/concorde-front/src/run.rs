@@ -375,9 +375,10 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // that opts in; otherwise `MetalContext::empty` creates it on first use, below).
     let threads = opts.threads;
     let syn_thread = std::thread::spawn(move || if threads == 0 { Syn::shared() } else { Syn::new(threads) });
+    let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     // Pre-warm the loader's GPU co-lexer asynchronously when the GPU device is already ready so large files offload
-    // immediately without stalling `load()`.
-    if concorde_cpu::Capabilities::global().has_gpu() {
+    // immediately without stalling `load()`. Skip under burst-locked `CONCORDE_DEFER_GPU_LOCK=1` (concurrent `build.rs`).
+    if concorde_cpu::Capabilities::global().has_gpu() && !defer_gpu_lock {
         concorde_load::prewarm_gpu_lexer();
     }
     // A program with proc macros runs its front beside its macro host's build, which it waits for: until its proc
@@ -433,7 +434,6 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // `CONCORDE_DEFER_GPU_LOCK=1` is set (concurrent Cargo `build_script_build` processes only hold the cross-process
     // GPU lock during short GPU bursts — `early` body parse and `resolve + collect` — releasing it immediately while
     // CPU expansion, body macros, and splice run).
-    let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     let mut awake =
         if caps.has_gpu() && !defer_gpu_lock { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
     tm.ctx = ms(w);
@@ -460,19 +460,24 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         (ld.n_tokens, ld.n_nodes)
     };
     // Room in tenths of the loaded nodes and tokens, and how much of it is faulted in: expansion adds about 0.55x
-    // the loaded nodes and 0.4x the tokens; full eager bodies add another 2.1x nodes and 0.6x tokens, while
-    // `lazy_std_bodies` only parses item/const/user bodies (~0.4x nodes, ~0.2x tokens, saving ~350 MB RSS).
+    // the loaded nodes and 0.4x the tokens; plain bodies stay zero-copy in place (`write_stage_deferred_only`), so
+    // only deferred bodies and body macros append tokens while full eager bodies add ~2.1x nodes.
     let g = if opts.bodies && !opts.lazy_std_bodies {
-        Growth { nodes: (40, 36), toks: (25, 21) }
+        Growth { nodes: (40, 36), toks: (20, 16) }
     } else if opts.bodies {
-        Growth { nodes: (36, 24), toks: (24, 17) }
+        Growth { nodes: (36, 24), toks: (19, 14) }
     } else {
         Growth { nodes: (20, 18), toks: (20, 15) }
     };
     let est = ld.n_nodes * g.nodes.0 / 10 + (1 << 16);
+    let has_pm = opts.pm.is_some();
+    let tiny_lazy_build =
+        opts.bodies && opts.lazy_std_bodies && !has_pm && non_std_toks * 8 < ld.n_tokens && ld.n_nodes > 100_000;
     // Size CPU `Expander` virtual capacities for non-std-heavy graphs (`lazy_std_bodies` still parses every non-std
-    // body eagerly) so Pass-2 expansion/bodies avoid 150+ MiB serial `Vec::realloc` + `memcpy` (untouched pages = 0 RSS).
-    let (ex_tok_cap, ex_node_cap) = if opts.bodies && opts.lazy_std_bodies && non_std_toks * 2 >= ld.n_tokens {
+    // body eagerly) while keeping tiny-non-std `build.rs` / single-file crates lean (all buffers grow on overflow).
+    let (ex_tok_cap, ex_node_cap) = if tiny_lazy_build {
+        (ld.n_tokens * 18 / 10 + (1 << 16), ld.n_nodes * 22 / 10 + (1 << 16))
+    } else if opts.bodies && opts.lazy_std_bodies && non_std_toks * 2 >= ld.n_tokens {
         (
             (ld.n_tokens * g.toks.0 / 10).max(ld.n_tokens + non_std_toks * 2) + (1 << 16),
             est.max(ld.n_nodes + non_std_nodes * 5 + (1 << 16)),
@@ -502,24 +507,45 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     tm.adapt = ms(t);
     drop(span);
 
-    // The splice destination columns, token columns, and sources the GPU stages read, faulted in during the expansion.
+    // The splice destination columns, token columns, sources, and type-stage reserve buffers the GPU stages read.
     // Started after `adapt` so background page faults never contend with `adapt`'s column copies on XNU's `vm_map` lock.
-    // Generous virtual capacities prevent `world_of` from discarding pre-faulted resident buffers on macro-heavy
-    // graphs while only faulting `touch` pages (zero extra RSS on small targets).
+    // On burst-locked `<= 2`-thread concurrent builds (`CONCORDE_DEFER_GPU_LOCK=1`, e.g. Cargo `build.rs`) without
+    // shared-world host splits, both `prefault_async` and `make_resident` are skipped — so defer allocation to
+    // `Tail::fresh(&ctx, &ex)` right before `splice`, allocating tight exact-sized Metal buffers once instead of
+    // speculative oversized estimates.
     let (nt, ns) = (ld.n_tokens, ld.src_len);
-    let has_pm = opts.pm.is_some();
-    let mc = front_metal_caps(ld.n_nodes, nt, ns, est, g, opts.bodies, has_pm, concorde_cpu::host_memory_bytes());
-    let prefault = splice::Cols::alloc(&ctx, mc.cols_cap)?.prefault_async(mc.cols_touch);
-    let prefault_toks =
-        upload::TokBufs::alloc_cap(&ctx, mc.tok_cap, mc.src_cap)?.prefault_async(mc.tok_touch, mc.src_touch);
-
-    // The type stage's tables, allocated now for an upper bound of the node count (expansion adds about 0.55x the
-    // nodes) and handed to the GPU driver, which makes them resident (wires and maps them; several ms of kernel
-    // work, otherwise paid by the type stage's command buffer) while the CPU expands. Skipped when deferring GPU lock.
-    let reserve = concorde_ty::Reserve::new(&ctx, ld.n_nodes * (g.nodes.1 - 1) / 10 + (1 << 16))?;
-    let warm_tables = if defer_gpu_lock { None } else { Some(upload::make_resident(&ctx, &[], &[], reserve.buffers())?) };
-    let mut reserve = Some(reserve);
-    let mut pending_tail = Some((prefault, prefault_toks, warm_tables));
+    let defer_tail_alloc = defer_gpu_lock && caps.pinned && caps.cpu_threads <= 2 && opts.share.is_none();
+    let (mut reserve, mut pending_tail) = if defer_tail_alloc {
+        (None, None)
+    } else {
+        let mc = if tiny_lazy_build {
+            let cols_cap = ld.n_nodes * 22 / 10 + (1 << 16);
+            let tok_cap = nt * 2 + (1 << 16);
+            let src_cap = ns + ns / 2 + (1 << 20);
+            FrontMetalCaps {
+                cols_cap,
+                tok_cap,
+                src_cap,
+                cols_touch: (ld.n_nodes * 16 / 10).min(cols_cap),
+                tok_touch: (nt * 13 / 10).min(tok_cap),
+                src_touch: (ns + ns / 8).min(src_cap),
+            }
+        } else {
+            front_metal_caps(ld.n_nodes, nt, ns, est, g, opts.bodies, has_pm, concorde_cpu::host_memory_bytes())
+        };
+        let prefault = splice::Cols::alloc(&ctx, mc.cols_cap)?.prefault_async(mc.cols_touch);
+        let prefault_toks =
+            upload::TokBufs::alloc_cap(&ctx, mc.tok_cap, mc.src_cap)?.prefault_async(mc.tok_touch, mc.src_touch);
+        let res_nodes = if tiny_lazy_build {
+            ld.n_nodes * 18 / 10 + (1 << 16)
+        } else {
+            ld.n_nodes * (g.nodes.1 - 1) / 10 + (1 << 16)
+        };
+        let reserve = concorde_ty::Reserve::new(&ctx, res_nodes)?;
+        let warm_tables =
+            if defer_gpu_lock { None } else { Some(upload::make_resident(&ctx, &[], &[], reserve.buffers())?) };
+        (Some(reserve), Some((prefault, prefault_toks, warm_tables)))
+    };
     let mut tail: Option<Tail> = None;
 
     let t = Instant::now();
@@ -587,7 +613,9 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // parser's buffers are faulted in on a thread of their own while the round expands (its parse 6.2 -> 3.9 ms on
     // the CPU, `examples/expand_timing.rs`).
     let tokens = nt * 2 / 5;
-    ex.push_bg_drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
+    if !(caps.pinned && caps.cpu_threads <= 2) {
+        ex.push_bg_drop(std::thread::spawn(syn.prefault_job(tokens, tokens / 250, 1)));
+    }
     room.join();
     // A program's proc macros are held back until the bodies that cannot depend on them are done (below): the
     // program's front runs while its macro host is still being built.
@@ -647,7 +675,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             let room = Some(body_room(opts, &ld));
             let skip = ex.pm_dependent_crates();
             let lazy = lazy_std_crates(opts, &map, ex.crates.len());
-            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, &skip, None, &lazy, &mut || {
+            crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, 0, &skip, None, &lazy, &mut || {
                 finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
             })?;
             let done: Vec<bool> = skip.into_iter().map(|dep| !dep).collect();
@@ -709,7 +737,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
                 }
             }
             let done_before = pre_pm_done.as_ref().map(|(n, d)| (*n, d.as_slice()));
-            early = crate::early::Early::start_filtered_with_budget(&ex, (&ctx, p), &skip2, done_before, 72, 8_000_000)?;
+            early = crate::early::Early::start_filtered_with_budget(&ex, (&ctx, p), &skip2, done_before, 82, 12_000_000)?;
             if defer_gpu_lock && early.is_some() {
                 concorde_gpu::release_lock_when_idle();
             }
@@ -754,7 +782,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         };
         let lazy = lazy_std_crates(opts, &map, ex.crates.len());
         let done_before = pre_pm_done.as_ref().map(|(n, d)| (*n, d.as_slice()));
-        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, &[], done_before, &lazy, &mut || {
+        crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, 0, &[], done_before, &lazy, &mut || {
             finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
         })?;
         tm.bodies += ms(t);

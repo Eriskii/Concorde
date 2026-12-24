@@ -968,6 +968,9 @@ pub struct SsaFn {
     pub is_cold: bool,
     /// Exported symbol or `entry_func` (must stay externally reachable).
     pub is_exported: bool,
+    /// True when this function uses a hidden caller-owned `sret` return buffer (`FN_HINT_SRET`, passed in
+    /// `AbiReg::Gpr(0)` as `Ty::Ptr`), guaranteed disjoint from all other arguments, globals, and local stack slots.
+    pub has_sret: bool,
 }
 
 impl SsaFn {
@@ -982,6 +985,7 @@ impl SsaFn {
             out_args: 0,
             is_cold: false,
             is_exported: false,
+            has_sret: false,
         }
     }
 

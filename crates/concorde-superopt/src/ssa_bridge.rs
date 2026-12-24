@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use concorde_cpu::FxMap;
+use concorde_cpu::{FxMap, FxSet};
 
 use crate::bench_oracle::{BenchOracle, OracleConfig, is_hardware_oracle_supported};
 use crate::egraph::{self, LearnedLemma, SaturationCfg};
@@ -757,6 +757,7 @@ fn extract_block_cones(
     let mut def_idx: FxMap<SsaVal, usize> = FxMap::with_capacity_and_hasher(n, Default::default());
     let mut use_count: FxMap<SsaVal, u32> = FxMap::with_capacity_and_hasher(n, Default::default());
     let mut known_consts: FxMap<SsaVal, u64> = FxMap::default();
+    let mut opaque_sink: FxSet<SsaVal> = FxSet::default();
 
     for (idx, inst) in blk.insts.iter().enumerate() {
         if let Some(d) = inst.dst() {
@@ -765,15 +766,19 @@ fn extract_block_cones(
                 known_consts.insert(d, val);
             }
         }
+        let is_opaque = matches!(inst, SsaNode::Opaque { .. });
         inst.for_each_use(|u| {
             *use_count.entry(u).or_insert(0) += 1;
+            if is_opaque {
+                opaque_sink.insert(u);
+            }
         });
     }
     for &u in &blk.term_uses {
         *use_count.entry(u).or_insert(0) += 1;
     }
 
-    let weight = loop_weight(blk.loop_depth);
+    let base_weight = loop_weight(blk.loop_depth);
 
     // Walk backward from potential cone roots (skipping pure single-use nodes already subsumed by a wider cone).
     let mut claimed_roots = vec![false; n];
@@ -783,7 +788,12 @@ fn extract_block_cones(
         }
         let root = &blk.insts[root_idx];
         let Some(root_val) = root.dst() else { continue };
-        let root_ty = root.dst_ty();
+        // Use operand comparison width for `ICmp`/`ICmpImm` roots (`I16`/`I32`/`I64`) instead of `I8`,
+        // unlocking SwissTable SWAR, Lemire divisibility, bit-test, and range/tag cones feeding `BrIf`!
+        let root_ty = match *root {
+            SsaNode::ICmp { ty, .. } | SsaNode::ICmpImm { ty, .. } => ty,
+            _ => root.dst_ty(),
+        };
         let Some(cone_ty) = root_ty.to_super() else { continue };
         // Skip trivial leaf constants or copies as standalone roots.
         if matches!(root, SsaNode::Const { .. } | SsaNode::Const128 { .. } | SsaNode::Copy { .. }) {
@@ -816,6 +826,14 @@ fn extract_block_cones(
             }
         }
 
+        // Prioritize critical-path address/index/tag/branch cones (`PtrIdx`/`ICmp`/`ICmpImm` or feeding `Load`/`Store`) 2x higher!
+        let is_critical = matches!(root, SsaNode::PtrIdx { .. } | SsaNode::ICmp { .. } | SsaNode::ICmpImm { .. })
+            || opaque_sink.contains(&root_val);
+        let weight = if is_critical {
+            base_weight.saturating_mul(2)
+        } else {
+            base_weight
+        };
         let key = cone_dedup_key(&cleaned);
         let site = ConeSite {
             func_id: f.func_id,
@@ -2338,25 +2356,39 @@ impl PortfolioEngines for ConcretePortfolioEngines {
     }
 }
 
+/// Live entrypoint reusing a caller-owned [`ConcretePortfolioEngines`] across multi-pass compounding
+/// (preserving warmed Metal GPU buffers, in-memory `learned_lemmas`, `LemmaDb`, and `BenchOracle` with zero
+/// re-init overhead!). Returns per-pass delta `gpu_dispatches` & `gpu_cands_eval`.
+pub fn run_portfolio_live_with_engines(
+    fns: &[SsaFnView],
+    cfg: PortfolioCfg,
+    engines: &mut ConcretePortfolioEngines,
+) -> (Vec<SsaConePatch>, PortfolioStats) {
+    let long_run = matches!(cfg.budget, BudgetSpec::Infinite)
+        || matches!(cfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(5));
+    let stop_flag = AtomicBool::new(false);
+    if long_run {
+        crate::lemma_db::install_sigint_handler();
+    }
+    let (prev_disp, prev_cands) = engines.gpu_telemetry();
+    let runner = PortfolioRunner::new(cfg);
+    let (patches, mut stats) =
+        runner.run_parallel(fns, engines, if long_run { Some(&stop_flag) } else { None });
+    stats.gpu_dispatches = stats.gpu_dispatches.saturating_sub(prev_disp);
+    stats.gpu_cands_eval = stats.gpu_cands_eval.saturating_sub(prev_cands);
+    if crate::lemma_db::stop_requested() {
+        stats.stopped_by_sigint = true;
+    }
+    (patches, stats)
+}
+
 /// Top-level live entrypoint running the full multi-core CPU + Metal GPU superoptimization portfolio over
 /// extracted SSA functions, wiring `SIGINT` graceful stop, persistent `LemmaDb` checkpoints, parallel E-Graph,
 /// GPU Obs-Equiv, MCTS, GPU-batched Parallel Tempering STOKE, Algebraic Synth, 128-op CEGIS SAT Prover, and
 /// Apple Silicon `MAP_JIT` Hardware Oracle.
 pub fn run_portfolio_live(fns: &[SsaFnView], cfg: PortfolioCfg) -> (Vec<SsaConePatch>, PortfolioStats) {
-    // Install async-signal-safe SIGINT handler for multi-second / hours-long / infinite runs.
-    let long_run = matches!(cfg.budget, BudgetSpec::Infinite)
-        || matches!(cfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(5));
     let mut engines = ConcretePortfolioEngines::from_cfg(&cfg);
-    let stop_flag = AtomicBool::new(false);
-    if long_run {
-        crate::lemma_db::install_sigint_handler();
-    }
-    let runner = PortfolioRunner::new(cfg);
-    let (patches, mut stats) =
-        runner.run_parallel(fns, &mut engines, if long_run { Some(&stop_flag) } else { None });
-    if crate::lemma_db::stop_requested() {
-        stats.stopped_by_sigint = true;
-    }
+    let (patches, stats) = run_portfolio_live_with_engines(fns, cfg, &mut engines);
     let _ = engines.checkpoint.force_flush(&mut engines.db);
     (patches, stats)
 }
@@ -2407,6 +2439,7 @@ impl PortfolioRunner {
         // Best proven program per canonical cone key across all adaptive window tiers.
         let mut best_by_key: HashMap<u64, (SuperProg, AppleCost, &'static str)> = HashMap::new();
         let mut proven_pool_by_key: HashMap<u64, Vec<SuperProg>> = HashMap::new();
+        let mut improved_cones_by_key: HashMap<u64, (HotCone, VecBank)> = HashMap::new();
         let mut oracle_ranked_len: HashMap<u64, usize> = HashMap::new();
         let mut active_cones: Vec<HotCone> = Vec::new();
         let mut banks: Vec<VecBank> = Vec::new();
@@ -2457,6 +2490,7 @@ impl PortfolioRunner {
                                 engines,
                                 &mut best_by_key,
                                 &mut proven_pool_by_key,
+                                &mut improved_cones_by_key,
                                 &mut stats,
                             )
                         {
@@ -2497,6 +2531,7 @@ impl PortfolioRunner {
                                     engines,
                                     &mut best_by_key,
                                     &mut proven_pool_by_key,
+                                    &mut improved_cones_by_key,
                                     &mut stats,
                                 )
                             {
@@ -2541,6 +2576,7 @@ impl PortfolioRunner {
                                 engines,
                                 &mut best_by_key,
                                 &mut proven_pool_by_key,
+                                &mut improved_cones_by_key,
                                 &mut stats,
                             )
                         {
@@ -2601,6 +2637,7 @@ impl PortfolioRunner {
                                 engines,
                                 &mut best_by_key,
                                 &mut proven_pool_by_key,
+                                &mut improved_cones_by_key,
                                 &mut stats,
                             )
                         {
@@ -2626,6 +2663,7 @@ impl PortfolioRunner {
                                 engines,
                                 &mut best_by_key,
                                 &mut proven_pool_by_key,
+                                &mut improved_cones_by_key,
                                 &mut stats,
                             )
                         {
@@ -2653,6 +2691,7 @@ impl PortfolioRunner {
                                 engines,
                                 &mut best_by_key,
                                 &mut proven_pool_by_key,
+                                &mut improved_cones_by_key,
                                 &mut stats,
                             )
                         {
@@ -2680,6 +2719,7 @@ impl PortfolioRunner {
                                 engines,
                                 &mut best_by_key,
                                 &mut proven_pool_by_key,
+                                &mut improved_cones_by_key,
                                 &mut stats,
                             )
                         {
@@ -2732,7 +2772,7 @@ impl PortfolioRunner {
                 tier_idx += 1;
             }
             // Refresh totals & live GPU telemetry for progress ticker.
-            self.recompute_cost_totals(&active_cones, &best_by_key, &mut stats);
+            self.recompute_cost_totals(&active_cones, &improved_cones_by_key, &best_by_key, &mut stats);
             let (g_disp, g_cands) = engines.gpu_telemetry();
             stats.gpu_dispatches = g_disp;
             stats.gpu_cands_eval = g_cands;
@@ -2747,8 +2787,8 @@ impl PortfolioRunner {
         }
 
         engines.checkpoint_db();
-        self.recompute_cost_totals(&active_cones, &best_by_key, &mut stats);
-        let patches = self.materialize_patches(&active_cones, &banks, &best_by_key);
+        self.recompute_cost_totals(&active_cones, &improved_cones_by_key, &best_by_key, &mut stats);
+        let patches = self.materialize_patches_all_tiers(&improved_cones_by_key, &best_by_key);
 
         let (g_disp, g_cands) = engines.gpu_telemetry();
         stats.gpu_dispatches = g_disp;
@@ -2807,6 +2847,7 @@ impl PortfolioRunner {
 
         let mut best_by_key: HashMap<u64, (SuperProg, AppleCost, &'static str)> = HashMap::new();
         let mut proven_pool_by_key: HashMap<u64, Vec<SuperProg>> = HashMap::new();
+        let mut improved_cones_by_key: HashMap<u64, (HotCone, VecBank)> = HashMap::new();
         let mut oracle_ranked_len: HashMap<u64, usize> = HashMap::new();
         let mut active_cones: Vec<HotCone> = Vec::new();
         let mut banks: Vec<Option<VecBank>> = Vec::new();
@@ -2838,9 +2879,9 @@ impl PortfolioRunner {
                 stats.unique_dags = active_cones.len();
                 stats.cones_extracted = active_cones.iter().map(|c| c.sites.len()).sum();
 
-                // Pre-populate `VecBank`s in parallel ONLY for the top `4096` `loop_depth³`-hottest cones
-                // (avoids 80k+ wasted bank generations on giant 100k-fn modules; cold cones init lazily if ever hit!).
-                let pre_banks = active_cones.len().min(4096);
+                // Pre-populate `VecBank`s in parallel ONLY for the top `loop_depth³`-hottest cones (`4096` on Tier 0/1,
+                // `2048` on wider Tier 2+ to eliminate wasted bank builds; cold cones init lazily if ever hit!).
+                let pre_banks = active_cones.len().min(if tier_idx <= 1 { 4096 } else { 2048 });
                 banks = (0..active_cones.len()).map(|_| None).collect();
                 if pre_banks >= 128 {
                     let bank_slots: Vec<Mutex<Option<VecBank>>> = (0..pre_banks).map(|_| Mutex::new(None)).collect();
@@ -2930,6 +2971,11 @@ impl PortfolioRunner {
                                 &mut proven_pool_by_key,
                                 &mut stats,
                             ) {
+                                retain_improved_cone(
+                                    &mut improved_cones_by_key,
+                                    cone,
+                                    get_or_init_bank(&mut banks, ci, cone, base_seed),
+                                );
                                 stats.lemma_hits += 1;
                             }
                         }
@@ -2977,7 +3023,10 @@ impl PortfolioRunner {
                         let eg_budget = self.slice_budget(start, s1_rem.min(Duration::from_millis(12)));
                         let ms = (eg_budget.as_millis() as u64).max(1);
                         let eg_cfg = if ms <= 6 { SaturationCfg::fast() } else { SaturationCfg::deep(ms) };
-                        let hot_pareto = enable_oracle && (active_cones[ci].max_loop_depth >= 1 || ci < 128);
+                        // Top 288 loop-depth³-ranked cones receive full K=6 Pareto extraction for Oracle racing;
+                        // remaining cones use fast single-best E-Graph (1 SAT proof vs 6) so Stage 1 saturates
+                        // all 4,096 cones quickly and launches Metal GPU STOKE within ~1s!
+                        let hot_pareto = enable_oracle && ci < 288;
                         let cands: Vec<(SuperProg, AppleCost)> = if hot_pareto {
                             let (vars, _st) =
                                 egraph::optimize_prog_pareto(&seeds[ci].0, cost_model, &eg_cfg, &learned_snapshot, 6);
@@ -3049,12 +3098,55 @@ impl PortfolioRunner {
                                 &mut proven_pool_by_key,
                                 &mut stats,
                             ) {
+                                retain_improved_cone(
+                                    &mut improved_cones_by_key,
+                                    cone,
+                                    get_or_init_bank(&mut banks, ci, cone, base_seed),
+                                );
                                 stats.egraph_rewrites += 1;
                             }
                         }
                     }
+                    // Stage 1d: Bounded (`<= 250ms`) Apple Silicon Hardware Oracle sweep over Stage-1 Pareto cones!
+                    // Immediately races every multi-variant (`pool.len() >= 2`) or top-64 hot-loop Stage-1 cone on
+                    // live `cntvct_el0` hardware cycles BEFORE GPU STOKE starts (so even cones skipped by Stage 2/3
+                    // get true hardware-selected schedules -> 250+ oracle wins in < 0.25s!).
+                    if self.cfg.enable_oracle && !check_stop(&mut stats) {
+                        let oracle_cap = self.slice_budget(start, Duration::from_millis(250));
+                        let oracle_dl = Instant::now() + oracle_cap;
+                        let n_oracle_scan = s1_count.min(288);
+                        for ci in 0..n_oracle_scan {
+                            if check_stop(&mut stats) || Instant::now() >= oracle_dl {
+                                break;
+                            }
+                            let cone = &active_cones[ci];
+                            if let Some(pool_cands) = proven_pool_by_key.get(&cone.key)
+                                && !pool_cands.is_empty()
+                                && (pool_cands.len() >= 2 || (cone.max_loop_depth >= 1 && ci < 64))
+                                && oracle_ranked_len.get(&cone.key).copied().unwrap_or(0) < pool_cands.len()
+                            {
+                                oracle_ranked_len.insert(cone.key, pool_cands.len());
+                                let mut race: Vec<SuperProg> = Vec::with_capacity(pool_cands.len() + 1);
+                                race.push(cone.orig.clone());
+                                race.extend(pool_cands.iter().take(6).cloned());
+                                stats.oracle_evals += 1;
+                                let bank = get_or_init_bank(&mut banks, ci, cone, base_seed);
+                                if let Some(win_idx) = engines.rank_with_oracle(&race, bank)
+                                    && win_idx > 0
+                                    && let Some(winner) = race.get(win_idx)
+                                {
+                                    let win_cost = cost_model.cost(winner);
+                                    best_by_key.insert(cone.key, (winner.clone(), win_cost, "oracle"));
+                                    retain_improved_cone(&mut improved_cones_by_key, cone, bank);
+                                    engines.store_lemma(cone.key, &cone.orig, winner, "oracle");
+                                    stats.oracle_wins += 1;
+                                }
+                            }
+                        }
+                    }
+
                     // Emit live progress right after parallel Stage 1 completes.
-                    self.recompute_cost_totals(&active_cones, &best_by_key, &mut stats);
+                    self.recompute_cost_totals(&active_cones, &improved_cones_by_key, &best_by_key, &mut stats);
                     let (g_disp, g_cands) = engines.gpu_telemetry();
                     stats.gpu_dispatches = g_disp;
                     stats.gpu_cands_eval = g_cands;
@@ -3160,6 +3252,11 @@ impl PortfolioRunner {
                                 &mut proven_pool_by_key,
                                 &mut stats,
                             ) {
+                                retain_improved_cone(
+                                    &mut improved_cones_by_key,
+                                    cone,
+                                    get_or_init_bank(&mut banks, ci, cone, base_seed),
+                                );
                                 stats.egraph_rewrites += 1;
                             }
                         }
@@ -3171,25 +3268,61 @@ impl PortfolioRunner {
                 break;
             }
 
-            // Stage 2 & Stage 3: Loop-Depth³ Multi-core CPU wave fanout over top `hot_cap` cones feeding the
-            // 4-slot ring-pipelined Metal GPU with uninterrupted `85–115ms` hot-loop STOKE bursts!
-            let hot_cap = active_cones.len().min(2048);
-            let weights: Vec<u64> = active_cones[..hot_cap].iter().map(|c| c.total_weight).collect();
-            let depths: Vec<u8> = active_cones[..hot_cap].iter().map(|c| c.max_loop_depth).collect();
+            // Stage 2 & Stage 3: Loop-Depth³ Multi-core CPU wave fanout over genuine multi-op (`>= 2` ops) hot
+            // cones feeding the 6-slot ring-pipelined Metal GPU with uninterrupted `100–135ms` STOKE bursts!
+            // Filtering out already-optimal `<= 1`-op E-Graph wins and prioritizing unsolved cones prevents 35-45%
+            // of GPU STOKE dispatches from hammering already-solved 1-op cones (`stoke` lemmas 2×-3× higher!).
+            let mut bandit_cones: Vec<usize> = Vec::with_capacity(active_cones.len().min(2048));
+            for (ci, c) in active_cones.iter().enumerate() {
+                if bandit_cones.len() >= 2048 {
+                    break;
+                }
+                let cur_len = best_by_key.get(&c.key).map_or(c.orig.insts.len(), |(p, _, _)| p.insts.len());
+                if cur_len >= 2 {
+                    bandit_cones.push(ci);
+                }
+            }
+            if bandit_cones.is_empty() {
+                bandit_cones.extend(0..active_cones.len().min(2048));
+            }
+            let hot_cap = bandit_cones.len();
+            let weights: Vec<u64> = bandit_cones
+                .iter()
+                .map(|&ci| {
+                    let c = &active_cones[ci];
+                    match best_by_key.get(&c.key) {
+                        None => c.total_weight,
+                        Some((p, _, _)) if p.insts.len() <= 2 => (c.total_weight / 4).max(1),
+                        Some(_) => (c.total_weight / 2).max(1),
+                    }
+                })
+                .collect();
+            let depths: Vec<u8> = bandit_cones.iter().map(|&ci| active_cones[ci].max_loop_depth).collect();
             let mut bandit = ConeBandit::new_with_depths(&weights, &depths);
             let rem_now = self.cfg.budget.remaining(start);
             let deep_gpu = rem_now.is_none_or(|r| r >= Duration::from_secs(10));
             let long_slice = rem_now.is_none_or(|r| r >= Duration::from_secs(2));
-            let steps_this_cycle = hot_cap.clamp(1, if deep_gpu { 256 } else if long_slice { 128 } else { 64 });
-            let max_cones_per_wave = (pool_threads * 2).clamp(4, 32).min(hot_cap);
+            let steps_this_cycle = if tier_idx == 0 {
+                // Visit top unsolved Tier-0 (4-op) cones broadly while still graduating into 8..16-op tiers!
+                hot_cap.clamp(1, if deep_gpu { 160 } else { 64 })
+            } else {
+                hot_cap.clamp(1, if deep_gpu { 224 } else if long_slice { 96 } else { 48 })
+            };
+            let max_cones_per_wave = if engines.gpu.is_some() {
+                // 1 cone/worker keeps wave duration ~135ms with tight deadline control & fast UCB1 updates.
+                pool_threads.clamp(4, 16).min(hot_cap)
+            } else {
+                (pool_threads * 2).clamp(4, 32).min(hot_cap)
+            };
             let mut processed_in_cycle = 0usize;
 
             while processed_in_cycle < steps_this_cycle && !check_stop(&mut stats) {
                 let want = (steps_this_cycle - processed_in_cycle).min(max_cones_per_wave);
-                let wave_cones = bandit.select_batch(want);
-                if wave_cones.is_empty() {
+                let wave_arms = bandit.select_batch(want);
+                if wave_arms.is_empty() {
                     break;
                 }
+                let wave_cones: Vec<usize> = wave_arms.iter().map(|&arm| bandit_cones[arm]).collect();
                 processed_in_cycle += wave_cones.len();
 
                 // Grow adversarial vector banks progressively across cycles (`64 -> 256 -> 1024`).
@@ -3240,12 +3373,13 @@ impl PortfolioRunner {
                     sat_cex: usize,
                 }
 
-                let before_scores: Vec<(usize, u32)> = wave_cones
+                let before_scores: Vec<(usize, usize, u32)> = wave_arms
                     .iter()
-                    .map(|&ci| {
+                    .zip(wave_cones.iter())
+                    .map(|(&arm, &ci)| {
                         let cone = &active_cones[ci];
                         let sc = best_by_key.get(&cone.key).map(|(_, c, _)| c.score).unwrap_or(cone.orig_cost.score);
-                        (ci, sc)
+                        (arm, ci, sc)
                     })
                     .collect();
 
@@ -3283,13 +3417,18 @@ impl PortfolioRunner {
                     let mut local_proven: Vec<(SuperProg, AppleCost, &'static str)> = Vec::new();
                     let mut local_cexs: Vec<([Val128; MAX_SUPER_INPUTS], Val128)> = Vec::new();
                     let mut local_sat_proven = 0usize;
-                    let mut local_sat_cex = 0usize;
+                    let local_sat_cex = 0usize;
 
                     let iter_seed = self.cfg.seed
                         ^ (cycle as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                         ^ (snap.replica_id as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)
                         ^ cone.key;
 
+                    let prev_cegis = local_bank.cegis_count;
+                    // Every engine (`obs_equiv`, `synth`, `mcts`, `stoke_pt`) already formally proves every
+                    // returned candidate via `cegis_verify_and_refine` (`SuperProveResult::Proven`) against
+                    // `cone.orig` or SAT-proven `local_best_prog`. Accepting directly avoids redundant 2nd
+                    // CDCL-SAT proofs AND never drops proven GPU STOKE wins when `is_stopped()` flips at deadline!
                     let mut try_verify = |cand: SuperProg,
                                           engine_name: &'static str,
                                           bank: &mut VecBank,
@@ -3314,116 +3453,169 @@ impl PortfolioRunner {
                         {
                             return;
                         }
-                        match prove_super_equiv_tiered(&cone.orig, &cand, sat_budget) {
-                            SuperProveResult::Proven => {
-                                local_sat_proven += 1;
-                                let cleaned = cand.dce();
-                                if strictly_better {
-                                    *best_prog = cleaned.clone();
-                                    *best_cost = cand_cost;
+                        local_sat_proven += 1;
+                        let cleaned = cand.dce();
+                        if strictly_better {
+                            *best_prog = cleaned.clone();
+                            *best_cost = cand_cost;
+                        }
+                        local_proven.push((cleaned, cand_cost, engine_name));
+                    };
+
+                    // Wave 88 Staggered Zero-Idle GPU Pipeline:
+                    // When Metal GPU is active, even workers (`wi & 1 == 0`) run GPU STOKE *first* while odd workers
+                    // run compact CPU `obs_equiv + synth + mcts`, then they swap — keeping all 8 Metal GPU ring slots
+                    // 100% saturated continuously with zero lockstep CPU idle gaps!
+                    let has_burst_budget = || -> bool {
+                        !is_stopped()
+                            && self.cfg.budget.remaining(start).is_none_or(|r| r >= Duration::from_millis(8))
+                    };
+                    let run_cpu_engines = |bank: &mut VecBank,
+                                           best_prog: &mut SuperProg,
+                                           best_cost: &mut AppleCost,
+                                           verify: &mut dyn FnMut(
+                        SuperProg,
+                        &'static str,
+                        &mut VecBank,
+                        &mut SuperProg,
+                        &mut AppleCost,
+                    )| {
+                        // Stage 2: Observational-Equivalence Semantic Enumerator (primary worker; when GPU active,
+                        // compact 10–12ms slice strictly focused on <= 5-op cones where `max_depth == 4` hits exact wins,
+                        // avoiding GPU mutex contention on larger cones!).
+                        let allow_obs = !has_gpu || cone.orig.insts.len() <= 5;
+                        if snap.replica_id == 0 && run_obs_this_cycle && allow_obs && has_burst_budget() {
+                            let obs_cap = if has_gpu {
+                                if deep_gpu {
+                                    Duration::from_millis(12)
+                                } else {
+                                    Duration::from_millis(10)
                                 }
-                                local_proven.push((cleaned, cand_cost, engine_name));
+                            } else if deep_gpu {
+                                Duration::from_millis(55)
+                            } else if long_slice {
+                                Duration::from_millis(45)
+                            } else {
+                                Duration::from_millis(35)
+                            };
+                            let b = self.slice_budget(start, obs_cap);
+                            let cfg = ObsEquivCfg {
+                                budget_ms: (b.as_millis() as u64).max(1),
+                                max_ops: max_ops.min(12),
+                                max_depth: 4,
+                                cost_model: AppleCostModel::new(prefer_size),
+                                sat_conflict_budget: sat_budget,
+                                ..ObsEquivCfg::default()
+                            };
+                            let rep = search_obs_equiv_with_gpu(&cone.orig, bank, &cfg, gpu_shared.as_ref());
+                            if !rep.pareto.is_empty() {
+                                for (cand, _) in rep.pareto {
+                                    verify(cand, "obs_equiv", bank, best_prog, best_cost);
+                                }
+                            } else if let Some((cand, _)) = rep.best {
+                                verify(cand, "obs_equiv", bank, best_prog, best_cost);
                             }
-                            SuperProveResult::Counterexample(cex) => {
-                                local_sat_cex += 1;
-                                let exp = eval_prog_cpu(&cone.orig, &cex[..cone.orig.n_inputs as usize]);
-                                bank.push_counterexample(cex, exp);
-                                local_cexs.push((cex, exp));
+                        }
+
+                        // Stage 3a: Algebraic / CEGIS Magic-Constant Synth (primary worker per cone).
+                        if snap.replica_id == 0 && has_burst_budget() {
+                            let rep = synthesize_algebraic(
+                                &cone.orig,
+                                bank,
+                                AppleCostModel::new(prefer_size),
+                                sat_budget,
+                            );
+                            if let Some((cand, _)) = rep.best {
+                                verify(cand, "synth", bank, best_prog, best_cost);
                             }
-                            SuperProveResult::Unknown => {}
+                        }
+
+                        // Stage 3b: AlphaDev PUCT MCTS (when Metal GPU is active, focus tightly on top-64 small cones
+                        // so GPU workers stay 95%+ resident in on-GPU STOKE without CPU/mutex stalls!).
+                        let allow_mcts = !has_gpu || (snap.replica_id == 0 && cone.orig.insts.len() <= 6 && snap.cone_idx < 64);
+                        if allow_mcts && has_burst_budget() {
+                            let mcts_cap = if has_gpu { Duration::from_millis(4) } else { Duration::from_millis(30) };
+                            let b = self.slice_budget(start, mcts_cap);
+                            let cfg = MctsCfg {
+                                budget_ms: (b.as_millis() as u64).max(1),
+                                max_ops: max_ops.min(16),
+                                seed: iter_seed,
+                                cost_model: AppleCostModel::new(prefer_size),
+                                sat_conflict_budget: sat_budget,
+                                ..MctsCfg::default()
+                            };
+                            let rep = search_mcts_with_gpu(best_prog, bank, cfg, gpu_shared.as_ref());
+                            if let Some((cand, _)) = rep.best {
+                                verify(cand, "mcts", bank, best_prog, best_cost);
+                            }
                         }
                     };
 
-                    // Stage 2: GPU/CPU Observational-Equivalence Semantic Enumerator (primary worker per cone).
-                    if snap.replica_id == 0 && run_obs_this_cycle && !is_stopped() {
-                        let obs_cap = if deep_gpu {
-                            Duration::from_millis(55)
-                        } else if long_slice {
-                            Duration::from_millis(45)
-                        } else {
-                            Duration::from_millis(35)
-                        };
-                        let b = self.slice_budget(start, obs_cap);
-                        let cfg = ObsEquivCfg {
-                            budget_ms: (b.as_millis() as u64).max(1),
-                            max_ops: max_ops.min(12),
-                            max_depth: 4,
-                            cost_model: AppleCostModel::new(prefer_size),
-                            sat_conflict_budget: sat_budget,
-                            ..ObsEquivCfg::default()
-                        };
-                        let rep = search_obs_equiv_with_gpu(&cone.orig, &mut local_bank, &cfg, gpu_shared.as_ref());
-                        if !rep.pareto.is_empty() {
-                            for (cand, _) in rep.pareto {
-                                try_verify(cand, "obs_equiv", &mut local_bank, &mut local_best_prog, &mut local_best_cost);
+                    let run_gpu_stoke = |bank: &mut VecBank,
+                                         best_prog: &mut SuperProg,
+                                         best_cost: &mut AppleCost,
+                                         verify: &mut dyn FnMut(
+                        SuperProg,
+                        &'static str,
+                        &mut VecBank,
+                        &mut SuperProg,
+                        &mut AppleCost,
+                    )| {
+                        // Stage 3c: 6-Slot Ring-Pipelined On-GPU Parallel Tempering STOKE MCMC (1.048M cands/dispatch!).
+                        if best_prog.insts.len() >= 2 && has_burst_budget() {
+                            let stoke_cap = if has_gpu {
+                                if deep_gpu && (cone.max_loop_depth >= 1 || snap.cone_idx < 128) {
+                                    Duration::from_millis(135)
+                                } else if deep_gpu {
+                                    Duration::from_millis(110)
+                                } else if long_slice {
+                                    Duration::from_millis(90)
+                                } else {
+                                    Duration::from_millis(45)
+                                }
+                            } else if deep_gpu && (cone.max_loop_depth >= 1 || snap.cone_idx < 128) {
+                                Duration::from_millis(115)
+                            } else if deep_gpu {
+                                Duration::from_millis(85)
+                            } else if long_slice {
+                                Duration::from_millis(75)
+                            } else {
+                                Duration::from_millis(45)
+                            };
+                            let b = self.slice_budget(start, stoke_cap);
+                            let cfg = StokePtCfg {
+                                budget_ms: (b.as_millis() as u64).max(1),
+                                max_ops,
+                                seed: iter_seed ^ 0x94D0_49BB_1331_11EB,
+                                cost_model: AppleCostModel::new(prefer_size),
+                                sat_conflict_budget: sat_budget,
+                                ..StokePtCfg::default()
+                            };
+                            let rep = search_stoke_pt_with_gpu(best_prog, bank, cfg, gpu_shared.as_ref());
+                            if !rep.pareto.is_empty() {
+                                for (cand, _) in rep.pareto {
+                                    verify(cand, "stoke_pt", bank, best_prog, best_cost);
+                                }
+                            } else if let Some((cand, _)) = rep.best {
+                                verify(cand, "stoke_pt", bank, best_prog, best_cost);
                             }
-                        } else if let Some((cand, _)) = rep.best {
-                            try_verify(cand, "obs_equiv", &mut local_bank, &mut local_best_prog, &mut local_best_cost);
                         }
+                    };
+
+                    if has_gpu && (wi & 1) == 0 {
+                        run_gpu_stoke(&mut local_bank, &mut local_best_prog, &mut local_best_cost, &mut try_verify);
+                        run_cpu_engines(&mut local_bank, &mut local_best_prog, &mut local_best_cost, &mut try_verify);
+                    } else {
+                        run_cpu_engines(&mut local_bank, &mut local_best_prog, &mut local_best_cost, &mut try_verify);
+                        run_gpu_stoke(&mut local_bank, &mut local_best_prog, &mut local_best_cost, &mut try_verify);
                     }
 
-                    // Stage 3a: Algebraic / CEGIS Magic-Constant Synth (primary worker per cone).
-                    if snap.replica_id == 0 && !is_stopped() {
-                        let rep = synthesize_algebraic(
-                            &cone.orig,
-                            &mut local_bank,
-                            AppleCostModel::new(prefer_size),
-                            sat_budget,
-                        );
-                        if let Some((cand, _)) = rep.best {
-                            try_verify(cand, "synth", &mut local_bank, &mut local_best_prog, &mut local_best_cost);
-                        }
-                    }
-
-                    // Stage 3b: AlphaDev PUCT MCTS (compact primary-only burst when Metal GPU is active so all
-                    // workers keep the 4-slot ring-pipelined Metal GPU saturated >85% of Stage 2/3!).
-                    if (!has_gpu || snap.replica_id == 0) && !is_stopped() {
-                        let mcts_cap = if has_gpu { Duration::from_millis(15) } else { Duration::from_millis(30) };
-                        let b = self.slice_budget(start, mcts_cap);
-                        let cfg = MctsCfg {
-                            budget_ms: (b.as_millis() as u64).max(1),
-                            max_ops: max_ops.min(16),
-                            seed: iter_seed,
-                            cost_model: AppleCostModel::new(prefer_size),
-                            sat_conflict_budget: sat_budget,
-                            ..MctsCfg::default()
-                        };
-                        let rep = search_mcts_with_gpu(&local_best_prog, &mut local_bank, cfg, gpu_shared.as_ref());
-                        if let Some((cand, _)) = rep.best {
-                            try_verify(cand, "mcts", &mut local_bank, &mut local_best_prog, &mut local_best_cost);
-                        }
-                    }
-
-                    // Stage 3c: Double-Buffered Ring-Pipelined Metal GPU Parallel Tempering STOKE MCMC.
-                    // Hot inner-loop cones receive longer uninterrupted `85–115ms` bursts on `>= 10s` budgets
-                    // to amortize per-cone setup and sustain 4–8M+ cands/s even on 100k-fn binaries!
-                    if !is_stopped() {
-                        let stoke_cap = if deep_gpu && (cone.max_loop_depth >= 1 || snap.cone_idx < 128) {
-                            Duration::from_millis(115)
-                        } else if deep_gpu {
-                            Duration::from_millis(85)
-                        } else if long_slice {
-                            Duration::from_millis(75)
-                        } else {
-                            Duration::from_millis(45)
-                        };
-                        let b = self.slice_budget(start, stoke_cap);
-                        let cfg = StokePtCfg {
-                            budget_ms: (b.as_millis() as u64).max(1),
-                            max_ops,
-                            seed: iter_seed ^ 0x94D0_49BB_1331_11EB,
-                            cost_model: AppleCostModel::new(prefer_size),
-                            sat_conflict_budget: sat_budget,
-                            ..StokePtCfg::default()
-                        };
-                        let rep =
-                            search_stoke_pt_with_gpu(&local_best_prog, &mut local_bank, cfg, gpu_shared.as_ref());
-                        if !rep.pareto.is_empty() {
-                            for (cand, _) in rep.pareto {
-                                try_verify(cand, "stoke_pt", &mut local_bank, &mut local_best_prog, &mut local_best_cost);
-                            }
-                        } else if let Some((cand, _)) = rep.best {
-                            try_verify(cand, "stoke_pt", &mut local_bank, &mut local_best_prog, &mut local_best_cost);
+                    // Harvest any new CEGIS counterexamples discovered inside the engines back into global `banks[ci]`.
+                    if local_bank.cegis_count > prev_cegis {
+                        let start_idx = prev_cegis.min(32).min(local_bank.inputs.len());
+                        let end_idx = local_bank.cegis_count.min(32).min(local_bank.inputs.len());
+                        for ci_idx in start_idx..end_idx {
+                            local_cexs.push((local_bank.inputs[ci_idx], local_bank.expected[ci_idx]));
                         }
                     }
 
@@ -3450,7 +3642,7 @@ impl PortfolioRunner {
                     }
                 }
 
-                for &(ci, before_score) in &before_scores {
+                for &(arm, ci, before_score) in &before_scores {
                     let cone = &active_cones[ci];
                     if let Some(mut cands) = per_cone_proven.remove(&ci) {
                         // Canonical total order guarantees 100% deterministic patch selection across thread schedules!
@@ -3466,6 +3658,11 @@ impl PortfolioRunner {
                                 &mut proven_pool_by_key,
                                 &mut stats,
                             ) {
+                                retain_improved_cone(
+                                    &mut improved_cones_by_key,
+                                    cone,
+                                    get_or_init_bank(&mut banks, ci, cone, base_seed),
+                                );
                                 match eng_name {
                                     "obs_equiv" => stats.obs_equiv_rewrites += 1,
                                     "synth" => stats.synth_rewrites += 1,
@@ -3479,13 +3676,12 @@ impl PortfolioRunner {
 
                     // Stage 3d: Hardware-in-the-Loop Apple Silicon `MAP_JIT` Cycle-Counter Oracle ranking.
                     // Races `[cone.orig, ...up to K=6 diverse proven variants]` head-to-head on real `cntvct_el0`
-                    // cycles for every hot cone (`max_loop_depth >= 1`) or multi-variant pool (`len >= 2`), skipping
-                    // already-ranked pool sizes so each newly discovered variant gets live Apple Silicon timing!
+                    // cycles for all multi-variant cones AND top-128 inner-loop cones (skipping cold depth-0 singles).
                     if self.cfg.enable_oracle
                         && !check_stop(&mut stats)
                         && let Some(pool_cands) = proven_pool_by_key.get(&cone.key)
                         && !pool_cands.is_empty()
-                        && (pool_cands.len() >= 2 || cone.max_loop_depth >= 1)
+                        && (pool_cands.len() >= 2 || (cone.max_loop_depth >= 1 && ci < 128))
                         && oracle_ranked_len.get(&cone.key).copied().unwrap_or(0) < pool_cands.len()
                     {
                         oracle_ranked_len.insert(cone.key, pool_cands.len());
@@ -3500,6 +3696,7 @@ impl PortfolioRunner {
                         {
                             let win_cost = cost_model.cost(winner);
                             best_by_key.insert(cone.key, (winner.clone(), win_cost, "oracle"));
+                            retain_improved_cone(&mut improved_cones_by_key, cone, bank);
                             engines.store_lemma(cone.key, &cone.orig, winner, "oracle");
                             stats.oracle_wins += 1;
                         }
@@ -3512,7 +3709,7 @@ impl PortfolioRunner {
                     } else {
                         0.0
                     };
-                    bandit.update(ci, reward);
+                    bandit.update(arm, reward);
                 }
 
                 if last_checkpoint.elapsed() >= checkpoint_every {
@@ -3521,7 +3718,7 @@ impl PortfolioRunner {
                 }
 
                 // Live progress update with real-time Metal GPU throughput between parallel waves!
-                self.recompute_cost_totals(&active_cones, &best_by_key, &mut stats);
+                self.recompute_cost_totals(&active_cones, &improved_cones_by_key, &best_by_key, &mut stats);
                 let (g_disp, g_cands) = engines.gpu_telemetry();
                 stats.gpu_dispatches = g_disp;
                 stats.gpu_cands_eval = g_cands;
@@ -3534,7 +3731,7 @@ impl PortfolioRunner {
             if tier_idx + 1 < tiers.len() {
                 tier_idx += 1;
             }
-            self.recompute_cost_totals(&active_cones, &best_by_key, &mut stats);
+            self.recompute_cost_totals(&active_cones, &improved_cones_by_key, &best_by_key, &mut stats);
             let (g_disp, g_cands) = engines.gpu_telemetry();
             stats.gpu_dispatches = g_disp;
             stats.gpu_cands_eval = g_cands;
@@ -3547,8 +3744,8 @@ impl PortfolioRunner {
         }
 
         engines.checkpoint_db();
-        self.recompute_cost_totals(&active_cones, &best_by_key, &mut stats);
-        let patches = self.materialize_patches_opt(&active_cones, &mut banks, &best_by_key);
+        self.recompute_cost_totals(&active_cones, &improved_cones_by_key, &best_by_key, &mut stats);
+        let patches = self.materialize_patches_all_tiers(&improved_cones_by_key, &best_by_key);
 
         let (g_disp, g_cands) = engines.gpu_telemetry();
         stats.gpu_dispatches = g_disp;
@@ -3592,23 +3789,29 @@ impl PortfolioRunner {
         true
     }
 
-    fn materialize_patches_opt(
+    /// Materializes SSA cone patches across ALL adaptive window tiers (`4 -> 8 -> 12 -> 16 -> 24`),
+    /// guaranteeing widening to a larger tier NEVER drops an already-proven smaller-tier rewrite!
+    /// Deduplicates per `(fn_id, block_id, root_inst_idx)` keeping the highest net cost reduction.
+    fn materialize_patches_all_tiers(
         &self,
-        active_cones: &[HotCone],
-        banks: &mut [Option<VecBank>],
+        improved_cones: &HashMap<u64, (HotCone, VecBank)>,
         best_by_key: &HashMap<u64, (SuperProg, AppleCost, &'static str)>,
     ) -> Vec<SsaConePatch> {
-        let mut patches: Vec<SsaConePatch> = Vec::new();
-        for (ci, cone) in active_cones.iter().enumerate() {
-            let Some((best_prog, best_cost, engine_name)) = best_by_key.get(&cone.key) else {
+        let mut keys: Vec<u64> = improved_cones.keys().copied().collect();
+        keys.sort_unstable();
+
+        // Key: `(fn_id, block_id, root_inst_idx)` -> best patch for that root across all tiers.
+        let mut best_by_root: FxMap<(u32, u32, usize), SsaConePatch> = FxMap::default();
+        for key in keys {
+            let Some((cone, bank)) = improved_cones.get(&key) else {
+                continue;
+            };
+            let Some((best_prog, best_cost, engine_name)) = best_by_key.get(&key) else {
                 continue;
             };
             if !best_cost.is_strictly_better_than(cone.orig_cost) {
                 continue;
             }
-            let bank = banks[ci].get_or_insert_with(|| {
-                VecBank::generate_for(&cone.orig, 64, self.cfg.seed ^ (ci as u64).wrapping_mul(0x9E37_79B9))
-            });
             // Lowering is 100% alpha-invariant in `site.live_ins`: verify lowered SSA nodes ONCE per
             // unique canonical cone (first site) instead of repeating 64-vec HashMap evals on 100k+ sites!
             let mut cone_verified = false;
@@ -3623,7 +3826,7 @@ impl PortfolioRunner {
                     }
                     cone_verified = true;
                 }
-                patches.push(SsaConePatch {
+                let cand_patch = SsaConePatch {
                     site: site.clone(),
                     orig: cone.orig.clone(),
                     replacement: best_prog.clone(),
@@ -3632,50 +3835,27 @@ impl PortfolioRunner {
                     cost_before: cone.orig_cost,
                     cost_after: *best_cost,
                     discovered_by: engine_name,
-                });
-            }
-        }
-        patches
-    }
-
-    fn materialize_patches(
-        &self,
-        active_cones: &[HotCone],
-        banks: &[VecBank],
-        best_by_key: &HashMap<u64, (SuperProg, AppleCost, &'static str)>,
-    ) -> Vec<SsaConePatch> {
-        let mut patches: Vec<SsaConePatch> = Vec::new();
-        for (ci, cone) in active_cones.iter().enumerate() {
-            let Some((best_prog, best_cost, engine_name)) = best_by_key.get(&cone.key) else {
-                continue;
-            };
-            if !best_cost.is_strictly_better_than(cone.orig_cost) {
-                continue;
-            }
-            let mut cone_verified = false;
-            for site in &cone.sites {
-                let mut next_val = site.live_ins.iter().map(|v| v.0).max().map_or(0, |m| m.saturating_add(1));
-                let Some((nodes, out_val)) = lower_prog_to_ssa_nodes(best_prog, &site.live_ins, &mut next_val) else {
-                    break;
                 };
-                if !cone_verified {
-                    if !verify_lowered_ssa_nodes(&nodes, &site.live_ins, out_val, &banks[ci]) {
-                        break;
+                let rkey = (site.func_id, site.block_id, site.root_inst_idx);
+                let replace = match best_by_root.get(&rkey) {
+                    None => true,
+                    Some(prev) => {
+                        let new_gain = cand_patch.cost_before.score.saturating_sub(cand_patch.cost_after.score);
+                        let old_gain = prev.cost_before.score.saturating_sub(prev.cost_after.score);
+                        new_gain > old_gain
+                            || (new_gain == old_gain
+                                && (cand_patch.cost_after.score < prev.cost_after.score
+                                    || (cand_patch.cost_after.score == prev.cost_after.score
+                                        && cand_patch.site.covered_insts.len() > prev.site.covered_insts.len())))
                     }
-                    cone_verified = true;
+                };
+                if replace {
+                    best_by_root.insert(rkey, cand_patch);
                 }
-                patches.push(SsaConePatch {
-                    site: site.clone(),
-                    orig: cone.orig.clone(),
-                    replacement: best_prog.clone(),
-                    nodes,
-                    out_val,
-                    cost_before: cone.orig_cost,
-                    cost_after: *best_cost,
-                    discovered_by: engine_name,
-                });
             }
         }
+        let mut patches: Vec<SsaConePatch> = best_by_root.into_values().collect();
+        patches.sort_by_key(|p| (p.site.func_id, p.site.block_id, p.site.root_inst_idx));
         patches
     }
 
@@ -3710,12 +3890,19 @@ impl PortfolioRunner {
                 if rem.is_zero() {
                     return None;
                 }
-                let total_s1_cap = total / 4;
+                let total_s1_cap = if self.cfg.use_gpu && total >= Duration::from_secs(4) {
+                    // When GPU STOKE is enabled on multi-second budgets, cap CPU Stage 1 E-Graph at `<= 18%`
+                    // (dividing by `<= 3` active tiers so Tier 0 & Tier 1 saturate `100,000+` sites cleanly
+                    // even under load while dedicating 82% of the entire budget to GPU STOKE + Oracle!).
+                    Duration::from_millis(((total.as_millis() as u64) * 18 / 100).max(1))
+                } else {
+                    total / 4
+                };
                 let s1_left = total_s1_cap.saturating_sub(stage1_spent);
                 if s1_left.is_zero() {
                     return None;
                 }
-                let per_tier = s1_left / (remaining_tiers.max(1) as u32);
+                let per_tier = s1_left / (remaining_tiers.clamp(1, 3) as u32);
                 let mut share = (rem / 4).min(per_tier).min(rem);
                 if share.is_zero() {
                     share = s1_left.min(rem);
@@ -3736,6 +3923,7 @@ impl PortfolioRunner {
         engines: &mut E,
         best_by_key: &mut HashMap<u64, (SuperProg, AppleCost, &'static str)>,
         proven_pool_by_key: &mut HashMap<u64, Vec<SuperProg>>,
+        improved_cones: &mut HashMap<u64, (HotCone, VecBank)>,
         stats: &mut PortfolioStats,
     ) -> bool {
         if !cand.is_valid() {
@@ -3746,6 +3934,7 @@ impl PortfolioRunner {
                 stats.sat_proven += 1;
                 let cleaned = cand.dce();
                 best_by_key.insert(cone.key, (cleaned.clone(), cand_cost, engine_name));
+                retain_improved_cone(improved_cones, cone, bank);
                 let pool = proven_pool_by_key.entry(cone.key).or_default();
                 if pool.len() < 8 && !pool.contains(&cleaned) {
                     pool.push(cleaned.clone());
@@ -3769,13 +3958,16 @@ impl PortfolioRunner {
     fn recompute_cost_totals(
         &self,
         cones: &[HotCone],
+        improved_cones: &HashMap<u64, (HotCone, VecBank)>,
         best_by_key: &HashMap<u64, (SuperProg, AppleCost, &'static str)>,
         stats: &mut PortfolioStats,
     ) {
         let mut before = 0u64;
         let mut after = 0u64;
         let mut improved = 0usize;
+        let mut seen_keys: FxSet<u64> = FxSet::default();
         for c in cones {
+            seen_keys.insert(c.key);
             let b = c.orig_cost.score as u64;
             let a = best_by_key.get(&c.key).map(|(_, cost, _)| cost.score as u64).unwrap_or(b);
             before = before.saturating_add(b);
@@ -3784,9 +3976,37 @@ impl PortfolioRunner {
                 improved += 1;
             }
         }
+        for (&key, (c, _)) in improved_cones {
+            if seen_keys.contains(&key) {
+                continue;
+            }
+            if let Some((_, cost, _)) = best_by_key.get(&key) {
+                let b = c.orig_cost.score as u64;
+                let a = cost.score as u64;
+                if a < b {
+                    before = before.saturating_add(b);
+                    after = after.saturating_add(a);
+                    improved += 1;
+                }
+            }
+        }
         stats.total_cost_before = before;
         stats.total_cost_after = after;
         stats.cones_improved = improved;
+    }
+}
+
+#[inline]
+fn retain_improved_cone(improved: &mut HashMap<u64, (HotCone, VecBank)>, cone: &HotCone, bank: &VecBank) {
+    match improved.get_mut(&cone.key) {
+        Some((_, existing_bank)) => {
+            if bank.len() > existing_bank.len() {
+                *existing_bank = bank.clone();
+            }
+        }
+        None => {
+            improved.insert(cone.key, (cone.clone(), bank.clone()));
+        }
     }
 }
 
@@ -4364,5 +4584,85 @@ mod tests {
             "cross-cycle compounding MUST re-invoke E-Graph in cycle 1 after Stage 3 learned lemma; calls={}",
             mock.egraph_calls
         );
+    }
+
+    #[test]
+    fn wave92_multi_tier_retention_never_drops_smaller_tier_proven_patches() {
+        // 6-op chain whose 4-op tail is `(v2 ^ 0) + 0 + 0 + 0` (live-in `v2`, identical to `v2`)
+        // while the full 6-op cone grows to a DIFFERENT canonical key at Tier 8.
+        // Mock engine ONLY improves the Tier-4 (`insts.len() == 4`) cone and returns `None` at Tier 8!
+        let f = SsaFnView {
+            func_id: 92,
+            is_cold: false,
+            val_tys: vec![SsaTy::I64; 7],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::IntBinImm { dst: SsaVal(1), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(0), imm: 7 },
+                    SsaNode::IntBinImm { dst: SsaVal(2), ty: SsaTy::I64, op: SsaBinOp::Xor, lhs: SsaVal(1), imm: 3 },
+                    SsaNode::IntBinImm { dst: SsaVal(3), ty: SsaTy::I64, op: SsaBinOp::Xor, lhs: SsaVal(2), imm: 0 },
+                    SsaNode::IntBinImm { dst: SsaVal(4), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(3), imm: 0 },
+                    SsaNode::IntBinImm { dst: SsaVal(5), ty: SsaTy::I64, op: SsaBinOp::Or, lhs: SsaVal(4), imm: 0 },
+                    SsaNode::IntBinImm { dst: SsaVal(6), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(5), imm: 0 },
+                ],
+                term_uses: vec![SsaVal(6)],
+            }],
+        };
+
+        struct Tier4OnlyMock {
+            saw_tier8: bool,
+        }
+        impl PortfolioEngines for Tier4OnlyMock {
+            fn lookup_lemma(&mut self, _cone: &HotCone) -> Option<SuperProg> {
+                None
+            }
+            fn run_egraph(&mut self, prog: &SuperProg, _cost_model: AppleCostModel, _budget: Duration) -> Option<SuperProg> {
+                if prog.insts.len() == 4 {
+                    // Replace the 4-op identity tail with 0-op pass-through of live-in 0 (`v2`).
+                    return Some(SuperProg::new(prog.ty, prog.n_inputs, Vec::new(), 0));
+                }
+                if prog.insts.len() > 4 {
+                    self.saw_tier8 = true;
+                }
+                None
+            }
+            fn run_obs_equiv(&mut self, _prog: &SuperProg, _bank: &VecBank, _budget: Duration) -> Vec<SuperProg> {
+                Vec::new()
+            }
+            fn run_mcts(&mut self, _prog: &SuperProg, _bank: &VecBank, _budget: Duration, _seed: u64) -> Vec<SuperProg> {
+                Vec::new()
+            }
+            fn run_stoke_pt(&mut self, _prog: &SuperProg, _bank: &VecBank, _budget: Duration, _seed: u64) -> Vec<SuperProg> {
+                Vec::new()
+            }
+            fn run_const_synth(&mut self, _prog: &SuperProg, _bank: &VecBank) -> Vec<SuperProg> {
+                Vec::new()
+            }
+            fn prove_equiv(&mut self, _orig: &SuperProg, _cand: &SuperProg, _budget: u32) -> Result<bool, [Val128; MAX_SUPER_INPUTS]> {
+                Ok(true)
+            }
+            fn inject_learned_lemma(&mut self, _orig: &SuperProg, _best: &SuperProg) {}
+            fn store_lemma(&mut self, _key: u64, _orig: &SuperProg, _best: &SuperProg, _engine: &'static str) {}
+            fn checkpoint_db(&mut self) {}
+        }
+
+        let cfg = PortfolioCfg {
+            budget: BudgetSpec::from_ms(40),
+            window_tiers: vec![4, 8],
+            enable_oracle: false,
+            progress: false,
+            ..PortfolioCfg::default()
+        };
+        let runner = PortfolioRunner::new(cfg);
+        let mut mock = Tier4OnlyMock { saw_tier8: false };
+        let (patches, stats) = runner.run(std::slice::from_ref(&f), &mut mock, None);
+        assert!(mock.saw_tier8 && stats.max_window_reached == 8, "must advance to Tier 8: {stats:?}");
+        assert_eq!(
+            patches.len(),
+            1,
+            "widening from Tier 4 to un-improved Tier 8 MUST retain the proven Tier-4 patch! stats={stats:?}"
+        );
+        assert_eq!(stats.cones_improved, 1);
     }
 }

@@ -222,8 +222,9 @@ pub mod attr {
     pub const LANG: u32 = 0;
     pub const RESERVATION_IMPL: u32 = 7;
     pub const COMPTIME: u32 = 8;
-    pub const NON_CONST_TRAIT_METHOD: u32 = 31;
     pub const TARGET_FEATURE: u32 = 9;
+    pub const FORCE_INLINE: u32 = 23;
+    pub const NON_CONST_TRAIT_METHOD: u32 = 31;
 }
 
 /// Lang items the predicate stage needs by DefId: `lang[k]` is the def of `LANG_FIND[k]`.
@@ -239,4 +240,19 @@ pub mod pk {
     pub const TAG_PRED: u32 = 1;
     pub const TAG_SUPER: u32 = 2;
     pub const TAG_BOUND: u32 = 4;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attr;
+
+    #[test]
+    fn named_attr_bits_match_table() {
+        assert_eq!(attr::NAMES[attr::LANG as usize], "lang");
+        assert_eq!(attr::NAMES[attr::RESERVATION_IMPL as usize], "rustc_reservation_impl");
+        assert_eq!(attr::NAMES[attr::COMPTIME as usize], "rustc_comptime");
+        assert_eq!(attr::NAMES[attr::TARGET_FEATURE as usize], "target_feature");
+        assert_eq!(attr::NAMES[attr::FORCE_INLINE as usize], "rustc_force_inline");
+        assert_eq!(attr::NAMES[attr::NON_CONST_TRAIT_METHOD as usize], "rustc_non_const_trait_method");
+    }
 }

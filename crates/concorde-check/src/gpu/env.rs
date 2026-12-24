@@ -131,6 +131,20 @@ pub fn build_beside_then(
     // idle threads.
     const BLOCK: usize = 8;
     let threads = threads.clamp(1, n.div_ceil(BLOCK).max(1));
+    if n == 0 {
+        let mut dst = base.clone();
+        dst.freeze();
+        let stats = EnvStats {
+            defs: defs.len(),
+            contributors: keys.contributors,
+            keys_ms,
+            build_ms: t1.elapsed().as_secs_f64() * 1e3,
+            ..Default::default()
+        };
+        let tag = concorde_ty::solve_cpu::solver::hash_env_table(&[]);
+        publish(dst, EnvTable { envs: Vec::new(), env_of: keys.env_of, tag, stats });
+        return;
+    }
     if threads == 1 {
         let span = concorde_cpu::trace::span("param envs: inline");
         let mut class = low().then(|| concorde_cpu::Qos::Utility.set_current());

@@ -71,29 +71,48 @@ impl PreFlat {
     pub fn build_from(ex: &Expander, threads: usize, from: Option<u16>) -> PreFlat {
         let t = std::time::Instant::now();
         let a = &ex.arena;
-        let mut leaves: Vec<u32> = match from {
-            Some(c) => ex.body_root.keys().copied().filter(|&l| ex.crate_of(l) >= c).collect(),
-            None => ex.body_root.keys().copied().collect(),
-        };
-        leaves.sort_unstable();
-        let pairs: Vec<(u32, u32)> = leaves
-            .into_iter()
-            .filter_map(|leaf| {
-                let owner = a.parent[leaf as usize];
-                let kind = a.kind(leaf as usize);
-                let ok = owner != NONE
-                    && matches!(kind, k::FN_BODY | k::CONST_INIT)
-                    && matches!(a.kind(owner as usize), k::FN | k::CONST | k::STATIC | k::FIELD)
-                    && a.children(owner as usize).find(|&c| a.kind(c) == kind) == Some(leaf as usize);
-                ok.then_some((owner, leaf))
-            })
-            .collect();
-        let flat = par_map_threads(&pairs, threads, |&(owner, leaf)| flatten_leaf(ex, owner, leaf, NONE));
-        let mut index =
-            concorde_cpu::FxMap::with_capacity_and_hasher(pairs.len().saturating_add(pairs.len() >> 2), Default::default());
-        for (i, &p) in pairs.iter().enumerate() {
-            index.insert(p, i as u32);
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(if from.is_some() { 256 } else { ex.body_root.len() });
+        for &leaf in ex.body_root.keys() {
+            let kind = a.kind(leaf as usize);
+            if !matches!(kind, k::FN_BODY | k::CONST_INIT) {
+                continue;
+            }
+            if let Some(c) = from
+                && ex.crate_of(leaf) < c
+            {
+                continue;
+            }
+            let owner = a.parent[leaf as usize];
+            if owner != NONE
+                && matches!(a.kind(owner as usize), k::FN | k::CONST | k::STATIC | k::FIELD)
+                && a.children(owner as usize).find(|&c| a.kind(c) == kind) == Some(leaf as usize)
+            {
+                pairs.push((owner, leaf));
+            }
         }
+        pairs.sort_unstable_by_key(|&(_, leaf)| leaf);
+        let build_index = |pairs: &[(u32, u32)]| {
+            let mut index = concorde_cpu::FxMap::with_capacity_and_hasher(
+                pairs.len().saturating_add(pairs.len() >> 2),
+                Default::default(),
+            );
+            for (i, &p) in pairs.iter().enumerate() {
+                index.insert(p, i as u32);
+            }
+            index
+        };
+        let (flat, index) = if pairs.len() >= 1024 && threads > 1 {
+            let pairs_ref = pairs.as_slice();
+            std::thread::scope(|sc| {
+                let h = sc.spawn(move || build_index(pairs_ref));
+                let flat = par_map_threads(pairs_ref, threads, |&(owner, leaf)| flatten_leaf(ex, owner, leaf, NONE));
+                (flat, h.join().expect("PreFlat index thread"))
+            })
+        } else {
+            let flat = par_map_threads(&pairs, threads, |&(owner, leaf)| flatten_leaf(ex, owner, leaf, NONE));
+            let index = build_index(&pairs);
+            (flat, index)
+        };
         let slots = flat.into_iter().map(Slot::new).collect();
         let check = std::env::var_os("CONCORDE_EARLY_FLATTEN").is_some_and(|v| v == "check");
         PreFlat { index, slots, ms: t.elapsed().as_secs_f64() * 1e3, check, ..Default::default() }

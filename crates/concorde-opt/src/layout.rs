@@ -11,11 +11,11 @@
 
 use std::cmp::Reverse;
 
-use concorde_codegen::ir::ModuleBuf;
+use concorde_codegen::ir::{FN_HINT_COLD, ModuleBuf, RelocTarget};
 use concorde_codegen::opcodes::{OP_CALL, OP_FUNCADDR, OP_TAILCALL};
 use concorde_cpu::{FxMap, shared_pool};
 
-use crate::inline::{compute_fn_op_ranges, is_cold_symbol_name};
+use crate::inline::{compute_fn_op_ranges, is_cold_diag_caller_name, is_cold_ext_import, is_cold_symbol_name};
 use crate::ir::{BlockId, CallTarget, GlobalKind, Inst, SsaFn, Terminator};
 
 struct DisjointMut<T>(*mut T);
@@ -36,6 +36,13 @@ impl<T> DisjointMut<T> {
 /// Orders basic blocks of `f` so hot/loop-nested blocks are contiguous at the front (with hot fallthroughs adjacent)
 /// and cold/trap/unwind blocks are sunk to the end, dropping unreachable blocks and remapping all `BlockId`s.
 pub fn order_blocks(f: &mut SsaFn) {
+    order_blocks_with_cold(f, &[], &[]);
+}
+
+/// Like [`order_blocks`], additionally sinking non-entry blocks that call known-cold slow-path functions
+/// (`grow_amortized`, `lock_contended`, `unlock_slow`, `reserve_rehash`, `panic_*`, `abort`, `__Unwind_Resume`)
+/// out of hot loops and straight-line fast paths.
+pub(crate) fn order_blocks_with_cold(f: &mut SsaFn, cold_fns: &[bool], imports: &[String]) {
     let n = f.blocks.len();
     if n <= 1 {
         return;
@@ -58,6 +65,29 @@ pub fn order_blocks(f: &mut SsaFn) {
         let b = &f.blocks[bi];
         if b.is_cold || is_lpad[bi] || matches!(b.term, Terminator::Trap | Terminator::Unreachable) {
             cold[bi] = true;
+            continue;
+        }
+        if !cold_fns.is_empty() || !imports.is_empty() {
+            let calls_cold = b.insts.iter().any(|inst| {
+                matches!(
+                    inst,
+                    Inst::Call(ci) if match ci.target {
+                        CallTarget::Direct(c) => cold_fns.get(c as usize).copied().unwrap_or(false),
+                        CallTarget::Ext(imp) => is_cold_ext_import(imports, imp),
+                        CallTarget::Indirect(_) => false,
+                    }
+                )
+            }) || matches!(
+                b.term,
+                Terminator::TailCall { target, .. } if match target {
+                    CallTarget::Direct(c) => cold_fns.get(c as usize).copied().unwrap_or(false),
+                    CallTarget::Ext(imp) => is_cold_ext_import(imports, imp),
+                    CallTarget::Indirect(_) => false,
+                }
+            );
+            if calls_cold {
+                cold[bi] = true;
+            }
         }
     }
     // Backward-propagate coldness to fixpoint through blocks whose ALL terminator successors are cold (e.g. multi-block
@@ -311,8 +341,11 @@ pub(crate) fn compute_func_order_with_ranges(
     m: &ModuleBuf,
     fn_ranges_hint: Option<&[(u32, u32)]>,
 ) -> Vec<u32> {
-    const MAX_CLUSTER_BYTES: u64 = 128 * 1024;
-    const MAX_CLUSTER_FUNCS: usize = 256;
+    // Greedy hottest-edge C³ clusters up to 64 KiB (4 Apple Silicon 16 KiB iTLB pages) with 2-hop PageRank
+    // call-graph heat propagation so hot caller↔callee chains (`intern_ty <-> Sharded::lock`, `mk_args`,
+    // `mk_type_list`, `writeback`, `RawTable::find`) pack tightly at the front of `__TEXT.__text`!
+    const MAX_CLUSTER_BYTES: u64 = 64 * 1024;
+    const MAX_CLUSTER_FUNCS: usize = 128;
     const PAGE_DENSE_BYTES: u64 = 16 * 1024;
 
     let n = m.n_funcs;
@@ -323,27 +356,41 @@ pub(crate) fn compute_func_order_with_ranges(
         return vec![0];
     }
 
-    // 1. Classify cold functions across ALL `0..n` (both lifted `SsaFn` and unlifted fallback functions).
+    // 1. Classify cold (Tier 3: panics/aborts/grow/contended) and warm-cold (Tier 2: diagnostics/lint/pretty/Debug)
+    //    functions across ALL `0..n` (both lifted `SsaFn` and unlifted fallback functions).
     let mut is_cold = vec![false; n];
+    let mut is_warm_cold = vec![false; n];
     for fid in 0..n {
+        let hint_cold = (m.fn_hints.get(fid).copied().unwrap_or(0) & FN_HINT_COLD) != 0;
+        let name = m.names.get(fid).map(|s| s.as_ref()).unwrap_or("");
         if let Some(Some(f)) = fns.get(fid) {
-            is_cold[fid] = f.is_cold;
-        } else if let Some(name) = m.names.get(fid) {
-            is_cold[fid] = is_cold_symbol_name(name);
+            is_cold[fid] = f.is_cold || hint_cold;
+        } else {
+            is_cold[fid] = hint_cold || is_cold_symbol_name(name);
+        }
+        if !is_cold[fid] && is_cold_diag_caller_name(name) {
+            is_warm_cold[fid] = true;
         }
     }
-    if (m.entry_func as usize) < n {
-        is_cold[m.entry_func as usize] = false;
+    let entry_u32 = m.entry_func;
+    if (entry_u32 as usize) < n {
+        is_cold[entry_u32 as usize] = false;
+        is_warm_cold[entry_u32 as usize] = false;
     }
     for &(_, fid) in &m.exports {
         if (fid as usize) < n {
             is_cold[fid as usize] = false;
+            is_warm_cold[fid as usize] = false;
         }
     }
 
-    // 2. Build weighted outgoing call graph + estimated hot code bytes in parallel across `shared_pool()`.
+    // 2. Build weighted hot-only outgoing call graph, estimated hot code bytes, and intrinsic loop/switch heat.
+    //    Direct `Call`/`TailCall` weight = `2 << (loop_depth.min(4) * 3)` (`>= 2`; `>= 16` inside loops);
+    //    indirect `GlobalAddr` ref weight = `1` (strictly distinguished from direct calls!).
     let mut adj: Vec<Vec<(u32, u64)>> = vec![Vec::new(); n];
     let mut est_bytes: Vec<u64> = vec![16; n];
+    let mut loop_heat: Vec<u64> = vec![0; n];
+    let mut has_switch: Vec<bool> = vec![false; n];
     let ops = m.ops.as_slice();
     let owned_ranges: Vec<(u32, u32)>;
     let fn_ranges_ref: &[(u32, u32)] = match fn_ranges_hint {
@@ -355,16 +402,30 @@ pub(crate) fn compute_func_order_with_ranges(
     };
     let adj_raw = DisjointMut::new(&mut adj);
     let bytes_raw = DisjointMut::new(&mut est_bytes);
+    let lheat_raw = DisjointMut::new(&mut loop_heat);
+    let sw_raw = DisjointMut::new(&mut has_switch);
     shared_pool().for_each_claimed(n, 64, |fid| {
         let mut weights: FxMap<u32, u64> = FxMap::default();
         let mut sz: u64 = 16;
+        let mut lh: u64 = 0;
+        let mut sw = false;
         if let Some(Some(f)) = fns.get(fid) {
             let mut hot_insts = 0u64;
+            let mut max_loop_d = 0u16;
             for b in &f.blocks {
-                if !b.is_cold {
-                    hot_insts += (b.insts.len() as u64) + 1;
+                if b.is_cold {
+                    continue;
                 }
-                let w: u64 = if b.is_cold { 0 } else { 1u64 << (b.loop_depth.min(4) * 3) };
+                hot_insts += (b.insts.len() as u64) + 1;
+                if b.loop_depth > max_loop_d {
+                    max_loop_d = b.loop_depth;
+                }
+                if let Terminator::Switch { cases, .. } = &b.term
+                    && cases.len() >= 4
+                {
+                    sw = true;
+                }
+                let w: u64 = 2u64 << (b.loop_depth.min(4) * 3);
                 for inst in &b.insts {
                     match inst {
                         Inst::Call(ci) => {
@@ -372,7 +433,7 @@ pub(crate) fn compute_func_order_with_ranges(
                                 && (c as usize) < n
                                 && c as usize != fid
                             {
-                                *weights.entry(c).or_insert(0) += w.max(1);
+                                *weights.entry(c).or_insert(0) += w;
                             }
                         }
                         Inst::GlobalAddr { kind: GlobalKind::Func(c), .. } => {
@@ -387,8 +448,11 @@ pub(crate) fn compute_func_order_with_ranges(
                     && (c as usize) < n
                     && c as usize != fid
                 {
-                    *weights.entry(c).or_insert(0) += w.max(1);
+                    *weights.entry(c).or_insert(0) += w;
                 }
+            }
+            if max_loop_d > 0 {
+                lh = 64u64 << (max_loop_d.min(4) - 1);
             }
             sz = (hot_insts * 4).clamp(16, 65_536);
         } else if let Some(&(st, en)) = fn_ranges_ref.get(fid)
@@ -419,38 +483,127 @@ pub(crate) fn compute_func_order_with_ranges(
         unsafe {
             *adj_raw.get_mut(fid) = edges;
             *bytes_raw.get_mut(fid) = sz;
+            *lheat_raw.get_mut(fid) = lh;
+            *sw_raw.get_mut(fid) = sw;
         }
     });
 
-    // 3. Compute per-function hot weight (`in_weight + out_weight`) and collect all non-cold directed call edges.
-    let mut fn_heat = vec![0u64; n];
+    // 3. Separate incoming fan-in demand (`in_callers`, `in_loop_callers`, `in_weight`) from outgoing call weight
+    //    so once-called giant functions can NEVER outscore high-fan-in hot kernels or drag them into 32 KiB clusters!
+    let mut in_weight = vec![0u64; n];
+    let mut out_weight = vec![0u64; n];
+    let mut in_callers = vec![0u32; n];
+    let mut in_loop_callers = vec![0u32; n];
+    let mut has_indirect_ref = vec![false; n];
+    for r in &m.relocs {
+        if let RelocTarget::Func(fid) = r.target
+            && (fid.0 as usize) < n
+        {
+            has_indirect_ref[fid.0 as usize] = true;
+        }
+    }
     let mut all_edges: Vec<(u32, u32, u64)> = Vec::new();
     for (u, edges) in adj.iter().enumerate() {
-        if is_cold[u] {
+        if is_cold[u] || is_warm_cold[u] {
             continue;
         }
         for &(v, w) in edges {
             let vi = v as usize;
-            if !is_cold[vi] {
-                fn_heat[u] = fn_heat[u].saturating_add(w);
-                fn_heat[vi] = fn_heat[vi].saturating_add(w);
+            if !is_cold[vi] && !is_warm_cold[vi] {
+                out_weight[u] = out_weight[u].saturating_add(w);
+                in_weight[vi] = in_weight[vi].saturating_add(w);
+                if w >= 2 {
+                    in_callers[vi] = in_callers[vi].saturating_add(1);
+                } else {
+                    has_indirect_ref[vi] = true;
+                }
+                if w >= 16 {
+                    in_loop_callers[vi] = in_loop_callers[vi].saturating_add(1);
+                }
                 all_edges.push((u as u32, v, w));
             }
         }
     }
-    let entry_u32 = m.entry_func;
+
+    // 3. Base static heat (fan-in + loop callers + intrinsic loop/switch density) + 2-hop PageRank propagation!
+    let mut fn_heat = vec![0u64; n];
+    for fid in 0..n {
+        if is_cold[fid] || is_warm_cold[fid] {
+            continue;
+        }
+        let sw_bonus: u64 = if has_switch[fid] { 96 } else { 0 };
+        fn_heat[fid] = in_weight[fid]
+            .saturating_mul(4)
+            .saturating_add((in_callers[fid] as u64).saturating_mul(48))
+            .saturating_add((in_loop_callers[fid] as u64).saturating_mul(96))
+            .saturating_add(loop_heat[fid])
+            .saturating_add(sw_bonus);
+    }
     if (entry_u32 as usize) < n {
-        fn_heat[entry_u32 as usize] = fn_heat[entry_u32 as usize].saturating_add(16);
+        fn_heat[entry_u32 as usize] = fn_heat[entry_u32 as usize].saturating_add(64);
     }
     for &(_, fid) in &m.exports {
-        if (fid as usize) < n && !is_cold[fid as usize] {
+        if (fid as usize) < n && !is_cold[fid as usize] && !is_warm_cold[fid as usize] {
             fn_heat[fid as usize] = fn_heat[fid as usize].saturating_add(8);
         }
     }
 
-    // Sort edges descending by call weight (tie-broken by caller+callee heat, then deterministic `(u, v)`).
+    // 3-hop call-graph heat propagation:
+    // - Forward (`caller -> callee`): hot callers (`intern_ty`/`mk_args`/`mk_type_list`) push 50% of their heat
+    //   into their direct callees (`Sharded::lock`, `RawTable::find`, `TypedArena::alloc`) so low-fan-in hot
+    //   callees inherit hot-core priority instead of landing at 72.9%!
+    // - Backward (`hot callee -> reachable caller`): direct callers OR query-table/vtable (`m.relocs` / `GlobalAddr`)
+    //   dispatchers (`serialize::Option<Span>`, `alloc_steal_mir`, `closure_captures`, `make_owner_info`, `writeback`,
+    //   `rmeta::decoder`) that call hot kernels inside loops/switches OR call ultra-hot core kernels (`heat >= 512`)
+    //   inherit a bounded boost (capped per-hop so shared core kernels stay strictly at pages 0..3!).
+    let mut next_heat = vec![0u64; n];
+    for _ in 0..3 {
+        next_heat.copy_from_slice(&fn_heat);
+        for (u, edges) in adj.iter().enumerate() {
+            if is_cold[u] || is_warm_cold[u] {
+                continue;
+            }
+            let hu = fn_heat[u];
+            let ow = out_weight[u];
+            let reachable_u = in_callers[u] >= 1 || has_indirect_ref[u];
+            let mut back_gain = 0u64;
+            for &(v, w) in edges {
+                let vi = v as usize;
+                if is_cold[vi] || is_warm_cold[vi] || w < 2 {
+                    continue;
+                }
+                if hu > 0 && ow > 0 {
+                    let fwd = ((hu as u128).saturating_mul(w as u128) / (ow as u128 * 2)).min(1_000_000) as u64;
+                    next_heat[vi] = next_heat[vi].saturating_add(fwd);
+                }
+                if reachable_u && back_gain < 2048 {
+                    let hv = fn_heat[vi];
+                    let back = if (w >= 16 || has_switch[u]) && hv >= 64 {
+                        (hv / 6).min(1024)
+                    } else if hv >= 256 {
+                        (hv / 8).min(768)
+                    } else {
+                        0
+                    };
+                    if back > 0 {
+                        back_gain = back_gain.saturating_add(back).min(2048);
+                    }
+                }
+            }
+            if back_gain > 0 {
+                next_heat[u] = next_heat[u].saturating_add(back_gain);
+            }
+        }
+        std::mem::swap(&mut fn_heat, &mut next_heat);
+    }
+
+    // Sort edges descending by `w * (1 + min(heat[u], heat[v]) / 32)` so hot caller↔callee pairs
+    // (`intern_ty <-> Sharded::lock`, `mk_args <-> intern_ty`) ALWAYS merge before cold edges!
     all_edges.sort_unstable_by(|&(u1, v1, w1), &(u2, v2, w2)| {
-        w2.cmp(&w1)
+        let s1 = (w1 as u128).saturating_mul(1u128 + (fn_heat[u1 as usize].min(fn_heat[v1 as usize]) as u128 / 32));
+        let s2 = (w2 as u128).saturating_mul(1u128 + (fn_heat[u2 as usize].min(fn_heat[v2 as usize]) as u128 / 32));
+        s2.cmp(&s1)
+            .then_with(|| w2.cmp(&w1))
             .then_with(|| {
                 let h1 = fn_heat[u1 as usize].saturating_add(fn_heat[v1 as usize]);
                 let h2 = fn_heat[u2 as usize].saturating_add(fn_heat[v2 as usize]);
@@ -460,23 +613,26 @@ pub(crate) fn compute_func_order_with_ranges(
             .then_with(|| v1.cmp(&v2))
     });
 
-    // 4. C³ / Pettis-Hansen bottom-up edge-weight clustering over non-cold functions.
+    // 4. Unwalled greedy hottest-edge C³ clustering up to 64 KiB across non-cold Tier-0/1 functions
+    //    (with anti-dilution guard preventing cold 1-caller wrappers from padding shared high-fan-in kernels!).
     struct Cluster {
         members: Vec<u32>,
         bytes: u64,
         heat: u64,
+        peak_heat: u64,
         has_entry: bool,
     }
     let mut clusters: Vec<Cluster> = (0..n as u32)
         .map(|u| {
             let ui = u as usize;
-            if is_cold[ui] {
-                Cluster { members: Vec::new(), bytes: 0, heat: 0, has_entry: false }
+            if is_cold[ui] || is_warm_cold[ui] {
+                Cluster { members: Vec::new(), bytes: 0, heat: 0, peak_heat: 0, has_entry: false }
             } else {
                 Cluster {
                     members: vec![u],
                     bytes: est_bytes[ui],
                     heat: fn_heat[ui],
+                    peak_heat: fn_heat[ui],
                     has_entry: u == entry_u32,
                 }
             }
@@ -485,8 +641,10 @@ pub(crate) fn compute_func_order_with_ranges(
     let mut cluster_of: Vec<u32> = (0..n as u32).collect();
 
     for (u, v, w) in all_edges {
-        let cu = cluster_of[u as usize] as usize;
-        let cv = cluster_of[v as usize] as usize;
+        let ui = u as usize;
+        let vi = v as usize;
+        let cu = cluster_of[ui] as usize;
+        let cv = cluster_of[vi] as usize;
         if cu == cv {
             continue;
         }
@@ -494,37 +652,59 @@ pub(crate) fn compute_func_order_with_ranges(
         if clusters[cv].has_entry {
             continue;
         }
-        let merged_bytes = clusters[cu].bytes.saturating_add(clusters[cv].bytes);
-        let merged_len = clusters[cu].members.len() + clusters[cv].members.len();
-        if merged_bytes > MAX_CLUSTER_BYTES || merged_len > MAX_CLUSTER_FUNCS {
+        // Anti-dilution guard: prevent a low-fan-in (`< 2` callers) wrapper from absorbing/padding a shared
+        // high-fan-in kernel (`>= 4` callers), while ALWAYS allowing hot caller↔callee chains (`intern_ty <-> Sharded::lock`,
+        // `mk_args <-> intern_ty`, `writeback <-> intern_ty`, `entry -> hot`) to merge!
+        if !clusters[cu].has_entry && in_callers[vi] >= 4 && in_callers[ui] < 2 {
             continue;
         }
-        // Avoid diluting a >16 KiB hot cluster with low-affinity (`w == 1`) `GlobalAddr` edges.
-        if w <= 1 && clusters[cu].bytes >= PAGE_DENSE_BYTES {
+        let max_bytes = if clusters[cu].has_entry { PAGE_DENSE_BYTES } else { MAX_CLUSTER_BYTES };
+        let merged_bytes = clusters[cu].bytes.saturating_add(clusters[cv].bytes);
+        let merged_len = clusters[cu].members.len() + clusters[cv].members.len();
+        if merged_bytes > max_bytes || merged_len > MAX_CLUSTER_FUNCS {
+            continue;
+        }
+        // Avoid diluting a >=8 KiB hot cluster with low-affinity (`w <= 2`) or cold (`< peak/8`) members.
+        if (w <= 1
+            || (w <= 2 && fn_heat[vi].saturating_mul(8) < clusters[cu].peak_heat))
+            && clusters[cu].bytes >= PAGE_DENSE_BYTES / 2
+        {
             continue;
         }
         let mut moved = std::mem::take(&mut clusters[cv].members);
         let moved_bytes = clusters[cv].bytes;
         let moved_heat = clusters[cv].heat;
+        let moved_peak = clusters[cv].peak_heat;
         clusters[cv].bytes = 0;
         clusters[cv].heat = 0;
+        clusters[cv].peak_heat = 0;
         for &m_fid in &moved {
             cluster_of[m_fid as usize] = cu as u32;
         }
         clusters[cu].members.append(&mut moved);
         clusters[cu].bytes = clusters[cu].bytes.saturating_add(moved_bytes);
         clusters[cu].heat = clusters[cu].heat.saturating_add(moved_heat);
+        clusters[cu].peak_heat = clusters[cu].peak_heat.max(moved_peak);
     }
 
-    // 5. Order surviving non-cold clusters:
-    //    - `entry_func`'s cluster first (guaranteed `order[0] == entry_func` + its hottest call chain!)
-    //    - All hot clusters (`heat > 0`) by descending hot-density (`heat / bytes`) via exact `u128` cross-multiply!
-    //    - Remaining non-cold zero-heat clusters in deterministic ascending `fid` order.
+    // 5. Order surviving Tier-0/1 clusters by SCALE-INVARIANT sublinear C³ iTLB density:
+    //    `eff_heat / isqrt(avg_bytes + 1024)` where `eff_heat = max(avg_heat, peak_heat / 2)`!
+    //    Dividing by `members.len()` eliminates `sqrt(K)` multi-function warm-cluster inflation so compact Tier-0
+    //    ultra-hot core kernels (`intern_ty`, `Sharded::lock`, `mk_args`, `mk_type_list`) stay glued to pages 0..30
+    //    while 1–8 KiB hot query dispatchers pack tightly behind them ahead of tiny 2-caller cold stubs!
     let mut active_clusters: Vec<usize> = clusters
         .iter()
         .enumerate()
         .filter_map(|(ci, c)| (!c.members.is_empty()).then_some(ci))
         .collect();
+    let cluster_score = |c: &Cluster| -> (u128, u128) {
+        let k = (c.members.len() as u64).max(1);
+        let avg_heat = c.heat / k;
+        let eff_heat = avg_heat.max(c.peak_heat / 2);
+        let avg_bytes = c.bytes / k;
+        let denom = avg_bytes.saturating_add(1024).isqrt().max(1);
+        (eff_heat as u128, denom as u128)
+    };
     active_clusters.sort_unstable_by(|&a, &b| {
         let ca = &clusters[a];
         let cb = &clusters[b];
@@ -532,10 +712,11 @@ pub(crate) fn compute_func_order_with_ranges(
             .cmp(&ca.has_entry)
             .then_with(|| (cb.heat > 0).cmp(&(ca.heat > 0)))
             .then_with(|| {
-                let da = (ca.heat as u128).saturating_mul(cb.bytes.max(1) as u128);
-                let db = (cb.heat as u128).saturating_mul(ca.bytes.max(1) as u128);
-                db.cmp(&da)
+                let (ha, da_den) = cluster_score(ca);
+                let (hb, db_den) = cluster_score(cb);
+                hb.saturating_mul(da_den).cmp(&ha.saturating_mul(db_den))
             })
+            .then_with(|| cb.peak_heat.cmp(&ca.peak_heat))
             .then_with(|| cb.heat.cmp(&ca.heat))
             .then_with(|| ca.members[0].cmp(&cb.members[0]))
     });
@@ -545,7 +726,14 @@ pub(crate) fn compute_func_order_with_ranges(
         order.extend_from_slice(&clusters[ci].members);
     }
 
-    // 6. Segregate ALL cold panic/abort/error slow paths strictly at the tail of `__TEXT.__text`!
+    // 6. Tier 2: Warm-cold diagnostic/lint/pretty-print/Debug functions (strictly after hot code, before panics).
+    for fid in 0..n as u32 {
+        if is_warm_cold[fid as usize] {
+            order.push(fid);
+        }
+    }
+
+    // 7. Tier 3: Segregate ALL cold panic/abort/error/grow slow paths strictly at the tail of `__TEXT.__text`!
     for fid in 0..n as u32 {
         if is_cold[fid as usize] {
             order.push(fid);
@@ -1034,5 +1222,338 @@ mod tests {
         assert_eq!(&order[1..3], &[2, 3], "C3 must cluster dense hot query pair [2, 3] ahead of huge warm fn 1: {order:?}");
         assert_eq!(order[3], 1, "huge low-density warm fn 1 follows dense hot cluster: {order:?}");
         assert_eq!(order[4], 4, "cold panic fn 4 must stay at tail: {order:?}");
+    }
+
+    #[test]
+    fn wave87_layout_4tier_itlb_packs_hot_kernels_ahead_of_diag_and_sinks_cold_calls() {
+        // 1. `order_blocks_with_cold` sinks a slow-path block calling `grow_amortized` even though it returns normally!
+        let mut f = SsaFn::new(0, "_vec_push".into());
+        let b0 = f.new_block();
+        let b1_grow = f.new_block();
+        let b2_fast = f.new_block();
+        let p = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, p));
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p,
+            imm: 0,
+            then_bb: b1_grow,
+            else_bb: b2_fast,
+        };
+        f.blocks[b1_grow.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: vec![],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b1_grow.index()].term = Terminator::Jump(b2_fast);
+        f.blocks[b2_fast.index()].term = Terminator::Ret(vec![]);
+
+        order_blocks_with_cold(&mut f, &[false, true], &[]);
+        assert!(!f.blocks[1].is_cold, "hot fast-path must fall through at bb1");
+        assert!(f.blocks[2].is_cold, "cold grow slow-path must be sunk to bb2");
+
+        // 2. 4-tier whole-program layout: entry (0) -> high-fanin hot kernel (1) -> warm diag `emit_lint` (3) -> panic (4).
+        let mut m = empty_mod(6, 0);
+        m.names[1] = "_ZN12rustc_middle2ty9intern_tyE".into();
+        m.names[2] = "_caller_a".into();
+        m.names[3] = "_ZN10rustc_lint14emit_lint_baseE".into();
+        m.names[4] = "_ZN4core9panicking18panic_bounds_checkE".into();
+        m.names[5] = "_caller_b".into();
+
+        let make_caller = |fid: u32, name: &str, callee: u32, loop_d: u16| {
+            let mut s = SsaFn::new(fid, name.into());
+            let b = s.new_block();
+            s.blocks[b.index()].loop_depth = loop_d;
+            s.blocks[b.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(callee),
+                args: vec![],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })));
+            s.blocks[b.index()].term = Terminator::Ret(vec![]);
+            s
+        };
+        let mut f0 = SsaFn::new(0, "_main".into());
+        let b0 = f0.new_block();
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
+
+        let mut f1 = SsaFn::new(1, m.names[1].to_string());
+        let b1 = f1.new_block();
+        f1.blocks[b1.index()].loop_depth = 1;
+        f1.blocks[b1.index()].term = Terminator::Ret(vec![]);
+
+        let f2 = make_caller(2, "_caller_a", 1, 2);
+        let f3 = make_caller(3, &m.names[3], 1, 2); // diag caller even with loop_depth=2 must land in Tier 2!
+        let mut f4 = SsaFn::new(4, m.names[4].to_string());
+        let b4 = f4.new_block();
+        f4.blocks[b4.index()].term = Terminator::Trap;
+        let f5 = make_caller(5, "_caller_b", 1, 2);
+
+        let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), Some(f4), Some(f5)];
+        crate::inline::mark_cold_fns(&mut fns, &m);
+        let order = compute_func_order(&fns, &m);
+        let pos = |fid: u32| order.iter().position(|&x| x == fid).unwrap();
+        assert_eq!(order[0], 0, "entry first: {order:?}");
+        assert!(pos(1) < pos(3), "hot intern_ty (1) must precede Tier-2 emit_lint_base (3): {order:?}");
+        assert!(pos(3) < pos(4), "Tier-2 emit_lint_base (3) must precede Tier-3 panic (4): {order:?}");
+        assert_eq!(*order.last().unwrap(), 4, "cold panic (4) must sit at tail: {order:?}");
+    }
+
+    #[test]
+    fn wave88_hot_core_packs_high_fanin_kernels_contiguously_without_1caller_padding() {
+        // 2 shared hot kernels (`k1 = 1`, `k2 = 2`) called from 4 separate warm 1-caller functions (`3, 4, 5, 6`),
+        // where each warm caller has a big loop (`depth = 2`): `k1` and `k2` MUST pack contiguously in Tier 0
+        // immediately after `entry = 0`, ahead of ALL 4 warm 1-caller functions (never padded/scattered by callers!).
+        let m = empty_mod(7, 0);
+        let mut f0 = SsaFn::new(0, "_main".into());
+        let b0 = f0.new_block();
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
+
+        let make_leaf = |fid: u32, name: &str| {
+            let mut s = SsaFn::new(fid, name.into());
+            let b = s.new_block();
+            s.blocks[b.index()].term = Terminator::Ret(vec![]);
+            s
+        };
+        let make_warm_caller = |fid: u32, targets: &[u32]| {
+            let mut s = SsaFn::new(fid, format!("_warm_{fid}"));
+            let b = s.new_block();
+            s.blocks[b.index()].loop_depth = 2;
+            for &t in targets {
+                s.blocks[b.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(t),
+                    args: vec![],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })));
+            }
+            s.blocks[b.index()].term = Terminator::Ret(vec![]);
+            s
+        };
+        let mut fns = vec![
+            Some(f0),
+            Some(make_leaf(1, "_hot_intern_ty")),
+            Some(make_leaf(2, "_hot_mk_args")),
+            Some(make_warm_caller(3, &[1, 2])),
+            Some(make_warm_caller(4, &[1, 2])),
+            Some(make_warm_caller(5, &[1, 2])),
+            Some(make_warm_caller(6, &[1, 2])),
+        ];
+        crate::inline::mark_cold_fns(&mut fns, &m);
+        let order = compute_func_order(&fns, &m);
+        assert_eq!(order[0], 0, "entry first: {order:?}");
+        let mut core_slice = order[1..3].to_vec();
+        core_slice.sort_unstable();
+        assert_eq!(
+            core_slice,
+            vec![1, 2],
+            "both high-fan-in hot kernels [1, 2] must pack contiguously right after entry ahead of warm callers: {order:?}"
+        );
+
+        // Wave 89 2-hop PageRank + caller↔callee C³: `intern_ty` (1, called by 4 callers) calls `Sharded::lock` (2,
+        // ONLY 1 caller!) -> 2-hop heat pulls `Sharded::lock` directly adjacent to `intern_ty` at the front!
+        let m2 = empty_mod(8, 0);
+        let mut f_intern = SsaFn::new(1, "_intern_ty".into());
+        let bi = f_intern.new_block();
+        f_intern.blocks[bi.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(2),
+            args: vec![],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f_intern.blocks[bi.index()].term = Terminator::Ret(vec![]);
+        let mut fns2 = vec![
+            Some(make_leaf(0, "_main")),
+            Some(f_intern),
+            Some(make_leaf(2, "_sharded_lock")),
+            Some(make_warm_caller(3, &[1])),
+            Some(make_warm_caller(4, &[1])),
+            Some(make_warm_caller(5, &[1])),
+            Some(make_warm_caller(6, &[1])),
+            Some(make_leaf(7, "_unrelated_warm")),
+        ];
+        crate::inline::mark_cold_fns(&mut fns2, &m2);
+        let order2 = compute_func_order(&fns2, &m2);
+        assert_eq!(order2[0], 0, "entry first: {order2:?}");
+        assert_eq!(
+            &order2[1..3],
+            &[1, 2],
+            "2-hop PageRank + unwalled C³ must place intern_ty (1) and 1-caller Sharded::lock (2) back-to-back at front: {order2:?}"
+        );
+    }
+
+    #[test]
+    fn wave90_layout_pulls_medium_query_dispatcher_ahead_of_tiny_cold_stubs() {
+        use concorde_codegen::ir::{FuncId, Reloc, RelocTarget};
+
+        // Module layout:
+        // - fn 0: `_main` (entry)
+        // - fn 1, 2: shared high-fan-in core kernels (`_intern_ty`, `_raw_table_find`) called by 4 callers in loops
+        // - fn 3: medium (~1.5 KiB) query-table dispatcher (`_make_owner_info`), 0 direct callers, referenced via
+        //         `m.relocs` (`RelocTarget::Func(3)`), calling core kernels 1 & 2!
+        // - fn 4, 5: tiny 24B 1-caller cold glue leaves (`_tiny_stub_a`, `_tiny_stub_b`) called at depth 0
+        // - fn 6..=9: loop callers of 1 & 2 (+ fn 6 calls fn 4, fn 7 calls fn 5 at depth 0)
+        let mut m = empty_mod(10, 0);
+        m.relocs.push(Reloc { at: 0, target: RelocTarget::Func(FuncId(3)), addend: 0 });
+
+        let make_leaf = |fid: u32, name: &str| {
+            let mut s = SsaFn::new(fid, name.into());
+            let b = s.new_block();
+            s.blocks[b.index()].term = Terminator::Ret(vec![]);
+            s
+        };
+        let make_loop_caller = |fid: u32, loop_targets: &[u32], cold_target: Option<u32>| {
+            let mut s = SsaFn::new(fid, format!("_lc_{fid}"));
+            let b0 = s.new_block();
+            let b1 = s.new_block();
+            if let Some(ct) = cold_target {
+                s.blocks[b0.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(ct),
+                    args: vec![],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })));
+            }
+            s.blocks[b0.index()].term = Terminator::Jump(b1);
+            s.blocks[b1.index()].loop_depth = 2;
+            for &t in loop_targets {
+                s.blocks[b1.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(t),
+                    args: vec![],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })));
+            }
+            s.blocks[b1.index()].term = Terminator::Ret(vec![]);
+            s
+        };
+
+        // Medium-large (~4 KiB, 1000 insts) query dispatcher calling core kernels 1 and 2 at depth 0!
+        let mut f3 = SsaFn::new(3, "_make_owner_info".into());
+        let b3 = f3.new_block();
+        for _ in 0..998 {
+            let v = f3.new_val(Ty::I64);
+            f3.blocks[b3.index()].insts.push(Inst::Const { dst: v, ty: Ty::I64, val: 1 });
+        }
+        for target in [1u32, 2u32] {
+            f3.blocks[b3.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(target),
+                args: vec![],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })));
+        }
+        f3.blocks[b3.index()].term = Terminator::Ret(vec![]);
+
+        // Even with 2 separate callers on `_tiny_stub_a` (`in_callers = 2`, `est_bytes = 16`), sublinear
+        // `isqrt(bytes + 64)` density must still place the 4 KiB hot query dispatcher (3) ahead of tiny stubs!
+        let mut fns = vec![
+            Some(make_leaf(0, "_main")),
+            Some(make_leaf(1, "_intern_ty")),
+            Some(make_leaf(2, "_raw_table_find")),
+            Some(f3),
+            Some(make_leaf(4, "_tiny_stub_a")),
+            Some(make_leaf(5, "_tiny_stub_b")),
+            Some(make_loop_caller(6, &[1, 2], Some(4))),
+            Some(make_loop_caller(7, &[1, 2], Some(4))),
+            Some(make_loop_caller(8, &[1, 2], Some(5))),
+            Some(make_loop_caller(9, &[1, 2], Some(5))),
+        ];
+        crate::inline::mark_cold_fns(&mut fns, &m);
+        let order = compute_func_order(&fns, &m);
+        let pos = |fid: u32| order.iter().position(|&x| x == fid).unwrap();
+        assert_eq!(order[0], 0, "entry first: {order:?}");
+        assert!(pos(1) <= 2 && pos(2) <= 2, "core kernels [1, 2] must stay at the very front: {order:?}");
+        assert!(
+            pos(3) < pos(4) && pos(3) < pos(5),
+            "medium query-table dispatcher (3) calling hot core kernels must precede tiny 1-caller stubs (4, 5): {order:?}"
+        );
+    }
+
+    #[test]
+    fn wave92_scale_invariant_cluster_keeps_sharded_lock_ahead_of_large_warm_cluster() {
+        // Wave 92 regression guard: a 24-function warm chain (each medium heat) MUST NOT inflate by `sqrt(24)`
+        // and jump ahead of a compact 1-fn ultra-hot kernel (`Sharded::lock`)!
+        // - fn 0: `_main`
+        // - fn 1: `_sharded_lock` (compact leaf, called inside 6 loop callers -> very high per-fn heat)
+        // - fn 2..=25: 24-fn warm chain `2 -> 3 -> ... -> 25`, each called once at depth 0 (so `cluster.heat`
+        //   sums 24 medium heats, which old `heat / isqrt(bytes)` inflated by ~4.9x!).
+        // - fn 26..=31: 6 loop callers calling fn 1 at depth 2.
+        let n = 32usize;
+        let m = empty_mod(n, 0);
+        let make_leaf = |fid: u32, name: &str| {
+            let mut s = SsaFn::new(fid, name.into());
+            let b = s.new_block();
+            s.blocks[b.index()].term = Terminator::Ret(vec![]);
+            s
+        };
+        let mut fns: Vec<Option<SsaFn>> = vec![None; n];
+        fns[0] = Some(make_leaf(0, "_main"));
+        fns[1] = Some(make_leaf(1, "_sharded_lock"));
+        for fid in 2..26u32 {
+            let mut s = SsaFn::new(fid, format!("_warm_chain_{fid}"));
+            let b = s.new_block();
+            for _ in 0..40 {
+                let v = s.new_val(Ty::I64);
+                s.blocks[b.index()].insts.push(Inst::Const { dst: v, ty: Ty::I64, val: 7 });
+            }
+            if fid + 1 < 26 {
+                s.blocks[b.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(fid + 1),
+                    args: vec![],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })));
+            }
+            s.blocks[b.index()].term = Terminator::Ret(vec![]);
+            fns[fid as usize] = Some(s);
+        }
+        // Have 2 loop callers call warm chain head (2) at depth 0 (so warm chain is warm, not hot!)
+        // and ALL 6 loop callers call `_sharded_lock` (1) at depth 2!
+        for fid in 26..32u32 {
+            let mut s = SsaFn::new(fid, format!("_hot_caller_{fid}"));
+            let b0 = s.new_block();
+            let b1 = s.new_block();
+            if fid < 28 {
+                s.blocks[b0.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })));
+            }
+            s.blocks[b0.index()].term = Terminator::Jump(b1);
+            s.blocks[b1.index()].loop_depth = 2;
+            s.blocks[b1.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })));
+            s.blocks[b1.index()].term = Terminator::Ret(vec![]);
+            fns[fid as usize] = Some(s);
+        }
+        crate::inline::mark_cold_fns(&mut fns, &m);
+        let order = compute_func_order(&fns, &m);
+        let pos = |fid: u32| order.iter().position(|&x| x == fid).unwrap();
+        assert!(
+            pos(1) < pos(2),
+            "scale-invariant cluster scoring must place ultra-hot _sharded_lock (1) ahead of 24-fn warm chain (2..25): pos(1)={}, pos(2)={}, order={order:?}",
+            pos(1),
+            pos(2)
+        );
     }
 }

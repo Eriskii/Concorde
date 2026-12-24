@@ -70,6 +70,8 @@ pub(super) const DT_SYMENT: u64 = 11;
 pub(super) const DT_SONAME: u64 = 14;
 pub(super) const DT_INIT_ARRAY: u64 = 25;
 pub(super) const DT_INIT_ARRAYSZ: u64 = 27;
+pub(super) const DT_FINI_ARRAY: u64 = 26;
+pub(super) const DT_FINI_ARRAYSZ: u64 = 28;
 pub(super) const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
 pub(super) const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
 pub(super) const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
@@ -196,13 +198,16 @@ pub struct ElfConfig {
     pub dead_strip: bool,
     /// Base virtual address for `BareMetal` (`ET_EXEC`); ignored for dynamic PIE (`ET_DYN`), which uses `0`.
     pub base_vaddr: u64,
+    /// For glibc, whose `libc.so.6` leaves a few functions to each program (`stubs::DSO_CALLS`); also in a `SharedLib`.
+    pub glibc: bool,
     /// Emit a zero-`PT_INTERP` static-PIE `ET_DYN` when `true` and zero dynamic imports remain (`+crt-static`).
     pub static_pie: bool,
 }
 
 impl ElfConfig {
     pub(super) const fn new(arch: ElfArch, kind: ElfKind, base_vaddr: u64) -> Self {
-        Self { arch, kind, strip_syms: false, dead_strip: true, base_vaddr, static_pie: false }
+        let glibc = matches!(kind, ElfKind::LinuxGnu | ElfKind::SharedLib);
+        Self { arch, kind, strip_syms: false, dead_strip: true, base_vaddr, glibc, static_pie: false }
     }
 
     pub const AARCH64_LINUX_GNU: Self = Self::new(ElfArch::Aarch64, ElfKind::LinuxGnu, 0);

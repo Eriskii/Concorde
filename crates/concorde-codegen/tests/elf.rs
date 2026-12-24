@@ -471,6 +471,96 @@ fn elf64_shared_libraries_are_needed_where_used() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Constructors and destructors of C code are in the loader's lists, in a linker's order, or fail the build; what glibc
+/// leaves to every program (`atexit`) is in the image.
+#[test]
+fn elf64_constructors_of_c_code_and_atexit() {
+    use concorde_codegen::libout::compile_elf_cdylib_bytes;
+    let ctx = MetalContext::empty().expect("MetalContext");
+    let dir = std::env::temp_dir().join(format!("concorde_elf_ctors_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = "int atexit(void (*)(void)); volatile long done;
+        __attribute__((constructor)) static void c3(void) { done = done * 10 + 3; }
+        __attribute__((constructor(300))) static void c2(void) { done = done * 10 + 2; }
+        __attribute__((constructor(200))) static void c1(void) { done = done * 10 + 1; }
+        __attribute__((destructor)) static void end(void) { done = 0; }
+        long in_c(void) { return done; }
+        long with_atexit(void) { return atexit(end); }";
+    std::fs::write(dir.join("c.c"), source).unwrap();
+    for (triple, cfg) in [
+        ("aarch64-unknown-linux-gnu", ElfConfig::AARCH64_LINUX_GNU),
+        ("x86_64-unknown-linux-gnu", ElfConfig::X86_64_LINUX_GNU),
+    ] {
+        let object = |name: &str, flags: &[&str]| {
+            let obj = dir.join(format!("{name}-{triple}.o"));
+            let mut cc = Command::new("/usr/bin/clang");
+            cc.args(["-target", triple, "-O1", "-fPIC", "-c"]).args(flags).arg(dir.join("c.c")).arg("-o").arg(&obj);
+            assert!(cc.status().expect("run clang").success());
+            obj
+        };
+        let module = |import: &str, obj: Option<&PathBuf>, is_lib: bool| {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+            let f = m.declare_func();
+            let imp = m.import(import);
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let _ = b.block();
+            let v = b.call_ext(imp, &[], Some(TY_I64)).unwrap();
+            b.ret_val(TY_I64, v);
+            b.finish();
+            m.entry_func = if is_lib { u32::MAX } else { f.0 };
+            if is_lib {
+                m.add_export("exported", f);
+            }
+            m.link_files = obj.into_iter().cloned().collect();
+            m
+        };
+        // The tags of the dynamic table with their values, and the image's words by address (offset = address here).
+        let dynamic = |b: &[u8]| -> Vec<(u64, u64)> {
+            let word = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+            let phdrs = (0..b[56] as usize).map(|i| 64 + 56 * i);
+            let at = phdrs.into_iter().find(|&p| b[p..p + 4] == [2, 0, 0, 0]).map(|p| word(p + 8) as usize).unwrap();
+            (0..).map(|i| (word(at + 16 * i), word(at + 16 * i + 8))).take_while(|d| d.0 != 0).collect()
+        };
+        let list = |b: &[u8], tag: u64, size_tag: u64| -> Vec<u64> {
+            let d = dynamic(b);
+            let get = |t: u64| d.iter().find(|x| x.0 == t).map_or(0, |x| x.1 as usize);
+            b[get(tag)..get(tag) + get(size_tag)].chunks(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect()
+        };
+        let has = |b: &[u8], name: &str| b.windows(name.len() + 2).any(|w| w == format!("\0{name}\0").as_bytes());
+        let (init, fini) = ((25, 27), (26, 28));
+
+        let obj = object("c", &[]);
+        let exe = compile_bytes(&mut module("in_c", Some(&obj), false), cfg).expect("a program").0;
+        let ctors = list(&exe, init.0, init.1);
+        // (clang puts them into the text in the order of the source: 3, 2, 1.)
+        assert!(ctors.len() == 3 && ctors[0] > ctors[1] && ctors[1] > ctors[2], "{ctors:x?}");
+        assert_eq!(list(&exe, fini.0, fini.1).len(), 1);
+        assert!(has(&exe, "__cxa_atexit"));
+
+        // Without C code there are no lists, and a shared library drops its handlers when it is unloaded if it has some.
+        let exe = compile_bytes(&mut module("atexit", None, false), cfg).expect("a program").0;
+        assert!(has(&exe, "__cxa_atexit") && !has(&exe, "__cxa_finalize"));
+        assert!(list(&exe, init.0, init.1).is_empty() && list(&exe, fini.0, fini.1).is_empty());
+        for (import, handlers) in [("atexit", true), ("pthread_atfork", true), ("getpid", false)] {
+            let so = compile_elf_cdylib_bytes(&mut module(import, None, true), cfg, None).expect("a library").0;
+            assert_eq!((has(&so, "__cxa_finalize"), list(&so, fini.0, fini.1).len()), (handlers, handlers as usize));
+        }
+        // musl has these functions itself.
+        let musl = if cfg.arch == ElfArch::Aarch64 { ElfConfig::AARCH64_LINUX_MUSL } else { ElfConfig::X86_64_LINUX_MUSL };
+        let exe = compile_bytes(&mut module("atexit", None, false), musl).expect("a musl program").0;
+        assert!(has(&exe, "atexit") && !has(&exe, "__cxa_atexit"));
+
+        // What nobody would call is an error: lists of an older kind, and a program without a loader.
+        let old = object("old", &["-fno-use-init-array"]);
+        let e = compile_bytes(&mut module("in_c", Some(&old), false), cfg).unwrap_err();
+        assert!(e.contains(".ctors"), "{e}");
+        let bare = ElfConfig { arch: cfg.arch, ..ElfConfig::AARCH64_NONE };
+        let e = compile_bytes(&mut module("in_c", Some(&obj), false), bare).unwrap_err();
+        assert!(e.contains("constructors"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn build_ffi_lib_module(ctx: &MetalContext, macho: bool) -> ModuleBuf {
     let mut m = ModuleBuf::new(ctx, Caps { ops: 1024, funcs: 8, blocks: 32 }).unwrap();
     let sym = |s: &str| if macho { format!("_{s}") } else { s.to_string() };

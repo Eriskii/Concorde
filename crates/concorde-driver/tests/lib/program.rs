@@ -1,4 +1,5 @@
-//! A program with C code in it (program.c, linked as a static library) that it calls and that calls it back.
+//! A program with C and C++ code in it (program.c and program_cc.cc, linked as a static library) that it calls and that
+//! calls it back.
 use std::cell::Cell;
 use std::ffi::{c_char, c_int};
 
@@ -19,6 +20,12 @@ unsafe extern "C" {
     fn c_aligned() -> c_int;
     /// Adds `n` and the length of a name to `RS_TOTAL`, and gives what it was.
     fn c_total(n: u64) -> u64;
+    /// Registers a handler for the end, twice; the order of the constructors and the number of arguments.
+    fn c_started() -> c_int;
+    fn cc_objects() -> c_int;
+}
+unsafe extern "C" {
+    fn atexit(f: extern "C" fn()) -> c_int;
 }
 
 thread_local!(static CALLS: Cell<u64> = const { Cell::new(0) });
@@ -73,7 +80,12 @@ fn work(seed: u32) -> String {
     }
 }
 
+extern "C" fn at_exit() {
+    println!("Rust: at exit");
+}
+
 fn main() {
+    println!("atexit {}, C {}, C++ {}", unsafe { atexit(at_exit) }, unsafe { c_started() }, unsafe { cc_objects() });
     let before = unsafe { [c_total(2), c_total(5)] };
     println!("total {before:?} {RS_TOTAL:?}");
     for seed in 0..6 {

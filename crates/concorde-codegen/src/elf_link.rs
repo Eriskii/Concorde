@@ -5,7 +5,8 @@
 //! objects are supplied (`-l static=...`), parses GNU/SysV/BSD `!<arch>\n` archives and ELF64 `ET_REL` `.o` files,
 //! transitively pulls only members satisfying unresolved symbols, merges `.text*`/`.rodata*`/`.data*`/`.bss*`,
 //! synthesizes tiny GOT-indirect PLT thunks if a linked `.o` calls a remaining dynamic import, and applies static
-//! AArch64 and x86_64 relocations once final virtual addresses are assigned by `elf.rs`.
+//! AArch64 and x86_64 relocations once final virtual addresses are assigned by `elf.rs`. The functions that the members
+//! list for the loader (`.init_array`, `.fini_array`: constructors and destructors) are collected in its order.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,8 @@ const SHT_RELA: u32 = 4;
 const SHT_DYNAMIC: u32 = 6;
 const SHT_NOBITS: u32 = 8;
 const SHT_DYNSYM: u32 = 11;
+const SHT_INIT_ARRAY: u32 = 14;
+const SHT_FINI_ARRAY: u32 = 15;
 
 const DT_SONAME: u64 = 14;
 
@@ -102,8 +105,11 @@ struct ObjRela {
 }
 
 struct ParsedObj {
+    label: String,
     bytes: Vec<u8>,
     secs: Vec<ObjSec>,
+    /// The constructors' and destructors' sections: `(section, whether they are destructors, their priority)`.
+    lists: Vec<(usize, bool, u32)>,
     syms: Vec<ObjSym>,
     relas: Vec<(usize, Vec<ObjRela>)>, // (target_shndx, relas)
 }
@@ -122,6 +128,14 @@ struct PendingReloc {
     rtype: u32,
     addend: i64,
     target: RelocSymTarget,
+}
+
+/// A function that the loader calls: a constructor or destructor of a pulled member.
+struct LoaderFn {
+    /// Its place among the others: the priority (`u32::MAX` without one), the member, the section and the offset there.
+    order: (u32, usize, usize, u64),
+    target: RelocSymTarget,
+    addend: i64,
 }
 
 /// Output of in-memory static linking of `.a`/`.o` inputs before final virtual addresses are assigned.
@@ -145,6 +159,9 @@ pub struct LinkedArchives {
     pending: Vec<PendingReloc>,
     /// Count of `R_*_RELATIVE` entries needed for `ABS64`/`R_X86_64_64` relocs inside `data`.
     pub n_data_relatives: usize,
+    /// The constructors, in the order in which they run, and the destructors, which run in reverse.
+    init: Vec<LoaderFn>,
+    fini: Vec<LoaderFn>,
 }
 
 /// Final virtual addresses passed into [`LinkedArchives::apply_relocs`].
@@ -299,8 +316,40 @@ pub fn read_shared_lib(path: &Path, arch: ElfArch) -> Result<Option<SharedLib>, 
     Ok(Some(SharedLib { soname, defined }))
 }
 
+/// The sections of an object that hold constructors or destructors (see `ParsedObj::lists`).
+fn read_loader_lists(bytes: &[u8], secs: &[ObjSec], label: &str) -> Result<Vec<(usize, bool, u32)>, String> {
+    let e_shoff = u64_le(bytes, 40) as usize;
+    let e_shentsize = u16_le(bytes, 58) as usize;
+    let names = secs.get(u16_le(bytes, 62) as usize).filter(|s| s.sh_type != SHT_NOBITS);
+    let names = names.map_or(&[][..], |s| &bytes[s.sh_offset..s.sh_offset + s.sh_size]);
+    let mut lists = Vec::new();
+    for (i, s) in secs.iter().enumerate() {
+        if (s.sh_flags & SHF_ALLOC) == 0 || s.sh_size == 0 {
+            continue;
+        }
+        let name = cstr(names, u32_le(bytes, e_shoff + i * e_shentsize) as usize);
+        // `.init_array.00101` has the priority 101.
+        let mut parts = name.trim_start_matches('.').splitn(2, '.');
+        let kind = parts.next().unwrap_or("");
+        let priority = parts.next().and_then(|n| n.parse().ok()).unwrap_or(u32::MAX);
+        match (kind, s.sh_type) {
+            ("init_array", _) | (_, SHT_INIT_ARRAY) => lists.push((i, false, priority)),
+            ("fini_array", _) | (_, SHT_FINI_ARRAY) => lists.push((i, true, priority)),
+            ("ctors" | "dtors" | "preinit_array" | "init" | "fini", _) => {
+                return Err(format!(
+                    "elf_link: `{label}` has code to run at the start or the end in a section `{name}`, which Concorde \
+                     does not support (only `.init_array` and `.fini_array`, which C compilers use today)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(lists)
+}
+
 fn parse_elf_rel(bytes: Vec<u8>, label: String, arch: ElfArch) -> Result<ParsedObj, String> {
     let secs = read_sections(&bytes, &label, arch, ET_REL)?;
+    let lists = read_loader_lists(&bytes, &secs, &label)?;
     let syms = read_symbols(&bytes, &secs, SHT_SYMTAB, &label)?;
     let mut relas = Vec::new();
     for s in &secs {
@@ -325,7 +374,7 @@ fn parse_elf_rel(bytes: Vec<u8>, label: String, arch: ElfArch) -> Result<ParsedO
         }
     }
 
-    Ok(ParsedObj { bytes, secs, syms, relas })
+    Ok(ParsedObj { label, bytes, secs, lists, syms, relas })
 }
 
 struct InputMember {
@@ -511,6 +560,9 @@ pub fn link_archives(
             o
         };
         for (si, s) in obj.secs.iter().enumerate() {
+            if obj.lists.iter().any(|l| l.0 == si) {
+                continue;
+            }
             let Some(kind) = classify_section(s)? else { continue };
             let align = s.sh_addralign.max(1);
             let off = match kind {
@@ -553,7 +605,13 @@ pub fn link_archives(
 
         // Convert relocations to pending records and enqueue undefined symbol dependencies.
         for (target_shndx, relas) in &obj.relas {
-            let Some(Some((out_sec, sec_base))) = sec_place.get(*target_shndx) else { continue };
+            let list = obj.lists.iter().find(|l| l.0 == *target_shndx);
+            let place = match (list, sec_place.get(*target_shndx)) {
+                (Some(_), _) => (OutSec::Data, 0),
+                (None, Some(Some(place))) => *place,
+                _ => continue,
+            };
+            let (out_sec, sec_base) = (&place.0, &place.1);
             for r in relas {
                 if r.rtype == 0 {
                     continue;
@@ -579,6 +637,14 @@ pub fn link_archives(
                 } else {
                     continue;
                 };
+                if let Some(&(section, is_fini, priority)) = list {
+                    if !is_abs64_reloc(arch, r.rtype) {
+                        return Err(format!("elf_link: `{}`: a constructor's address of type {}", obj.label, r.rtype));
+                    }
+                    let of = if is_fini { &mut out.fini } else { &mut out.init };
+                    of.push(LoaderFn { order: (priority, mi, section, r.offset), target, addend: r.addend });
+                    continue;
+                }
                 out.pending.push(PendingReloc {
                     sec: *out_sec,
                     off: sec_base + r.offset,
@@ -586,6 +652,14 @@ pub fn link_archives(
                     addend: r.addend,
                     target,
                 });
+            }
+        }
+        // (An entry that is no function's address, such as 0, has no relocation. The loader would call it.)
+        for &(section, is_fini, _) in &obj.lists {
+            let found = if is_fini { &out.fini } else { &out.init };
+            let found = found.iter().filter(|f| f.order.1 == mi && f.order.2 == section).count();
+            if 8 * found != obj.secs[section].sh_size {
+                return Err(format!("elf_link: `{}`: a list of constructors that is not made of functions", obj.label));
             }
         }
         Ok(())
@@ -609,6 +683,10 @@ pub fn link_archives(
             pull_member(mi, &mut members, &mut out, &mut worklist, &mut seen_needs)?;
         }
     }
+
+    // As linkers do: those with a number first, in its order, then in the order of the files and members.
+    out.init.sort_by_key(|f| f.order);
+    out.fini.sort_by_key(|f| f.order);
 
     // Collect GOT slots, remaining dynamic imports, synthesized PLT thunks, and `ext_data` relative reloc count.
     let mut got_set: FxSet<String> = FxSet::default();
@@ -657,6 +735,43 @@ pub fn link_archives(
 impl LinkedArchives {
     pub fn is_empty(&self) -> bool {
         self.text.is_empty() && self.rodata.is_empty() && self.data.is_empty() && self.bss_size == 0
+    }
+
+    /// How many constructors and destructors there are.
+    pub fn n_loader_fns(&self) -> (usize, usize) {
+        (self.init.len(), self.fini.len())
+    }
+
+    /// How many destructors have a number, which places them before a linker's own.
+    pub fn n_numbered_fini(&self) -> usize {
+        self.fini.iter().filter(|f| f.order.0 != u32::MAX).count()
+    }
+
+    /// The addresses of the constructors and of the destructors, in the order of the loader's lists.
+    pub fn loader_fns(&self, lay: &LinkLayout<'_>) -> Result<(Vec<u64>, Vec<u64>), String> {
+        let of = |f: &LoaderFn| Ok(self.target_vaddr(lay, &f.target, false)?.wrapping_add(f.addend as u64));
+        let all = |l: &[LoaderFn]| l.iter().map(of).collect::<Result<Vec<u64>, String>>();
+        Ok((all(&self.init)?, all(&self.fini)?))
+    }
+
+    /// The address of what a relocation refers to; with `allow_plt` it may be the code here that jumps to an import.
+    fn target_vaddr(&self, lay: &LinkLayout<'_>, target: &RelocSymTarget, allow_plt: bool) -> Result<u64, String> {
+        let name = match target {
+            RelocSymTarget::LocalSec { sec, off } => {
+                return Ok(off + match sec {
+                    OutSec::Text => lay.text_vaddr,
+                    OutSec::Rodata => lay.rodata_vaddr,
+                    OutSec::Data => lay.data_vaddr,
+                    OutSec::Bss => lay.bss_vaddr,
+                });
+            }
+            RelocSymTarget::Abs(v) => return Ok(*v),
+            RelocSymTarget::Named(name) => name,
+        };
+        self.symbol_vaddr(name, lay.text_vaddr, lay.rodata_vaddr, lay.data_vaddr, lay.bss_vaddr)
+            .or_else(|| lay.concorde_syms.get(name).copied())
+            .or_else(|| self.plt_thunks.get(name).filter(|_| allow_plt).map(|&off| lay.text_vaddr + off))
+            .ok_or_else(|| format!("elf_link: unresolved symbol `{name}` in static archive"))
     }
 
     pub fn symbol_vaddr(&self, name: &str, text_vaddr: u64, rodata_vaddr: u64, data_vaddr: u64, bss_vaddr: u64) -> Option<u64> {
@@ -730,24 +845,7 @@ impl LinkedArchives {
                 OutSec::Bss => continue,
             };
             let loc = pr.off as usize;
-            let sym_vaddr = |allow_plt: bool| -> Result<u64, String> {
-                match &pr.target {
-                    RelocSymTarget::LocalSec { sec, off } => Ok(sec_vaddr(*sec) + *off),
-                    RelocSymTarget::Abs(v) => Ok(*v),
-                    RelocSymTarget::Named(name) => {
-                        if let Some(va) = self.symbol_vaddr(name, lay.text_vaddr, lay.rodata_vaddr, lay.data_vaddr, lay.bss_vaddr) {
-                            return Ok(va);
-                        }
-                        if let Some(&va) = lay.concorde_syms.get(name) {
-                            return Ok(va);
-                        }
-                        if allow_plt && let Some(&toff) = self.plt_thunks.get(name) {
-                            return Ok(lay.text_vaddr + toff);
-                        }
-                        Err(format!("elf_link: unresolved symbol `{name}` in static archive"))
-                    }
-                }
-            };
+            let sym_vaddr = |allow_plt: bool| self.target_vaddr(lay, &pr.target, allow_plt);
             let got_entry_vaddr = || -> Result<u64, String> {
                 match &pr.target {
                     RelocSymTarget::Named(name) => {

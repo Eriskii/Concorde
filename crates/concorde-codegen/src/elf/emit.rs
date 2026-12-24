@@ -27,7 +27,8 @@ use super::dwarf::{
     write_eh_frame_section_cfi,
 };
 use super::stubs::{
-    emit_aarch64_musl_unwind_stubs, emit_aarch64_start_stub, emit_aarch64_static_pie_stub,
+    DSO_CALL_BYTES, DSO_CALLS, DSO_FINALIZE, DsoCall, RUN_INIT_BYTES, emit_aarch64_musl_unwind_stubs,
+    emit_aarch64_start_stub, emit_aarch64_static_pie_stub, emit_dso_call, emit_run_init,
     emit_x86_64_musl_unwind_stubs, emit_x86_64_start_stub, emit_x86_64_static_pie_stub,
     is_musl_unwind_stub, musl_unwind_stub_off,
 };
@@ -415,6 +416,10 @@ pub(super) fn compile_inner(
     let mut needed_offs: Vec<u32> = Vec::new();
     let mut soname_off: u32 = 0;
     let mut need_dso_handle = false;
+    // Which of `DSO_CALLS` the program uses, and the slot with the address of the function each calls.
+    let dso_call = |name: &str| DSO_CALLS.iter().position(|c| cfg.glibc && !name.is_empty() && c.name == name);
+    let mut dso_calls = [false; DSO_CALLS.len()];
+    let mut dso_call_slots = [0usize; DSO_CALLS.len()];
     let mut need_musl_unwind_stubs = false;
     let mut musl_unwind_linked_syms: Vec<String> = Vec::new();
 
@@ -433,6 +438,11 @@ pub(super) fn compile_inner(
         }
         if name == "__dso_handle" {
             need_dso_handle = true;
+            got_static.push((i, name.clone()));
+            continue;
+        }
+        if let Some(k) = dso_call(name) {
+            dso_calls[k] = true;
             got_static.push((i, name.clone()));
             continue;
         }
@@ -467,6 +477,9 @@ pub(super) fn compile_inner(
         } else if name == "__dso_handle" {
             need_dso_handle = true;
             got_static.push((slot, name.clone()));
+        } else if let Some(k) = dso_call(name) {
+            dso_calls[k] = true;
+            got_static.push((slot, name.clone()));
         } else if is_musl_unwind_stub(cfg.kind, name) {
             need_musl_unwind_stubs = true;
             got_static.push((slot, name.clone()));
@@ -485,6 +498,10 @@ pub(super) fn compile_inner(
             need_dso_handle = true;
             continue;
         }
+        if let Some(k) = dso_call(name) {
+            dso_calls[k] = true;
+            continue;
+        }
         if is_musl_unwind_stub(cfg.kind, name) {
             need_musl_unwind_stubs = true;
             musl_unwind_linked_syms.push(name.clone());
@@ -495,6 +512,24 @@ pub(super) fn compile_inner(
             imp_sym_names.push(off);
             let sym_idx = imp_sym_names.len() as u32;
             name_to_dynsym.insert(name.clone(), sym_idx);
+        }
+    }
+
+    for k in 0..DSO_CALLS.len() {
+        if k == DSO_FINALIZE {
+            let registers = |c: &DsoCall| !c.name.is_empty() && name_to_dynsym.contains_key(c.callee);
+            dso_calls[k] = is_shared && cfg.glibc && DSO_CALLS.iter().any(registers);
+        }
+        if dso_calls[k] {
+            need_dso_handle = true;
+            let callee = DSO_CALLS[k].callee;
+            let sym_idx = *name_to_dynsym.entry(callee.to_string()).or_insert_with(|| {
+                imp_sym_names.push(dynstr.add(callee));
+                imp_sym_names.len() as u32
+            });
+            dso_call_slots[k] = got_slots;
+            got_slots += 1;
+            got_dynsym.push(sym_idx);
         }
     }
 
@@ -526,6 +561,17 @@ pub(super) fn compile_inner(
     let has_interp = is_dyn && !is_shared && !effective_static_pie;
     let has_crt_stub = has_interp;
     let has_got = is_dyn || has_linked || !got_static.is_empty();
+
+    // What the loader calls at the start and at the end: the pointers follow `m.data`, whose own come first.
+    let (n_init, n_fini) = linked.n_loader_fns();
+    let n_fini = n_fini + usize::from(dso_calls[DSO_FINALIZE]);
+    if n_init + n_fini > 0 && !is_shared && !has_interp {
+        return Err(CompileError::Other(
+            "a C library here has constructors or destructors, which nothing calls in a program without a loader".into(),
+        ));
+    }
+    let has_init_array = m.init_array.is_some() || n_init > 0;
+    let run_init = n_init > 0 && has_crt_stub && cfg.glibc;
 
     if is_dyn {
         if is_shared {
@@ -607,6 +653,8 @@ pub(super) fn compile_inner(
             + linked.n_data_relatives
             + usize::from(need_dso_handle)
             + got_static.len()
+            + n_init
+            + n_fini
     } else {
         0
     };
@@ -618,7 +666,8 @@ pub(super) fn compile_inner(
         needed_offs.len()
             + usize::from(soname_off != 0) // DT_SONAME
             + 5 // DT_GNU_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT
-            + 2 * usize::from(m.init_array.is_some()) // DT_INIT_ARRAY, DT_INIT_ARRAYSZ
+            + 2 * usize::from(has_init_array) // DT_INIT_ARRAY, DT_INIT_ARRAYSZ
+            + 2 * usize::from(n_fini > 0) // DT_FINI_ARRAY, DT_FINI_ARRAYSZ
             + if n_relas > 0 { 3 } else { 0 } // DT_RELA, DT_RELASZ, DT_RELAENT
             + if n_relative > 0 { 1 } else { 0 } // DT_RELACOUNT
             + usize::from(!is_shared) // DT_FLAGS_1 (DF_1_PIE on executables only, never on `.so`!)
@@ -683,7 +732,8 @@ pub(super) fn compile_inner(
     cur = gcc_except_off + gcc_except_size;
     let seg0_filesz = cur;
 
-    // --- Segment 1 (PF_R | PF_X): .text ([_start / static-PIE stub] + compiled code [+ musl unwind stubs] [+ ext_text]) ---
+    // --- Segment 1 (PF_R | PF_X): .text ([_start / static-PIE stub] + compiled code [+ musl unwind stubs]
+    //     [+ `DSO_CALLS`] [+ the loop over the constructors] [+ ext_text]) ---
     let text_off = align_up(seg0_filesz, seg_align);
     let stub_bytes = if has_crt_stub {
         CRT_STUB_BYTES
@@ -706,16 +756,20 @@ pub(super) fn compile_inner(
     };
     let unwind_stubs_off = align_up(code_off + code_bytes, 16);
     let unwind_stubs_size = if need_musl_unwind_stubs { MUSL_UNWIND_STUB_BYTES } else { 0 };
-    let ext_text_off = align_up(unwind_stubs_off + unwind_stubs_size, 16);
+    let glibc_stubs_off = unwind_stubs_off + unwind_stubs_size;
+    let run_init_off = glibc_stubs_off + (DSO_CALL_BYTES * dso_calls.iter().filter(|&&c| c).count()) as u64;
+    let stubs_end = run_init_off + if run_init { RUN_INIT_BYTES as u64 } else { 0 };
+    let ext_text_off = align_up(stubs_end, 16);
     let text_size = if !linked.text.is_empty() {
         (ext_text_off - text_off) + linked.text.len() as u64
-    } else if need_musl_unwind_stubs {
-        (unwind_stubs_off - text_off) + unwind_stubs_size
+    } else if stubs_end > unwind_stubs_off {
+        stubs_end - text_off
     } else {
         stub_bytes + code_bytes
     };
 
-    // --- Segment 2 (PF_R | PF_W): .tdata + .dynamic + .got + .data (+ ext_data [+ __dso_handle]) [+ .bss] ---
+    // --- Segment 2 (PF_R | PF_W): .tdata + .dynamic + .got + .data (+ the loader's lists + ext_data [+ __dso_handle])
+    //     [+ .bss] ---
     let rw_off = align_up(text_off + text_size.max(4), seg_align);
     let mut rw_cur = rw_off;
 
@@ -732,9 +786,14 @@ pub(super) fn compile_inner(
         rw_cur = got_off + got_size as u64;
     }
     let data_off = align_up(rw_cur, 16);
-    let ext_data_off = align_up(data_off + m.data.len() as u64, 16);
+    // (Offsets in the data. `m.init_array` goes to the end of `m.data`: its pointers and those of `linked` are one list.)
+    let lists_at = align_up(m.data.len() as u64, 8);
+    let init_array_at = m.init_array.map_or(lists_at, u64::from);
+    let fini_array_at = lists_at + 8 * n_init as u64;
+    let data_end = if n_init + n_fini > 0 { fini_array_at + 8 * n_fini as u64 } else { m.data.len() as u64 };
+    let ext_data_off = align_up(data_off + data_end, 16);
     let data_base_size = if linked.data.is_empty() {
-        m.data.len() as u64
+        data_end
     } else {
         (ext_data_off - data_off) + linked.data.len() as u64
     };
@@ -749,6 +808,10 @@ pub(super) fn compile_inner(
     let text_vaddr = base_vaddr + text_off;
     let code_vaddr = base_vaddr + code_off;
     let unwind_stubs_vaddr = base_vaddr + unwind_stubs_off;
+    let dso_call_vaddr = |k: usize| {
+        let before = dso_calls[..k].iter().filter(|&&c| c).count();
+        base_vaddr + glibc_stubs_off + (DSO_CALL_BYTES * before) as u64
+    };
     let ext_text_vaddr = base_vaddr + ext_text_off;
     let rodata_vaddr = base_vaddr + rodata_off;
     let ext_rodata_vaddr = base_vaddr + ext_rodata_off;
@@ -977,12 +1040,15 @@ pub(super) fn compile_inner(
     };
     if has_crt_stub {
         let lsm_got_vaddr = got_vaddr + 8 * lsm_got_slot as u64;
+        let init = run_init.then_some(base_vaddr + run_init_off);
         if is_x86 {
-            let stub = emit_x86_64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr).map_err(CompileError::Other)?;
+            let stub = emit_x86_64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr, init);
+            let stub = stub.map_err(CompileError::Other)?;
             let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
             out_bytes[text_off as usize..text_off as usize + CRT_STUB_BYTES as usize].copy_from_slice(&stub);
         } else {
-            let stub = emit_aarch64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr).map_err(CompileError::Other)?;
+            let stub = emit_aarch64_start_stub(text_vaddr, main_vaddr, lsm_got_vaddr, init);
+            let stub = stub.map_err(CompileError::Other)?;
             let w0 = (text_off >> 2) as usize;
             out_words[w0..w0 + 16].copy_from_slice(&stub);
         }
@@ -1014,6 +1080,27 @@ pub(super) fn compile_inner(
             out_words[(code_end >> 2)..(stubs_at >> 2)].fill(0xD503_201F);
             let w0 = stubs_at >> 2;
             out_words[w0..w0 + 8].copy_from_slice(&stubs);
+        }
+    }
+    if stubs_end > glibc_stubs_off {
+        // SAFETY: `out_words` is a uniquely owned `Vec<u32>` covering at least `file_size` bytes.
+        let out = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
+        let gap = &mut out[(code_off + code_bytes) as usize..unwind_stubs_off as usize];
+        if is_x86 {
+            gap.fill(0x90);
+        } else {
+            gap.chunks_exact_mut(4).for_each(|w| w.copy_from_slice(&0xD503_201Fu32.to_le_bytes()));
+        }
+        for k in (0..DSO_CALLS.len()).filter(|&k| dso_calls[k]) {
+            let (at, got) = (dso_call_vaddr(k), got_vaddr + 8 * dso_call_slots[k] as u64);
+            let code = emit_dso_call(cfg.arch, &DSO_CALLS[k], at, dso_handle_vaddr, got).map_err(CompileError::Other)?;
+            let to = (at - base_vaddr) as usize;
+            out[to..to + code.len()].copy_from_slice(&code);
+        }
+        if run_init {
+            let (from, to) = (data_vaddr + init_array_at, data_vaddr + fini_array_at);
+            let code = emit_run_init(cfg.arch, base_vaddr + run_init_off, from, to).map_err(CompileError::Other)?;
+            out[run_init_off as usize..run_init_off as usize + code.len()].copy_from_slice(&code);
         }
     }
     tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
@@ -1199,9 +1286,13 @@ pub(super) fn compile_inner(
         push_dyn(DT_SYMTAB, base_vaddr + dynsym_off);
         push_dyn(DT_STRSZ, dynstr_size as u64);
         push_dyn(DT_SYMENT, SYM_SIZE);
-        if let Some(at) = m.init_array {
-            push_dyn(DT_INIT_ARRAY, data_vaddr + at as u64);
-            push_dyn(DT_INIT_ARRAYSZ, m.data.len() as u64 - at as u64);
+        if has_init_array {
+            push_dyn(DT_INIT_ARRAY, data_vaddr + init_array_at);
+            push_dyn(DT_INIT_ARRAYSZ, fini_array_at - init_array_at);
+        }
+        if n_fini > 0 {
+            push_dyn(DT_FINI_ARRAY, data_vaddr + fini_array_at);
+            push_dyn(DT_FINI_ARRAYSZ, 8 * n_fini as u64);
         }
         if n_relas > 0 {
             push_dyn(DT_RELA, base_vaddr + rela_off);
@@ -1224,6 +1315,9 @@ pub(super) fn compile_inner(
     if !m.tdata.is_empty() {
         par_copy_bytes(&mut out[tdata_off as usize..tdata_off as usize + m.tdata.len()], &m.tdata);
     }
+    // (The end's functions run in reverse: first those without a number, then what drops a library's handlers.)
+    let mut loader_fns: Vec<u64> = Vec::with_capacity(n_init + n_fini);
+    let finalize = dso_calls[DSO_FINALIZE].then(|| dso_call_vaddr(DSO_FINALIZE));
     let linked_data_relatives = if has_linked {
         if !linked.rodata.is_empty() {
             out[ext_rodata_off as usize..ext_rodata_off as usize + linked.rodata.len()].copy_from_slice(&linked.rodata);
@@ -1248,6 +1342,9 @@ pub(super) fn compile_inner(
         if need_dso_handle {
             concorde_syms.entry("__dso_handle".to_string()).or_insert(dso_handle_vaddr);
         }
+        for k in (0..DSO_CALLS.len()).filter(|&k| dso_calls[k] && k != DSO_FINALIZE) {
+            concorde_syms.entry(DSO_CALLS[k].name.to_string()).or_insert(dso_call_vaddr(k));
+        }
         if need_musl_unwind_stubs {
             for name in &musl_unwind_linked_syms {
                 concorde_syms
@@ -1265,6 +1362,10 @@ pub(super) fn compile_inner(
             concorde_syms: &concorde_syms,
             got_slot_of: &got_slot_of,
         };
+        let (init, mut fini) = linked.loader_fns(&lay).map_err(CompileError::Other)?;
+        let numbered = linked.n_numbered_fini();
+        fini.splice(numbered..numbered, finalize);
+        loader_fns.extend(init.into_iter().chain(fini));
         let mut ext_text_buf = out[ext_text_off as usize..ext_text_off as usize + linked.text.len()].to_vec();
         let mut ext_rodata_buf = out[ext_rodata_off as usize..ext_rodata_off as usize + linked.rodata.len()].to_vec();
         let mut ext_data_buf = out[ext_data_off as usize..ext_data_off as usize + linked.data.len()].to_vec();
@@ -1282,6 +1383,7 @@ pub(super) fn compile_inner(
         }
         rels
     } else {
+        loader_fns.extend(finalize);
         Vec::new()
     };
 
@@ -1313,6 +1415,12 @@ pub(super) fn compile_inner(
     for &(slot_vaddr, target) in &linked_data_relatives {
         push_rela(out, &mut r_at, slot_vaddr, 0, rel_relative, target as i64);
     }
+    for (i, &target) in loader_fns.iter().enumerate() {
+        let at = lists_at + 8 * i as u64;
+        let sf = (data_off + at) as usize;
+        out[sf..sf + 8].copy_from_slice(&target.to_le_bytes());
+        push_rela(out, &mut r_at, data_vaddr + at, 0, rel_relative, target as i64);
+    }
     if need_dso_handle {
         let sf = data_off as usize + dso_handle_off as usize;
         out[sf..sf + 8].copy_from_slice(&dso_handle_vaddr.to_le_bytes());
@@ -1328,6 +1436,8 @@ pub(super) fn compile_inner(
                     Some(dso_handle_vaddr)
                 } else if need_musl_unwind_stubs && name.starts_with("_Unwind_") {
                     Some(unwind_stubs_vaddr + musl_unwind_stub_off(name))
+                } else if let Some(k) = dso_call(name) {
+                    Some(dso_call_vaddr(k))
                 } else {
                     live_exports.iter().find(|&&(n, _)| n == name.as_str()).map(|&(_, kind)| match kind {
                         DynExport::Func(fid) => code_vaddr + func_byte(fid),

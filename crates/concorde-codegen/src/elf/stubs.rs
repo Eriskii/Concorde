@@ -1,6 +1,6 @@
-//! ELF `_start` crt0, static-PIE self-relocation, and musl `_Unwind_*` stub machine-code emitters.
+//! ELF `_start` crt0, static-PIE self-relocation, musl `_Unwind_*` stub and glibc static-part machine-code emitters.
 
-use super::ElfKind;
+use super::{ElfArch, ElfKind};
 
 fn patch_adrp(base: u32, target_vm: u64, pc: u64) -> Result<u32, String> {
     let pg = ((target_vm >> 12) as i64).wrapping_sub((pc >> 12) as i64);
@@ -10,8 +10,142 @@ fn patch_adrp(base: u32, target_vm: u64, pc: u64) -> Result<u32, String> {
     Ok(base | (((pg & 3) as u32) << 29) | ((((pg >> 2) & 0x7FFFF) as u32) << 5))
 }
 
+/// The AArch64 instructions that put `target` into `reg`, at `pc`.
+fn aarch64_address(reg: u32, target: u64, pc: u64) -> Result<[u32; 2], String> {
+    Ok([patch_adrp(0x9000_0000 | reg, target, pc)?, 0x9100_0000 | reg << 5 | reg | ((target & 0xFFF) as u32) << 10])
+}
+
+/// The four bytes for `target` in an x86-64 instruction that ends at `next_pc`.
+fn x86_64_rel32(target: u64, next_pc: u64) -> Result<[u8; 4], String> {
+    let rel = (target as i64).wrapping_sub(next_pc as i64);
+    let rel = i32::try_from(rel).map_err(|_| format!("ELF stub: {target:#x} is out of reach of {next_pc:#x}"))?;
+    Ok(rel.to_le_bytes())
+}
+
+/// A small function that calls another one of glibc's with the image's `__dso_handle` as an additional argument.
+pub(super) struct DsoCall {
+    pub name: &'static str,
+    pub callee: &'static str,
+    /// The number of the argument that is `__dso_handle`, and of one that is 0.
+    dso_arg: usize,
+    zero_arg: Option<usize>,
+}
+
+/// What glibc has in `libc_nonshared.a`, a static library that is part of every program, and not in `libc.so.6`: these
+/// functions tell it which program or library a handler belongs to. The last one has no name in glibc: it is what a
+/// shared library runs when it is unloaded, so that its handlers are called then and not when their code is gone.
+pub(super) const DSO_CALLS: [DsoCall; 4] = [
+    DsoCall { name: "atexit", callee: "__cxa_atexit", dso_arg: 2, zero_arg: Some(1) },
+    DsoCall { name: "at_quick_exit", callee: "__cxa_at_quick_exit", dso_arg: 1, zero_arg: None },
+    DsoCall { name: "pthread_atfork", callee: "__register_atfork", dso_arg: 3, zero_arg: None },
+    DsoCall { name: "", callee: "__cxa_finalize", dso_arg: 0, zero_arg: None },
+];
+/// The place of the last one.
+pub(super) const DSO_FINALIZE: usize = 3;
+pub(super) const DSO_CALL_BYTES: usize = 32;
+
+/// The code of `call` at `at`. `got` is the slot with the address of its callee.
+pub(super) fn emit_dso_call(
+    arch: ElfArch,
+    call: &DsoCall,
+    at: u64,
+    dso_handle: u64,
+    got: u64,
+) -> Result<[u8; DSO_CALL_BYTES], String> {
+    let mut code: Vec<u8> = Vec::with_capacity(DSO_CALL_BYTES);
+    match arch {
+        ElfArch::Aarch64 => {
+            let mut w: Vec<u32> = call.zero_arg.iter().map(|&n| 0xD280_0000 | n as u32).collect(); // mov xN, #0
+            w.extend(aarch64_address(call.dso_arg as u32, dso_handle, at + 4 * w.len() as u64)?);
+            w.push(patch_adrp(0x9000_0010, got, at + 4 * w.len() as u64)?); // adrp x16, got
+            w.push(0xF940_0210 | (((got & 0xFFF) >> 3) as u32) << 10); // ldr x16, [x16, #:lo12:got]
+            w.push(0xD61F_0200); // br x16
+            w.resize(DSO_CALL_BYTES / 4, 0xD503_201F); // nop
+            code.extend(w.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        ElfArch::X86_64 => {
+            const ARGS: [u8; 4] = [7, 6, 2, 1]; // rdi, rsi, rdx, rcx
+            if let Some(n) = call.zero_arg {
+                code.extend([0x31, 0xC0 | ARGS[n] << 3 | ARGS[n]]); // xor reg, reg
+            }
+            code.extend([0x48, 0x8D, ARGS[call.dso_arg] << 3 | 5]); // lea reg, [rip + dso_handle]
+            code.extend(x86_64_rel32(dso_handle, at + code.len() as u64 + 4)?);
+            code.extend([0xFF, 0x25]); // jmp [rip + got]
+            code.extend(x86_64_rel32(got, at + code.len() as u64 + 4)?);
+            code.resize(DSO_CALL_BYTES, 0x90);
+        }
+    }
+    Ok(code.try_into().expect("a stub fits"))
+}
+
+pub(super) const RUN_INIT_BYTES: usize = 112;
+
+/// `init(argc, argv, envp)` for `__libc_start_main`: calls the functions whose addresses are at `from..to` with the same
+/// arguments. (glibc from 2.34 on does this itself for a program without an `init`; before, each program had its own.)
+pub(super) fn emit_run_init(arch: ElfArch, at: u64, from: u64, to: u64) -> Result<[u8; RUN_INIT_BYTES], String> {
+    let mut code: Vec<u8> = Vec::with_capacity(RUN_INIT_BYTES);
+    match arch {
+        ElfArch::Aarch64 => {
+            let ([a, b], [c, d]) = (aarch64_address(22, from, at + 32)?, aarch64_address(23, to, at + 40)?);
+            let mut w = vec![
+                0xA9BC_7BFD, // stp x29, x30, [sp, #-64]!
+                0x9100_03FD, // mov x29, sp
+                0xA901_53F3, // stp x19, x20, [sp, #16]
+                0xA902_5BF5, // stp x21, x22, [sp, #32]
+                0xF900_1BF7, // str x23, [sp, #48]
+                0xAA00_03F3, // mov x19, x0
+                0xAA01_03F4, // mov x20, x1
+                0xAA02_03F5, // mov x21, x2
+                a, b, c, d, // x22 = from, x23 = to
+                0xEB17_02DF, // 1: cmp x22, x23
+                0x5400_00E0, // b.eq 2f
+                0xF840_86D0, // ldr x16, [x22], #8
+                0xAA13_03E0, // mov x0, x19
+                0xAA14_03E1, // mov x1, x20
+                0xAA15_03E2, // mov x2, x21
+                0xD63F_0200, // blr x16
+                0x17FF_FFF9, // b 1b
+                0xF940_1BF7, // 2: ldr x23, [sp, #48]
+                0xA942_5BF5, // ldp x21, x22, [sp, #32]
+                0xA941_53F3, // ldp x19, x20, [sp, #16]
+                0xA8C4_7BFD, // ldp x29, x30, [sp], #64
+                0xD65F_03C0, // ret
+            ];
+            w.resize(RUN_INIT_BYTES / 4, 0xD503_201F); // nop
+            code.extend(w.iter().flat_map(|w: &u32| w.to_le_bytes()));
+        }
+        ElfArch::X86_64 => {
+            code.extend([0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56]); // push rbx, rbp, r12, r13, r14
+            code.extend([0x89, 0xFB, 0x48, 0x89, 0xF5, 0x49, 0x89, 0xD4]); // mov ebx, edi; mov rbp, rsi; mov r12, rdx
+            code.extend([0x4C, 0x8D, 0x2D]); // lea r13, [rip + from]
+            code.extend(x86_64_rel32(from, at + code.len() as u64 + 4)?);
+            code.extend([0x4C, 0x8D, 0x35]); // lea r14, [rip + to]
+            code.extend(x86_64_rel32(to, at + code.len() as u64 + 4)?);
+            code.extend([0x4D, 0x39, 0xF5, 0x74, 0x12]); // 1: cmp r13, r14; je 2f
+            code.extend([0x89, 0xDF, 0x48, 0x89, 0xEE, 0x4C, 0x89, 0xE2]); // mov edi, ebx; mov rsi, rbp; mov rdx, r12
+            code.extend([0x41, 0xFF, 0x55, 0x00]); // call [r13]
+            code.extend([0x49, 0x83, 0xC5, 0x08, 0xEB, 0xE9]); // add r13, 8; jmp 1b
+            code.extend([0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3]); // 2: pop r14, r13, r12, rbp, rbx; ret
+            code.resize(RUN_INIT_BYTES, 0x90);
+        }
+    }
+    Ok(code.try_into().expect("a stub fits"))
+}
+
 /// Emit the 64-byte (16-word) AArch64 `_start` CRT entry stub at `stub_vaddr` calling `__libc_start_main` via GOT.
-pub(super) fn emit_aarch64_start_stub(stub_vaddr: u64, main_vaddr: u64, lsm_got_vaddr: u64) -> Result<[u32; 16], String> {
+/// `init`: a function of the program that runs its constructors, if it has some.
+pub(super) fn emit_aarch64_start_stub(
+    stub_vaddr: u64,
+    main_vaddr: u64,
+    lsm_got_vaddr: u64,
+    init: Option<u64>,
+) -> Result<[u32; 16], String> {
+    if let Some(init) = init {
+        let mut w = emit_aarch64_start_stub(stub_vaddr + 4, main_vaddr, lsm_got_vaddr, None)?;
+        w.copy_within(7..14, 8); // (what follows `init` moves by one, which its addresses above account for)
+        w[6..8].copy_from_slice(&aarch64_address(3, init, stub_vaddr + 24)?);
+        return Ok(w);
+    }
     let adrp_main = patch_adrp(0x9000_0000, main_vaddr, stub_vaddr + 32)?;
     let add_main = 0x9100_0000 | (((main_vaddr & 0xFFF) as u32) << 10);
     let adrp_got = patch_adrp(0x9000_0010, lsm_got_vaddr, stub_vaddr + 40)?;
@@ -37,7 +171,13 @@ pub(super) fn emit_aarch64_start_stub(stub_vaddr: u64, main_vaddr: u64, lsm_got_
 }
 
 /// Emit the 64-byte x86_64 `_start` CRT entry stub at `stub_vaddr` calling `__libc_start_main` via GOT.
-pub(super) fn emit_x86_64_start_stub(stub_vaddr: u64, main_vaddr: u64, lsm_got_vaddr: u64) -> Result<[u8; 64], String> {
+/// `init`: as above.
+pub(super) fn emit_x86_64_start_stub(
+    stub_vaddr: u64,
+    main_vaddr: u64,
+    lsm_got_vaddr: u64,
+    init: Option<u64>,
+) -> Result<[u8; 64], String> {
     let mut b = [0x90u8; 64]; // padded with NOP
     let mut p = 0usize;
     let push = |b: &mut [u8; 64], p: &mut usize, s: &[u8]| {
@@ -51,7 +191,13 @@ pub(super) fn emit_x86_64_start_stub(stub_vaddr: u64, main_vaddr: u64, lsm_got_v
     push(&mut b, &mut p, &[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
     push(&mut b, &mut p, &[0x50]); // push rax (16B alignment)
     push(&mut b, &mut p, &[0x54]); // push rsp (stack_end = arg7)
-    push(&mut b, &mut p, &[0x31, 0xC9]); // xor ecx, ecx (init = NULL)
+    if let Some(init) = init {
+        push(&mut b, &mut p, &[0x48, 0x8D, 0x0D]); // lea rcx, [rip + rel32(init)]
+        let rel = x86_64_rel32(init, stub_vaddr + p as u64 + 4)?;
+        push(&mut b, &mut p, &rel);
+    } else {
+        push(&mut b, &mut p, &[0x31, 0xC9]); // xor ecx, ecx (init = NULL)
+    }
     push(&mut b, &mut p, &[0x45, 0x31, 0xC0]); // xor r8d, r8d (fini = NULL)
     // lea rdi, [rip + rel32(main)]
     push(&mut b, &mut p, &[0x48, 0x8D, 0x3D]);

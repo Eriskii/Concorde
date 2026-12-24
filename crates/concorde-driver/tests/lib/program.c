@@ -54,4 +54,20 @@ u64 c_total(u64 n) {
     RS_TOTAL += n + c_text(RS_NAMES[n % 2].text);
     return was;
 }
+
+// What runs before `main` and after it, in the order of the numbers; `order` keeps the first part, the rest prints.
+long write(int, const void *, u64);
+int atexit(void (*)(void));
+static int order, n_args;
+static void say(const char *s) { write(1, s, c_text(s)); }
+__attribute__((constructor)) static void start(int argc) { order = order * 10 + 3, n_args = argc; }
+__attribute__((constructor(300))) static void start_300(void) { order = order * 10 + 2; }
+__attribute__((constructor(200))) static void start_200(void) { order = order * 10 + 1; }
+__attribute__((destructor)) static void end(void) { say("C: end\n"); }
+__attribute__((destructor(200))) static void end_200(void) { say("C: end, 200\n"); }
+static void at_exit(void) { say("C: at exit\n"); }
+// One call as such and one through a pointer.
+static int (*volatile by_pointer)(void (*)(void)) = atexit;
+int c_started(void) { return atexit(at_exit) + by_pointer(at_exit) + order * 10 + n_args; }
+
 int c_aligned(void) { return ((u64)__builtin_frame_address(0) & 15) == 0; }

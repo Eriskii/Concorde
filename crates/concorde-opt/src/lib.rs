@@ -634,7 +634,6 @@ where
 
     // Stage 5: Parallel native backend (ARM64 Mach-O/ELF or x86_64 SysV AMD64 ELF).
     let t_back = Instant::now();
-    check::backend(m, &fns);
     let mut native: Vec<Option<NativeFn>> = vec![None; n_funcs];
     let native_cnt = AtomicUsize::new(0);
     let fns_ref: &[Option<SsaFn>] = &fns;
@@ -662,15 +661,6 @@ where
             }
         };
         if let Some(nf) = compiled {
-            let arm = match target {
-                OptTarget::Arm64Macos => Some(emit_a64::A64Target::Macos),
-                OptTarget::Arm64Linux if cfg.elf_lib => Some(emit_a64::A64Target::LinuxLib),
-                OptTarget::Arm64Linux => Some(emit_a64::A64Target::Linux),
-                OptTarget::X86_64Linux | OptTarget::X86_64Macos => None,
-            };
-            if let Some(arm) = arm {
-                check::machine(f, &nf, &runcheck::Promises::none(), &emit_a64::STAGES, |n| emit_a64::compile_stages(f, arm, n));
-            }
             native_cnt.fetch_add(1, Ordering::Relaxed);
             // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
             unsafe {
@@ -678,12 +668,25 @@ where
             }
         }
     });
-    check::finish_backend();
     stats.native_fns = native_cnt.load(Ordering::Relaxed);
     stats.fallback_fns = n_funcs.saturating_sub(stats.native_fns);
     stats.backend_ms = t_back.elapsed().as_secs_f64() * 1000.0;
     timing::phase("5 back end", t_back);
     timing::report();
+    let arm = match target {
+        OptTarget::Arm64Macos => Some(emit_a64::A64Target::Macos),
+        OptTarget::Arm64Linux if cfg.elf_lib => Some(emit_a64::A64Target::LinuxLib),
+        OptTarget::Arm64Linux => Some(emit_a64::A64Target::Linux),
+        OptTarget::X86_64Linux | OptTarget::X86_64Macos => None,
+    };
+    if let Some(arm) = arm {
+        check::machine_code(m, &fns, &native, &check::Backend {
+            stages: &emit_a64::STAGES,
+            up_to: &|f, n| emit_a64::compile_stages(f, arm, n),
+            of: &|_, _| runcheck::Kept::default(),
+            own: &|_| runcheck::Kept::default(),
+        });
+    }
 
     // Release 100k+ `SsaFn` heap graphs in parallel across `shared_pool()` instead of serially on the main thread!
     if n_funcs >= 256 {

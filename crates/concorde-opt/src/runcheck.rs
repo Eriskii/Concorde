@@ -1696,7 +1696,42 @@ pub struct Ran {
 
 /// Runs `before` and `after` on the made-up inputs `inputs`. The first difference, if there is one.
 pub fn differs(world: &World, before: &SsaFn, after: &SsaFn, inputs: Range<u64>, ran: &mut Ran) -> Option<String> {
-    against(world, before, inputs, ran, false, |m| m.run(after, None))
+    against(world, world, before, inputs, ran, false, |m| m.run(after, None))
+}
+
+/// The same for a step that changes many functions at once, and where they get arguments or put results: `before` calls
+/// the functions of `old`, `after` those of `new`. (These two have equal [`signature`]s.)
+pub fn differs_between(
+    (old, before): (&World, &SsaFn),
+    (new, after): (&World, &SsaFn),
+    inputs: Range<u64>,
+    ran: &mut Ran,
+) -> Option<String> {
+    against(old, new, before, inputs, ran, false, |m| m.run(after, None))
+}
+
+/// Where `f`, a function of `world`, gets its arguments and leaves its results.
+pub fn signature(world: &World, f: &SsaFn) -> [Vec<(AbiReg, Ty)>; 2] {
+    let params = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|i| match *i {
+        Inst::Param { reg, ty, .. } => Some((reg, ty)),
+        _ => None,
+    });
+    let params = params.collect();
+    let mut f = f;
+    // (What a function returns that ends in a call of another one, that one knows.)
+    for _ in 0..8 {
+        if let Some(vs) = f.blocks.iter().find_map(|b| if let Terminator::Ret(vs) = &b.term { Some(vs) } else { None })
+        {
+            return [params, vs.iter().map(|v| (v.0, v.1)).collect()];
+        }
+        let next = f.blocks.iter().find_map(|b| match b.term {
+            Terminator::TailCall { target: CallTarget::Direct(g), .. } => world.fns.get(g as usize)?.as_ref(),
+            _ => None,
+        });
+        let Some(g) = next else { break };
+        f = g;
+    }
+    [params, vec![]]
 }
 
 /// The same with the ARM64 machine code made from `f`.
@@ -1708,11 +1743,12 @@ pub fn code_differs(
     inputs: Range<u64>,
     ran: &mut Ran,
 ) -> Option<String> {
-    against(world, f, inputs, ran, true, |m| m.run_a64(f, code, promises))
+    against(world, world, f, inputs, ran, true, |m| m.run_a64(f, code, promises))
 }
 
 fn against(
     world: &World,
+    world_after: &World,
     before: &SsaFn,
     mut inputs: Range<u64>,
     ran: &mut Ran,
@@ -1725,7 +1761,7 @@ fn against(
         let mut a = Machine::new(world, seed, given, &words, FUEL);
         a.plain = code;
         let want = a.run(before, None).ok()?;
-        let mut b = Machine::new(world, seed, given, &words, 8 * (FUEL - a.fuel) + 4000);
+        let mut b = Machine::new(world_after, seed, given, &words, 8 * (FUEL - a.fuel) + 4000);
         if code {
             b.plain = true;
             b.shapes = a.events.iter().map(|e| e.regs.clone()).collect();
@@ -2135,5 +2171,41 @@ mod tests {
         };
         let w = World::default();
         assert!(differs(&w, &build(false), &build(true), 0..24, &mut Ran::default()).is_some());
+    }
+
+    /// `f(x) = g(x) + 1`, where `g` returns `x + 5` in another register than before.
+    #[test]
+    fn callers_and_callees_change_together() {
+        let f = |from: u8| {
+            let mut f = unary(Ty::I64, IntBinOp::Add, 1);
+            let (x, sum) = (f.new_val(Ty::I64), f.new_val(Ty::I64));
+            let [param, _] = &f.blocks[0].insts[..] else { panic!() };
+            f.blocks[0].insts = vec![
+                param.clone(),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, Val(0))],
+                    rets: vec![(AbiReg::Gpr(from), Ty::I64, x)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::IntBinImm { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: x, imm: 1 },
+            ];
+            f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+            f
+        };
+        let g = |to: u8| {
+            let mut g = unary(Ty::I64, IntBinOp::Add, 5);
+            g.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(to), Ty::I64, Val(1))]);
+            g
+        };
+        let world = |from: u8, to: u8| World { fns: vec![Some(f(from)), Some(g(to))], ..World::default() };
+        let (old, new, forgotten) = (world(0, 0), world(3, 3), world(0, 3));
+        let (a, b, c) = (f(0), f(3), f(0));
+        let differs = |new, after| differs_between((&old, &a), (new, after), 0..8, &mut Ran::default());
+        assert_eq!(differs(&new, &b), None);
+        assert!(differs(&forgotten, &c).is_some());
+        assert_eq!(signature(&old, &a), signature(&new, &b));
+        assert_ne!(signature(&old, &g(0)), signature(&new, &g(3)));
     }
 }

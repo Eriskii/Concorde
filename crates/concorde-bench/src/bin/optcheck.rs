@@ -23,6 +23,7 @@ struct Part {
 }
 
 fn main() {
+    only_args(&["--concorde", "--modes", "--targets", "--sets", "--seeds", "--jobs"]);
     let (root, path) = (root(), tool_path());
     let out = root.join("target/optcheck");
     std::fs::create_dir_all(&out).expect("the output directory");

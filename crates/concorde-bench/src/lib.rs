@@ -33,6 +33,18 @@ pub fn arg(name: &str, default: &str) -> String {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned()).unwrap_or_else(|| default.to_string())
 }
 
+/// Ends the program unless the command line holds only `--name value` pairs with these names: a slip (or `--help`) must
+/// not start a long run with the defaults.
+pub fn only_args(names: &[&str]) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let bad = args.chunks(2).find(|c| c.len() < 2 || !names.contains(&c[0].as_str()));
+    if let Some(c) = bad {
+        let what = if c[0] == "--help" { String::new() } else { format!("cannot use `{}`\n", c.join(" ")) };
+        eprintln!("{what}options, each with a value: {}", names.join(" "));
+        std::process::exit(2);
+    }
+}
+
 pub fn has(name: &str) -> bool {
     std::env::args().any(|a| a == name)
 }

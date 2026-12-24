@@ -631,6 +631,9 @@ where
                 gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
             }
         }
+        if cfg.vectorize && cfg.opt_mode >= 2 && !f.is_cold {
+            vectorize::run_straight(f, cfg.target);
+        }
         if !bisect.skip_layout {
             layout::order_blocks_with_cold(f, cold_fns_ref, imports_ref);
         }

@@ -6,7 +6,10 @@ pub mod emit;
 pub mod expr;
 mod halves;
 pub mod legal;
+mod slp;
 pub mod target;
+
+pub use slp::run as run_straight;
 
 use crate::ir::{BlockId, DomTree, SsaFn};
 use crate::loops::LoopForest;

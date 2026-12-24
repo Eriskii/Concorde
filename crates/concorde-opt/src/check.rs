@@ -59,6 +59,7 @@ fn switches() -> &'static Switches {
 /// Runs one pass on `f`, or, when a switch turns it off, returns `R::default()` (nothing changed).
 #[inline]
 pub fn pass<R: Default>(f: &mut SsaFn, name: &'static str, run: impl FnOnce(&mut SsaFn) -> R) -> R {
+    let _t = crate::timing::scope(name);
     let s = switches();
     if s.any { checked(s, f, name, run) } else { run(f) }
 }

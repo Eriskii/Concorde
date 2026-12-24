@@ -472,6 +472,7 @@ fn for_each_vreg_mut(inst: &mut MInst, mut f: impl FnMut(&mut VReg)) {
 
 /// Computes exact per-block bitset liveness (`live_in`, `live_out`) for `mf`.
 fn compute_liveness(mf: &MFunc, n_vregs: usize, n_words: usize) -> (Vec<u64>, Vec<u64>) {
+    let _t = crate::timing::scope("analysis: liveness");
     let n_blocks = mf.blocks.len();
     let mut use_sets = vec![0u64; n_blocks * n_words];
     let mut def_sets = vec![0u64; n_blocks * n_words];

@@ -350,6 +350,7 @@ fn for_each_phys_def(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
 
 /// Computes exact per-block bitset liveness (`live_in`, `live_out`) for virtual registers in `mf`.
 fn compute_liveness(mf: &X64Func, n_vregs: usize, n_words: usize) -> (Vec<u64>, Vec<u64>) {
+    let _t = crate::timing::scope("analysis: liveness");
     let n_blocks = mf.blocks.len();
     let mut use_sets = vec![0u64; n_blocks * n_words];
     let mut def_sets = vec![0u64; n_blocks * n_words];

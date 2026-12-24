@@ -20,19 +20,27 @@ pub mod target;
 use concorde_codegen::ir::{NativeCallSite, NativeFn, NativeReloc, NativeUnwind};
 
 use crate::ir::SsaFn;
+use crate::timing::scope;
 use mir::{X64CompiledFn, X64Reloc};
 pub use target::{X64Features, X64Target};
 
 /// Compiles one optimized `SsaFn` to raw [`X64CompiledFn`] bytes (`None` -> seamless fallback to stencils).
 pub fn compile_fn_raw(f: &SsaFn, t: &X64Target) -> Option<X64CompiledFn> {
+    let time = scope("x64.isel");
     let mut mf = isel::select_fn(f, t)?;
+    drop(time);
     check::after("isel", &f.name, &mf, false);
+    let time = scope("x64.regalloc");
     if !regalloc::allocate(&mut mf) {
         return None;
     }
+    drop(time);
     check::after("regalloc", &f.name, &mf, true);
+    let time = scope("x64.peep");
     peep::run(&mut mf);
+    drop(time);
     check::after("peep", &f.name, &mf, true);
+    let _time = scope("x64.emit");
     emit::emit_fn(&mf)
 }
 

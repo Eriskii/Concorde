@@ -1022,6 +1022,7 @@ impl SsaFn {
 
     /// Computes predecessor lists (including `Call` landing pad edges, deduplicated per block).
     pub fn preds(&self) -> Vec<Vec<BlockId>> {
+        let _t = crate::timing::scope("analysis: predecessors");
         let n = self.blocks.len();
         let mut out = vec![Vec::<BlockId>::new(); n];
         for (bi, b) in self.blocks.iter().enumerate() {
@@ -1038,6 +1039,7 @@ impl SsaFn {
 
     /// Computes reachable blocks in Reverse Post-Order starting from `BlockId::ENTRY`.
     pub fn rpo(&self) -> Vec<BlockId> {
+        let _t = crate::timing::scope("analysis: block order");
         let n = self.blocks.len();
         if n == 0 {
             return Vec::new();
@@ -1246,6 +1248,7 @@ impl DomTree {
     /// Computes both the Cooper-Harvey-Kennedy dominator tree and CFG predecessors in one pass
     /// (avoiding duplicate `f.preds()` scans across `mem2reg`, `gvn`, `mem_opt`, and `loop_opt`).
     pub fn compute_with_preds(f: &SsaFn) -> (Self, Vec<Vec<BlockId>>) {
+        let _t = crate::timing::scope("analysis: dominators");
         let n = f.blocks.len();
         let rpo = f.rpo();
         let mut rpo_idx = vec![u32::MAX; n];
@@ -1339,6 +1342,7 @@ impl DomTree {
 
     /// Computes dominance frontiers reusing precomputed `preds` with zero hash-set allocations.
     pub fn frontiers_with_preds(&self, n: usize, preds: &[Vec<BlockId>]) -> Vec<Vec<BlockId>> {
+        let _t = crate::timing::scope("analysis: frontiers");
         let mut df: Vec<Vec<BlockId>> = vec![Vec::new(); n];
         let mut last_stamp = vec![u32::MAX; n];
         for &b in &self.rpo {

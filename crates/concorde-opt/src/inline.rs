@@ -1502,6 +1502,7 @@ fn run_with_budget(
                 Some(f) => f,
                 None => return,
             };
+            let _t = crate::timing::function("inline", caller);
             if caller.is_cold
                 || caller.blocks.is_empty()
                 || (budget.is_round2 && is_cold_diag_caller_name(&caller.name))

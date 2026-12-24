@@ -21,6 +21,13 @@ pub fn stage(f: &SsaFn, what: &str) {
     }
 }
 
+/// [`stage`] for every function of the module.
+pub fn all(fns: &[Option<SsaFn>], what: &str) {
+    if wanted().is_some() {
+        fns.iter().flatten().for_each(|f| stage(f, what));
+    }
+}
+
 /// The whole function as text: one block per paragraph, `vN` for values, `sN` for slots.
 pub fn text(f: &SsaFn) -> String {
     let mut o = format!("fn {} ({})\n", f.func_id, f.name);

@@ -273,6 +273,7 @@ where
         }
     });
     stats.lifted_fns = lifted_cnt.load(Ordering::Relaxed);
+    dump::all(&fns, "lift");
     stats.lift_ms = t_lift.elapsed().as_secs_f64() * 1000.0;
     // Reuse `LiftView`'s precomputed `fn_ranges` across `ReadOnlyData`, `inline`, and `layout` (saving 5-6 full
     // scans of `m.ops`), while immediately releasing the immutable borrow on `m`!
@@ -432,6 +433,7 @@ where
         }
     }
     stats.inline_ms = t_inl.elapsed().as_secs_f64() * 1000.0;
+    dump::all(&fns, "inline");
 
     // Finalize full `FnAttrs` (including interprocedural `no_capture` + `sret_copy` at `-O2`+) & prune dead lpads!
     if !bisect.skip_attrs {
@@ -549,6 +551,7 @@ where
                     post_mem_ch |= gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
                 }
             }
+            dump::stage(f, "before loop_opt");
             let mut ls_changed = false;
             if !bisect.skip_loop_opt && cfg.opt_mode >= 2 {
                 let ls = loop_opt::run_with_attrs(f, &cfg, fn_attrs_opt);
@@ -556,6 +559,7 @@ where
                 vec_cnt.fetch_add(ls.vectorized_loops, Ordering::Relaxed);
                 bce_cnt.fetch_add(ls.bce_removed, Ordering::Relaxed);
                 tce_cnt.fetch_add(ls.tce_applied, Ordering::Relaxed);
+                dump::stage(f, "after loop_opt");
             }
             let post_gvn_ch = mem_ch || post_mem_ch || ls_changed;
             ch |= post_gvn_ch;
@@ -584,6 +588,7 @@ where
     stats.tce_applied = tce_cnt.load(Ordering::Relaxed);
     stats.mid_opt_ms = t_mid.elapsed().as_secs_f64() * 1000.0;
 
+    dump::all(&fns, "final");
     // Stage 3.5: Optional post-mid-end hook (Wave 65 SOTA superoptimizer directly on native `SsaFn`s).
     post_mid_hook(&mut fns, &cfg);
 

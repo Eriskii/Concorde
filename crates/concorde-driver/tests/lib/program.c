@@ -10,6 +10,9 @@ u16 rs_u16(u16);
 u64 rs_mix(u64, u64);
 float rs_float(double, float);
 u64 rs_nested(unsigned);
+struct name { const char *text; u64 size; };
+extern const struct name RS_NAMES[2];
+extern u64 RS_TOTAL;
 
 // Widened, the arguments and results of 8 and 16 bits show any wrong bit above them.
 long c_small(u8 a, i8 b, u16 c, i16 d, _Bool e) {
@@ -46,4 +49,9 @@ int c_text(const char *s) {
     return n;
 }
 u64 c_nested(unsigned depth) { return rs_nested(depth) ^ depth; }
+u64 c_total(u64 n) {
+    u64 was = RS_TOTAL;
+    RS_TOTAL += n + c_text(RS_NAMES[n % 2].text);
+    return was;
+}
 int c_aligned(void) { return ((u64)__builtin_frame_address(0) & 15) == 0; }

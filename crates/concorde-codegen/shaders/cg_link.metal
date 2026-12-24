@@ -223,7 +223,8 @@ kernel void cg_reloc(
 // Kind 0 (`R_ABS`): little-endian u32 = L[LF_TEXT_OFF] + 4 * off(x) at L[LF_RO_OFF] + pos;
 // Kind 1 (`R_DIFF`): 4 * (off(x) - off(y)) as a uleb128 of exactly `width` bytes at L[LF_RO_OFF] + pos;
 // Kind 2 (`R_SYM`): as `R_ABS` at L[LF_LE_OFF] + pos;
-// Kind 3 (`R_EXPORT`): L[LF_TEXT_OFF] + 4 * off(x) as a uleb128 of exactly `width` bytes at L[LF_LE_OFF] + pos.
+// Kind 3 (`R_EXPORT`): L[LF_TEXT_OFF] + 4 * off(x) as a uleb128 of exactly `width` bytes at L[LF_LE_OFF] + pos;
+// Kind 4 (`R_EXPORT_DATA`): as `R_EXPORT`, the image offset of byte x of the data.
 // Byte stores (records are byte-aligned; no two write the same byte). Loops bounded by 4 and 8.
 kernel void cg_unwind(
     device const uint4* rec    [[buffer(0)]],
@@ -239,7 +240,7 @@ kernel void cg_unwind(
     uint4 r = rec[gid];
     uint kind = r.y & 0xFFu;
     ulong ox = (r.z < n.y) ? ulong(op_off[r.z]) : ulong(total[0]);
-    ulong dest = L[(kind == 2u || kind == 3u) ? LF_LE_OFF : LF_RO_OFF] + ulong(r.x);
+    ulong dest = L[(kind >= 2u) ? LF_LE_OFF : LF_RO_OFF] + ulong(r.x);
     if (kind == 0u || kind == 2u) {
         uint v = uint(L[LF_TEXT_OFF] + 4ul * ox);
         for (uint i = 0u; i < 4u; i++) {
@@ -250,6 +251,8 @@ kernel void cg_unwind(
         if (kind == 1u) {
             ulong oy = (r.w < n.y) ? ulong(op_off[r.w]) : ulong(total[0]);
             v = 4ul * (ox - oy);
+        } else if (kind == 4u) {
+            v = L[LF_DATA_VM] - L[LF_TEXT_VM] + L[LF_TEXT_OFF] + ulong(r.z);
         } else {
             v = L[LF_TEXT_OFF] + 4ul * ox;
         }

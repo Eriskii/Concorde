@@ -17,9 +17,17 @@ unsafe extern "C" {
     fn c_nested(depth: u32) -> u64;
     /// Whether the stack is aligned as C code expects.
     fn c_aligned() -> c_int;
+    /// Adds `n` and the length of a name to `RS_TOTAL`, and gives what it was.
+    fn c_total(n: u64) -> u64;
 }
 
 thread_local!(static CALLS: Cell<u64> = const { Cell::new(0) });
+
+/// Statics that the C code reads and writes.
+#[unsafe(no_mangle)]
+pub static RS_NAMES: [&std::ffi::CStr; 2] = [c"one", c"three"];
+#[unsafe(no_mangle)]
+pub static RS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(40);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rs_small(a: u8, b: i8, c: u16, d: i16) -> i8 {
@@ -66,6 +74,8 @@ fn work(seed: u32) -> String {
 }
 
 fn main() {
+    let before = unsafe { [c_total(2), c_total(5)] };
+    println!("total {before:?} {RS_TOTAL:?}");
     for seed in 0..6 {
         println!("{}", work(seed));
     }

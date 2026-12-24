@@ -1772,6 +1772,29 @@ pub fn allocate(mf: &mut MFunc) -> Option<()> {
     Some(())
 }
 
+/// Instead of [`allocate`], for `check.rs`: every value has a place of its own on the stack. Slow code, but if it is
+/// wrong too, the allocator is not to blame.
+pub(crate) fn on_stack(mf: &mut MFunc) {
+    let mut end = mf.out_args.next_multiple_of(8);
+    let mut place = |size: u32, align: u32| {
+        let off = end.next_multiple_of(align.max(1));
+        end = off + size;
+        off
+    };
+    mf.slot_offs =
+        mf.slots.iter().map(|&(size, align, dead)| if dead || size == 0 { 0 } else { place(size, align) }).collect();
+    let alloc: Vec<_> = mf.vreg_class.iter().map(|_| Some(Loc::Spill(place(16, 16) as i32))).collect();
+    mf.local_bytes = end.next_multiple_of(16);
+    mf.frame_bytes = mf.local_bytes;
+    (mf.saved_gpr_mask, mf.saved_fpr_mask) = (0, 0);
+    (mf.has_fp_lr, mf.frameless) = (true, false);
+    for blk in &mut mf.blocks {
+        for inst in std::mem::take(&mut blk.insts) {
+            rewrite_inst(inst, &alloc, &mf.vreg_class, &mut blk.insts);
+        }
+    }
+}
+
 fn propagate_hint(hints: &mut [u8], a: VReg, b: VReg) {
     if a.is_phys() && !b.is_phys() {
         let bi = b.index();

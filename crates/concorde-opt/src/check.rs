@@ -5,7 +5,8 @@
 //!   with the pass that broke it, and the build ends with status 101.
 //! - `CONCORDE_OPT_RUN=1`: every function runs on made-up inputs before and after every pass that changed it, and must
 //!   do the same ([`crate::runcheck`]); the first difference of each function is printed, and the build ends with status
-//!   101. A range (`CONCORDE_OPT_RUN=24..48`) picks other inputs; `=1` is `0..24`.
+//!   101. A range (`CONCORDE_OPT_RUN=24..48`) picks other inputs; `=1` is `0..24`. Then the ARM64 machine code of every
+//!   function runs on the same inputs, and must do what the function does; the stage that breaks it is named.
 //! - `CONCORDE_OPT_FN=lo..hi` (or one id): only these functions are optimized. The others are lifted and compiled as
 //!   they came.
 //! - `CONCORDE_OPT_STEPS=n`: only the first `n` passes run on the last function `CONCORDE_OPT_FN` names. A function's
@@ -20,10 +21,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use concorde_codegen::ir::ModuleBuf;
+use concorde_codegen::ir::{ModuleBuf, NativeFn};
 use concorde_cpu::shared_pool;
 
-use crate::runcheck::{Ran, World, differs};
+use crate::runcheck::{Kept, Promises, Ran, World, code_differs, differs};
 use crate::ir::SsaFn;
 
 struct Switches {
@@ -46,6 +47,8 @@ struct Switches {
 }
 
 static WORLD: OnceLock<World> = OnceLock::new();
+/// The same with the functions as the backend gets them.
+static BACKEND: OnceLock<World> = OnceLock::new();
 /// Comparisons no input could be used for, and the others.
 static COMPARED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// The blocks of the compared functions: those that ran, all.
@@ -233,6 +236,76 @@ pub(crate) fn finish(fns: &[Option<SsaFn>]) {
     }
     let n = s.broken.load(Ordering::Relaxed);
     if n > 0 && !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!("[opt] {n} broken function(s)");
+        std::process::exit(101);
+    }
+}
+
+/// Before the backend: machine code calls functions as they are now.
+pub(crate) fn backend(m: &ModuleBuf, fns: &[Option<SsaFn>]) {
+    if switches().run.is_some() {
+        for n in COMPARED.iter().chain(&BLOCKS) {
+            n.store(0, Ordering::Relaxed);
+        }
+        BACKEND.get_or_init(|| World::new(m, fns.to_vec()));
+    }
+}
+
+/// Compares the machine code of `f` with `f`. `with` makes the code with only the first stages of the backend.
+#[inline]
+pub(crate) fn machine(
+    f: &SsaFn,
+    code: &NativeFn,
+    promises: &Promises,
+    names: &[&str],
+    with: impl Fn(usize) -> Option<NativeFn>,
+) {
+    let s = switches();
+    if let (Some((lo, hi)), Some(world)) = (s.run, BACKEND.get())
+        && named(s, f.func_id)
+    {
+        let inputs = lo as u64..hi as u64;
+        let mut ran = Ran::default();
+        let e = code_differs(world, f, code, promises, inputs.clone(), &mut ran);
+        COMPARED[(ran.inputs > 0) as usize].fetch_add(1, Ordering::Relaxed);
+        BLOCKS[0].fetch_add(ran.blocks.iter().filter(|b| **b).count(), Ordering::Relaxed);
+        BLOCKS[1].fetch_add(f.blocks.len(), Ordering::Relaxed);
+        if let Some(mut e) = e {
+            let mut by = "the backend";
+            for (n, name) in names.iter().enumerate() {
+                // (What its callers count on was read off the finished code.)
+                let promises = Promises { of: promises.of, own: Kept::default() };
+                let differs = |c: NativeFn| code_differs(world, f, &c, &promises, inputs.clone(), &mut Ran::default());
+                if let Some(first) = with(n).and_then(differs) {
+                    (e, by) = (first, name);
+                    break;
+                }
+            }
+            report(s, f, by, &e);
+        }
+    }
+}
+
+/// Ends the build if machine code differs from its function.
+pub(crate) fn finish_backend() {
+    let s = switches();
+    if s.run.is_none() {
+        return;
+    }
+    let [no, yes] = [0, 1].map(|k| COMPARED[k].load(Ordering::Relaxed));
+    let [reached, all] = [0, 1].map(|k| BLOCKS[k].load(Ordering::Relaxed));
+    eprintln!(
+        "[opt] compared the machine code of {yes} functions, {no} more on no usable input; {}% of their blocks ran",
+        100 * reached / all.max(1)
+    );
+    let unknown = crate::runcheck::unknown_words();
+    if !unknown.is_empty() {
+        let n: usize = unknown.iter().map(|x| x.1).sum();
+        let some: Vec<_> = unknown.iter().take(8).map(|x| format!("{:#010x} ({})", x.0, x.1)).collect();
+        eprintln!("[opt] {n} runs ended at instructions runcheck does not know: {}", some.join(", "));
+    }
+    let n = s.broken.load(Ordering::Relaxed);
+    if n > 0 {
         eprintln!("[opt] {n} broken function(s)");
         std::process::exit(101);
     }

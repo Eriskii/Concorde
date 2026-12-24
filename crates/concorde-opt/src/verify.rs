@@ -1,7 +1,7 @@
 //! The rules every `SsaFn` obeys between passes ([`SsaFn::verify`](crate::SsaFn::verify)), beyond ids being in range:
 //!
-//! - every use is dominated by its definition, landing pads included: a call that can unwind leaves its block in the
-//!   middle, so what the block defines after the call (its results too) is not there in the landing pad;
+//! - a call that can unwind is the last instruction of its block (`SsaFn::cut_after_unwinding_calls`);
+//! - every use is dominated by its definition, landing pads included: a call's results are not there in its landing pad;
 //! - a phi has exactly one argument for each predecessor and none for other blocks that can run;
 //! - every operand has the type its instruction reads, and sits in the register class its ABI location names;
 //! - slot accesses stay inside a live slot; stack arguments fit `out_args`.
@@ -219,6 +219,9 @@ pub(crate) fn check(f: &SsaFn, whole: bool) -> Result<(), String> {
             }
             if let Err(e) = types(f, inst) {
                 return err(e);
+            }
+            if whole && unwinds(inst).is_some() && i + 1 < b.insts.len() {
+                return err("a call that can unwind inside a block".into());
             }
             p += unwinds(inst).is_some() as u32;
         }
@@ -486,5 +489,120 @@ fn term_types(f: &SsaFn, t: &Terminator) -> Result<(), String> {
             abi(f, args, None)
         }
         Terminator::Jump(_) | Terminator::Trap | Terminator::Unreachable => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(lpad: Option<BlockId>, rets: Vec<(AbiReg, Ty, Val)>) -> Inst {
+        Inst::Call(Box::new(CallInfo { target: CallTarget::Ext(0), args: vec![], rets, lpad, lpad_catch: false }))
+    }
+
+    fn broken(f: &SsaFn, by: &str) {
+        let e = f.verify().expect_err("a broken function");
+        assert!(e.contains(by), "{e}");
+    }
+
+    /// `slot = 1; call; slot = 2; call`, both with a landing pad that returns the slot.
+    fn flag() -> SsaFn {
+        let mut f = SsaFn::new(0, "flag".into());
+        let (b0, pad) = (f.new_block(), f.new_block());
+        let slot = f.new_slot(8, 8, 0);
+        let (one, two, seen) = (f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64));
+        f.blocks[0].insts = vec![
+            Inst::Const { dst: one, ty: Ty::I64, val: 1 },
+            Inst::Const { dst: two, ty: Ty::I64, val: 2 },
+            Inst::SlotStore { ty: Ty::I64, slot, off: 0, val: one },
+            call(Some(pad), vec![]),
+            Inst::SlotStore { ty: Ty::I64, slot, off: 0, val: two },
+            call(Some(pad), vec![]),
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![]);
+        f.blocks[pad.index()].insts = vec![Inst::SlotLoad { dst: seen, ty: Ty::I64, slot, off: 0 }];
+        f.blocks[pad.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, seen)]);
+        f
+    }
+
+    #[test]
+    fn a_landing_pad_sees_what_was_there_at_its_call() {
+        let mut f = flag();
+        broken(&f, "inside a block");
+        f.cut_after_unwinding_calls();
+        f.verify().expect("cut");
+        assert_eq!(crate::mem2reg::run(&mut f), 1);
+        f.verify().expect("promoted");
+        // Not one value for both calls: 1 from the first, 2 from the second.
+        let phi = &f.blocks[1].phis[0];
+        let mut from: Vec<u32> = phi.args.iter().map(|a| a.1.0).collect();
+        from.sort_unstable();
+        assert_eq!(from, [0, 1], "{phi:?}");
+    }
+
+    #[test]
+    fn cutting_keeps_phi_arguments_with_their_edges() {
+        let mut f = SsaFn::new(0, "cut".into());
+        let (b0, pad, end) = (f.new_block(), f.new_block(), f.new_block());
+        let (a, r, p, q) = (f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64));
+        f.blocks[0].insts = vec![
+            Inst::Const { dst: a, ty: Ty::I64, val: 7 },
+            call(Some(pad), vec![(AbiReg::Gpr(0), Ty::I64, r)]),
+            call(Some(pad), vec![]),
+            call(None, vec![]),
+        ];
+        f.blocks[0].term = Terminator::Jump(end);
+        f.blocks[pad.index()].phis = vec![Phi { dst: p, ty: Ty::I64, args: vec![(b0, a)] }];
+        f.blocks[pad.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, p)]);
+        f.blocks[end.index()].phis = vec![Phi { dst: q, ty: Ty::I64, args: vec![(b0, r)] }];
+        f.blocks[end.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, q)]);
+        f.cut_after_unwinding_calls();
+        f.verify().expect("cut");
+        assert_eq!(f.blocks.len(), 5);
+        assert_eq!(f.blocks[pad.index()].phis[0].args.len(), 2);
+        assert_eq!(f.blocks[end.index()].phis[0].args, [(BlockId(4), r)]);
+    }
+
+    #[test]
+    fn rules() {
+        // A call's result is not there in its landing pad.
+        let mut f = SsaFn::new(0, "f".into());
+        let (_, pad) = (f.new_block(), f.new_block());
+        let r = f.new_val(Ty::I64);
+        f.blocks[0].insts = vec![call(Some(pad), vec![(AbiReg::Gpr(0), Ty::I64, r)])];
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+        f.blocks[pad.index()].term = Terminator::Ret(vec![]);
+        f.verify().expect("the result on the way on");
+        f.blocks[pad.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+        broken(&f, "does not reach");
+
+        // Types, phi arguments, slot bounds.
+        let mut f = SsaFn::new(0, "f".into());
+        let (b0, b1) = (f.new_block(), f.new_block());
+        let slot = f.new_slot(8, 8, 0);
+        let (a, b, p) = (f.new_val(Ty::I32), f.new_val(Ty::I64), f.new_val(Ty::I64));
+        f.blocks[0].insts =
+            vec![Inst::Const { dst: a, ty: Ty::I32, val: 1 }, Inst::Const { dst: b, ty: Ty::I64, val: 1 }];
+        f.blocks[0].term = Terminator::Jump(b1);
+        f.blocks[1].phis = vec![Phi { dst: p, ty: Ty::I64, args: vec![(b0, b)] }];
+        f.blocks[1].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, p)]);
+        f.verify().expect("fine");
+        let good = f.clone();
+        f.blocks[1].phis[0].args[0].1 = a;
+        broken(&f, "with argument");
+        f = good.clone();
+        f.blocks[1].phis[0].args.clear();
+        broken(&f, "no argument");
+        f = good.clone();
+        f.blocks[0].insts.push(Inst::SlotStore { ty: Ty::I64, slot, off: 4, val: b });
+        broken(&f, "outside its slot");
+        f = good.clone();
+        f.blocks[1].insts = vec![Inst::SlotStore { ty: Ty::I64, slot, off: 0, val: a }];
+        broken(&f, "not I64");
+        f = good;
+        f.blocks[0].insts.swap(0, 1);
+        f.verify().expect("fine in any order");
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Fpr(0), Ty::I64, b)]);
+        broken(&f, "cannot go in");
     }
 }

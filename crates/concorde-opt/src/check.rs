@@ -5,12 +5,12 @@
 //!   with the pass that broke it, and the build ends with status 101.
 //! - `CONCORDE_OPT_FN=lo..hi` (or one id): only these functions are optimized. The others are lifted and compiled as
 //!   they came.
-//! - `CONCORDE_OPT_STEPS=n`: only the first `n` passes on each function `CONCORDE_OPT_FN` names run (all others are
-//!   optimized in full). A function's passes always run in the same order, so a binary search over `n` finds the one
-//!   that breaks it; `CONCORDE_OPT_TRACE=1` prints the number and the name of each pass on these functions.
+//! - `CONCORDE_OPT_STEPS=n`: only the first `n` passes run on the last function `CONCORDE_OPT_FN` names. A function's
+//!   passes always run in the same order, so a binary search over the end of the range, then over `n`, finds the pass
+//!   that breaks a program; `CONCORDE_OPT_TRACE=1` prints the number and the name of each pass on that function.
 //! - `CONCORDE_OPT_DUMP=1`: with these functions, the IR after every pass that changed it.
 //!
-//! `optfuzz --bisect` (crates/concorde-bench) does the searches.
+//! `optfuzz --file F.rs` (crates/concorde-bench) does the searches.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -67,30 +67,30 @@ pub fn pass<R: Default>(f: &mut SsaFn, name: &'static str, run: impl FnOnce(&mut
 #[inline]
 pub(crate) fn allows(id: u32, name: &'static str) -> bool {
     let s = switches();
-    !s.any || enter(s, id, name)
+    !s.any || enter(s, id, name, "")
 }
 
 fn named(s: &Switches, id: u32) -> bool {
     s.fns.is_none_or(|(lo, hi)| (lo..hi).contains(&id))
 }
 
+/// The function `CONCORDE_OPT_STEPS` and `CONCORDE_OPT_TRACE` are about: every one without `CONCORDE_OPT_FN`.
+fn last(s: &Switches, id: u32) -> bool {
+    s.fns.is_none_or(|(_, hi)| hi == id + 1)
+}
+
 /// Counts a pass on function `id`; false if a switch turns it off.
-fn enter(s: &Switches, id: u32, name: &str) -> bool {
+fn enter(s: &Switches, id: u32, name: &str, f: &str) -> bool {
     let n = s.count.get(id as usize).map_or(0, |c| c.fetch_add(1, Ordering::Relaxed)) + 1;
-    let named = named(s, id);
-    let run = match (s.fns, s.steps) {
-        (_, Some(steps)) => !named || n <= steps,
-        (Some(_), None) => named,
-        (None, None) => true,
-    };
-    if named && s.trace {
-        eprintln!("[opt] fn {id} step {n} {name}{}", if run { "" } else { " (off)" });
+    let run = named(s, id) && (!last(s, id) || s.steps.is_none_or(|steps| n <= steps));
+    if s.trace && last(s, id) {
+        eprintln!("[opt] fn {id} step {n} {name} {f}{}", if run { "" } else { " (off)" });
     }
     run
 }
 
 fn checked<R: Default>(s: &Switches, f: &mut SsaFn, name: &'static str, run: impl FnOnce(&mut SsaFn) -> R) -> R {
-    if !enter(s, f.func_id, name) {
+    if !enter(s, f.func_id, name, &f.name) {
         return R::default();
     }
     let before = (s.dump && named(s, f.func_id)).then(|| format!("{f:#?}"));

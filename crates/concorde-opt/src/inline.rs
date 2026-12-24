@@ -2138,6 +2138,7 @@ fn run_with_budget(
 
             if inlined_here > 0 {
                 quick_copy_prop(caller);
+                caller.cut_after_unwinding_calls();
                 crate::check::made(caller, "inline");
                 // True Bottom-Up CGSCC simplification (`-O3`/`-O4`): immediately simplify modified callees that have
                 // higher-level callers (`mem2reg -> lower_mem_intrinsics -> sroa -> mem2reg -> sccp -> gvn(1)`) BEFORE

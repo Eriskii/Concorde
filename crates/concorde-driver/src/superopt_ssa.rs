@@ -332,15 +332,16 @@ fn from_ssa_vbin(op: SsaVecBinOp) -> Option<VecBinOp> {
 }
 
 #[inline]
-fn to_ssa_vun(op: VecUnOp) -> SsaVecUnOp {
-    match op {
+fn to_ssa_vun(op: VecUnOp) -> Option<SsaVecUnOp> {
+    Some(match op {
         VecUnOp::Abs => SsaVecUnOp::Abs,
         VecUnOp::Neg => SsaVecUnOp::Neg,
         VecUnOp::Not => SsaVecUnOp::Not,
         VecUnOp::ShlImm(s) => SsaVecUnOp::ShlImm(s),
         VecUnOp::SShrImm(s) => SsaVecUnOp::SShrImm(s),
         VecUnOp::UShrImm(s) => SsaVecUnOp::UShrImm(s),
-    }
+        _ => return None,
+    })
 }
 
 #[inline]
@@ -446,17 +447,18 @@ fn inst_to_ssa_node(inst: &Inst, val_ty: &[Ty]) -> SsaNode {
             src_ty: to_ssa_ty(src_ty),
             src: SsaVal(src.0),
         },
-        Inst::VecBin { dst, elem, op, lhs, rhs } => SsaNode::VecBin {
+        // An operation without a counterpart is opaque, never `Other`: two of those would look like the same operation.
+        Inst::VecBin { dst, elem, op, lhs, rhs } if to_ssa_vbin(op) != SsaVecBinOp::Other => SsaNode::VecBin {
             dst: SsaVal(dst.0),
             elem: to_ssa_velem(elem),
             op: to_ssa_vbin(op),
             lhs: SsaVal(lhs.0),
             rhs: SsaVal(rhs.0),
         },
-        Inst::VecUn { dst, elem, op, src } => SsaNode::VecUn {
+        Inst::VecUn { dst, elem, op, src } if to_ssa_vun(op).is_some() => SsaNode::VecUn {
             dst: SsaVal(dst.0),
             elem: to_ssa_velem(elem),
-            op: to_ssa_vun(op),
+            op: to_ssa_vun(op).unwrap(),
             src: SsaVal(src.0),
         },
         Inst::VecBsl { dst, mask, tval, fval } => SsaNode::VecBsl {

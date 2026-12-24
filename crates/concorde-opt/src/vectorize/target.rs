@@ -25,7 +25,7 @@ pub enum VecOp {
 pub fn supports(target: OptTarget, op: VecOp, elem: VecElem) -> bool {
     match target {
         OptTarget::Arm64Macos | OptTarget::Arm64Linux => neon(op, elem),
-        OptTarget::X86_64Linux => x64(op, elem),
+        OptTarget::X86_64Linux | OptTarget::X86_64Macos => x64(op, elem),
     }
 }
 

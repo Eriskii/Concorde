@@ -42,7 +42,7 @@ use crate::refs::{Ev, Refs};
 use crate::shared::Shared;
 use crate::worklist::{OptPolicy, Stub, What, class};
 
-const MAGIC: [u8; 8] = *b"CCPR\x00\x03\x00\x00";
+const MAGIC: [u8; 8] = *b"CCPR\x00\x04\x00\x00";
 const HEADER_LEN: usize = 24;
 
 /// Binary persistence handle for pre-lowered `(Prior, ModuleBuf)` packs.
@@ -899,6 +899,7 @@ struct DirtyModData {
     data: Vec<u8>,
     tdata: Vec<u8>,
     imports: Vec<String>,
+    weak_imports: Vec<String>,
     dylibs: Vec<String>,
     import_lib: std::collections::HashMap<String, u8>,
     relocs: Vec<Reloc>,
@@ -918,6 +919,7 @@ fn apply_dirty_mod_data(m: &mut ModuleBuf, dm: DirtyModData) {
     m.data = dm.data;
     m.tdata = dm.tdata;
     m.imports = dm.imports;
+    m.weak_imports = dm.weak_imports;
     m.dylibs = dm.dylibs;
     m.import_lib = dm.import_lib;
     m.relocs = dm.relocs;
@@ -939,6 +941,10 @@ fn write_module_dirty(w: &mut Writer, m: &ModuleBuf) {
 
     w.u32(m.imports.len() as u32);
     for s in &m.imports {
+        w.str(s);
+    }
+    w.u32(m.weak_imports.len() as u32);
+    for s in &m.weak_imports {
         w.str(s);
     }
     w.u32(m.dylibs.len() as u32);
@@ -1009,6 +1015,8 @@ fn read_module_dirty(r: &mut Reader<'_>) -> R<DirtyModData> {
 
     let n_imp = r.u32()? as usize;
     let imports = (0..n_imp).map(|_| r.string()).collect::<R<_>>()?;
+    let n_weak = r.u32()? as usize;
+    let weak_imports = (0..n_weak).map(|_| r.string()).collect::<R<_>>()?;
     let n_dy = r.u32()? as usize;
     let dylibs = (0..n_dy).map(|_| r.string()).collect::<R<_>>()?;
     let n_ilib = r.u32()? as usize;
@@ -1081,6 +1089,7 @@ fn read_module_dirty(r: &mut Reader<'_>) -> R<DirtyModData> {
         data,
         tdata,
         imports,
+        weak_imports,
         dylibs,
         import_lib,
         relocs,

@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
-from harness import CONCORDE, ROOT, died_at_launch, first_diff, first_error, launch_noise, norm_err, opt_args, run, tool_path
+from harness import CONCORDE, ROOT, died_at_launch, first_diff, first_error, launch_noise, norm_err, opt_args, run, run_built, tool_path
 
 GEN = os.path.join(HERE, "gen.py")
 RUSTC = tool_path("rustc")
@@ -77,11 +77,20 @@ def check(src, work, name="p.rs"):
         stubs = re.findall(r"reachable stub: (.*)", cerr.decode(errors="replace"))
         detail["stubs"] = [re.sub(r" \[in \S+ at byte \[\d+, \d+\]\]", "", x) for x in stubs]
         for _ in range(3):
-            mrc, mout, merr, _ = run([mine], RUN_TIMEOUT, cwd=work)
+            mrc, mout, merr, _ = run_built(mine, (), RUN_TIMEOUT, cwd=work)
             # (a crash with no output at all is a launch crash too)
             if not (isinstance(mrc, int) and mrc < 0 and not mout and launch_noise(merr)):
                 break
         detail.update(mrc=mrc, mout=mout, merr=merr)
+        if mout != rout or mrc != rrc:
+            # A thread that something else on this machine injects can kill the reference too, in the middle of its output:
+            # what it does twice in a row counts.
+            for _ in range(3):
+                again = run([ref], RUN_TIMEOUT, cwd=work)[:3]
+                if again == (rrc, rout, rerr):
+                    break
+                rrc, rout, rerr = again
+            detail.update(rrc=rrc, rout=rout, rerr=rerr)
         same = mout == rout and mrc == rrc and norm_err(merr) == norm_err(rerr)
         if stubs and not same:
             detail["first"] = detail["stubs"][0]

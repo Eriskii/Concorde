@@ -575,6 +575,9 @@ impl Fx<'_, '_, '_> {
                 };
                 cret = if matches!(ty, TY_F32 | TY_F64) {
                     CRet::Fp(vec![(ty, 0, s)])
+                } else if matches!(ty, TY_I8 | TY_I16) && self.is_signed_int_ty(rt) {
+                    // C callers count on the sign above it.
+                    CRet::Int(TY_I32, self.int_conv(s, ty, TY_I32, true))
                 } else {
                     CRet::Int(if ty == TY_PTR { TY_I64 } else { ty }, s)
                 };

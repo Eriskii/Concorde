@@ -13,7 +13,7 @@ use crate::macho::check_ids_opt;
 use crate::macho_fixups::TLV_DESC;
 use crate::opcodes::*;
 use crate::strip::Funcs;
-use crate::unwind::ENC_LSDA;
+use crate::unwind::{ENC_LSDA, ENC_PERSONALITY1};
 
 use super::{
     Buf, DualCodePlan, align_up, align16, build_lsda_table, clear_arm64_adrp_pair, collect_live_fns,
@@ -42,7 +42,7 @@ pub(super) fn compile_macho_staticlib_inner(
     let mut tm = CpuTimes::default();
     let pool = shared_pool();
 
-    let use_native = !is_x86 && (m.has_native_fns() || !m.func_order.is_empty());
+    let use_native = m.has_native_fns() || !m.func_order.is_empty();
 
     let t = Instant::now();
     let owned_funcs = if use_native {
@@ -64,6 +64,11 @@ pub(super) fn compile_macho_staticlib_inner(
     let ffo = &m.func_first_op.as_slice()[..m.n_funcs];
     let has_pers = m.personality.is_some();
 
+    let x64_layout = if use_native && is_x86 {
+        Some(crate::native::plan_x64_native_layout(pool, m, dead_strip, fr).map_err(CompileError::Other)?)
+    } else {
+        None
+    };
     let (
         mut code_buf,
         code_bytes,
@@ -82,7 +87,15 @@ pub(super) fn compile_macho_staticlib_inner(
         Vec<std::mem::MaybeUninit<u32>>,
         Vec<u8>,
         Vec<(u64, u64, u32, u32)>,
-    ) = if use_native {
+    ) = if let Some(nl) = &x64_layout {
+        let t_emit = Instant::now();
+        let mut buf = vec![0u8; nl.total_bytes as usize];
+        crate::native::emit_x64_native_bytes(pool, m, fr, nl, &[0u64; N_LAYOUT], &[], &[], &mut buf)?;
+        tm.emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
+        let (fns, lsda) = crate::native::x64_eh_tables(m, nl, fr, |_| {}).map_err(CompileError::Other)?;
+        let cu_fns = fns.iter().map(|f| (f.off, f.len, f.compact_unwind(ops) & !ENC_PERSONALITY1, f.lsda_off)).collect();
+        (buf, nl.total_bytes as usize, None, None, None, Vec::new(), lsda, cu_fns)
+    } else if use_native {
         let t = Instant::now();
         let be = CpuBackend::new().dead_strip(dead_strip);
         let nlayout = crate::native::plan_native_layout(&be, m, dead_strip, fr).map_err(CompileError::Other)?;
@@ -177,7 +190,9 @@ pub(super) fn compile_macho_staticlib_inner(
     };
 
     let func_byte = |fid: u32| -> u64 {
-        if let Some(nl) = native_layout.as_ref() {
+        if let Some(nl) = &x64_layout {
+            nl.reloc_func_off.get(fid as usize).copied().unwrap_or(0) as u64
+        } else if let Some(nl) = native_layout.as_ref() {
             let w = nl.fn_word_off.get(fid as usize).copied().unwrap_or(0);
             if w == u32::MAX { 0 } else { 4 * w as u64 }
         } else {
@@ -185,7 +200,9 @@ pub(super) fn compile_macho_staticlib_inner(
         }
     };
     let fn_is_live = |fid: u32| -> bool {
-        if let Some(nl) = native_layout.as_ref() {
+        if let Some(nl) = &x64_layout {
+            nl.live_ids.get(fid as usize).copied().unwrap_or(false)
+        } else if let Some(nl) = native_layout.as_ref() {
             nl.live_ids.get(fid as usize).copied().unwrap_or(false)
         } else if let Some(&first) = ffo.get(fid as usize) {
             is_func_live(fr, fid, first)
@@ -388,7 +405,67 @@ pub(super) fn compile_macho_staticlib_inner(
         rels.push((o as i32 + 4, macho_reloc_info(sym, false, 2, true, lo_ty)));
         Ok(())
     };
-    if let (Some(be), Some(nl)) = (native_be.as_ref(), native_layout.as_ref()) {
+    // x86_64 Mach-O relocation of a `disp32` that ends its instruction; it holds the addend in place.
+    let patch_x86 = |buf: &mut [u8], rels: &mut Vec<(i32, u32)>, at: u32, val: u32, sym: u32, rtype: u32| {
+        buf[at as usize..at as usize + 4].copy_from_slice(&val.to_le_bytes());
+        rels.push((at as i32, macho_reloc_info(sym, true, 2, true, rtype)));
+    };
+    const X86_64_RELOC_SIGNED: u32 = 1;
+    const X86_64_RELOC_GOT_LOAD: u32 = 3;
+    const X86_64_RELOC_GOT: u32 = 4;
+    let stencil_x86 = |op: crate::ir::Op,
+                       off: u32,
+                       buf: &mut [u8],
+                       rels: &mut Vec<(i32, u32)>,
+                       get_undef: &mut dyn FnMut(u32) -> u32| {
+        let sub = (op.flags & 7) as u8;
+        match op.code {
+            OP_CALLEXT => patch_x86(buf, rels, off + 7, 0, get_undef(op.a), X86_64_RELOC_GOT),
+            OP_GLOBALADDR if sub == 2 => patch_x86(buf, rels, off + 3, 0, get_undef(op.a), X86_64_RELOC_GOT_LOAD),
+            OP_GLOBALADDR if sub == 0 || sub == 1 => {
+                if let Some(sym) = if sub == 0 { sym_data } else { sym_ro } {
+                    patch_x86(buf, rels, off + 3, op.a, sym, X86_64_RELOC_SIGNED);
+                }
+            }
+            OP_TLSADDR if sub == 0 => {
+                if let Some(&sym) = sym_tlv_vars.get(op.a as usize) {
+                    patch_x86(buf, rels, off + 3, 0, sym, X86_64_RELOC_SIGNED);
+                }
+            }
+            OP_FUNCADDR => patch_x86(buf, rels, off + 3, func_byte(op.a) as u32, sym_text, X86_64_RELOC_SIGNED),
+            _ => {}
+        }
+    };
+    if let Some(nl) = &x64_layout {
+        // References between functions stay inside `__text`: `emit_x64_native_bytes` has resolved them.
+        for &fid in &nl.order {
+            let i = fid as usize;
+            let b0 = nl.fn_byte_off[i];
+            if let Some(Some(nf)) = m.native_fns.get(i) {
+                for &r in &nf.relocs {
+                    let (off, val, sym, rtype) = match r {
+                        NativeReloc::X64GotRel32Ext { off, import, .. } => (off, 0, Some(get_undef(import)), X86_64_RELOC_GOT),
+                        NativeReloc::X64Rel32Rodata { off, ro_off }
+                        | NativeReloc::X64Rel32JumpTable { off, jmptab: ro_off } => {
+                            (off, ro_off, sym_ro, X86_64_RELOC_SIGNED)
+                        }
+                        NativeReloc::X64Rel32Data { off, data_off } => (off, data_off, sym_data, X86_64_RELOC_SIGNED),
+                        NativeReloc::X64TlvDesc { off, tlv } => {
+                            (off, 0, sym_tlv_vars.get(tlv as usize).copied(), X86_64_RELOC_SIGNED)
+                        }
+                        _ => continue,
+                    };
+                    if let Some(sym) = sym {
+                        patch_x86(&mut code_buf, &mut text_relocs, b0 + off, val, sym, rtype);
+                    }
+                }
+            } else if let Some((s, e)) = crate::native::stencil_op_range(ffo, ops, m.n_ops, fr, i) {
+                for idx in s..e {
+                    stencil_x86(ops[idx], nl.op_byte_off[idx], &mut code_buf, &mut text_relocs, &mut get_undef);
+                }
+            }
+        }
+    } else if let (Some(be), Some(nl)) = (native_be.as_ref(), native_layout.as_ref()) {
         let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
         let tab = &be.tables;
         for &fid in &nl.order {
@@ -434,15 +511,7 @@ pub(super) fn compile_macho_staticlib_inner(
                                 push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, sym, 0, 3, 4)?;
                             }
                         }
-                        NativeReloc::Arm64TlsLocalExec { .. }
-                        | NativeReloc::Arm64TlsDescGot { .. }
-                        | NativeReloc::X64Rel32Func { .. }
-                        | NativeReloc::X64GotRel32Ext { .. }
-                        | NativeReloc::X64Rel32Rodata { .. }
-                        | NativeReloc::X64Rel32Data { .. }
-                        | NativeReloc::X64Rel32JumpTable { .. }
-                        | NativeReloc::X64TlsLocalExec { .. }
-                        | NativeReloc::X64TlsDescGot { .. } => {}
+                        _ => {} // other targets'
                     }
                 }
             } else if let Some((s, e)) = crate::native::stencil_op_range(ffo, ops, m.n_ops, fr, i) {
@@ -525,27 +594,7 @@ pub(super) fn compile_macho_staticlib_inner(
                         _ => {}
                     }
                 } else {
-                    // x86_64 Mach-O relocations: `disp32` holds the addend in-place.
-                    let mut patch_x86 = |at: usize, val: i32, sym: u32, rtype: u32| {
-                        code_buf[at..at + 4].copy_from_slice(&val.to_le_bytes());
-                        text_relocs.push((at as i32, macho_reloc_info(sym, true, 2, true, rtype)));
-                    };
-                    match op.code {
-                        OP_CALLEXT => patch_x86(off as usize + 7, 0, get_undef(op.a), 4), // X86_64_RELOC_GOT
-                        OP_GLOBALADDR if sub == 2 => patch_x86(off as usize + 3, 0, get_undef(op.a), 3), // X86_64_RELOC_GOT_LOAD
-                        OP_GLOBALADDR if sub == 0 || sub == 1 => {
-                            if let Some(sym) = if sub == 0 { sym_data } else { sym_ro } {
-                                patch_x86(off as usize + 3, op.a as i32, sym, 1); // X86_64_RELOC_SIGNED
-                            }
-                        }
-                        OP_TLSADDR if sub == 0 => {
-                            if let Some(&sym) = sym_tlv_vars.get(op.a as usize) {
-                                patch_x86(off as usize + 3, 0, sym, 1);
-                            }
-                        }
-                        OP_FUNCADDR => patch_x86(off as usize + 3, func_byte(op.a) as i32, sym_text, 1),
-                        _ => {}
-                    }
+                    stencil_x86(op, off, &mut code_buf, &mut text_relocs, &mut get_undef);
                 }
             }
         }

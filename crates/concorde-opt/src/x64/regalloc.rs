@@ -612,6 +612,7 @@ fn is_sink_barrier(inst: &X64Inst) -> bool {
                 | X64Inst::Cmp { .. }
                 | X64Inst::CmpImm { .. }
                 | X64Inst::CmpMem { .. }
+                | X64Inst::CmpMemImm { .. }
                 | X64Inst::Test { .. }
                 | X64Inst::TestImm { .. }
                 | X64Inst::UComi { .. }
@@ -2809,29 +2810,6 @@ fn mem_reg_mask(mem: &X64Mem) -> u16 {
     m
 }
 
-/// Returns `(avoid_scratch_gpr, avoid_scratch_xmm)` when `emit.rs` uses `SCRATCH_GPR` (`R11`) / `SCRATCH_XMM` (`XMM15`)
-/// internally to expand this instruction!
-fn scratch_hazards(inst: &X64Inst) -> (bool, bool) {
-    match inst {
-        X64Inst::TlsAddr { .. }
-        | X64Inst::JmpTable { .. }
-        | X64Inst::AtomicCas { .. }
-        | X64Inst::AtomicRmw { .. }
-        | X64Inst::IntOvf { .. }
-        | X64Inst::Unary { op: X64UnaryOp::BitRev, .. } => (true, false),
-        X64Inst::MemCpy { .. } | X64Inst::IntToFlt { .. } | X64Inst::FltToInt { .. } => (true, true),
-        X64Inst::FltUn { .. }
-        | X64Inst::VecSplat { .. }
-        | X64Inst::VecBin { .. }
-        | X64Inst::VecUn { .. }
-        | X64Inst::VecBsl { .. }
-        | X64Inst::VecExtract { .. }
-        | X64Inst::VecInsert { .. }
-        | X64Inst::VecReduceAdd { .. } => (false, true),
-        _ => (false, false),
-    }
-}
-
 fn rewrite_inst(
     inst: X64Inst,
     alloc: &[Option<Loc>],
@@ -2866,7 +2844,7 @@ fn rewrite_inst(
         _ => {}
     }
 
-    let (avoid_sg, avoid_sx) = scratch_hazards(&inst);
+    let (avoid_sg, avoid_sx) = inst.scratch_use();
     let mut cx = RewriteCx::new(&inst, alloc, classes, emer, avoid_sg, avoid_sx);
 
     let rewritten = match inst {
@@ -2985,6 +2963,7 @@ fn rewrite_inst(
             let m = cx.r_mem(mem);
             X64Inst::CmpMem { is64, lhs: l, mem: m }
         }
+        X64Inst::CmpMemImm { size, mem, imm } => X64Inst::CmpMemImm { size, mem: cx.r_mem(mem), imm },
         X64Inst::Test { is64, lhs, rhs } => {
             let l = cx.r(lhs);
             let r = cx.r(rhs);

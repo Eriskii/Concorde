@@ -227,7 +227,7 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
     decide(f, &mut stats);
 
     //    Pointers for accesses that move along together.
-    let x64 = cfg.target == crate::OptTarget::X86_64Linux;
+    let x64 = cfg.target.is_x86_64();
     set_loop_depths(f);
     stats.changed |= check::pass(f, "loop_opt.addresses", |f| crate::lsr::addresses(f, x64)) > 0;
 

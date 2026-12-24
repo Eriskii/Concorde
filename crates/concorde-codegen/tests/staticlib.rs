@@ -12,7 +12,7 @@ use common::{llvm_tool, run_tool};
 use concorde_codegen::builder::FuncBuilder;
 use concorde_codegen::cpu::CompileError;
 use concorde_codegen::elf::ElfConfig;
-use concorde_codegen::ir::{Caps, ModuleBuf, RelocTarget};
+use concorde_codegen::ir::{Caps, ModuleBuf, NativeFn, NativeReloc, NativeUnwind, RelocTarget};
 use concorde_codegen::libout::{
     compile_elf_staticlib_bytes, compile_macho_arm64_staticlib_collect, compile_macho_x86_staticlib_bytes,
 };
@@ -865,5 +865,156 @@ fn elf_staticlib_tls_tdata_tbss_relocs_and_lld_link() {
         assert!(!dis_exe.contains("<unknown>") && !dis_exe.contains("(bad)"), "{tag} bad exe disasm:\n{dis_exe}");
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Optimized functions (`ModuleBuf::native_fns`) of an ELF static library: they are in the file (not their stencils),
+/// with a relocation for everything outside the code, next to a function that only has a stencil.
+#[test]
+fn elf_staticlib_holds_the_optimized_functions() {
+    let ctx = MetalContext::empty().expect("MetalContext");
+    let dir = std::env::temp_dir().join(format!("concorde_elf_native_static_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (cfg, tag) in [(ElfConfig::AARCH64_LINUX_GNU, "a64"), (ElfConfig::X86_64_LINUX_GNU, "x86")] {
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 8, blocks: 16 }).unwrap();
+        let (f_dead, f_stencil, f_entry) = (m.declare_func(), m.declare_func(), m.declare_func());
+        for f in [f_dead, f_stencil, f_entry] {
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let _ = b.block();
+            let x = b.konst_new(TY_I64, 0x1234_5678);
+            b.ret_val(TY_I64, x);
+            b.finish();
+        }
+        // (Names are used as they are: `_Unwind_Resume` keeps its underscore.)
+        m.imports = vec!["_Unwind_Resume".into()];
+        m.rodata = vec![7; 32];
+        m.data = vec![9; 48];
+        let tlv = m.add_tlv(Some(&42u64.to_le_bytes()), 8, 8);
+        m.entry_func = u32::MAX;
+        m.add_export("run", f_entry);
+
+        let (stencil, dead) = (f_stencil.0, f_dead.0);
+        let unwind = NativeUnwind { has_fp_lr: true, ..Default::default() };
+        let (code, len) = if tag == "a64" {
+            let words = vec![
+                0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+                0x9100_03FD, // mov x29, sp
+                0x9400_0000, // [2] bl stencil
+                0x9000_0000, // [3] adrp x0, stencil
+                0x9100_0000, //     add x0, x0, #lo
+                0x9000_0001, // [5] adrp x1, rodata + 16
+                0x9100_0021, //     add x1, x1, #lo
+                0x9000_0002, // [7] adrp x2, data + 40
+                0x9100_0042, //     add x2, x2, #lo
+                0x9000_0000, // [9] adrp x0, descriptor
+                0xF940_0001, //     ldr x1, [x0, #lo]
+                0x9100_0000, //     add x0, x0, #lo
+                0xD63F_0020, //     blr x1
+                0x9000_0010, // [13] adrp x16, _Unwind_Resume@GOT
+                0xF940_0210, //      ldr x16, [x16, #lo]
+                0xD63F_0200, //      blr x16
+                0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+                0xD65F_03C0, // ret
+            ];
+            let relocs = vec![
+                NativeReloc::CallFunc { word: 2, func: stencil, is_tail: false },
+                NativeReloc::FuncAddr { word: 3, func: stencil },
+                NativeReloc::RodataAddr { word: 5, off: 16 },
+                NativeReloc::DataAddr { word: 7, off: 40 },
+                NativeReloc::Arm64TlsDescGot { word: 9, tlv },
+                NativeReloc::CallExt { word: 13, import: 0, is_tail: false },
+            ];
+            let len = 4 * words.len();
+            (NativeFn { words, bytes: vec![], relocs, unwind, call_sites: vec![] }, len)
+        } else {
+            let bytes = vec![
+                0x55, 0x48, 0x89, 0xE5, // push rbp; mov rbp, rsp
+                0xE8, 0, 0, 0, 0, // [5] call stencil
+                0x48, 0x8D, 0x05, 0, 0, 0, 0, // [12] lea rax, [rip + stencil]
+                0x48, 0x8D, 0x35, 0, 0, 0, 0, // [19] lea rsi, [rip + rodata + 16]
+                0x48, 0x8D, 0x15, 0, 0, 0, 0, // [26] lea rdx, [rip + data + 40]
+                0x48, 0x8D, 0x05, 0, 0, 0, 0, // [33] lea rax, [rip + descriptor]
+                0xFF, 0x10, // [37] call [rax]
+                0xFF, 0x15, 0, 0, 0, 0, // [41] call [rip + _Unwind_Resume@GOT]
+                0x5D, 0xC3, // pop rbp; ret
+            ];
+            let relocs = vec![
+                NativeReloc::X64Rel32Func { off: 5, func: stencil, is_tail: false },
+                NativeReloc::X64Rel32Func { off: 12, func: stencil, is_tail: false },
+                NativeReloc::X64Rel32Rodata { off: 19, ro_off: 16 },
+                NativeReloc::X64Rel32Data { off: 26, data_off: 40 },
+                NativeReloc::X64TlsDescGot { off: 33, tlv },
+                NativeReloc::X64GotRel32Ext { off: 41, import: 0, is_tail: false },
+            ];
+            let len = bytes.len();
+            (NativeFn { words: vec![], bytes, relocs, unwind, call_sites: vec![] }, len)
+        };
+        let mut unused = code.clone();
+        unused.relocs.clear();
+        m.native_fns = vec![None; 3];
+        m.native_fns[dead as usize] = Some(unused);
+        m.native_fns[f_entry.0 as usize] = Some(code);
+        m.func_order = vec![f_entry.0, stencil, dead];
+
+        let (ar, _) = compile_elf_staticlib_bytes(&mut m, cfg).expect("compile ELF staticlib");
+        let obj = extract_ar_member(&ar, "concorde.o");
+        let elf = parse_elf(&obj);
+        let text = &elf.secs[elf.sec_idx(".text").unwrap()];
+        let at = |o: usize| text.offset as usize + o;
+        let run = elf.syms.iter().find(|s| s.name == "run").expect("the exported function");
+        assert_eq!(run.value, 0, "{tag}: first in `func_order`");
+        // The stencil function follows the optimized one, and nothing follows it: `f_dead` is not in the file.
+        let stencil_at = if tag == "a64" {
+            let bl = rd_u32(&obj, at(8));
+            assert_eq!(bl >> 26, 0x25, "{tag}: bl");
+            8 + 4 * (bl & 0x03FF_FFFF) as usize
+        } else {
+            9 + rd_i32(&obj, at(5)) as usize
+        };
+        assert!(stencil_at >= len && stencil_at < len + 16, "{tag}: the stencil function at {stencil_at}");
+        assert!((text.size as usize) < stencil_at + len, "{tag}: {} bytes of code", text.size);
+
+        let import = elf.syms.iter().position(|s| s.name == "_Unwind_Resume").expect("the import") as u32;
+        let tls = elf.syms.iter().position(|s| s.sym_type == 6).expect("the thread-local") as u32;
+        let (text_sym, ro_sym, data_sym) = (1, 2, 3);
+        let got: Vec<(u64, u32, u32, i64)> =
+            elf.relas(&obj, ".rela.text").iter().map(|r| (r.offset, r.sym, r.rtype, r.addend)).collect();
+        let want = if tag == "a64" {
+            vec![
+                (12, text_sym, 275, stencil_at as i64),
+                (16, text_sym, 277, stencil_at as i64),
+                (20, ro_sym, 275, 16),
+                (24, ro_sym, 277, 16),
+                (28, data_sym, 275, 40),
+                (32, data_sym, 277, 40),
+                (36, tls, 562, 0),
+                (40, tls, 563, 0),
+                (44, tls, 564, 0),
+                (48, tls, 569, 0),
+                (52, import, 311, 0),
+                (56, import, 312, 0),
+            ]
+        } else {
+            // (The address of a function in the same section needs no relocation.)
+            assert_eq!(16 + rd_i32(&obj, at(12)) as usize, stencil_at);
+            vec![
+                (19, ro_sym, 2, 16 - 4),
+                (26, data_sym, 2, 40 - 4),
+                (33, tls, 34, -4),
+                (37, tls, 35, 0),
+                (41, import, 9, -4),
+            ]
+        };
+        assert_eq!(got, want, "{tag}: .rela.text");
+        assert_eq!(elf.relas(&obj, ".rela.eh_frame").len(), 2, "{tag}: one unwind entry per function");
+
+        let ar_path = dir.join(format!("libnative_{tag}.a"));
+        std::fs::write(&ar_path, &ar).unwrap();
+        for (out, args) in [("so", &["-shared"][..]), ("elf", &["-e", "run", "--unresolved-symbols=ignore-all"])] {
+            lld_link_elf(&ar_path, &dir.join(format!("native_{tag}.{out}")), args);
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

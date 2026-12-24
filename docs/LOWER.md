@@ -207,8 +207,9 @@ words (`item.rs`, `va_list_param`, the op `ParamAddr`). `va_arg` loads the value
   amounts, bounds, `unreachable` paths. Each is a compare and a jump to a cold block (`panic.rs`) that calls the
   matching `core::panicking` lang item with the site's `Location`. Overflow checks follow each crate's
   `-C overflow-checks`; std's `#[rustc_inherit_overflow_checks]` code follows the crate whose codegen holds the
-  instance (a key of its own, `Key::inh`, when that crate's setting differs from the user crate's), and a binary
-  operator on a generic operand is rustc's call of the operator trait (`expr_ops.rs`, `binary`).
+  instance (a key of its own, `Key::inh`, when that crate's setting differs from the user crate's), and the rest of std
+  has none in optimized builds (`-O1` and up), as rustc's std is built without them (`Cx::std_ovf`; in a debug build it
+  checks). A binary operator on a generic operand is rustc's call of the operator trait (`expr_ops.rs`, `binary`).
 - **Frames** (codegen `IR.md`, "Frame and slots"): a function whose slots do not fit the direct reach of their accesses
   is lowered again with a pool for narrow slots (`with_far_retry`, `FuncBuilder::reserve_small`), and `finish` rewrites
   what is still out of reach through a scratch area (`allow_far`). Objects of 16 MiB or more go to a huge area

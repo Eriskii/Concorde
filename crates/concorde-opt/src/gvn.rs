@@ -1149,6 +1149,8 @@ enum DefInfo {
 fn record_def(inst: &Inst, defs: &mut [DefInfo]) {
     match *inst {
         Inst::Const { dst, ty, val } => defs[dst.index()] = DefInfo::Const(val & ty.mask_u64()),
+        // (The address of a weak import is null when the symbol is missing.)
+        Inst::GlobalAddr { kind: GlobalKind::ExtDataGot(_), .. } => {}
         Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
             defs[dst.index()] = DefInfo::NonZero;
         }
@@ -1757,6 +1759,7 @@ fn compute_block_nonzero(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Bl
 
         for inst in &f.blocks[bi].insts {
             match *inst {
+                Inst::GlobalAddr { kind: GlobalKind::ExtDataGot(_), .. } => {}
                 Inst::StackAddr { dst, .. } | Inst::GlobalAddr { dst, .. } | Inst::ParamAddr { dst, .. } => {
                     global[dst.index()] = true;
                 }
@@ -2121,6 +2124,20 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>
     crate::check::pass(f, "gvn.instcombine", |f| instcombine_pass(f, opt_mode, dom, preds))
 }
 
+/// `x` and `k`, if `lhs op rhs` is `x` rotated right by `k`: `(x >> k) | (x << (bits - k))`, also with `^` or `+`.
+fn rotation(ty: Ty, op: IntBinOp, lhs: Val, rhs: Val, defs: &[DefInfo]) -> Option<(Val, u64)> {
+    if !matches!(op, IntBinOp::Or | IntBinOp::Xor | IntBinOp::Add) || !matches!(ty, Ty::I32 | Ty::I64) {
+        return None;
+    }
+    let shift = |v: Val| match defs[v.index()] {
+        DefInfo::BinImm(t, op @ (IntBinOp::Shl | IntBinOp::LShr), x, k) if t == ty => Some((op, x, k)),
+        _ => None,
+    };
+    let ((a, x, j), (b, y, k)) = (shift(lhs)?, shift(rhs)?);
+    let whole = x == y && a != b && j > 0 && k > 0 && j + k == ty.bits() as u64;
+    whole.then_some((x, if a == IntBinOp::LShr { j } else { k }))
+}
+
 fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
     let rpo = &dom.rpo;
     let nv = f.val_ty.len();
@@ -2297,6 +2314,12 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         repl[dst.index()] = b;
                         changed = true;
                         continue;
+                    } else if let Some((src, imm)) = rotation(ty, op, lhs, rhs, &defs)
+                        && use_cnt[lhs.index()] == 1
+                        && use_cnt[rhs.index()] == 1
+                    {
+                        inst = Inst::IntBinImm { dst, ty, op: IntBinOp::Ror, lhs: src, imm };
+                        changed = true;
                     } else if matches!(op, IntBinOp::Add | IntBinOp::Sub) && matches!(ty, Ty::I32 | Ty::I64) {
                         // Fuse `acc +/- (a * b)` into `MAdd { is_sub }` (or 2-cyc shift+add/sub for `2^s +/- 1`)
                         // when multiply is single-use.
@@ -8863,7 +8886,7 @@ mod tests {
         );
 
         // 2. x86_64 full backend (`x64::isel -> x64::regalloc -> x64::peep`):
-        let mut xf = crate::x64::isel::select_fn(&f).expect("x64 isel");
+        let mut xf = crate::x64::isel::select_fn(&f, &crate::x64::X64Target::LINUX).expect("x64 isel");
         crate::x64::regalloc::allocate(&mut xf);
         crate::x64::peep::run(&mut xf);
         let lp_x64 = &xf.blocks[b_lp.index()].insts;
@@ -10571,6 +10594,43 @@ mod tests {
             let to = if threaded { body } else { header };
             assert_eq!(f.blocks[entry.index()].term, Terminator::Jump(to), "{next:?}");
         }
+    }
+
+    #[test]
+    fn two_shifts_that_fill_each_other_are_a_rotation() {
+        use IntBinOp::{Add, LShr, Or, Shl, Sub, Xor};
+        // `(x a j) op (y b k)`, and what it is rotated right by.
+        let run = |ty: Ty, op, (a, j): (IntBinOp, u64), (b, k): (IntBinOp, u64), same: bool| {
+            let mut f = SsaFn::new(0, "rotation".into());
+            let entry = f.new_block();
+            let [x, y, s, t, r] = std::array::from_fn(|_| f.new_val(ty));
+            f.params = vec![(AbiReg::Gpr(0), ty, x), (AbiReg::Gpr(1), ty, y)];
+            f.blocks[entry.index()].insts = vec![
+                Inst::Param { dst: x, ty, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: y, ty, reg: AbiReg::Gpr(1) },
+                Inst::IntBinImm { dst: s, ty, op: a, lhs: x, imm: j },
+                Inst::IntBinImm { dst: t, ty, op: b, lhs: if same { x } else { y }, imm: k },
+                Inst::IntBin { dst: r, ty, op, lhs: s, rhs: t },
+            ];
+            f.blocks[entry.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty, r)]);
+            let before = f.clone();
+            super::run(&mut f, 3);
+            f.verify().expect("valid SSA");
+            let world = crate::runcheck::World::default();
+            assert_eq!(crate::runcheck::differs(&world, &before, &f, 0..40, &mut Default::default()), None);
+            f.blocks[0].insts.iter().find_map(|i| match *i {
+                Inst::IntBinImm { op: IntBinOp::Ror, imm, .. } => Some(imm),
+                _ => None,
+            })
+        };
+        assert_eq!(run(Ty::I32, Or, (Shl, 7), (LShr, 25), true), Some(25));
+        assert_eq!(run(Ty::I32, Xor, (LShr, 25), (Shl, 7), true), Some(25));
+        assert_eq!(run(Ty::I64, Add, (Shl, 1), (LShr, 63), true), Some(63));
+        assert_eq!(run(Ty::I64, Or, (Shl, 7), (LShr, 25), true), None);
+        assert_eq!(run(Ty::I32, Or, (Shl, 7), (LShr, 25), false), None);
+        assert_eq!(run(Ty::I32, Sub, (Shl, 7), (LShr, 25), true), None);
+        assert_eq!(run(Ty::I32, Or, (LShr, 16), (LShr, 16), true), None);
+        assert_eq!(run(Ty::I16, Or, (Shl, 8), (LShr, 8), true), None);
     }
 
     #[test]

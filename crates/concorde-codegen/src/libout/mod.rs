@@ -14,6 +14,7 @@ use crate::cpu::{CompileError, CpuBackend, CpuTimes, write_file};
 use crate::elf::{ElfConfig, ElfKind, collect_live_relocs, compile_bytes_gpu, compile_collect_gpu};
 use crate::ir::{ModuleBuf, Op, Reloc};
 use crate::macho_fixups::{ImportTable, TLV_DESC, par_copy_bytes};
+use crate::native::x86_rbp_frame_unwind;
 use crate::opcodes::*;
 use crate::strip::Funcs;
 use crate::unwind::{
@@ -158,16 +159,12 @@ pub(super) fn ensure_macho_sym(name: &str) -> String {
     if name.starts_with('_') { name.to_string() } else { format!("_{name}") }
 }
 
-pub(super) fn strip_leading_us(name: &str) -> &str {
-    name.strip_prefix('_').unwrap_or(name)
-}
-
 
 mod elf_staticlib;
 mod macho_cdylib;
 mod macho_staticlib;
 
-pub(crate) use macho_cdylib::{build_chained_fixups, write_adhoc_codesig};
+pub(crate) use macho_cdylib::{build_chained_fixups, build_export_trie_exact, live_exports, write_adhoc_codesig};
 use elf_staticlib::compile_elf_staticlib_inner;
 use macho_cdylib::compile_macho_cdylib_inner;
 use macho_staticlib::compile_macho_staticlib_inner;
@@ -457,17 +454,18 @@ pub(super) fn build_lsda_table(
 }
 
 /// Compact unwind encoding (without `ENC_LSDA` / `ENC_PERSONALITY1` bits) for a function's `OP_PROLOGUE`.
-pub(super) fn compact_unwind_encoding(is_x86: bool, prologue: Op, has_pads: bool) -> u32 {
+pub(crate) fn compact_unwind_encoding(is_x86: bool, prologue: Op, has_pads: bool) -> u32 {
     if is_x86 {
         if prologue.code != OP_PROLOGUE {
             return 0x0100_0000; // UNWIND_X86_64_MODE_RBP_FRAME
         }
         match (prologue.ty, prologue.flags & 7) {
             (TY_I64, 4) if !has_pads => 0x0201_0000, // UNWIND_X86_64_MODE_STACK_IMMD (8 B return address)
-            (TY_I64, 5) | (TY_PTR, 3) => 0x0102_0011, // RBP_FRAME: rbx@-8, r12@-16
-            (TY_I64, 6 | 7) => 0x0104_08D1,           // RBP_FRAME: rbx..-32 (4 regs)
-            (TY_PTR, 4..=7) => 0x0105_58D1,           // RBP_FRAME: rbx..-40 (5 regs)
-            _ => 0x0100_0000,                         // RBP_FRAME: no saved GPRs
+            // rbx at rbp - 8, then r12.. downwards.
+            (TY_I64, 5) | (TY_PTR, 3) => x86_rbp_frame_unwind(0b11),
+            (TY_I64, 6 | 7) => x86_rbp_frame_unwind(0b1111),
+            (TY_PTR, 4..=7) => x86_rbp_frame_unwind(0b1_1111),
+            _ => x86_rbp_frame_unwind(0),
         }
     } else {
         if prologue.code != OP_PROLOGUE {

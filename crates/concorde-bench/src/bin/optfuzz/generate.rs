@@ -734,7 +734,8 @@ impl Gen {
                         Some(st("if @ @", [c, a]))
                     }
                 }
-                55..=78 if deep < 2 => Some(self.a_loop()),
+                55..=62 if deep < 2 => self.dense(),
+                63..=78 if deep < 2 => Some(self.a_loop()),
                 79..=82 if deep < 2 => self.library(),
                 83..=86 => self.special(),
                 87..=90 if deep < 2 => self.raw(),
@@ -959,6 +960,213 @@ impl Gen {
                 st(&format!("let mut {i} = 0; loop @"), [Node::block(b)])
             }
         }
+    }
+
+    /// An expression without panics, calls and memory, of names of type `t` and of others: what lanes can compute.
+    fn lane(&mut self, t: T, of: &[(String, T)], d: usize) -> Node {
+        let same: Vec<&String> = of.iter().filter(|o| o.1 == t).map(|o| &o.0).collect();
+        if d == 0 || self.r.chance(15) {
+            return match self.r.below(6) {
+                0 => self.lit(t),
+                1 if !of.is_empty() && t != T::Bool => {
+                    let (x, u) = of[self.r.below(of.len())].clone();
+                    let x = if u == T::Bool { format!("({x} as u8)") } else { x };
+                    e(t, &format!("({x} as {})", t.name()), [])
+                }
+                _ if !same.is_empty() => {
+                    let x = same[self.r.below(same.len())].clone();
+                    e(t, &x, [])
+                }
+                _ => self.lit(t),
+            };
+        }
+        let d = d - 1;
+        if self.r.chance(20) {
+            let (c, a, b) = (self.lane_test(of, d), self.lane(t, of, d), self.lane(t, of, d));
+            return e(t, "(if @ { @ } else { @ })", [c, a, b]);
+        }
+        if t == T::Bool {
+            return self.lane_test(of, d);
+        }
+        let (a, b) = (self.lane(t, of, d), self.lane(t, of, d));
+        if t.float() {
+            return match self.r.below(6) {
+                0 => e(t, "(@).abs()", [a]),
+                1 => e(t, "(-(@))", [a]),
+                2 => e(t, "(@ - @)", [a, b]),
+                3 => e(t, "(@ * @)", [a, b]),
+                4 => e(t, "(@ / @)", [a, b]),
+                _ => e(t, "(@ + @)", [a, b]),
+            };
+        }
+        let k = self.r.below(8);
+        match self.r.below(17) {
+            0 | 1 => e(t, "(@).wrapping_add(@)", [a, b]),
+            2 | 3 => e(t, "(@).wrapping_sub(@)", [a, b]),
+            4 => e(t, "(@).wrapping_mul(@)", [a, b]),
+            5 => e(t, "(@ & @)", [a, b]),
+            6 => e(t, "(@ | @)", [a, b]),
+            7 => e(t, "(@ ^ @)", [a, b]),
+            8 => e(t, "(@).min(@)", [a, b]),
+            9 => e(t, "(@).max(@)", [a, b]),
+            10 => e(t, &format!("((@).abs_diff(@) as {})", t.name()), [a, b]),
+            11 => e(t, "(@).saturating_add(@)", [a, b]),
+            12 => e(t, "(@).saturating_sub(@)", [a, b]),
+            13 => e(t, &format!("(@ >> {k})"), [a]),
+            14 => e(t, &format!("(@ << {k})"), [a]),
+            15 => e(t, "(!@)", [a]),
+            _ => e(t, &format!("((@).count_ones() as {})", t.name()), [a]),
+        }
+    }
+
+    fn lane_test(&mut self, of: &[(String, T)], d: usize) -> Node {
+        let u = if of.is_empty() { T::I32 } else { of[self.r.below(of.len())].1 };
+        let (a, b) = (self.lane(u, of, d), self.lane(u, of, 0));
+        let how = if u == T::Bool { "==" } else { self.r.pick(&["<", "<=", ">", ">=", "==", "!="]) };
+        e(T::Bool, &format!("(@ {how} @)"), [a, b])
+    }
+
+    /// A loop with next to nothing in it: what vectorizers, loop idioms and memory passes take. (The bodies of `a_loop`
+    /// have too much in them.) Whatever it finds is printed.
+    fn dense(&mut self) -> Option<Node> {
+        let Var { name: a, v: V::Slice(t, _) } = self.one(|v| matches!(v, V::Slice(_, true)))? else { return None };
+        let others = self.names(|v| matches!(v, V::Slice(..)));
+        let others: Vec<Var> = others.into_iter().filter(|o| o.name != a).collect();
+        let other = (!others.is_empty()).then(|| others[self.r.below(others.len())].clone());
+        let other = other.and_then(|o| if let V::Slice(u, _) = o.v { Some((o.name, u)) } else { None });
+        // Values from outside the loop.
+        let mut outer = self.names(|v| matches!(v, V::S(..)));
+        while outer.len() > 2 {
+            let k = self.r.below(outer.len());
+            outer.swap_remove(k);
+        }
+        let outer: Vec<(String, T)> =
+            outer.into_iter().filter_map(|o| if let V::S(u, _) = o.v { Some((o.name, u)) } else { None }).collect();
+        let (i, x, y, z) = (self.fresh("i"), self.fresh("x"), self.fresh("y"), self.fresh("z"));
+        // (Inside a loop it would print too much.)
+        let quiet = !self.loops.is_empty();
+        let show = |v: &str| if quiet { format!("bb({v});") } else { format!("put(\"{v}\", &{v});") };
+        Some(match self.r.below(12) {
+            // Stores of which the second hides the first, sometimes.
+            0..=2 => {
+                let mut of = outer.clone();
+                let head = match &other {
+                    Some((b, u)) if self.r.chance(70) => {
+                        of.push((y.clone(), *u));
+                        format!("for ({x}, &{y}) in {a}.iter_mut().zip({b}.iter())")
+                    }
+                    _ => format!("for {x} in {a}.iter_mut()"),
+                };
+                let always = if self.r.chance(60) { self.lit(t) } else { self.lane(t, &of, 1) };
+                let (c, v) = (self.lane_test(&of, 1), self.lane(t, &of, 1));
+                st(&format!("{head} {{ *{x} = @; if @ {{ *{x} = @; }} }}"), [always, c, v])
+            }
+            // The same by index, with the condition on the counter.
+            3 => {
+                let of = [&outer[..], &[(i.clone(), T::Usize)]].concat();
+                let (v, w, k) = (self.lit(t), self.lane(t, &of, 1), 1 + self.r.below(20));
+                let c = self.r.pick(&["% 3 == 1", "> K", "< K", "== K", "& 1 != 0"]).replace('K', &k.to_string());
+                st(&format!("for {i} in 0..{a}.len() {{ {a}[{i}] = @; if {i} {c} {{ {a}[{i}] = @; }} }}"), [v, w])
+            }
+            // Every element from its old value and the other slice's.
+            4 | 5 => {
+                let mut of = [&outer[..], &[(z.clone(), t)]].concat();
+                let head = match &other {
+                    Some((b, u)) => {
+                        of.push((y.clone(), *u));
+                        format!("for ({x}, &{y}) in {a}.iter_mut().zip({b}.iter())")
+                    }
+                    None => format!("for {x} in {a}.iter_mut()"),
+                };
+                let (v, c) = (self.lane(t, &of, 3), self.lane_test(&of, 1));
+                if self.r.chance(30) {
+                    st(&format!("{head} {{ let {z} = *{x}; if @ {{ *{x} = @; }} }}"), [c, v])
+                } else {
+                    st(&format!("{head} {{ let {z} = *{x}; *{x} = @; }}"), [v])
+                }
+            }
+            // An element from one a few places before or behind, stored and loaded again.
+            6 => {
+                let of = [&outer[..], &[(z.clone(), t), (i.clone(), T::Usize)]].concat();
+                let (v, w, k) =
+                    (self.lane(t, &of, 2), self.lane(t, &[(x.clone(), t), (z.clone(), t)], 1), 1 + self.r.below(9));
+                let (from, to) = if self.r.chance(50) {
+                    (String::new(), format!(" + {k}"))
+                } else {
+                    (format!(" + {k}"), String::new())
+                };
+                st(
+                    &format!(
+                        "for {i} in 0..{a}.len().saturating_sub({k}) {{ let {z} = {a}[{i}{from}]; {a}[{i}{to}] = @; \
+                         let {x} = {a}[{i}]; {a}[{i}{to}] = @; }}"
+                    ),
+                    [v, w],
+                )
+            }
+            // Two views of the same cells, a few places apart.
+            7 => {
+                let c = self.names(|v| matches!(v, V::Cells(_)));
+                let (Some(p), Some(q)) = (c.first(), c.last()) else { return None };
+                let V::Cells(u) = p.v else { return None };
+                let (p, q) = if self.r.chance(50) { (&p.name, &q.name) } else { (&q.name, &p.name) };
+                let of = [&outer[..], &[(z.clone(), u)]].concat();
+                let v = self.lane(u, &of, 2);
+                st(&format!("for ({x}, {y}) in {p}.iter().zip({q}.iter()) {{ let {z} = {x}.get(); {y}.set(@); }}"), [v])
+            }
+            // Sums and the like.
+            8 | 9 => {
+                let u = self.elem();
+                let mut of = vec![(x.clone(), t)];
+                let head = match &other {
+                    Some((b, w)) if self.r.chance(60) => {
+                        of.push((y.clone(), *w));
+                        format!("for (&{x}, &{y}) in {a}.iter().zip({b}.iter())")
+                    }
+                    _ => format!("for &{x} in {a}.iter()"),
+                };
+                let (first, v, c) = (self.lit(u), self.lane(u, &of, 2), self.lane_test(&of, 1));
+                let step = match (u.float(), u == T::Bool) {
+                    (true, _) => format!("{z} += @;"),
+                    (_, true) => format!("{z} ^= @;"),
+                    _ => {
+                        let how = ["wrapping_add", "wrapping_add", "wrapping_mul", "min", "max", "wrapping_sub"];
+                        format!("{z} = {z}.{}(@);", self.r.pick(&how))
+                    }
+                };
+                let (n, shown) = (u.name(), show(&z));
+                if self.r.chance(40) {
+                    st(&format!("let mut {z}: {n} = @; {head} {{ if @ {{ {step} }} }} {shown}"), [first, c, v])
+                } else {
+                    st(&format!("let mut {z}: {n} = @; {head} {{ {step} }} {shown}"), [first, v])
+                }
+            }
+            // Searches in a part of the slice; what is looked for often lies right before or behind it.
+            _ => {
+                let (from, to) = (self.r.below(3), self.r.below(3));
+                let wanted = self.lane(t, &outer, 0);
+                let near = self.r.pick(&["to", "from.wrapping_sub(1)", "from", "to.wrapping_sub(1)"]);
+                let how = self.r.pick(&[
+                    "position(|&v| v == w)",
+                    "any(|&v| v == w)",
+                    "all(|&v| v != w)",
+                    "rposition(|&v| v == w)",
+                    "find(|v| **v == w).is_some()",
+                    "position(|&v| v > w)",
+                    "take_while(|v| **v != w).count()",
+                    "filter(|v| **v == w).count()",
+                ]);
+                st(
+                    &format!(
+                        "let {z} = {{ let to = {a}.len().saturating_sub({to}); let from = {from}.min(to); \
+                         let w = {a}.get({near}).copied().unwrap_or(@); {a}[from..to].iter().{how} as usize }}; {}",
+                        show(&z)
+                    )
+                    .replace("position(|&v| v == w) as usize", "position(|&v| v == w).unwrap_or(999)")
+                    .replace("position(|&v| v > w) as usize", "position(|&v| v > w).unwrap_or(999)"),
+                    [wanted],
+                )
+            }
+        })
     }
 
     /// A loop over numbers of any type.

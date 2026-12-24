@@ -813,7 +813,7 @@ mod tests {
         }
     }
 
-    /// `loop { h = (h ^ last) * K; s += h; last = X; i += 1 }`, where `X` is the counter or the sum, before or after the
+    /// `loop { x = (i ^ last) * K; s += x; last = X; i += 1 }`, where `X` is the counter or the sum, before or after the
     /// step (optfuzz seed 50037: the old unroller gave the copies a countdown or a part of the sum).
     #[test]
     fn copies_get_the_right_counter_and_sum_from_the_one_before() {
@@ -822,20 +822,23 @@ mod tests {
             let (n, zero) = (b.imm(IntBinOp::And, ps[0], 63), b.konst(0));
             b.br_imm(ICmpOp::Ne, n, 0, 1, 2);
             b.to(1);
-            let [i, h, s, last] = [zero, ps[1], zero, ps[0]].map(|v| b.phi(&[(0, v)]));
-            let x = b.bin(IntBinOp::Xor, h, last);
-            let h2 = b.imm(IntBinOp::Mul, x, 0x517c_c1b7_2722_0a95);
-            let s2 = b.bin(IntBinOp::Add, s, h2);
+            let [i, s, last] = [zero, ps[1], ps[2]].map(|v| b.phi(&[(0, v)]));
+            let x = b.bin(IntBinOp::Xor, i, last);
+            let x = b.imm(IntBinOp::Mul, x, 0x517c_c1b7_2722_0a95);
+            let s2 = b.bin(IntBinOp::Add, s, x);
             let i2 = b.imm(IntBinOp::Add, i, 1);
-            [(i, i2), (h, h2), (s, s2), (last, [i2, i, s2, s][which])].map(|(phi, v)| b.arg(phi, 1, v));
+            for (phi, v) in [(i, i2), (s, s2), (last, [i2, i, s2, s][which])] {
+                b.arg(phi, 1, v);
+            }
             b.br(ICmpOp::ULt, i2, n, 1, 2);
             b.to(2);
-            let ends = [(ps[1], h2), (zero, s2), (ps[0], last)].map(|(a, v)| b.phi(&[(0, a), (1, v)]));
+            let ends = [(ps[1], s2), (ps[2], last)].map(|(a, v)| b.phi(&[(0, a), (1, v)]));
             b.ret(&ends);
             let before = b.f;
             assert_eq!(before.verify(), Ok(()));
             let mut f = before.clone();
-            assert_eq!(partial(&mut f, 3, &mut Vec::new()), 1);
+            // With this iteration's sum in the next one's product, that one has to wait: no use in copies.
+            assert_eq!(partial(&mut f, 3, &mut Vec::new()), usize::from(which != 2), "{which}");
             (0..100).for_each(|seed| check(&before, &f, seed));
             crate::sums::run(&mut f);
             crate::lsr::countdown(&mut f);

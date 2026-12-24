@@ -18,7 +18,7 @@ pub fn run(f: &mut SsaFn, target: OptTarget) -> usize {
     if !forest.is_empty() {
         let defs = Defs::new(f);
         for l in 0..forest.loops.len() {
-            found.extend(bits_loop(f, &dom, &forest, &defs, l));
+            found.extend(bits_loop(f, &dom, &preds, &forest, &defs, l));
         }
     }
     // A result of one loop can be the bits of the next: replaced values are looked up as the loops go.
@@ -40,11 +40,22 @@ struct BitsLoop {
     ty: Ty,
     /// The test is at the bottom: the loop runs once even without a bit.
     once: bool,
+    /// It is only entered with a bit: it is behind a test of its own.
+    some: bool,
+    /// The block with that test, if it need not be one: without a bit, what the loop computes is what comes out past it.
+    guard: Option<BlockId>,
     /// Values used behind the loop; `None` is the bits themselves, of which none is left.
     outs: Vec<(Val, Option<Rec>)>,
 }
 
-fn bits_loop(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: usize) -> Option<BitsLoop> {
+fn bits_loop(
+    f: &SsaFn,
+    dom: &DomTree,
+    preds: &[Vec<BlockId>],
+    forest: &LoopForest,
+    defs: &Defs,
+    l: usize,
+) -> Option<BitsLoop> {
     let lp = &forest.loops[l];
     let (&[latch], &[exit]) = (&lp.latches[..], &lp.exits[..]) else { return None };
     if !lp.innermost || lp.blocks.len() > 3 {
@@ -57,15 +68,15 @@ fn bits_loop(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: usiz
     // The bits: `x` with `next = x & (x - 1)`.
     let mut bits = None;
     for p in &f.blocks[lp.header.index()].phis {
-        let (start, next) = match p.args[..] {
-            [(a, next), (b, start)] | [(b, start), (a, next)] if a == latch && b != latch => (start, next),
+        let (from, start, next) = match p.args[..] {
+            [(a, next), (b, start)] | [(b, start), (a, next)] if a == latch && b != latch => (b, start, next),
             _ => return None,
         };
         if p.ty.is_scalar_gpr() && clears_lowest(f, defs, p.dst, next) {
-            bits = Some((p.dst, next, start, p.ty));
+            bits = Some((p.dst, next, start, p.ty, from));
         }
     }
-    let (x, next, start, ty) = bits?;
+    let (x, next, start, ty, from) = bits?;
     // The loop ends when none is left: `x == 0` at the top or `next == 0` at the bottom.
     let (cmp, then_bb, _) = branch_cmp(f, defs, exit.0)?;
     let k = match cmp.rhs {
@@ -101,7 +112,47 @@ fn bits_loop(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: usiz
         let rec = if v == cmp.lhs { None } else { Some(se.rec(v)?) };
         outs.push((v, rec));
     }
-    Some(BitsLoop { header: lp.header, blocks: lp.blocks.clone(), exit, x: start, ty, once, outs })
+    // The test in front: in the block before the loop, or in the one before that.
+    let mut guard = None;
+    if once {
+        let above = match preds[from.index()][..] {
+            [g] if f.blocks[from.index()].phis.is_empty() => Some((g, from)),
+            _ => None,
+        };
+        guard = [Some((from, lp.header)), above].into_iter().flatten().find_map(|(g, to)| {
+            let (cmp, then_bb, else_bb) = branch_cmp(f, defs, g)?;
+            let zero = match cmp.rhs {
+                Ok(v) => defs.konst(f, v)?,
+                Err(k) => k,
+            };
+            let op = if then_bb == to { cmp.op } else { cmp.op.invert() };
+            let other = if then_bb == to { else_bb } else { then_bb };
+            let tests = cmp.lhs == start && cmp.ty.bits() == ty.bits() && zero & ty.mask_u64() == 0;
+            (tests && op == ICmpOp::Ne && other != to).then_some((g, other))
+        });
+    }
+    let some = guard.is_some();
+    // Past the test, every value that differs from the loop's must be what the loop makes of no bits.
+    let mut idle = |&(g, other): &(BlockId, BlockId)| {
+        let cheap = |i: &Inst| !i.has_side_effects() && !i.may_read_mem();
+        let between = &f.blocks[from.index()].insts;
+        other == exit.1
+            && (from == g || between.len() <= 8 && between.iter().all(cheap))
+            && f.blocks[other.index()].phis.iter().all(|p| {
+                let arg = |b: BlockId| p.args.iter().find(|a| a.0 == b).map(|a| a.1);
+                let (Some(past), Some(out)) = (arg(g), arg(exit.0)) else { return false };
+                match outs.iter().find(|o| o.0 == out) {
+                    None => past == out,
+                    Some((_, None)) => past == start || defs.konst(f, past).is_some_and(|k| k & ty.mask_u64() == 0),
+                    Some((_, Some(rec))) => {
+                        let before = rec.start.sub(&rec.step);
+                        before.is_some() && se.rec(past).filter(|p| p.invariant()).map(|p| p.start) == before
+                    }
+                }
+            })
+    };
+    let guard = guard.filter(&mut idle).map(|g| g.0);
+    Some(BitsLoop { header: lp.header, blocks: lp.blocks.clone(), exit, x: start, ty, once, some, guard, outs })
 }
 
 /// Whether `next` is `x & (x - 1)`.
@@ -129,7 +180,7 @@ fn replace(f: &mut SsaFn, l: &BitsLoop, target: OptTarget, now: &mut Vec<(Val, V
     let mut o = Out { f, insts: Vec::new() };
     let n = o.count(l.x, l.ty, target);
     // The iteration that leaves: number `n` with the test at the top, the one before with the test at the bottom.
-    let n = if l.once {
+    let n = if l.once && !l.some {
         let more = o.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::Ne, lhs: n, imm: 0 });
         let more = o.push(Ty::I64, |dst| Inst::ZExt { dst, dst_ty: Ty::I64, src_ty: Ty::I8, src: more });
         o.bin(Ty::I64, IntBinOp::Sub, n, more)
@@ -145,7 +196,16 @@ fn replace(f: &mut SsaFn, l: &BitsLoop, target: OptTarget, now: &mut Vec<(Val, V
             now.push((*v, zero));
             continue;
         };
-        let mut r = emit(o.f, &mut o.insts, &rec.start, ty);
+        // (With a bit, one iteration less from one step further back: where a counter starts at 0, just `n`.)
+        let start = match rec.start.sub(&rec.step) {
+            Some(before) if l.once && l.some => before,
+            _ => rec.start,
+        };
+        let n = match start == rec.start || rec.step.is_zero() {
+            true if l.once && l.some => o.imm(Ty::I64, IntBinOp::Sub, n, 1),
+            _ => n,
+        };
+        let mut r = emit(o.f, &mut o.insts, &start, ty);
         if !rec.step.is_zero() {
             let n = match int {
                 Ty::I64 => n,
@@ -159,8 +219,11 @@ fn replace(f: &mut SsaFn, l: &BitsLoop, target: OptTarget, now: &mut Vec<(Val, V
                     o.bin(int, IntBinOp::Mul, n, step)
                 }
             };
-            let start = r;
-            r = o.push(ty, |dst| Inst::IntBin { dst, ty: int, op: IntBinOp::Add, lhs: start, rhs: by });
+            let lhs = r;
+            r = match start.is_zero() && ty == int {
+                true => by,
+                false => o.push(ty, |dst| Inst::IntBin { dst, ty: int, op: IntBinOp::Add, lhs, rhs: by }),
+            };
         }
         now.push((*v, r));
     }
@@ -188,6 +251,13 @@ fn replace(f: &mut SsaFn, l: &BitsLoop, target: OptTarget, now: &mut Vec<(Val, V
     }
     for p in &mut f.blocks[l.exit.1.index()].phis {
         p.args.iter_mut().filter(|a| a.0 == l.exit.0).for_each(|a| a.0 = l.header);
+    }
+    if let Some(g) = l.guard {
+        let term = &mut f.blocks[g.index()].term;
+        let mut on = BlockId::INVALID;
+        term.for_each_succ(|s| on = if s == l.exit.1 { on } else { s });
+        *term = Terminator::Jump(on);
+        f.blocks[l.exit.1.index()].phis.iter_mut().for_each(|p| p.args.retain(|a| a.0 != g));
     }
 }
 
@@ -225,7 +295,7 @@ impl Out<'_> {
             self.push(ty, |dst| Inst::IntUn { dst, ty, op: IntUnOp::Popcnt, src: x })
         } else {
             // Sums of pairs, of fours, of bytes; the product adds up all bytes in its highest one.
-            let every = |byte: u64| byte * 0x0101_0101_0101_0101 & ty.mask_u64();
+            let every = |byte: u64| (byte * 0x0101_0101_0101_0101) & ty.mask_u64();
             let half = self.imm(ty, B::LShr, x, 1);
             let odd = self.imm(ty, B::And, half, every(0x55));
             let pairs = self.bin(ty, B::Sub, x, odd);
@@ -322,6 +392,55 @@ mod tests {
                     assert_eq!(g.blocks.iter().filter(|b| matches!(b.term, Terminator::BrICmpImm { .. })).count(), 0);
                     for _ in 0..40 {
                         same(&f, &g, r.next()).unwrap_or_else(|e| panic!("{ty:?} top {top} k {k}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_loops_need_no_test_in_front() {
+        let mut r = Rng(78);
+        for ty in TYS {
+            for k in [1, 5, u64::MAX] {
+                let f = bits(ty, IntBinOp::And, true, false, k);
+                let mut g = f.clone();
+                assert_eq!(crate::rotate::run(&mut g), 1);
+                crate::sccp::run(&mut g);
+                let mut h = g.clone();
+                // Something else comes out past the test than what the loop makes of no bits.
+                let param = |n: usize| {
+                    let mut params = f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Param { .. }));
+                    params.nth(n).and_then(|i| i.dst()).expect("a parameter")
+                };
+                let exits = h.blocks.iter_mut().filter(|b| matches!(b.term, Terminator::Ret(_)));
+                for a in exits.flat_map(|b| &mut b.phis).flat_map(|p| &mut p.args).filter(|a| a.1 == param(2)) {
+                    a.1 = param(1);
+                }
+                // Only entered without a bit.
+                let mut e = g.clone();
+                for b in &mut e.blocks {
+                    match &mut b.term {
+                        Terminator::BrICmpImm { op, .. } | Terminator::BrICmp { op, .. }
+                            if !b.phis.iter().any(|p| p.ty == ty) =>
+                        {
+                            *op = op.invert();
+                        }
+                        _ => {}
+                    }
+                }
+                for (mut g, stays) in [(g, 0), (h, 1), (e, 1)] {
+                    let before = g.clone();
+                    assert_eq!(run(&mut g, OptTarget::Arm64Macos), 1);
+                    crate::sccp::simplify_cfg(&mut g);
+                    g.verify().unwrap();
+                    let tests = |b: &&crate::ir::Block| {
+                        matches!(b.term, Terminator::BrICmpImm { .. } | Terminator::BrICmp { .. })
+                    };
+                    let left = g.blocks.iter().filter(tests).count();
+                    assert!(left <= stays, "{left}\n{}", crate::dump::text(&g));
+                    for _ in 0..40 {
+                        same(&before, &g, r.next()).unwrap_or_else(|e| panic!("{ty:?} k {k}: {e}"));
                     }
                 }
             }

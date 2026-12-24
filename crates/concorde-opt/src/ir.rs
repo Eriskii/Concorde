@@ -666,6 +666,8 @@ pub enum Inst {
     VecBsl { dst: Val, mask: Val, tval: Val, fval: Val },
     VecExtract { dst: Val, dst_ty: Ty, elem: VecElem, vec: Val, lane: u8 },
     VecInsert { dst: Val, elem: VecElem, vec: Val, lane: u8, val: Val },
+    /// Lane 0 of `dst` = `val`. The other lanes are undefined: nothing that anybody sees may depend on them.
+    VecLow { dst: Val, elem: VecElem, val: Val },
     /// Wrapping sum of all integer lanes of `vec` as a scalar of type `dst_ty` = `elem`'s type (floating-point lanes
     /// are added pairwise, which is not the order of a scalar loop).
     VecReduceAdd { dst: Val, dst_ty: Ty, elem: VecElem, vec: Val },
@@ -742,6 +744,7 @@ impl Inst {
             | Inst::VecBsl { dst, .. }
             | Inst::VecExtract { dst, .. }
             | Inst::VecInsert { dst, .. }
+            | Inst::VecLow { dst, .. }
             | Inst::VecReduceAdd { dst, .. }
             | Inst::VecConst { dst, .. }
             | Inst::VecReduce { dst, .. }
@@ -823,13 +826,14 @@ impl Inst {
             | Inst::VecBsl { dst, .. }
             | Inst::VecExtract { dst, .. }
             | Inst::VecInsert { dst, .. }
+            | Inst::VecLow { dst, .. }
+            | Inst::VecReduceAdd { dst, .. }
             | Inst::VecConst { dst, .. }
             | Inst::VecReduce { dst, .. }
             | Inst::VecAnyTrue { dst, .. }
             | Inst::VecFirstTrue { dst, .. }
             | Inst::VecExt { dst, .. }
-            | Inst::VecTbl { dst, .. }
-            | Inst::VecReduceAdd { dst, .. } => f(dst),
+            | Inst::VecTbl { dst, .. } => f(dst),
             Inst::Store { .. }
             | Inst::StoreIdx { .. }
             | Inst::SlotStore { .. }
@@ -871,6 +875,7 @@ impl Inst {
             | Inst::SlotStore { val: src, .. }
             | Inst::AtomicLoad { ptr: src, .. }
             | Inst::VecSplat { src, .. }
+            | Inst::VecLow { val: src, .. }
             | Inst::VecLoad { ptr: src, .. }
             | Inst::VecUn { src, .. }
             | Inst::VecExtract { vec: src, .. }
@@ -963,6 +968,7 @@ impl Inst {
             | Inst::SlotStore { val: src, .. }
             | Inst::AtomicLoad { ptr: src, .. }
             | Inst::VecSplat { src, .. }
+            | Inst::VecLow { val: src, .. }
             | Inst::VecLoad { ptr: src, .. }
             | Inst::VecUn { src, .. }
             | Inst::VecExtract { vec: src, .. }

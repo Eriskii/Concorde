@@ -36,7 +36,13 @@ impl Fx<'_, '_, '_> {
     }
 
     /// A per-lane call of the libm function `c` (`floor`, `fmax`, ..; the `f` suffix added for `f32` lanes).
+    /// The square root, which IEEE 754 defines to the last bit, is an instruction on every target.
     pub(crate) fn lane_libm(&mut self, c: &str, fty: u8, args: &[Slot]) -> Slot {
+        if let ("sqrt", TY_F32 | TY_F64, &[x]) = (c, fty, args) {
+            let d = self.tmp(fty);
+            self.b.op(OP_FSQRT, fty, 0, d, x, 0);
+            return d;
+        }
         let imp = self.import_c(&format!("{c}{}", if fty == TY_F32 { "f" } else { "" }));
         for (i, &s) in args.iter().enumerate() {
             self.b.op(OP_ARGF, fty, i as u16, 0, s, 0);

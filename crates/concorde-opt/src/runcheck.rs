@@ -1351,6 +1351,10 @@ impl Run<'_, '_> {
             Inst::VecExtract { dst, dst_ty, elem, vec, lane: k } => {
                 (dst, lane(elem, get(vec), k as u32).cut(dst_ty.bits()))
             }
+            Inst::VecLow { dst, elem, val } => {
+                let (v, bits) = (get(val), elem.bits());
+                (dst, V { v: v.v, u: v.u | !mask(bits) })
+            }
             Inst::VecInsert { dst, elem, vec, lane: k, val } => {
                 let (v, x) = (get(vec), get(val));
                 (dst, lanes(elem, |i| if i == k as u32 { x } else { lane(elem, v, i) }))

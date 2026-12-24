@@ -1,10 +1,15 @@
 //! Vectorization: 128-bit SIMD code from scalar loops and straight-line code.
 pub mod bundle;
 pub mod deps;
+mod divide;
 pub mod emit;
 pub mod expr;
+mod halves;
 pub mod legal;
+mod slp;
 pub mod target;
+
+pub use slp::run as run_straight;
 
 use crate::ir::{BlockId, DomTree, SsaFn};
 use crate::loops::LoopForest;
@@ -13,6 +18,7 @@ use crate::{OptConfig, OptTarget};
 
 /// Vectorizes the innermost loops where that pays. Returns how many.
 pub fn run(f: &mut SsaFn, cfg: &OptConfig) -> usize {
+    crate::check::pass(f, "vectorize.halves", halves::run);
     crate::check::pass(f, "loop_opt.vectorize", |f| {
         vectorize_loops(f, cfg.target, None, &mut |f, header, why| {
             if why != Some("done before") && crate::dump::wanted().is_some_and(|w| f.name.contains(w)) {

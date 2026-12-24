@@ -681,6 +681,9 @@ where
                 gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
             }
         }
+        if cfg.vectorize && cfg.opt_mode >= 2 && !f.is_cold {
+            vectorize::run_straight(f, cfg.target);
+        }
         // Last of all: nothing below reads what a comparison is about.
         if cfg.opt_mode >= 2 && !f.is_cold {
             classes::finish(f);

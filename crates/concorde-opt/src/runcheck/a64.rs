@@ -1201,9 +1201,9 @@ impl Cpu<'_> {
                 (0x06, _) => same(VecBinOp::CmGtU)?,
                 (0x07, _) => {
                     let op = if u == 0 { VecBinOp::CmLtS } else { VecBinOp::CmGtU };
-                    let elem = elem_of(size);
+                    let e = elem_of(size);
                     // a >= b: not a < b, not b > a.
-                    on(&|a, b| Ok(not(if u == 0 { lane_bin(op, elem, a, b)? } else { lane_bin(op, elem, b, a)? }, bits)))?
+                    on(&|a, b| Ok(not(if u == 0 { lane_bin(op, e, a, b)? } else { lane_bin(op, e, b, a)? }, bits)))?
                 }
                 (0x11, 0) => on(&|a, b| {
                     let c = icmp(ICmpOp::Ne, bits, and(a, b, bits), zero());
@@ -1333,8 +1333,8 @@ impl Cpu<'_> {
                 }
                 _ => return unknown(w),
             };
-            let elem = elem_of(size);
-            (1..lanes).try_fold(part(n, bits, 0), |s, k| lane_bin(op, elem, s, part(n, bits, k)))?
+            let e = elem_of(size);
+            (1..lanes).try_fold(part(n, bits, 0), |s, k| lane_bin(op, e, s, part(n, bits, k)))?
         } else if w & 0x9FE0_8400 == 0x0E00_0400 {
             let imm5 = at(w, 16, 5);
             let log = imm5.trailing_zeros();

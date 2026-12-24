@@ -52,17 +52,16 @@ pub fn find(p: &mut Plan) -> Result<(), &'static str> {
             if !fits || twice {
                 continue;
             }
-            // (Stores move once the last one is known.)
-            let checks = if a.store { Some(Vec::new()) } else { moves(p, i, x.at as usize, b as u32) };
-            if let Some(c) = checks {
-                found = Some((b, lo, c));
+            // A load that cannot get to the first one begins a bundle of its own. (Where the stores end up is not
+            // known yet; `order` looks at that.)
+            if a.store || may_move(p, i, x.at as usize) {
+                found = Some((b, lo));
                 break;
             }
         }
         let b = match found {
-            Some((b, lo, checks)) => {
+            Some((b, lo)) => {
                 p.bundles[b].off = lo;
-                add(p, checks);
                 b
             }
             None => {
@@ -80,18 +79,15 @@ pub fn find(p: &mut Plan) -> Result<(), &'static str> {
         if !p.bundles[b as usize].store {
             continue;
         }
-        let Bundle { n, off, at, .. } = p.bundles[b as usize];
+        let Bundle { n, off, .. } = p.bundles[b as usize];
         let mut stores = [None; 4];
-        for i in 0..p.accesses.len() {
-            let a = &p.accesses[i];
+        for (i, a) in p.accesses.iter().enumerate() {
             if a.used && a.bundle == Some(b) {
                 stores[((a.off - off) / size(a)) as usize] = Some(i as u32);
-                let checks = moves(p, i, at as usize, b).ok_or("stores that cannot be done together")?;
-                add(p, checks);
             }
         }
-        for j in 0..n as usize {
-            p.bundles[b as usize].stores[j] = stores[j].ok_or("stores with gaps between them")?;
+        for (to, s) in p.bundles[b as usize].stores.iter_mut().zip(&stores[..n as usize]) {
+            *to = s.ok_or("stores with gaps between them")?;
         }
     }
     for b in 0..p.bundles.len() {
@@ -101,6 +97,27 @@ pub fn find(p: &mut Plan) -> Result<(), &'static str> {
             p.bundles[b].row = row(p, &ids, 0);
         }
     }
+    order(p)
+}
+
+/// Every two accesses that change places must not touch the same bytes, one of them a store: finds what has to be
+/// checked for that before the loop.
+fn order(p: &mut Plan) -> Result<(), &'static str> {
+    let place = |i: usize| p.accesses[i].bundle.map_or(i, |b| p.bundles[b as usize].at as usize);
+    let mut checks: Vec<Check> = Vec::new();
+    for j in 0..p.accesses.len() {
+        for i in 0..j {
+            let (a, b) = (&p.accesses[i], &p.accesses[j]);
+            if a.used && b.used && (a.store || b.store) && place(i) > place(j) {
+                checks.extend(unordered(p, a, b).map_err(|()| "accesses that cannot be done together")?);
+            }
+        }
+    }
+    for c in checks {
+        if !p.checks.contains(&c) {
+            p.checks.push(c);
+        }
+    }
     Ok(())
 }
 
@@ -108,25 +125,9 @@ fn members(p: &Plan, b: u32) -> impl Iterator<Item = &Access> {
     p.accesses.iter().filter(move |a| a.used && a.bundle == Some(b))
 }
 
-/// What has to be known before the loop so that access `i` of bundle `b` may be done in the place of access `to`; `None`
-/// if it may not.
-fn moves(p: &Plan, i: usize, to: usize, b: u32) -> Option<Vec<Check>> {
-    let mut checks = Vec::new();
-    for x in i.min(to)..=i.max(to) {
-        let (a, o) = (&p.accesses[i], &p.accesses[x]);
-        if x != i && o.used && o.bundle != Some(b) && (a.store || o.store) {
-            checks.extend(unordered(p, a, o).ok()?);
-        }
-    }
-    Some(checks)
-}
-
-fn add(p: &mut Plan, checks: Vec<Check>) {
-    for c in checks {
-        if !p.checks.contains(&c) {
-            p.checks.push(c);
-        }
-    }
+/// Whether the load `i` can be done in the place of the access `to` before it, perhaps with a check before the loop.
+fn may_move(p: &Plan, i: usize, to: usize) -> bool {
+    (to..i).all(|x| !p.accesses[x].used || !p.accesses[x].store || unordered(p, &p.accesses[x], &p.accesses[i]).is_ok())
 }
 
 /// The element of its bundle that access `a` is.

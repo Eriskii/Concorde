@@ -162,7 +162,7 @@ fn one_op(op: VecOp, elem: VecElem) -> SsaFn {
         }
         VecOp::Ext => push(f, Ty::V128, |dst| Inst::VecExt { dst, lo: a, hi: b, amt: elem.bits() as u8 / 8 }),
         VecOp::Tbl => push(f, Ty::V128, |dst| Inst::VecTbl { dst, table: a, idx: b }),
-        VecOp::Lane | VecOp::Const => unreachable!(),
+        VecOp::Lane | VecOp::Low | VecOp::Const => unreachable!(),
     })
 }
 
@@ -316,6 +316,65 @@ fn merged_operations_compute_the_same() {
                 }),
             ));
         }
+    }
+    for e in [VecElem::F32, VecElem::F64] {
+        let ty = e.scalar_ty();
+        let lane =
+            move |f: &mut SsaFn, vec, lane| push(f, ty, |dst| Inst::VecExtract { dst, dst_ty: ty, elem: e, vec, lane });
+        for swap in [false, true] {
+            cases.push((
+                format!("{e:?} times a lane, {swap}"),
+                e,
+                Box::new(move |f, [a, b, c]| {
+                    let x = lane(f, a, 1);
+                    let s = push(f, Ty::V128, |dst| Inst::VecSplat { dst, elem: e, src: x });
+                    let (l, r) = if swap { (s, b) } else { (b, s) };
+                    let (p, q) = (bin(f, e, B::FMul, l, r), bin(f, e, B::FMul, c, s));
+                    bin(f, e, B::FAdd, p, q)
+                }),
+            ));
+        }
+        // Two scalars side by side, the first one also needed later or not. (The upper lanes are cut off.)
+        for again in [false, true] {
+            cases.push((
+                format!("two {e:?} side by side, {again}"),
+                e,
+                Box::new(move |f, [a, b, c]| {
+                    let (x, y) = (lane(f, a, 1), lane(f, b, 1));
+                    let low = push(f, Ty::V128, |dst| Inst::VecLow { dst, elem: e, val: x });
+                    let v = push(f, Ty::V128, |dst| Inst::VecInsert { dst, elem: e, vec: low, lane: 1, val: y });
+                    let v = if e == VecElem::F32 { bin(f, e, B::ZipLo, v, c) } else { v };
+                    if again {
+                        let x = lane(f, low, 0);
+                        let x = push(f, Ty::V128, |dst| Inst::VecSplat { dst, elem: e, src: x });
+                        bin(f, e, B::ZipHi, x, v)
+                    } else {
+                        v
+                    }
+                }),
+            ));
+        }
+        cases.push((
+            format!("{e:?} stored from lane 0"),
+            e,
+            Box::new(move |f, [a, b, _]| {
+                let v = bin(f, e, B::FAdd, a, b);
+                lane(f, v, 0)
+            }),
+        ));
+    }
+    for e in [VecElem::I8, VecElem::I16, VecElem::I32, VecElem::I64] {
+        cases.push((
+            format!("low {e:?}"),
+            e,
+            Box::new(move |f, [a, b, _]| {
+                let ty = e.scalar_ty();
+                let x = push(f, ty, |dst| Inst::VecExtract { dst, dst_ty: ty, elem: e, vec: a, lane: 1 });
+                let low = push(f, Ty::V128, |dst| Inst::VecLow { dst, elem: e, val: x });
+                let s = bin(f, e, B::Add, low, b);
+                push(f, ty, |dst| Inst::VecExtract { dst, dst_ty: ty, elem: e, vec: s, lane: 0 })
+            }),
+        ));
     }
     let fns: Vec<SsaFn> = cases.iter().enumerate().map(|(n, c)| numbered(unary_fn(&c.2), n)).collect();
     let mut j = jit(fns.iter().map(|f| compile_fn(f).expect("code")).collect());

@@ -11,6 +11,8 @@ use super::legal::{Access, Check, Group, MAX_LANES, Plan};
 use crate::scev::Lin;
 
 const MAX_CHECKS: usize = 8;
+/// Accesses of a group this close together (a struct's fields, an element's neighbours) are checked as one.
+const NEAR: i64 = 64;
 
 pub fn check(p: &mut Plan) -> Result<(), &'static str> {
     group(p);
@@ -23,7 +25,7 @@ pub fn check(p: &mut Plan) -> Result<(), &'static str> {
             if !(a.used && b.used && (a.store || b.store)) {
                 continue;
             }
-            let c = match pair(a, b, p.max_lanes)? {
+            let c = match pair(p, a, b)? {
                 Pair::Lanes(n) => {
                     p.max_lanes = n;
                     continue;
@@ -66,9 +68,7 @@ fn group(p: &mut Plan) {
 fn conditional(p: &Plan) -> Result<(), &'static str> {
     for a in p.accesses.iter().filter(|a| a.used && p.graph.at(a.mask) != Node::True) {
         let covers = |b: &Access| {
-            p.graph.at(b.mask) == Node::True
-                && !(a.store && b.store)
-                && (b.group, b.off, b.elem.bits()) == (a.group, a.off, a.elem.bits())
+            p.graph.at(b.mask) == Node::True && (b.group, b.off, b.elem.bits()) == (a.group, a.off, a.elem.bits())
         };
         if !p.accesses.iter().any(covers) {
             return Err(if a.store { "a conditional store" } else { "a conditional load" });
@@ -94,6 +94,7 @@ fn gaps(p: &mut Plan) {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // (one at a time, on the stack)
 enum Pair {
     /// This many lanes are safe.
     Lanes(u32),
@@ -108,7 +109,7 @@ pub fn size(a: &Access) -> i64 {
 
 /// Whether accesses of any two iterations of a round may change places: `Err` if some touch the same bytes, else what
 /// has to be checked for it.
-pub fn unordered(p: &Plan, a: &Access, b: &Access) -> Result<Option<Check>, ()> {
+pub(super) fn unordered(p: &Plan, a: &Access, b: &Access) -> Result<Option<Check>, ()> {
     if a.step == b.step
         && let Some(d) = b.start.sub(&a.start).and_then(|d| d.sconst())
         && d.unsigned_abs() < 1 << 40
@@ -120,7 +121,8 @@ pub fn unordered(p: &Plan, a: &Access, b: &Access) -> Result<Option<Check>, ()> 
     Ok(Some(range(p, a, b)))
 }
 
-fn pair(p: &Access, q: &Access, lanes: u32) -> Result<Pair, &'static str> {
+fn pair(plan: &Plan, p: &Access, q: &Access) -> Result<Pair, &'static str> {
+    let lanes = plan.max_lanes;
     if p.step != q.step {
         return Ok(Pair::Ranges);
     }
@@ -138,7 +140,17 @@ fn pair(p: &Access, q: &Access, lanes: u32) -> Result<Pair, &'static str> {
         let safe = (first as u32).min(lanes);
         return Ok(Pair::Lanes(1 << safe.ilog2()));
     }
-    Ok(Pair::Check(Check::Distance { dist, step: s, first: sp, second: sq }))
+    // All bytes from the first to the last access around this one, and how far before it they begin.
+    let hull = |a: &Access| {
+        let near = |x: &&Access| (x.group, x.store) == (a.group, a.store) && x.used && (x.off - a.off).abs() <= NEAR;
+        let near = || plan.accesses.iter().filter(near);
+        let lo = near().map(|x| x.off).min().unwrap_or(a.off);
+        let hi = near().map(|x| x.off + size(x)).max().unwrap_or(a.off + size(a));
+        (a.off - lo, hi - lo)
+    };
+    let ((p0, first), (q0, second)) = (hull(p), hull(q));
+    let dist = dist.add(&Lin::konst_of(64, (p0 - q0) as u64)).ok_or("addresses with too many parts")?;
+    Ok(Pair::Check(Check::Distance { dist, step: s, first, second }))
 }
 
 /// The distances `D` for which some `d` in `1 .. lanes` clashes lie in this range (ends included).

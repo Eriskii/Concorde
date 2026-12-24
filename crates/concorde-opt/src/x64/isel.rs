@@ -2273,6 +2273,7 @@ impl<'a> SelCx<'a> {
 
             // Never created for x86-64: `vectorize::target::supports` does not offer them.
             Inst::VecConst { .. }
+            | Inst::VecLow { .. }
             | Inst::VecReduce { .. }
             | Inst::VecAnyTrue { .. }
             | Inst::VecFirstTrue { .. }

@@ -6,9 +6,11 @@
 //! does what is left, a panic included. When the loop's only business after iteration `n` is to leave through its latch,
 //! `n` includes the last iteration and the original loop is not needed ([`Plan::direct`]).
 //!
+//! A loop that only looks for something also has exits that no count describes ([`Search`]).
+//!
 //! Conditions inside the body become masks. A load under a condition is only done when the same iteration also accesses
-//! that address unconditionally; a store under one, when the iteration also loads that address unconditionally (then no
-//! other thread may write it, and writing the old value back is invisible).
+//! that address unconditionally; so is a store under one: if the iteration also loads that address or stores to it, no
+//! other thread may write it, and writing the old value back is invisible.
 
 use concorde_cpu::FxMap;
 
@@ -51,6 +53,8 @@ pub struct Access {
     /// Address = that of the group + `off`.
     pub group: u32,
     pub off: i64,
+    /// Every iteration gets here before it can leave through an exit without a count.
+    pub certain: bool,
     /// The vector loop needs it.
     pub used: bool,
     /// With [`Stride::Every`], once it is used.
@@ -101,7 +105,8 @@ pub struct HeaderIv {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Check {
     /// `dist`, start of the second access - start of the first, is none that clashes ([`super::deps::clashing`]) for as
-    /// many lanes as the vector loop has. `first` and `second` are the bytes they touch per iteration.
+    /// many lanes as the vector loop has. `first` and `second` are the bytes they touch per iteration, or the bytes from
+    /// the first to the last of several accesses close together.
     Distance { dist: Lin, step: i64, first: i64, second: i64 },
     /// The bytes that two accesses touch in all iterations do not overlap: (group, first offset, end offset) on
     /// iteration 0.
@@ -109,12 +114,46 @@ pub enum Check {
 }
 
 /// A value computed in the loop and used after it.
+#[allow(clippy::large_enum_variant)] // (a handful per loop)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveOut {
     /// By its recurrence, on the last iteration.
     Iv(Rec),
     /// The final value of reduction `.0`.
     Red(usize),
+}
+
+/// A loop without any effect that also ends when it has found something. The vector loop only skips iterations that find
+/// nothing; the original loop does the last one, and everything that is known after it comes from there. No iteration
+/// after the last one may be assumed to have readable memory: see `emit/search.rs`.
+#[derive(Clone, Debug)]
+pub struct Search {
+    /// Where an iteration leaves the loop by an exit without a count.
+    pub stop: Id,
+    /// The load that every used load is the same as, apart from those whose address does not change.
+    pub load: usize,
+    pub limit: Limit,
+}
+
+/// An exit test that can be given a limit of our own: the loop goes on while `lhs op rhs`.
+#[derive(Clone, Debug)]
+pub struct Limit {
+    pub count: Count,
+    pub ty: Ty,
+    pub op: ICmpOp,
+    pub lhs: Val,
+    pub rhs: Lin,
+    /// `lhs` on iteration 0, and how far it moves.
+    pub start: Lin,
+    pub step: Lin,
+}
+
+impl Limit {
+    /// The limit with which the loop leaves here on iteration `n`, or on the next if the limit itself is within it
+    /// (`<=`), given that this is before the real one.
+    pub fn after(&self, n: u64) -> Option<Lin> {
+        self.start.add_scaled(&self.step, n)
+    }
 }
 
 pub struct Plan {
@@ -136,6 +175,7 @@ pub struct Plan {
     /// count in `counts` is number `.2`. The iterations then include the last one.
     pub direct: Option<(BlockId, BlockId, usize)>,
     pub live_outs: Vec<(Val, LiveOut)>,
+    pub search: Option<Search>,
     pub checks: Vec<Check>,
     /// As many iterations may run at once.
     pub max_lanes: u32,
@@ -162,6 +202,8 @@ pub struct Build<'a> {
     loads: FxMap<(usize, usize), Option<u32>>,
     /// Header phis that do not count.
     accs: Vec<Val>,
+    /// Blocks with an exit without a count.
+    stops: Vec<BlockId>,
 }
 
 type Why = &'static str;
@@ -195,17 +237,21 @@ pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: us
         accesses: Vec::new(),
         loads: FxMap::default(),
         accs: Vec::new(),
+        stops: Vec::new(),
     };
     let mut counts = b.se.exits();
-    // The others only say how long the loop goes on at least.
+    // The others only say how long the loop goes on at least, or are for what it looks for.
     let whole = counts.len();
     for &(from, _) in &lp.exits {
-        if !counts.iter().any(|c| c.block == from) {
-            counts.push(b.se.at_least(from).ok_or("an exit without a count")?);
+        if !counts.iter().any(|c| c.block == from) && !b.stops.contains(&from) {
+            match b.se.at_least(from) {
+                Some(c) => counts.push(c),
+                None => b.stops.push(from),
+            }
         }
     }
     if counts.is_empty() {
-        return Err("no exit");
+        return Err("no exit with a count");
     }
     let mut header_ivs = Vec::new();
     for p in &f.blocks[header.index()].phis {
@@ -214,13 +260,19 @@ pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: us
             None => b.accs.push(p.dst),
         }
     }
+    let limit = match b.stops.is_empty() {
+        true => None,
+        false if !b.accs.is_empty() => return Err("a search that also collects"),
+        false => Some(b.limit(&counts[..whole]).ok_or("a search without a limit to change")?),
+    };
     let scalar_cost = b.body(&counts)?;
+    let search = limit.map(|limit| Search { stop: b.stop(), load: 0, limit });
     let reds = b.reductions()?;
     let direct = match (&lp.latches[..], lp.exits.len()) {
         (&[latch], _) => counts[..whole].iter().position(|c| c.block == latch).map(|i| (latch, counts[i].exit, i)),
         _ => None,
     };
-    let mut direct = direct.filter(|d| !lp.exits.iter().any(|e| e.1 == d.1 && e.0 != d.0));
+    let mut direct = direct.filter(|d| search.is_none() && !lp.exits.iter().any(|e| e.1 == d.1 && e.0 != d.0));
     let mut live_outs = Vec::new();
     if let Some((_, exit, _)) = direct {
         match b.live_outs(&reds, exit) {
@@ -242,16 +294,18 @@ pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: us
         counts,
         direct,
         live_outs,
+        search,
         checks: Vec::new(),
         max_lanes: MAX_LANES,
         keep: 0,
         scalar_cost,
     };
     plan.mark_used()?;
-    if plan.reds.is_empty() && !plan.accesses.iter().any(|a| a.store) {
+    if plan.reds.is_empty() && plan.search.is_none() && !plan.accesses.iter().any(|a| a.store) {
         return Err("nothing to compute");
     }
     super::deps::check(&mut plan)?;
+    plan.one_load()?;
     Ok(plan)
 }
 
@@ -260,6 +314,47 @@ fn elem_of(ty: Ty) -> Option<VecElem> {
 }
 
 impl<'a> Build<'a> {
+    // ── Searches ──
+
+    /// The test in `counts` whose limit can be another one for a while, preferably not one with a constant (of a
+    /// pointer for null).
+    fn limit(&mut self, counts: &[Count]) -> Option<Limit> {
+        let mut found = None;
+        for &count in counts {
+            let Some((cmp, then_bb, _)) = branch_cmp(self.f, self.defs, count.block) else { continue };
+            let op = if then_bb == count.stay { cmp.op } else { cmp.op.invert() };
+            let bits = cmp.ty.bits();
+            let mut fixed = |v: Val| self.se.rec(v).filter(|r| r.invariant()).map(|r| r.start);
+            let (lhs, op, rhs) = match cmp.rhs {
+                Err(k) => (cmp.lhs, op, Some(Lin::konst_of(bits, k))),
+                Ok(v) => match fixed(v) {
+                    None => (v, op.swap(), fixed(cmp.lhs)),
+                    limit => (cmp.lhs, op, limit),
+                },
+            };
+            let Some(rhs) = rhs.filter(|r| r.bits == bits) else { continue };
+            let Some(rec) = self.se.rec(lhs).filter(|r| r.start.bits == bits) else { continue };
+            // Values that come again would end the loop too early.
+            let small = rec.step.sconst().is_some_and(|k| k != 0 && k.unsigned_abs() < 1 << (bits / 2));
+            if small && op != ICmpOp::Eq {
+                let limit = Limit { count, ty: cmp.ty, op, lhs, rhs, start: rec.start, step: rec.step };
+                if rhs.konst().is_none() {
+                    return Some(limit);
+                }
+                found = found.or(Some(limit));
+            }
+        }
+        found
+    }
+
+    /// The mask of all edges out of the loop.
+    fn stop(&mut self) -> Id {
+        let blocks = &self.forest.loops[self.l].blocks;
+        let out: Vec<Id> = self.edges.iter().filter(|e| !blocks.contains(&e.1)).map(|e| e.2).collect();
+        let no = self.g.mask_const(false);
+        out.into_iter().fold(no, |m, e| self.g.or(m, e))
+    }
+
     // ── The body ──
 
     /// Masks of all edges, all memory accesses, the values of all stores. Returns the scalar loop's cost.
@@ -334,6 +429,7 @@ impl<'a> Build<'a> {
         if store.is_none() {
             self.loads.insert((b.index(), i), Some(self.accesses.len() as u32));
         }
+        let certain = self.stops.iter().all(|&s| self.dom.dominates(b, s));
         self.accesses.push(Access {
             store: store.is_some(),
             elem,
@@ -344,6 +440,7 @@ impl<'a> Build<'a> {
             value,
             group: 0,
             off: 0,
+            certain,
             used: store.is_some(),
             bundle: None,
         });
@@ -641,12 +738,16 @@ impl<'a> Build<'a> {
             Inst::IntToFlt { src_ty, signed, src, .. } => {
                 let e = elem_of(src_ty)?;
                 let x = self.arg(src, e)?;
-                // Widening first is exact; narrowing from 64 bits to `f32` would round twice.
-                if e.bits() > elem.bits() {
+                // Widening first is exact. Of a wider number the low half has to say it all: narrowing the converted
+                // number would round twice.
+                let small = self.g.umax(x) <= i32::MAX as u64;
+                let sext = matches!(self.g.at(x), Node::Conv { op: Conv::SExt, .. });
+                if e.bits() > elem.bits() && !(small || signed && sext) {
                     return None;
                 }
                 let x = self.g.resize(x, elem.to_int(), signed);
-                let op = if signed { Conv::IntToFltS } else { Conv::IntToFltU };
+                // (A number that is not negative is the same either way.)
+                let op = if signed || small { Conv::IntToFltS } else { Conv::IntToFltU };
                 self.g.conv(elem.to_int(), elem, op, x)
             }
             Inst::FltToInt { src_ty, signed, src, .. } => {
@@ -674,6 +775,14 @@ impl<'a> Build<'a> {
     fn int_bin(&mut self, elem: VecElem, op: IntBinOp, x: Id, y: Id) -> Option<Id> {
         use VecBinOp as B;
         let op = match op {
+            IntBinOp::UDiv | IntBinOp::SDiv => {
+                let d = self.g.as_konst(y)?;
+                return self.g.divide(elem, x, d, op == IntBinOp::SDiv);
+            }
+            IntBinOp::URem | IntBinOp::SRem => {
+                let d = self.g.as_konst(y)?;
+                return self.g.remainder(elem, x, d, op == IntBinOp::SRem);
+            }
             IntBinOp::Add => B::Add,
             IntBinOp::Sub => B::Sub,
             IntBinOp::Mul => B::Mul,
@@ -948,6 +1057,53 @@ impl Plan {
         for r in &self.reds {
             r.terms.iter().for_each(|t| see(t.0));
         }
+        if let Some(s) = &self.search {
+            see(s.stop);
+        }
+    }
+
+    /// A search may only read where the loop itself reads, or next to it: all it needs has to be one element after the
+    /// other, read by every iteration before it can leave.
+    fn one_load(&mut self) -> Result<(), Why> {
+        let Some(s) = &mut self.search else { return Ok(()) };
+        if self.accesses.iter().any(|a| a.store) {
+            return Err("a search that also writes");
+        }
+        let used = |a: &&Access| a.used && a.stride != Stride::Same;
+        let is_first = |a: &Access| {
+            used(&a) && a.certain && a.stride == Stride::Next(false) && self.graph.at(a.mask) == Node::True
+        };
+        s.load = self.accesses.iter().position(is_first).ok_or("a search in something else than an array")?;
+        let l = &self.accesses[s.load];
+        if self.accesses.iter().filter(used).any(|a| (a.group, a.off, a.elem.bits()) != (l.group, l.off, l.elem.bits()))
+        {
+            return Err("a search in several places");
+        }
+        if self.accesses.iter().any(|a| a.used && a.stride == Stride::Same && self.graph.at(a.mask) != Node::True) {
+            return Err("a search that may not read what it compares with");
+        }
+        Ok(())
+    }
+
+    /// Whether every iteration that stores or does not store `a` stores to the same bytes in any case.
+    pub fn stored_anyway(&self, a: &Access) -> bool {
+        self.accesses.iter().any(|b| {
+            (b.store && self.graph.at(b.mask) == Node::True)
+                && (b.group, b.off, b.elem.bits()) == (a.group, a.off, a.elem.bits())
+        })
+    }
+
+    /// The nodes that the vector loop needs.
+    pub fn needed(&self) -> Vec<bool> {
+        let mut seen = vec![false; self.graph.nodes.len()];
+        self.for_each_root(|n| seen[n as usize] = true);
+        // Children come before parents.
+        for n in (0..seen.len()).rev() {
+            if seen[n] {
+                Graph::operands(self.graph.nodes[n], |o| seen[o as usize] = true);
+            }
+        }
+        seen
     }
 
     /// Finds the loads that something needs, and checks that no accumulator is needed as a value.

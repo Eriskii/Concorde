@@ -6405,35 +6405,17 @@ fn fold_const_switches_pass(f: &mut SsaFn) -> bool {
                         merge_ok = false;
                         break;
                     }
-                    // If `ab` is single-pred (`[head_bb]`) and will be orphaned, no def in `ab` may escape
-                    // outside `ab` and `merge_bb`'s Phi entries `(ab, _)`.
-                    if preds[ab.index()].len() == 1 && preds[ab.index()][0] == head_bb {
-                        for inst in &b.insts {
-                            if let Some(d) = inst.dst() {
-                                let mut local_u = 0u32;
-                                for inst2 in &b.insts {
-                                    inst2.for_each_use(|u| {
-                                        if u == d {
-                                            local_u += 1;
-                                        }
-                                    });
-                                }
-                                for phi in &mb.phis {
-                                    for &(pr, v) in &phi.args {
-                                        if pr == ab && v == d {
-                                            local_u += 1;
-                                        }
-                                    }
-                                }
-                                if val_uses.get(d.index()).copied().unwrap_or(u32::MAX) != local_u {
-                                    merge_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if !merge_ok {
-                            break;
-                        }
+                    // The way to `merge_bb` leads past `ab` from now on, whether `ab` has other ways in or goes: only `ab`
+                    // and `merge_bb`'s Phi entries `(ab, _)` may use what it defines.
+                    let local_uses = |d: Val| {
+                        let mut n = mb.phis.iter().flat_map(|p| &p.args).filter(|&&(pr, v)| pr == ab && v == d).count();
+                        b.insts.iter().for_each(|i| i.for_each_use(|u| n += usize::from(u == d)));
+                        n as u32
+                    };
+                    let uses = |d: Val| val_uses.get(d.index()).copied().unwrap_or(u32::MAX);
+                    if b.insts.iter().filter_map(|i| i.dst()).any(|d| uses(d) != local_uses(d)) {
+                        merge_ok = false;
+                        break;
                     }
                 }
             }
@@ -7104,6 +7086,36 @@ mod tests {
                 let world = crate::runcheck::World::default();
                 assert_eq!(crate::runcheck::differs(&world, &before, &f, 0..60, &mut Default::default()), None);
             }
+        }
+    }
+
+    /// `if a < 5 || match b { 1 | 5 => true, _ => true } { k = 119 } loop { .. } k`: all arms of the switch lead to the
+    /// block that defines `k`, which has another way in. A way around that block would leave `k` without a value.
+    #[test]
+    fn a_switch_does_not_go_around_a_constant_that_is_used_later() {
+        use crate::testgen::Build;
+        for used_later in [true, false] {
+            let (mut b, p) = Build::new(3, 5);
+            b.br_imm(ICmpOp::ULt, p[0], 5, 2, 1);
+            let cases = vec![(1, BlockId(2)), (5, BlockId(2))];
+            b.f.blocks[1].term = Terminator::Switch { val: p[1], ty: Ty::I64, default: BlockId(2), cases };
+            b.to(2);
+            let k = b.konst(119);
+            b.jump(3);
+            b.to(3);
+            let i = b.phi(&[(2, k)]);
+            let next = b.imm(IntBinOp::Add, i, 1);
+            b.arg(i, 3, next);
+            b.br_imm(ICmpOp::ULt, next, 130, 3, 4);
+            b.to(4);
+            b.ret(&[next, if used_later { k } else { p[2] }]);
+            let before = b.f;
+            before.verify().unwrap();
+            let mut f = before.clone();
+            assert_eq!(fold_const_switches(&mut f), !used_later);
+            f.verify().unwrap();
+            let world = crate::runcheck::World::default();
+            assert_eq!(crate::runcheck::differs(&world, &before, &f, 0..60, &mut Default::default()), None);
         }
     }
 

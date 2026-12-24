@@ -18,7 +18,8 @@
 //! write bytes it did not write before, nor touch memory outside the objects: an object is as large as what the
 //! function before the pass touches of it, with these arguments and whatever contents of memory. What vector code may
 //! do: read whole vectors around an object, up to the next multiple of 128 bytes; and write a byte's old
-//! value back next to a byte that the function does write.
+//! value back when the function reads that byte and really writes one close by, on the same page of 4 KiB (other pages
+//! may be read-only, so a quarter of the objects lie across the border of two).
 
 use concorde_codegen::ir::{ModuleBuf, NativeFn, RelocTarget};
 use concorde_cpu::FxMap;
@@ -295,7 +296,19 @@ fn hash(a: u64, b: u64) -> u64 {
 
 /// Object `k` of the made-up memory. Pointers go to its middle.
 fn object(k: u64) -> u64 {
-    WILD + (k << 20) + (1 << 19)
+    WILD + (k << 20) + (1 << 19) - front(0, k)
+}
+
+/// The object of parameter `r`.
+fn own(seed: u64, r: u64) -> u64 {
+    WILD + ((PARAMS + r) << 20) + (1 << 19) - front(seed, PARAMS + r)
+}
+
+/// How many bytes of made-up object `k` lie in front of a page border, for a quarter of them. Behind it such an object
+/// holds the same everywhere, so that a loop often finds something to change in front of the border only.
+fn front(seed: u64, k: u64) -> u64 {
+    let k = if k < PARAMS { k } else { hash(seed ^ 7, k) >> 8 };
+    if k % 4 == 1 { [8, 24, 40, 56, 104, 200][(k / 4) as usize % 6] } else { 0 }
 }
 
 /// Objects behind the parameters that are pointers, from this one on; one more that several of them share.
@@ -404,6 +417,10 @@ impl<'w> Machine<'w> {
 
     /// The contents of made-up memory. Some objects hold the same kind of thing everywhere.
     fn contents(&self, word: u64) -> u64 {
+        let k = (word * 8 - WILD) >> 20;
+        if front(self.seed, k) != 0 && word * 8 & 0xF_FFFF >= 1 << 19 {
+            return if hash(self.seed ^ 6, k) % 4 == 0 { 0x4040_4040_4040_4040 } else { 0 };
+        }
         let seed = self.seed ^ self.other << 40;
         let h = hash(seed, word);
         let before = wild(hash(seed, word.wrapping_sub(1)));
@@ -1019,7 +1036,7 @@ impl Run<'_, '_> {
 
     /// Register `r` of the function under test.
     fn gpr(&self, r: u8) -> u64 {
-        let own = object(PARAMS + r as u64);
+        let own = own(self.m.seed, r as u64);
         let pointers = match self.m.given {
             Given::Probe(p) => return if p >> r & 1 != 0 { own } else { 1 },
             Given::Seed(p) => p,
@@ -1678,7 +1695,7 @@ fn pointers(world: &World, f: &SsaFn) -> u32 {
             let mut m = Machine::new(world, 0, Given::Probe(guess | found), &[], 1000);
             let _ = m.run(f, None);
             let all = m.everything();
-            let used = |r: &u64| all.contains_key(&(object(PARAMS + r) >> 20));
+            let used = |r: &u64| all.contains_key(&(own(0, *r) >> 20));
             found |= (0..9).filter(used).fold(0, |a, r| a | 1 << r);
         }
     }
@@ -1805,7 +1822,7 @@ fn strays(before: &SsaFn, a: &mut Machine, b: &Machine) -> Option<String> {
     outside(&objects)?;
     // The same arguments, other contents: a search that ends elsewhere, a branch that goes the other way.
     for (&(_, r), known) in a.world.known.iter().filter(|k| k.0.0 == before.func_id && k.1.own && k.1.deref > 0) {
-        let at = object(PARAMS + r as u64);
+        let at = own(a.seed, r as u64);
         let t = objects.entry(at >> 20).or_insert((at, at));
         *t = (t.0.min(at), t.1.max(at + known.deref as u64));
     }
@@ -1879,10 +1896,16 @@ fn compare(a: &Machine, want: &End, b: &Machine, got: &End) -> Option<String> {
     at.iter().find_map(|&w| {
         let bytes = |m: &Machine| m.mem.get(&w).map_or(0, |x| x.2);
         let more = bytes(b) & !bytes(a);
+        // A pass may put the old value back where the function reads it anyway (so no other thread writes it) and really
+        // writes close by, on the same page (so the memory is not read-only).
         let back = || {
             let (now, was) = (b.word(w), b.first(w));
-            let kept = (0..8).all(|k| more >> k & 1 == 0 || (now.0 ^ was.0) >> (8 * k) & 0xFF == 0);
-            kept && (w - 8..=w + 8).any(|near| a.mem.get(&near).is_some_and(|x| x.2 != 0))
+            let read = |at: u64| {
+                at >> 40 != WILD >> 40 || a.touched.get(&(at >> 20)).is_some_and(|t| (t.0..t.1).contains(&at))
+            };
+            let mut new = (0..8).filter(|k| more >> k & 1 != 0);
+            new.all(|k| (now.0 ^ was.0) >> (8 * k) & 0xFF == 0 && read(w * 8 + k))
+                && (w - 8..=w + 8).any(|near| near >> 9 == w >> 9 && a.mem.get(&near).is_some_and(|x| x.2 != 0))
         };
         if w >> 17 != RESULT >> 20 && w >> 37 != HEAP >> 40 && more != 0 && !back() {
             return Some(format!("it writes bytes at {:#x} that it did not write", w * 8));
@@ -2207,5 +2230,33 @@ mod tests {
         assert!(differs(&forgotten, &c).is_some());
         assert_eq!(signature(&old, &a), signature(&new, &b));
         assert_ne!(signature(&old, &g(0)), signature(&new, &g(3)));
+    }
+
+    /// `f(p)` sets `p[0]` to 0 and reads `p[far]`, or puts that back as well.
+    #[test]
+    fn old_values_go_back_on_the_same_page_only() {
+        let build = |far: i32, back: bool| {
+            let mut f = SsaFn::new(0, "f".into());
+            f.new_block();
+            let (p, zero, x) = (f.new_val(Ty::Ptr), f.new_val(Ty::I8), f.new_val(Ty::I8));
+            f.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+            let store = |val: Val, off: i32| Inst::Store { ty: Ty::I8, ptr: p, off, val };
+            f.blocks[0].insts = vec![
+                Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: zero, ty: Ty::I8, val: 0 },
+                Inst::Load { dst: x, ty: Ty::I8, ptr: p, off: far },
+                store(zero, 0),
+            ];
+            if back {
+                f.blocks[0].insts.push(store(x, far));
+            }
+            f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, x)]);
+            f
+        };
+        let w = World::default();
+        let differs = |far: i32| differs(&w, &build(far, false), &build(far, true), 0..200, &mut Ran::default());
+        assert_eq!(differs(1), None);
+        assert!(differs(60).is_some_and(|e| e.contains("did not write")), "behind the page border");
+        assert!(differs(100).is_some_and(|e| e.contains("did not write")), "too far away");
     }
 }

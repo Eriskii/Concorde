@@ -123,44 +123,49 @@ mod x86 {
             each::<$t, 2>(stringify!($f), $of, |[a, b]| $f(a, b).$bits());
         )*};
     }
+    // Every immediate with a few arguments. (One loop for all, and a small function for each immediate: with a loop for
+    // each this was more code than the compiler has room for with four threads.)
     macro_rules! sixteen {
-        ($run:ident $s:ident $of:ident: $($h:literal)*) => {$(
-            $run::<{ $h * 16 }>(&mut $s, $of); $run::<{ $h * 16 + 1 }>(&mut $s, $of);
-            $run::<{ $h * 16 + 2 }>(&mut $s, $of); $run::<{ $h * 16 + 3 }>(&mut $s, $of);
-            $run::<{ $h * 16 + 4 }>(&mut $s, $of); $run::<{ $h * 16 + 5 }>(&mut $s, $of);
-            $run::<{ $h * 16 + 6 }>(&mut $s, $of); $run::<{ $h * 16 + 7 }>(&mut $s, $of);
-            $run::<{ $h * 16 + 8 }>(&mut $s, $of); $run::<{ $h * 16 + 9 }>(&mut $s, $of);
-            $run::<{ $h * 16 + 10 }>(&mut $s, $of); $run::<{ $h * 16 + 11 }>(&mut $s, $of);
-            $run::<{ $h * 16 + 12 }>(&mut $s, $of); $run::<{ $h * 16 + 13 }>(&mut $s, $of);
-            $run::<{ $h * 16 + 14 }>(&mut $s, $of); $run::<{ $h * 16 + 15 }>(&mut $s, $of);
-        )*};
+        ($run:ident: $($h:literal)*) => {
+            [$(
+                $run::<{ $h * 16 }>, $run::<{ $h * 16 + 1 }>, $run::<{ $h * 16 + 2 }>, $run::<{ $h * 16 + 3 }>,
+                $run::<{ $h * 16 + 4 }>, $run::<{ $h * 16 + 5 }>, $run::<{ $h * 16 + 6 }>, $run::<{ $h * 16 + 7 }>,
+                $run::<{ $h * 16 + 8 }>, $run::<{ $h * 16 + 9 }>, $run::<{ $h * 16 + 10 }>, $run::<{ $h * 16 + 11 }>,
+                $run::<{ $h * 16 + 12 }>, $run::<{ $h * 16 + 13 }>, $run::<{ $h * 16 + 14 }>, $run::<{ $h * 16 + 15 }>,
+            )*]
+        };
     }
-    // Every immediate with a few arguments.
     macro_rules! imm1 {
         ($t:ident $of:ident $features:literal: $($f:ident)*) => {$({
-            #[inline(never)]
             #[target_feature(enable = $features)]
-            fn run<const I: i32>(s: &mut Sum, of: &[u128]) {
-                for a in of.iter().step_by(5) {
-                    s.add($f::<I>($t::of(black_box(*a))).bits());
+            fn run<const I: i32>(a: u128) -> u128 {
+                $f::<I>($t::of(a)).bits()
+            }
+            static RUNS: [unsafe fn(u128) -> u128; 256] = sixteen!(run: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+            let mut s = Sum(1);
+            for run in &RUNS {
+                for a in $of.iter().step_by(5) {
+                    // SAFETY: this function has the feature too.
+                    s.add(unsafe { run(black_box(*a)) });
                 }
             }
-            let mut s = Sum(1);
-            sixteen!(run s $of: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
             said(stringify!($f), s.0);
         })*};
     }
     macro_rules! imm2 {
         ($t:ident $of:ident $features:literal: $($f:ident)*) => {$({
-            #[inline(never)]
             #[target_feature(enable = $features)]
-            fn run<const I: i32>(s: &mut Sum, of: &[u128]) {
-                for (a, b) in of.iter().zip(&of[3..]).step_by(5) {
-                    s.add($f::<I>($t::of(black_box(*a)), $t::of(black_box(*b))).bits());
+            fn run<const I: i32>(a: u128, b: u128) -> u128 {
+                $f::<I>($t::of(a), $t::of(b)).bits()
+            }
+            static RUNS: [unsafe fn(u128, u128) -> u128; 256] = sixteen!(run: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+            let mut s = Sum(1);
+            for run in &RUNS {
+                for (a, b) in $of.iter().zip(&$of[3..]).step_by(5) {
+                    // SAFETY: as above.
+                    s.add(unsafe { run(black_box(*a), black_box(*b)) });
                 }
             }
-            let mut s = Sum(1);
-            sixteen!(run s $of: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
             said(stringify!($f), s.0);
         })*};
     }

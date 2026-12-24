@@ -265,7 +265,12 @@ impl crate::cx::Cx<'_> {
         if meta & bm::KNOWN != 0 {
             return BodyInfo::from_meta(meta);
         }
-        let (tier, nodes, has_loop, tiny_tail, pure_getter, combinator) = classify_body_full(tb);
+        // (Nodes 0: never inlined. `lower_item` writes the code of these functions in place of their bodies.)
+        let (tier, nodes, has_loop, tiny_tail, pure_getter, combinator) = if self.x86_in_asm(def) {
+            (0, 0, false, false, false, false)
+        } else {
+            classify_body_full(tb)
+        };
         let has_panic =
             ((nodes > 0 && nodes <= 64) || combinator) && !pure_getter && body_has_panic_or_backtrace(self, tb);
         let poly_ptr_leaf = !has_panic && body_is_poly_ptr_leaf(self, def, tb, pure_getter);

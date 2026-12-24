@@ -4,6 +4,7 @@
 //! their own: the streaming stores and loads, and the bit tests.
 
 use crate::R;
+use crate::cx::Cx;
 use crate::expr::V;
 use crate::fx::{Base, Fx, Pl};
 use concorde_codegen::ir::Slot;
@@ -18,6 +19,30 @@ struct Strings {
     /// Elements in a vector.
     n: u32,
     imm: u32,
+}
+
+impl Cx<'_> {
+    /// Whether `def` is one of std's x86-64 functions that `Fx::x86_asm_function` has the code of (or some other one of
+    /// a similar name). Their bodies must not be inlined: the `asm!` is missing in them.
+    pub(crate) fn x86_in_asm(&self, def: u32) -> bool {
+        const NAMES: [&str; 10] = [
+            "__cpuid_count",
+            "__readeflags",
+            "__writeeflags",
+            "_bittest",
+            "_mm_stream_",
+            "_mm256_stream_",
+            "_mm512_stream_",
+            "_mm_mask_load_s",
+            "_mm_maskz_load_s",
+            "_mm_mask_store_s",
+        ];
+        let name = self.name_str(def);
+        self.target.arch == concorde_load::Arch::X86_64
+            && name.starts_with('_')
+            && NAMES.iter().any(|n| name.starts_with(n))
+            && self.path_str(def).starts_with("core::core_arch::x86")
+    }
 }
 
 impl Fx<'_, '_, '_> {
@@ -47,13 +72,10 @@ impl Fx<'_, '_, '_> {
     /// the cache alone, `_bittest` and its like, and `cpuid`, which knows of nothing. The others are an error. (The
     /// expander drops the `asm!` itself.)
     pub(crate) fn x86_asm_function(&mut self, def: u32, pls: &[Pl], pts: &[u32], ret: u32) -> R<Option<V>> {
-        if self.cx.target.arch != concorde_load::Arch::X86_64 {
+        if !self.cx.x86_in_asm(def) {
             return Ok(None);
         }
         let name = self.cx.name_str(def);
-        if !name.starts_with('_') || !self.cx.path_str(def).starts_with("core::core_arch::x86") {
-            return Ok(None);
-        }
         match name {
             // No leaves and so no features: programs take the ways that need none. (Without a body the result would be
             // whatever was in memory.)

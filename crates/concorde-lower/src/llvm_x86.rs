@@ -54,6 +54,33 @@ const SHIFT_ROWS: [u32; 16] = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6,
 const INV_SHIFT_ROWS: [u32; 16] = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3];
 
 impl Fx<'_, '_, '_> {
+    /// `cvtss2si` and its family: the nearest integer (the even one of two), or without its fraction (`cut`). A NaN and
+    /// what does not fit give the smallest integer.
+    pub(crate) fn x86_flt_to_int(&mut self, x: Slot, fty: u8, ity: u8, cut: bool) -> Slot {
+        let double = fty == TY_F64;
+        let x = if cut {
+            x
+        } else {
+            let imp = self.import_c(if double { "nearbyint" } else { "nearbyintf" });
+            self.call_c_f1(imp, fty, x)
+        };
+        // The first number that does not fit; what is too small gives the smallest integer by itself.
+        let end = if ity == TY_I64 { 2f64.powi(63) } else { 2f64.powi(31) };
+        let end = self.konst(fty, if double { end.to_bits() } else { (end as f32).to_bits() as u64 });
+        let fits = self.b.cmp_new(OP_FCMP_LT, fty, x, end);
+        let d = self.tmp(ity);
+        let (convert, done) = (self.b.new_block(), self.b.new_block());
+        self.b.jmp_nz(fits, convert);
+        let least = self.konst(ity, if ity == TY_I64 { 1 << 63 } else { 1 << 31 });
+        self.b.copy(ity, d, least);
+        self.goto(done);
+        self.b.place(convert);
+        self.b.op(OP_FPTOSI, ity, u16::from(double), d, x, 0);
+        self.goto(done);
+        self.b.place(done);
+        d
+    }
+
     fn ror32(&mut self, x: Slot, n: u64) -> Slot {
         let kn = self.konst(TY_I32, n);
         let kr = self.konst(TY_I32, 32 - n);
@@ -360,6 +387,65 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(Some(self.load_v(out, &rtl)))
             }
+            // The smallest of eight words, and which one it is (the first of equal ones).
+            "llvm.x86.sse41.phminposuw" => {
+                let (ap, _) = self.vec_arg(argn[0])?;
+                let (out, rtl) = self.vec_out(ret)?;
+                self.zero(out, rtl.size);
+                // Word and place in one number: the smallest number is the answer.
+                let mut least = self.ld_conv(ap, TY_I16, TY_I32, false);
+                let sixteen = self.konst(TY_I32, 16);
+                least = self.b.bin_new(OP_SHL, TY_I32, least, sixteen);
+                for i in 1..8u32 {
+                    let x = self.ld_conv(ap.at(2 * i), TY_I16, TY_I32, false);
+                    let x = self.b.bin_new(OP_SHL, TY_I32, x, sixteen);
+                    let place = self.konst(TY_I32, i as u64);
+                    let x = self.b.bin_new(OP_OR, TY_I32, x, place);
+                    let d = self.tmp(TY_I32);
+                    let (keep, done) = (self.b.new_block(), self.b.new_block());
+                    self.b.jmp_cmp(OP_JMP_ULT, TY_I32, least, x, keep);
+                    self.b.copy(TY_I32, d, x);
+                    self.goto(done);
+                    self.b.place(keep);
+                    self.b.copy(TY_I32, d, least);
+                    self.goto(done);
+                    self.b.place(done);
+                    least = d;
+                }
+                let word = self.b.bin_new(OP_LSHR, TY_I32, least, sixteen);
+                let word = self.int_conv(word, TY_I32, TY_I16, false);
+                self.st(out, TY_I16, word);
+                let place = self.int_conv(least, TY_I32, TY_I16, false);
+                self.st(out.at(2), TY_I16, place);
+                Ok(Some(self.load_v(out, &rtl)))
+            }
+            // Eight sums of four absolute differences: bytes of `a` from 0 or 4 (and the seven places behind that) against
+            // one group of four bytes of `b`. In each half of 256 bits, with three bits of the constant for each.
+            "llvm.x86.sse41.mpsadbw" | "llvm.x86.avx2.mpsadbw" => {
+                let (ap, bp, out, rtl) = self.vec_args2_out(argn, ret)?;
+                let imm = self.vec_imm_u32(argn[2])? & 0xFF;
+                for half in 0..rtl.size / 16 {
+                    let imm = imm >> (3 * half);
+                    let (a, b) = (ap.at(16 * half + (imm >> 2 & 1) * 4), bp.at(16 * half + (imm & 3) * 4));
+                    for i in 0..8u32 {
+                        let mut sum = self.konst(TY_I32, 0);
+                        for k in 0..4u32 {
+                            let x = self.ld_conv(a.at(i + k), TY_I8, TY_I32, false);
+                            let y = self.ld_conv(b.at(k), TY_I8, TY_I32, false);
+                            // |x - y| by the sign of the difference.
+                            let d = self.b.bin_new(OP_SUB, TY_I32, x, y);
+                            let k31 = self.konst(TY_I32, 31);
+                            let sign = self.b.bin_new(OP_ASHR, TY_I32, d, k31);
+                            let d = self.b.bin_new(OP_XOR, TY_I32, d, sign);
+                            let d = self.b.bin_new(OP_SUB, TY_I32, d, sign);
+                            sum = self.b.bin_new(OP_ADD, TY_I32, sum, d);
+                        }
+                        let sum = self.int_conv(sum, TY_I32, TY_I16, false);
+                        self.st(out.at(16 * half + 2 * i), TY_I16, sum);
+                    }
+                }
+                Ok(Some(self.load_v(out, &rtl)))
+            }
             // SSE4.1 `insertps` (`(a, b, imm8) -> __m128`).
             "llvm.x86.sse41.insertps" => {
                 let (ap, bp, out, rtl) = self.vec_args2_out(argn, ret)?;
@@ -381,14 +467,20 @@ impl Fx<'_, '_, '_> {
                 let imm = self.vec_imm_u32(argn[2])? & 0xFF;
                 let (fty, esz, n) = if link.ends_with("dppd") { (TY_F64, 8u32, 2u32) } else { (TY_F32, 4u32, 4u32) };
                 let zero = self.konst(fty, 0);
-                let mut sum = zero;
-                for i in 0..n {
-                    if (imm >> (4 + i)) & 1 != 0 {
+                // In the order of the processor: neighbours first, and 0 for a product that is not wanted.
+                let mut parts: Vec<Slot> = (0..n)
+                    .map(|i| {
+                        if (imm >> (4 + i)) & 1 == 0 {
+                            return zero;
+                        }
                         let (x, y) = (self.ld(ap.at(i * esz), fty), self.ld(bp.at(i * esz), fty));
-                        let p = self.b.bin_new(OP_FMUL, fty, x, y);
-                        sum = self.b.bin_new(OP_FADD, fty, sum, p);
-                    }
+                        self.b.bin_new(OP_FMUL, fty, x, y)
+                    })
+                    .collect();
+                while parts.len() > 1 {
+                    parts = parts.chunks(2).map(|p| self.b.bin_new(OP_FADD, fty, p[0], p[1])).collect();
                 }
+                let sum = parts[0];
                 for i in 0..n {
                     self.st(out.at(i * esz), fty, if (imm >> i) & 1 != 0 { sum } else { zero });
                 }

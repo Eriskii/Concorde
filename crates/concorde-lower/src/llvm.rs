@@ -818,8 +818,7 @@ impl Fx<'_, '_, '_> {
                 let fty = if link.contains("sd2si") { TY_F64 } else { TY_F32 };
                 let ity = self.tl(ret)?.sc.unwrap_or(if link.ends_with("64") { TY_I64 } else { TY_I32 });
                 let x = self.ld(ap, fty);
-                let d = self.tmp(ity);
-                self.b.op(OP_FPTOSI, ity, u16::from(fty == TY_F64), d, x, 0);
+                let d = self.x86_flt_to_int(x, fty, ity, link.contains("cvtt"));
                 Ok(Some(V::Sc(d, ity)))
             }
             "llvm.x86.sse2.cvtsd2ss" => {
@@ -845,8 +844,7 @@ impl Fx<'_, '_, '_> {
                 let (fty, esz) = if link.contains("pd2dq") { (TY_F64, 8u32) } else { (TY_F32, 4u32) };
                 for i in 0..(atl.size / esz) {
                     let x = self.ld(ap.at(i * esz), fty);
-                    let d = self.tmp(TY_I32);
-                    self.b.op(OP_FPTOSI, TY_I32, u16::from(fty == TY_F64), d, x, 0);
+                    let d = self.x86_flt_to_int(x, fty, TY_I32, link.contains("cvtt"));
                     self.st(out.at(i * 4), TY_I32, d);
                 }
                 Ok(Some(self.load_v(out, &rtl)))

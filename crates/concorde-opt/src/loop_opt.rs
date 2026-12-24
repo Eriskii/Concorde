@@ -714,13 +714,13 @@ fn run_licm(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAttrs]>)
 
 /// The blocks whose accesses tell what can be read when the loop of header `hdr` is entered: `hdr` and those above it, each
 /// with the index of the first instruction that counts. An access does not count if something may give the memory back,
-/// or tell another thread that it can, on the way from there to `hdr`.
+/// or tell another thread that it can, on the way from there to `hdr`. (What the loop itself, `body`, does comes after that.)
 fn accesses_still_there(
     f: &SsaFn,
     dom: &DomTree,
     preds: &[Vec<BlockId>],
     attrs: Option<&[FnAttrs]>,
-    hdr: BlockId,
+    (hdr, body): (BlockId, &FxSet<u32>),
 ) -> Vec<(BlockId, usize)> {
     let ends_it = |i: &Inst| match *i {
         Inst::Call(ref ci) => match ci.target {
@@ -739,7 +739,7 @@ fn accesses_still_there(
     while at != BlockId::ENTRY {
         let above = BlockId(dom.idom[at.index()]);
         // Everything that can run between `above` and `at`.
-        todo.extend(&preds[at.index()]);
+        todo.extend(preds[at.index()].iter().filter(|p| at != hdr || !body.contains(&p.0)));
         while let Some(b) = todo.pop() {
             if b == above || !dom.is_reachable(b) || std::mem::replace(&mut seen[b.index()], true) {
                 continue;
@@ -820,12 +820,20 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                 v.push((lo, hi));
             }
         };
-        let still_there = accesses_still_there(f, &dom, &preds, attrs, hdr);
+        let still_there = accesses_still_there(f, &dom, &preds, attrs, (hdr, &loops[idx].body));
+        // What the header does in every iteration: a call may not come back.
+        let insts = &f.blocks[hdr.index()].insts;
+        let hdr_sure = insts.iter().position(|i| matches!(i, Inst::Call(_))).unwrap_or(insts.len());
+        let mut read_elems: FxSet<(Val, Val, u8, Ty)> = FxSet::default();
         for (bi, blk) in f.blocks.iter().enumerate() {
             let b_id = BlockId(bi as u32);
             if let Some(&(_, from)) = still_there.iter().find(|b| b.0 == b_id) {
-                for inst in &blk.insts[from..] {
+                let to = if b_id == hdr { hdr_sure } else { blk.insts.len() };
+                for inst in &blk.insts[from..to] {
                     match *inst {
+                        Inst::LoadIdx { ty, base, idx, scale, .. } => {
+                            read_elems.insert((base, idx, scale, ty));
+                        }
                         Inst::Load { ty, ptr, off, .. } | Inst::Store { ty, ptr, off, .. } => {
                             record_deref(ptrs.loc_of_ptr(ptr, off, ty.bytes()));
                         }
@@ -1012,8 +1020,8 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
         for _ in 0..6 {
             let mut progress = false;
             for &bi in &ordered_blocks {
-                let is_header = bi == hdr.0;
                 for (ii, inst) in f.blocks[bi as usize].insts.iter().enumerate() {
+                    let always_runs = bi == hdr.0 && ii < hdr_sure;
                     if hoisted_set.contains(&(bi, ii)) {
                         continue;
                     }
@@ -1073,7 +1081,7 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                                     loc.base,
                                     crate::mem_opt::MemBase::Slot(s) if loop_mutates_slot_all[s.index()]
                                 );
-                                let safe_to_speculate = is_header
+                                let safe_to_speculate = always_runs
                                     || (loc.is_rodata() && off == 0)
                                     || matches!(
                                         loc.base,
@@ -1101,7 +1109,7 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                                                 .iter()
                                                 .any(|&w| crate::mem_opt::may_alias_with_cap(f, loc, w, &slot_min_cap))))
                             }
-                            Inst::LoadIdx { base, .. } if is_header => {
+                            Inst::LoadIdx { ty, base, idx, scale, .. } if read_elems.contains(&(base, idx, scale, ty)) => {
                                 let lbase = ptrs.loc_of_ptr(base, 0, 1).base;
                                 let ro_or_unmod_uncap_slot = matches!(
                                     lbase,
@@ -2666,6 +2674,58 @@ mod tests {
             moved_out(&f, s1),
             "pure op depending on hoisted loads must also hoist into preheader"
         );
+    }
+
+    /// `loop { check(p); x += *p; if i >= from { x ^= *p } }`: `check` may not come back, so no read of `p` goes in front of
+    /// the loop. Without the call, or with the call behind the first read, both do.
+    #[test]
+    fn licm_leaves_a_load_behind_a_call_that_may_not_come_back() {
+        use crate::testgen::Build;
+        for (place, moves) in [(0, true), (1, false), (2, true)] {
+            let (mut b, p) = Build::new(3, 5);
+            let check = |b: &mut Build| {
+                b.push(Inst::Call(Box::new(crate::ir::CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, p[0])],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })))
+            };
+            let zero = b.konst(0);
+            b.jump(1);
+            b.to(1);
+            let (i, x) = (b.phi(&[(0, zero)]), b.phi(&[(0, zero)]));
+            if place == 1 {
+                check(&mut b);
+            }
+            let first = b.def(Ty::I64, |dst| Inst::Load { dst, ty: Ty::I64, ptr: p[0], off: 8 });
+            if place == 2 {
+                check(&mut b);
+            }
+            let y = b.bin(IntBinOp::Add, x, first);
+            b.br(ICmpOp::UGe, i, p[1], 2, 3);
+            b.to(2);
+            let again = b.def(Ty::I64, |dst| Inst::Load { dst, ty: Ty::I64, ptr: p[0], off: 8 });
+            let z = b.bin(IntBinOp::Xor, y, again);
+            b.jump(3);
+            b.to(3);
+            let w = b.phi(&[(1, y), (2, z)]);
+            let next = b.imm(IntBinOp::Add, i, 1);
+            (b.arg(i, 3, next), b.arg(x, 3, w));
+            b.br(ICmpOp::ULt, next, p[2], 1, 4);
+            b.to(4);
+            b.ret(&[w]);
+            let mut f = b.f;
+            f.verify().unwrap();
+            // (It only reads if it comes back, so the loop does not write.)
+            let attrs = [FnAttrs::from_bits(0), FnAttrs::from_bits(FnAttrs::NO_UNWIND | FnAttrs::READ_ONLY)];
+            let mut loops = find_loops(&mut f);
+            run_licm(&mut f, &mut loops, Some(&attrs));
+            f.verify().unwrap();
+            let stays = |b: usize, v: Val| f.blocks[b].insts.iter().any(|i| i.dst() == Some(v));
+            assert_eq!((stays(1, first), stays(2, again)), (!moves, !moves), "the call at {place}");
+        }
     }
 
     /// `x = *p; if drop { free(p) } for i in 0..n { if i >= from { x += *p } }`: `from` may say that `p` is gone.

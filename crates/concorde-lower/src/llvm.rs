@@ -452,7 +452,9 @@ impl Fx<'_, '_, '_> {
                 }
                 Ok(Some(V::Sc(c, TY_I32)))
             }
-            "llvm.x86.xgetbv" | "llvm.x86.rdtsc" => {
+            // "The system keeps no registers beyond SSE's": `cpuid` has no features to tell of either. (`rdtsc` and its like
+            // have no code and end below: a counter that stands still would let a program wait for ever.)
+            "llvm.x86.xgetbv" => {
                 for &n in argn {
                     let _ = self.expr_t(n)?;
                 }

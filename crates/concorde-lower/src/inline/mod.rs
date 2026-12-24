@@ -726,6 +726,24 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// The value `v` of an inlined body, before the body's temporaries and scopes (what is above `depth` and `marks`)
+    /// are dropped: copied to `dst` or an object of its own when it is still a place, which may lie in what the drops
+    /// free (`*Box::new(x)`).
+    pub(super) fn out_of_drops(&mut self, v: V, ret: u32, dst: Option<Pl>, depth: usize, marks: usize) -> R<V> {
+        let V::Mem(p) = v else { return Ok(v) };
+        let none_dropped = self.temps.len() <= marks && self.scopes[depth..].iter().all(|s| s.is_empty());
+        if none_dropped || dst.is_some_and(|d| crate::expr::same_pl(d, p)) {
+            return Ok(v);
+        }
+        let tl = self.tl(ret)?;
+        if tl.size == 0 {
+            return Ok(V::Zst);
+        }
+        let d = dst.unwrap_or_else(|| self.obj(tl.size, tl.align));
+        self.store_v(d, v, &tl);
+        Ok(self.finish_result(Some(d), &tl))
+    }
+
     /// Emits an early return of `v` from the innermost active inlined callee: stores `v` into the callee's `ret_dst`
     /// (respecting `parts_in` drop-before-store order), drops only the callee's own scopes/temporaries/partial args,
     /// and jumps to `exit_blk` (preserving the outer caller's control flow). Used by both `E_RETURN` and `E_TRY` (`?`).
@@ -737,6 +755,7 @@ impl Fx<'_, '_, '_> {
         {
             let rtl = self.tl(frame.ret_ty)?;
             if self.parts_in(d, rtl.size) {
+                let v = self.out_of_drops(v, frame.ret_ty, None, frame.scope_depth, frame.marks.0)?;
                 self.drop_exit(frame.scope_depth, frame.marks)?;
                 self.store_v(d, v, &rtl);
             } else {
@@ -1043,6 +1062,7 @@ impl Fx<'_, '_, '_> {
         };
         let tc_loc = if callee_tc { Some(self.caller_arg()?) } else { None };
         let edition = self.cx.edition_of(d);
+        let scope_depth = self.scopes.len();
 
         self.run_inlined_body(
             snap, depth, d, tb, None, scan_root, tc_loc, edition, ret, ret_dst, exit_blk,
@@ -1072,6 +1092,7 @@ impl Fx<'_, '_, '_> {
                     fx.enter(exit_blk);
                     Ok(fx.finish_result(ret_dst, rtl))
                 } else {
+                    let v = fx.out_of_drops(v, ret, ret_dst, scope_depth, marks.0)?;
                     fx.flush_temps(marks.0)?;
                     fx.pop_scope()?;
                     Ok(v)

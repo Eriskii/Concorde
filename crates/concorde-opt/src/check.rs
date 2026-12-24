@@ -46,7 +46,11 @@ fn switches() -> &'static Switches {
     static S: OnceLock<Switches> = OnceLock::new();
     S.get_or_init(|| {
         let on = |k: &str| std::env::var(k).is_ok_and(|v| v != "0" && !v.is_empty());
-        let (verify, trace, dump) = (on("CONCORDE_OPT_VERIFY"), on("CONCORDE_OPT_TRACE"), on("CONCORDE_OPT_DUMP"));
+        let (verify, trace, dump) = (
+            on("CONCORDE_OPT_VERIFY"),
+            on("CONCORDE_OPT_TRACE"),
+            std::env::var("CONCORDE_OPT_DUMP").is_ok_and(|v| v == "1"),
+        );
         let fns = std::env::var("CONCORDE_OPT_FN").ok().and_then(|s| range(&s));
         let steps = std::env::var("CONCORDE_OPT_STEPS").ok().and_then(|s| s.trim().parse().ok());
         let any = verify || trace || dump || fns.is_some() || steps.is_some();

@@ -18,6 +18,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "concorde-bench"
+version = "1.0.0"
+
+[[package]]
 name = "concorde-borrowck"
 version = "1.0.0"
 dependencies = [

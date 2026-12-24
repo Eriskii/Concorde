@@ -122,6 +122,11 @@ non-negotiable.
     std hello's check and lowering repeated under `CONCORDE_CHAOS` (one hash each) and the front repeated (one
     digest). For a change to threads, pools, shards or the boot: `tools/determinism.py --set m4 --runs 4` and
     `--launches 20000` (docs/SPEED.md, "Determinism").
+  - **Optimized programs**, when you touch `concorde-opt`, `concorde-superopt` or what lowering gives them: gates.sh
+    builds its programs unoptimized. `cargo run --release -p concorde-bench --bin optcheck -- --modes O2,O3` builds the
+    same programs and the fuzzer's at -O2/-O3 with both compilers (ARM64, and x86-64 macOS under Rosetta) and compares
+    what they print; `--bin perf` compares their speed with rustc's -O3 builds, `--bin perf -- --compile` times our
+    builds.
   - **Tests** of the crates you touch, run serially.
 - **Docs:** when a design or contract changes, update `docs/*.md` or the crate's `FORMAT.md`. Edit
   `ARCHITECTURE.md` only for facts in your area.

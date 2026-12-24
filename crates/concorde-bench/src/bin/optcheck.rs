@@ -1,0 +1,95 @@
+//! optcheck: do Concorde's optimized programs behave like rustc's?
+//!
+//!     cargo run --release -p concorde-bench --bin optcheck -- [--modes O2,O3] [--targets arm64,x64]
+//!         [--sets m1,m2,..] [--seeds 5024:5048] [--jobs 5] [--concorde PATH]
+//!
+//! `gates.sh` builds the test programs unoptimized. This builds the same programs (`tests/m1`..`m12`) and the fuzzer's
+//! with the optimizer on, by both compilers at the same level, and compares what they print. The parts are independent
+//! and run `--jobs` at a time (Concorde's GPU stages still queue on the GPU lock). `x64` is x86_64-apple-darwin under
+//! Rosetta. One line per part; exits 1 if any failed.
+use std::process::{Command, exit};
+use std::time::Instant;
+
+use concorde_bench::*;
+
+struct Part {
+    name: String,
+    mode: String,
+    x64: bool,
+    script: &'static str,
+    args: Vec<String>,
+}
+
+fn main() {
+    let (root, path) = (root(), tool_path());
+    let out = root.join("target/optcheck");
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let concorde = arg("--concorde", &root.join("target/release/concorde").display().to_string());
+    let (modes, targets) = (arg("--modes", "O2,O3"), arg("--targets", "arm64,x64"));
+    let (sets, seeds) = (arg("--sets", "m1,m2,m3,m4,m5,m6,m7,m8,m10,m11,m12,fuzz"), arg("--seeds", "5024:5048"));
+    let mut parts = vec![];
+    for mode in modes.split(',') {
+        for target in targets.split(',') {
+            for set in sets.split(',') {
+                let x64 = target == "x64";
+                let mut add = |tag: String, script, args: Vec<String>| {
+                    let name = format!("{target}-{mode}-{tag}");
+                    let dir = out.join(&name).display().to_string();
+                    let args = args.into_iter().chain(["--out".into(), dir]).collect();
+                    parts.push(Part { name, mode: mode.into(), x64, script, args });
+                };
+                let runner = "crates/concorde-driver/tests/run_m1.py";
+                match set {
+                    // NEON and SVE programs.
+                    "m5" if x64 => {}
+                    "fuzz" => {
+                        let a = ["--seeds", &seeds, "--jobs", "2", "--quiet"].map(String::from).to_vec();
+                        add("fuzz".into(), "crates/concorde-driver/tools/fuzz/fuzz.py", a);
+                    }
+                    // Several times the size of the others: four parts of it.
+                    "m4" => {
+                        let dir = std::fs::read_dir(root.join("crates/concorde-driver/tests/m4")).expect("tests/m4");
+                        let mut names: Vec<String> =
+                            dir.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+                        names.retain(|n| n.ends_with(".rs"));
+                        names.sort();
+                        for i in 0..4 {
+                            let mine = names.iter().skip(i).step_by(4).map(|n| n.trim_end_matches(".rs").to_string());
+                            add(
+                                format!("m4.{i}"),
+                                runner,
+                                ["--set".into(), "m4".into()].into_iter().chain(mine).collect(),
+                            );
+                        }
+                    }
+                    _ => add(set.into(), runner, vec!["--set".into(), set.into()]),
+                }
+            }
+        }
+    }
+    let ok = parallel(arg("--jobs", "5").parse().expect("--jobs N"), &parts, |p| {
+        if gpu_tripped() {
+            println!("FAIL {:<16} not run: the GPU watchdog's file is set", p.name);
+            return false;
+        }
+        let mut c = Command::new("python3");
+        c.arg(root.join(p.script)).args(&p.args).env("PATH", &path);
+        c.env("CONCORDE_TEST_OPT", &p.mode).env("CONCORDE_BIN", &concorde);
+        if p.x64 {
+            c.env("CONCORDE_TEST_TARGET", "x86_64-apple-darwin");
+        }
+        let t = Instant::now();
+        let (rc, text, err) = run(&mut c);
+        let _ = std::fs::write(out.join(format!("{}.log", p.name)), format!("{text}{err}"));
+        let fails: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("  FAIL ")?.split(' ').next()).collect();
+        let passed = text.lines().find(|l| l.starts_with("passed "));
+        let line = passed.map_or_else(|| tail(if text.trim().is_empty() { &err } else { &text }, 1), String::from);
+        let good = rc == 0 && fails.is_empty() && (passed.is_none() || !line.starts_with("passed 0 "));
+        let (verdict, secs) = (if good { "ok  " } else { "FAIL" }, t.elapsed().as_secs());
+        println!("{verdict} {:<16} {secs:>4} s  {line} {}", p.name, fails.join(" "));
+        good
+    });
+    let n = ok.iter().filter(|x| **x).count();
+    println!("optcheck: {n} of {} parts passed (logs in {})", ok.len(), out.display());
+    exit((n != ok.len() || gpu_tripped()) as i32);
+}

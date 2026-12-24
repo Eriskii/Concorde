@@ -242,3 +242,17 @@ def find_cargo_output(target_dir, triple, proj=None):
         if os.path.isfile(os.path.join(bin_dir, f)) and "." not in f
     )
     return cands[0] if cands else None
+
+
+def opt_args():
+    """(concorde's, rustc's) extra build arguments from `CONCORDE_TEST_OPT` (`O1`..`O4`, `Os`, `Oz`; unset: both
+    compilers' defaults) and `CONCORDE_TEST_TARGET` (Concorde's target only: rustc's native build is the reference; use a
+    target whose programs run here, `x86_64-apple-darwin` under Rosetta). `-O4` searches for a second at most."""
+    mode, target = os.environ.get("CONCORDE_TEST_OPT"), os.environ.get("CONCORDE_TEST_TARGET")
+    mine, ref = [], []
+    if mode:
+        mine = ["-" + mode] + (["--superopt-budget", "1s"] if mode == "O4" else [])
+        ref = ["-C", "opt-level=" + {"O4": "3"}.get(mode, mode[1:])]
+    if target:
+        mine += ["--target", target]
+    return mine, ref

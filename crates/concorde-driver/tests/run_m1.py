@@ -2,7 +2,8 @@
 """Differential runner for the milestone programs: rustc 1.99.1 against `concorde build`, stdout + exit status.
 
 usage: run_m1.py [--set m1|m2|m3|m4|m5|m6|m7|m8|m9|m10|m11|m12] [--out DIR] [name-substring ...]
-(`CONCORDE_BIN=path` runs another concorde than `target/release/concorde`.)
+(`CONCORDE_BIN=path` runs another concorde than `target/release/concorde`; `CONCORDE_TEST_OPT=O3` builds optimized
+programs with both compilers, `CONCORDE_TEST_TARGET` Concorde's for another target: `harness.opt_args`.)
 `--set` picks the directory of programs (default m1). m1 and m2 are `no_std` programs built by rustc with
 `-C panic=abort`; m3 (std) and m4 (std: regression programs of the tests/ui sweep) use rustc's default panic strategy,
 whose exit status (101) phase-1 panics reproduce. m5 (std) holds the SIMD programs: core::arch NEON and SVE
@@ -36,7 +37,9 @@ execute. A reference that times out fails the program instead of comparing two t
 import os, re, shlex, sys, tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
-from harness import CONCORDE, TESTS as HERE, died_at_launch, first_diff, launch_noise, norm_err, run
+from harness import CONCORDE, TESTS as HERE, died_at_launch, first_diff, launch_noise, norm_err, opt_args, run
+
+OPT, REF_OPT = opt_args()
 
 def norm_test(b):
     """libtest's stdout (m11) without the run time (`finished in 0.00s`) and the thread ids of the panic messages it
@@ -197,7 +200,7 @@ def main():
         # `RUSTC_BOOTSTRAP=1`: regression programs may use `#![feature]`s (intrinsics), as the tests/ui cases do.
         # A reference build that dies with nothing on stderr is a launch crash (see `run`), not a rustc error: retry.
         for _ in range(3):
-            rc, _, err, _ = run(["rustc", "--edition", edition] + flags + extra + raux + [src, "-o", ref], 120,
+            rc, _, err, _ = run(["rustc", "--edition", edition] + REF_OPT + flags + extra + raux + [src, "-o", ref], 120,
                                 dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
             if rc == 0 or err.strip():
                 break
@@ -216,7 +219,7 @@ def main():
         # row exited 1 silently under load, an OS launch error): Concorde's own failures print an error and its crashes a
         # report. Retried, and said so, so a real failure is never hidden.
         for attempt in range(3):
-            crc, _, cerr, wall = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + extra + caux,
+            crc, _, cerr, wall = run([CONCORDE, "build", src, "-o", mine, "--timings", "--edition", edition] + OPT + extra + caux,
                                      120, dict(os.environ, RUSTC_BOOTSTRAP="1", **penv_build), cwd=HERE)
             cerr = cerr.decode(errors="replace")
             if not died_at_launch(crc, cerr):

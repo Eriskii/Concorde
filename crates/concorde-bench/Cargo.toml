@@ -1,0 +1,9 @@
+[package]
+name = "concorde-bench"
+version.workspace = true
+description = "Speed and correctness of Concorde's optimized programs against rustc's"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true

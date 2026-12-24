@@ -23,10 +23,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
-from harness import CONCORDE, ROOT, died_at_launch, first_diff, first_error, launch_noise, norm_err, run, tool_path
+from harness import CONCORDE, ROOT, died_at_launch, first_diff, first_error, launch_noise, norm_err, opt_args, run, tool_path
 
 GEN = os.path.join(HERE, "gen.py")
 RUSTC = tool_path("rustc")
+OPT, REF_OPT = opt_args()
 BUILD_TIMEOUT = 180
 RUN_TIMEOUT = 10
 
@@ -47,7 +48,7 @@ def check(src, work, name="p.rs"):
     detail = {}
     try:
         for _ in range(3):
-            rc, _, err, _ = run([RUSTC, "--edition", ed, name, "-o", ref], BUILD_TIMEOUT, cwd=work)
+            rc, _, err, _ = run([RUSTC, "--edition", ed, name, "-o", ref] + REF_OPT, BUILD_TIMEOUT, cwd=work)
             if rc == 0 or err.strip():
                 break
         if rc != 0:
@@ -59,7 +60,7 @@ def check(src, work, name="p.rs"):
         detail.update(rrc=rrc, rout=rout, rerr=rerr)
         # (A build killed by a signal with nothing on stderr died at launch, as `run_m1.py` says: retried.)
         for attempt in range(5):
-            crc, _, cerr, detail["build_ms"] = run([CONCORDE, "build", name, "-o", mine, "--edition", ed, "--timings"],
+            crc, _, cerr, detail["build_ms"] = run([CONCORDE, "build", name, "-o", mine, "--edition", ed, "--timings"] + OPT,
                                                    BUILD_TIMEOUT, cwd=work)
             if not died_at_launch(crc, cerr):
                 break

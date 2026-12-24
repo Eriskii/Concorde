@@ -1129,7 +1129,6 @@ enum DefInfo {
     And(Ty, Val, Val),
     Or(Ty, Val, Val),
     Mul(Ty, Val, Val),
-    FMul(Ty, Val, Val),
     Neg(Ty, Val),
     Clz(Ty, Val),
     Rbit(Ty, Val),
@@ -1159,7 +1158,6 @@ fn record_def(inst: &Inst, defs: &mut [DefInfo]) {
         Inst::IntBin { dst, ty, op: IntBinOp::And, lhs, rhs } => defs[dst.index()] = DefInfo::And(ty, lhs, rhs),
         Inst::IntBin { dst, ty, op: IntBinOp::Or, lhs, rhs } => defs[dst.index()] = DefInfo::Or(ty, lhs, rhs),
         Inst::IntBin { dst, ty, op: IntBinOp::Mul, lhs, rhs } => defs[dst.index()] = DefInfo::Mul(ty, lhs, rhs),
-        Inst::FltBin { dst, ty, op: FltBinOp::FMul, lhs, rhs } => defs[dst.index()] = DefInfo::FMul(ty, lhs, rhs),
         Inst::IntUn { dst, ty, op: IntUnOp::Neg, src } => defs[dst.index()] = DefInfo::Neg(ty, src),
         Inst::IntUn { dst, ty, op: IntUnOp::Clz, src } => defs[dst.index()] = DefInfo::Clz(ty, src),
         Inst::IntUn { dst, ty, op: IntUnOp::Rbit, src } => defs[dst.index()] = DefInfo::Rbit(ty, src),
@@ -2409,23 +2407,9 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>
                     {
                         inst = Inst::Const { dst, ty, val: c };
                         changed = true;
-                    } else if matches!(op, FltBinOp::FAdd | FltBinOp::FSub) && opt_mode >= 2 {
-                        let is_sub = op == FltBinOp::FSub;
-                        if let Some(DefInfo::FMul(mty, ma, mb)) = defs.get(rhs.index()).copied()
-                            && mty == ty
-                            && use_cnt[rhs.index()] == 1
-                        {
-                            inst = Inst::MAdd { dst, ty, lhs: ma, rhs: mb, acc: lhs, is_sub };
-                            changed = true;
-                        } else if !is_sub
-                            && let Some(DefInfo::FMul(mty, ma, mb)) = defs.get(lhs.index()).copied()
-                            && mty == ty
-                            && use_cnt[lhs.index()] == 1
-                        {
-                            inst = Inst::MAdd { dst, ty, lhs: ma, rhs: mb, acc: rhs, is_sub: false };
-                            changed = true;
-                        }
                     }
+                    // `a * b + c` stays two operations: Rust's floats round after each one, and rustc never contracts
+                    // them into a fused multiply-add (only `mul_add` is fused).
                 }
                 Inst::IntUn { dst, ty, op, src } => {
                     if let Some(DefInfo::Const(a)) = defs.get(src.index()).copied()

@@ -225,6 +225,26 @@ impl Fx<'_, '_, '_> {
                 self.store_v(dst, xv, &xtl);
                 Ok(self.load_v(bp, &btl))
             }
+            "black_box" if self.optimizing() => {
+                let (v, t) = vals[0];
+                let tl = self.tl(t)?;
+                if tl.size == 0 || tl.l.is_unsized() {
+                    return Ok(v);
+                }
+                let (src, dst) = (self.v_place(v, &tl), self.obj(tl.size, tl.align));
+                if tl.size <= 16 {
+                    self.volatile_copy(dst, src, tl.size, tl.align, false);
+                } else {
+                    // A large value: its address goes through the volatile read instead of each of its words.
+                    let (at, seen) = (self.obj(8, 8), self.obj(8, 8));
+                    let p = self.addr(src);
+                    self.st(at, TY_PTR, p);
+                    self.volatile_copy(seen, at, 8, 8, false);
+                    let p = self.ld(seen, TY_PTR);
+                    self.copy(dst, Pl::ptr(p), tl.size);
+                }
+                Ok(self.load_v(dst, &tl))
+            }
             "black_box" | "rustc_peek" | "likely" | "unlikely" | "forget" | "ub_checks" => {
                 if name == "ub_checks" {
                     return Ok(V::Sc(self.konst(TY_I8, 0), TY_I8));
@@ -419,6 +439,21 @@ impl Fx<'_, '_, '_> {
                 self.b.imm(OP_ADDI, TY_I64, next, cur, step);
                 self.st(lp, TY_PTR, next);
                 Ok(v)
+            }
+            "volatile_load" | "unaligned_volatile_load" if self.optimizing() => {
+                let src = Pl::ptr(sc(self, 0)?);
+                let tl = self.tl(ret)?;
+                let dst = self.obj(tl.size, tl.align);
+                self.volatile_copy(dst, src, tl.size, if name == "volatile_load" { tl.align } else { 1 }, false);
+                Ok(self.load_v(dst, &tl))
+            }
+            "volatile_store" | "unaligned_volatile_store" if self.optimizing() => {
+                let dst = Pl::ptr(sc(self, 0)?);
+                let (v, t) = vals[1];
+                let tl = self.tl(t)?;
+                let src = self.v_place(v, &tl);
+                self.volatile_copy(dst, src, tl.size, if name == "volatile_store" { tl.align } else { 1 }, true);
+                Ok(V::Zst)
             }
             "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
                 let src = Pl::ptr(sc(self, 0)?);
@@ -725,6 +760,32 @@ impl Fx<'_, '_, '_> {
         }
         let ord = if saw_any { combined } else { ORD_ACQREL };
         clamp_atomic_ord(op, ord)
+    }
+
+    /// The module goes through the SSA optimizer (`-O1` and up): volatile accesses and `black_box` must say so in the
+    /// IR. Unoptimized code runs every access as written, so there they stay plain copies.
+    fn optimizing(&self) -> bool {
+        !matches!(self.cx.opt_mode, crate::worklist::opt_mode::DEFAULT | crate::worklist::opt_mode::FAST)
+    }
+
+    /// Copies `size` bytes in the widest aligned pieces, the reads (or with `store` the writes) as relaxed atomics: the
+    /// same instructions as plain accesses, which no pass removes, repeats, forwards or moves out of a loop.
+    fn volatile_copy(&mut self, dst: Pl, src: Pl, size: u32, align: u32, store: bool) {
+        let mut off = 0;
+        while off < size {
+            let n = [8, 4, 2, 1].into_iter().find(|&n| n <= align.max(1) && off + n <= size).unwrap_or(1);
+            let ty = match n { 8 => TY_I64, 4 => TY_I32, 2 => TY_I16, _ => TY_I8 };
+            if store {
+                let v = self.ld(src.at(off), ty);
+                let p = self.addr(dst.at(off));
+                self.b.atomic_store(ty, ORD_RELAXED, p, v);
+            } else {
+                let p = self.addr(src.at(off));
+                let v = self.b.atomic_load(ty, ORD_RELAXED, p);
+                self.st(dst.at(off), ty, v);
+            }
+            off += n;
+        }
     }
 
     /// `core::intrinsics::atomic_*`: lowers each atomic intrinsic with its exact `AtomicOrdering` onto the codegen's

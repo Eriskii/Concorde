@@ -39,6 +39,10 @@ pub fn run(f: &mut SsaFn) -> usize {
 /// (`src -> local_slot -> dst`, e.g. `middle::Arena::alloc` 56B `Predicate` / 64B `TyKind`) collapse to a single
 /// direct copy BEFORE scalarization can shred them into scalar loads/stores.
 pub fn run_with_attrs(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
+    crate::check::pass(f, "sroa", |f| run_with_attrs_pass(f, attrs))
+}
+
+fn run_with_attrs_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
     if f.slots.is_empty() || f.blocks.is_empty() {
         return 0;
     }

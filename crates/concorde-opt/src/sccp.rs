@@ -786,12 +786,11 @@ pub fn run_with_module_data(
 
 /// Runs Wegman-Zadeck SCCP + direct/vtable devirtualization + immutable `.rodata` & proven read-only `.data` constant
 /// load folding + CFG simplification on `f`.
-pub(crate) fn run_with_all_data(
-    f: &mut SsaFn,
-    vtable_fns: Option<&FxMap<u32, u32>>,
-    rodata: Option<&[u8]>,
-    ro_data: Option<&ReadOnlyData<'_>>,
-) -> bool {
+pub(crate) fn run_with_all_data(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>, rodata: Option<&[u8]>, ro_data: Option<&ReadOnlyData<'_>>) -> bool {
+    crate::check::pass(f, "sccp", |f| run_with_all_data_pass(f, vtable_fns, rodata, ro_data))
+}
+
+fn run_with_all_data_pass(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>, rodata: Option<&[u8]>, ro_data: Option<&ReadOnlyData<'_>>) -> bool {
     if f.blocks.is_empty() {
         return false;
     }

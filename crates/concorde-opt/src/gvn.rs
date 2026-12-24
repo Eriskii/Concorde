@@ -275,6 +275,10 @@ pub fn run(f: &mut SsaFn, opt_mode: u8) -> bool {
 /// Runs InstCombine + Granlund-Montgomery div/mod + Dominator-tree GVN (with `PURE` call CSE) +
 /// Switch Folding + Diamond If-Conversion + DCE on `f`.
 pub fn run_with_attrs(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -> bool {
+    crate::check::pass(f, "gvn", |f| run_with_attrs_pass(f, opt_mode, attrs))
+}
+
+fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -> bool {
     if f.blocks.is_empty() {
         return false;
     }
@@ -372,6 +376,10 @@ pub fn run_with_attrs(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) ->
 /// (`P -> M -> target`), eliminating redundant enum / `Option` / `Result` / `ControlFlow` tag checks
 /// (`movz x0, #0; cbnz x0, ...`) across both single-Phi and multi-Phi (`tag` + `payload`) merges!
 fn thread_const_phi_jumps(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "gvn.thread_jumps", thread_const_phi_jumps_pass)
+}
+
+fn thread_const_phi_jumps_pass(f: &mut SsaFn) -> bool {
     let nb = f.blocks.len();
     if nb <= 2 {
         return false;
@@ -913,6 +921,10 @@ fn emit_mul_shift_add_sub(
 /// `early1 op early2` right after its operands so it runs in parallel with `late` (cutting loop-carried
 /// critical-path latency and shrinking live ranges of `early1`/`early2`).
 fn reassociate_late_operand(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "gvn.reassociate", reassociate_late_operand_pass)
+}
+
+fn reassociate_late_operand_pass(f: &mut SsaFn) -> bool {
     let nv = f.val_ty.len();
     if nv == 0 || f.blocks.is_empty() {
         return false;
@@ -2095,6 +2107,10 @@ fn fold_icmp_bitwise_imm(ty: Ty, op: ICmpOp, lhs: Val, imm: u64, defs: &[DefInfo
 }
 
 fn instcombine(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
+    crate::check::pass(f, "gvn.instcombine", |f| instcombine_pass(f, opt_mode, dom, preds))
+}
+
+fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
     let rpo = &dom.rpo;
     let nv = f.val_ty.len();
     let mut use_cnt = vec![0u32; nv];
@@ -4152,6 +4168,10 @@ fn instcombine(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>
 /// whose ONLY uses lie inside a single cold/trap/panic block out of the hot block and into the cold block!
 /// Strips `adrp + add + mov` from the hot fast path before every surviving Rust bounds check & assertion.
 fn sink_cold_only_pure_defs(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "gvn.sink_cold", sink_cold_only_pure_defs_pass)
+}
+
+fn sink_cold_only_pure_defs_pass(f: &mut SsaFn) -> bool {
     let nb = f.blocks.len();
     if nb <= 1 {
         return false;
@@ -4333,6 +4353,10 @@ fn sink_cold_only_pure_defs(f: &mut SsaFn) -> bool {
 ///   dominator subtree or outgoing backedge Phis with constant-step `base + (1 << scale)` / `end - k` at top
 ///   of `S` so the branchless header chain becomes 100% dead!
 fn simplify_branch_implied(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
+    crate::check::pass(f, "gvn.branch_implied", |f| simplify_branch_implied_pass(f, dom, preds))
+}
+
+fn simplify_branch_implied_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
     let nb = f.blocks.len();
     if nb <= 1 || dom.rpo.is_empty() {
         return false;
@@ -4999,6 +5023,10 @@ struct PureCallKey {
 /// do NOT dominate `B`'s landing pad(s) or any merge block reachable via unwind, so `table`/`pure_calls` are
 /// unwound back to `pre_lpad_mark` before visiting unwind-reachable children!
 fn dom_gvn(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
+    crate::check::pass(f, "gvn.dom_gvn", |f| dom_gvn_pass(f, attrs, dom, preds))
+}
+
+fn dom_gvn_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
     if dom.rpo.is_empty() {
         return false;
     }
@@ -5229,6 +5257,10 @@ fn is_speculable(inst: &Inst) -> bool {
 /// multi-way `if / else if / else` chains feeding a multi-predecessor merge block `M` — into branchless `Inst::Select`
 /// (`csel` on ARM64), unlocking NEON auto-vectorization and eliminating branch mispredicts.
 fn if_convert_diamonds(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "gvn.if_convert", if_convert_diamonds_pass)
+}
+
+fn if_convert_diamonds_pass(f: &mut SsaFn) -> bool {
     const MAX_ARM_INSTS: usize = 8;
     let mut any_changed = false;
 
@@ -5517,6 +5549,10 @@ fn compute_val_max_u64(f: &SsaFn) -> Vec<u64> {
 }
 
 fn fold_switch_chains_with_preds(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool {
+    crate::check::pass(f, "gvn.switch_chains", |f| fold_switch_chains_with_preds_pass(f, preds))
+}
+
+fn fold_switch_chains_with_preds_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool {
     let nb = f.blocks.len();
     if nb < 4 {
         return false;
@@ -6040,6 +6076,10 @@ fn fold_switch_chains_with_preds(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool 
 /// merges, e.g. `matches!(kind, ...)`, `is_*()`, `bit_width()`, `precedence()`) into branchless contiguous
 /// range checks, 64-bit bitmask tests, 4-bit/8-bit packed 64-bit LUTs, or linear/affine expressions!
 fn fold_const_switches(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "gvn.const_switches", fold_const_switches_pass)
+}
+
+fn fold_const_switches_pass(f: &mut SsaFn) -> bool {
     let nb = f.blocks.len();
     if nb == 0 || !f.blocks.iter().any(|b| matches!(b.term, Terminator::Switch { .. })) {
         return false;
@@ -6852,6 +6892,10 @@ fn fold_const_switches(f: &mut SsaFn) -> bool {
 
 /// Worklist-based Dead Code Elimination (DCE) for pure instructions and unused `Phi` nodes.
 pub(crate) fn dce(f: &mut SsaFn) -> bool {
+    crate::check::pass(f, "gvn.dce", dce_pass)
+}
+
+fn dce_pass(f: &mut SsaFn) -> bool {
     let nv = f.val_ty.len();
     let nb = f.blocks.len();
     if nb == 0 || nv == 0 {

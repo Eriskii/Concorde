@@ -7,7 +7,8 @@
 //! with the optimizer on, by both compilers at the same level, and compares what they print. The parts are independent
 //! and run `--jobs` at a time (Concorde's GPU stages still queue on the GPU lock). `x64` is x86_64-apple-darwin under
 //! Rosetta; `linux-arm64` and `linux-x64` run their programs in a Linux VM (`Target::new`). The set `lib` calls a shared
-//! and a static library from C (`libs::check`). One line per part; exits 1 if any failed.
+//! and a static library from C (`libs::check`), and `cargo` builds a cargo project (`project::check`). One line per part;
+//! exits 1 if any failed.
 use std::process::{Command, exit};
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ struct Part {
     name: String,
     mode: String,
     target: String,
-    /// The Python runner and its arguments; empty for the set `lib`.
+    /// The Python runner and its arguments; empty for the sets `lib` and `cargo`.
     script: &'static str,
     args: Vec<String>,
 }
@@ -29,7 +30,8 @@ fn main() {
     std::fs::create_dir_all(&out).expect("the output directory");
     let concorde = arg("--concorde", &root.join("target/release/concorde").display().to_string());
     let (modes, targets) = (arg("--modes", "O2,O3"), arg("--targets", "arm64,x64"));
-    let (sets, seeds) = (arg("--sets", "m1,m2,m3,m4,m5,m6,m7,m8,m10,m11,m12,lib,fuzz"), arg("--seeds", "5024:5048"));
+    let sets = arg("--sets", "m1,m2,m3,m4,m5,m6,m7,m8,m10,m11,m12,lib,cargo,fuzz");
+    let seeds = arg("--seeds", "5024:5048");
     let mut parts = vec![];
     for mode in modes.split(',') {
         for target in targets.split(',') {
@@ -45,6 +47,9 @@ fn main() {
                     // NEON and SVE programs.
                     "m5" if target != "arm64" => {}
                     "lib" => add("lib".into(), "", vec![]),
+                    // (cargo knows no levels above 3.)
+                    "cargo" if !["O0", "O1", "O2", "O3"].contains(&mode) => {}
+                    "cargo" => add("cargo".into(), "", vec![]),
                     "fuzz" => {
                         let a = ["--seeds", &seeds, "--jobs", "2", "--quiet"].map(String::from).to_vec();
                         add("fuzz".into(), "crates/concorde-driver/tools/fuzz/fuzz.py", a);
@@ -77,10 +82,12 @@ fn main() {
         }
         let t = Instant::now();
         if p.script.is_empty() {
-            let r = libs::check(&Target::new(&p.target), &p.mode, &concorde, &out.join(&p.name), &path);
+            let cargo = p.name.starts_with("cargo");
+            let check = if cargo { project::check } else { libs::check };
+            let r = check(&Target::new(&p.target), &p.mode, &concorde, &out.join(&p.name), &path);
             let _ = std::fs::write(out.join(format!("{}.log", p.name)), format!("{r:?}"));
             let (verdict, line) = match &r {
-                Ok(()) => ("ok  ", "both libraries work".to_string()),
+                Ok(()) => ("ok  ", if cargo { "the project works" } else { "both libraries work" }.to_string()),
                 Err(e) => ("FAIL", e.replace('\n', " ")),
             };
             println!("{verdict} {:<16} {:>4} s  {line}", p.name, t.elapsed().as_secs());

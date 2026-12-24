@@ -1,0 +1,17 @@
+# The project of optcheck's set `cargo`: a program with a library, a library with C code, a proc macro and build scripts.
+[package]
+name = "app"
+version = "1.2.3"
+edition = "2024"
+description = "what a user's project has"
+
+[features]
+default = ["extra"]
+extra = []
+
+[dependencies]
+dep = { path = "dep" }
+cdep = { path = "cdep" }
+pm = { path = "pm" }
+
+[workspace]

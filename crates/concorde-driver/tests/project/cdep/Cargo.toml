@@ -1,0 +1,8 @@
+[package]
+name = "cdep"
+version = "0.1.0"
+edition = "2024"
+links = "cdep"
+
+[lib]
+path = "lib.rs"

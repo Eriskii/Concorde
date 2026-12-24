@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub mod libs;
+pub mod project;
 
 pub const HOST: &str = "aarch64-apple-darwin";
 
@@ -69,7 +70,8 @@ pub fn run(cmd: &mut Command) -> (i32, String, String) {
     }
 }
 
-/// `run`, but `cmd` is killed after `limit`: the exit code is -1 then, and stderr says so at its end.
+/// `run`, but `cmd` is killed after `limit`, with its process group if it has one of its own: the exit code is -1 then,
+/// and stderr says so at its end.
 pub fn run_for(cmd: &mut Command, limit: Duration) -> (i32, String, String) {
     let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
@@ -92,6 +94,8 @@ pub fn run_for(cmd: &mut Command, limit: Duration) -> (i32, String, String) {
         }
     };
     if status.is_none() {
+        // (There is no such group otherwise.)
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(Stdio::null()).status();
         let _ = child.kill();
         let _ = child.wait();
     }

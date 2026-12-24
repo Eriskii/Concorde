@@ -1004,7 +1004,11 @@ impl<'a> Cx<'a> {
         } else {
             self.opt_mode
         };
-        crate::worklist::OptPolicy::for_mode(mode, self.is_pm_host)
+        let policy = crate::worklist::OptPolicy::for_mode(mode, self.is_pm_host);
+        match mode {
+            crate::worklist::opt_mode::DEFAULT | crate::worklist::opt_mode::FAST => policy,
+            _ => policy.without_skipped(),
+        }
     }
 
     /// The `#[link_name = ".."]` of the fn `def` (a `cfg_attr` whose predicate holds counts), if any.

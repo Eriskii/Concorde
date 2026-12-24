@@ -221,6 +221,7 @@ fn to_ssa_un(op: IntUnOp) -> SsaUnOp {
         IntUnOp::Clz => SsaUnOp::Clz,
         IntUnOp::Rbit => SsaUnOp::Rbit,
         IntUnOp::Bswap => SsaUnOp::Bswap,
+        IntUnOp::Popcnt => unreachable!("an opaque node"),
     }
 }
 
@@ -394,6 +395,10 @@ fn inst_to_ssa_node(inst: &Inst, val_ty: &[Ty]) -> SsaNode {
             lhs: SsaVal(lhs.0),
             imm,
         },
+        // (The search has no node for it.)
+        Inst::IntUn { dst, op: IntUnOp::Popcnt, src, .. } => {
+            SsaNode::Opaque { dst: Some(SsaVal(dst.0)), uses: vec![SsaVal(src.0)] }
+        }
         Inst::IntUn { dst, ty, op, src } => SsaNode::IntUn {
             dst: SsaVal(dst.0),
             ty: to_ssa_ty(ty),

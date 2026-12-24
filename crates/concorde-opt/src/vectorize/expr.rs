@@ -496,7 +496,7 @@ impl Graph {
         };
         let (from, op, _) = ext(self, a).or_else(|| ext(self, b))?;
         let wide = self.elem(a)?;
-        let mut one = |s: &mut Self, n| match (ext(s, n), s.as_konst(n)) {
+        let one = |s: &mut Self, n| match (ext(s, n), s.as_konst(n)) {
             (Some((f, o, x)), _) if (f, o) == (from, op) => Some(x),
             (None, Some(k)) => {
                 let back = if op == Conv::SExt { sext(from, k) as u64 } else { k & lane_mask(from) };

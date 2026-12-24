@@ -1232,6 +1232,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 OP_FRAMEADDR => {
                     let (slot, rel) = lookup_slot(op.a, 0)?;
                     let dst = f.new_val(Ty::Ptr);
+                    f.slots[slot.index()].escaped = true;
                     f.blocks[cur_bb].insts.push(Inst::StackAddr { dst, slot, off: rel as i32 });
                     emit_slot_store(&mut f, cur_bb, op.d, Ty::Ptr, dst)?;
                 }

@@ -37,9 +37,10 @@ pub const SPEC: LibrarySpec<'static> = LibrarySpec {
     ],
 };
 
-/// Whether the bounds of these kernels have been reviewed. Until then they run only for whoever asks for them with
-/// `CONCORDE_SUPEROPT_GPU=1` (their own tests and measurements); -O4 and a plain `cargo test` use the CPU.
-const REVIEWED: bool = false;
+/// Whether the bounds of these kernels have been reviewed since their last change. A change to a kernel sets this to
+/// `false`: then they run only for whoever asks for them with `CONCORDE_SUPEROPT_GPU=1` (their own tests and
+/// measurements), and -O4 and a plain `cargo test` use the CPU.
+const REVIEWED: bool = true;
 
 /// Another process had the GPU until it was too late for the batch.
 pub const OUT_OF_TIME: &str = "no time left to wait for the GPU";

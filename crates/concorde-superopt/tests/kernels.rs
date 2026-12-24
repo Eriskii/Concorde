@@ -1,8 +1,9 @@
 //! The kernels of `shaders/superopt_eval.metal` against their CPU versions: the same words, the same steps charged to
 //! the pool, the same end when the pool is empty.
 //!
-//! Without `CONCORDE_SUPEROPT_GPU=1` only the CPU versions run. First runs of a changed kernel: the test `tiny` alone,
-//! with `CONCORDE_GPU_MAX_MS=100`. One thread (`--test-threads=1`).
+//! After a change to a kernel (`gpu_run::REVIEWED` is `false` then) only the CPU versions run without
+//! `CONCORDE_SUPEROPT_GPU=1`. Its first run: the test `tiny` alone, with `CONCORDE_GPU_MAX_MS=100`. One thread
+//! (`--test-threads=1`).
 use concorde_gpu::{GpuBuffer, MetalContext, PendingBatch, Place, safety};
 use concorde_superopt::bound::{self, Part};
 use concorde_superopt::gpu_eval::*;

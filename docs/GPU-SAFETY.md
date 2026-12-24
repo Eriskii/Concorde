@@ -318,10 +318,11 @@ On the 6,000-term chain the tight run runs out in classify; the wide run takes 3
 the header pass and the body passes go to the twin where they run out, and the tables equal the tight run's on inputs
 both finish (`concorde-front/tests/chain.rs`, `body_twin.rs`, `head_pass.rs`).
 
-### concorde-superopt (the search of `-O4`: bounded, off until reviewed)
+### concorde-superopt (the search of `-O4`)
 
-Reached only by `-O4`, and until `REVIEWED` in `src/gpu_run.rs` is set only with `CONCORDE_SUPEROPT_GPU=1` (the crate's
-own tests and measurements): otherwise the kernels' CPU versions in `gpu_eval.rs` do the work, with the same results.
+Reached only by `-O4`. A change to a kernel sets `REVIEWED` in `src/gpu_run.rs` to `false` until its bounds have been
+reviewed again: then the kernels run only with `CONCORDE_SUPEROPT_GPU=1` (the crate's own tests and measurements), and
+their CPU versions in `gpu_eval.rs` do the work, with the same results.
 Every command buffer holds one dispatch.
 
 | kernel | loops, all charged before they turn | most steps of a thread | threads |
@@ -486,8 +487,8 @@ Worst case by construction in the conservative class, and what the std graph mea
 largest: the type stage's first buffer 49.5 ms, the parser's units pass 49.1 ms, the resolver's body paths 48.0 ms), on
 any input: a larger or denser input gets more command buffers, the CPU twin, or (beyond the wide caps, or a type-stage
 group of more than about 7x the std graph's share) the fuel error, never a longer buffer. Off the default path: the
-parser's `run_pass` (test harnesses, 200+ ms), codegen (load class only), the search of `-O4` (within 50 ms, off until
-reviewed), and the gated expander.
+parser's `run_pass` (test harnesses, 200+ ms), codegen (load class only), the search of `-O4` (within 50 ms), and the
+gated expander.
 
 ## Tests
 
@@ -510,8 +511,7 @@ reviewed), and the gated expander.
 - `crates/concorde-resolve/tests/fuel_bound.rs`: pools of one step fail the header resolution (both runs), and with the
   redo on the body resolver and the header pass give the twin's records (equal to the kernels'); parent loops fail fast
   in both runs. `tests/heads.rs` (tiny, first run at `CONCORDE_GPU_MAX_MS=100`).
-- `crates/concorde-superopt/tests/kernels.rs` (the GPU only with `CONCORDE_SUPEROPT_GPU=1`): the five kernels equal their
-  CPU versions word for word and charge the same steps, on every operation and type; pools that run dry fail the
+- `crates/concorde-superopt/tests/kernels.rs` (`--test-threads=1`): the five kernels equal their CPU versions word for word and charge the same steps, on every operation and type; pools that run dry fail the
   evaluating kernels and leave the mutations' result as it is; six threads hand in more batches than there are slots.
   `tiny` runs first after a change, `alone` (`--ignored`) measures. `src/bound.rs`: every worst case fits.
 - `crates/concorde-front/tests/deep_nesting.rs`: the 6,000-term chain resolves and collects (the wide runs, the CPU twin

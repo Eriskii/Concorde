@@ -72,6 +72,46 @@ impl Fx<'_, '_, '_> {
         self.b.place(done);
     }
 
+    /// The number of 16 bits for `f` in the direction `mode` (1 down, 2 up, 3 to zero), from the nearest one, `h`: that
+    /// or its neighbour.
+    pub(crate) fn half_toward(&mut self, mode: u32, f: Slot, h: Slot) -> Slot {
+        if mode == 0 {
+            return h;
+        }
+        let back = self.half_to(h, TY_F32);
+        let (zero, one) = (self.konst(TY_I16, 0), self.konst(TY_I16, 1));
+        // Bits count away from zero on either side.
+        let (more, less) = (self.b.bin_new(OP_ADD, TY_I16, h, one), self.b.bin_new(OP_SUB, TY_I16, h, one));
+        let float_zero = self.konst(TY_F32, 0);
+        // `h` is on the wrong side: above `f` for down, below it for up. To zero is down above it and up below.
+        let above = self.b.cmp_new(OP_FCMP_GT, TY_F32, back, f);
+        let below = self.b.cmp_new(OP_FCMP_LT, TY_F32, back, f);
+        let wrong = match mode {
+            1 => above,
+            2 => below,
+            _ => {
+                let positive = self.b.cmp_new(OP_FCMP_GT, TY_F32, f, float_zero);
+                let negative = self.b.cmp_new(OP_FCMP_LT, TY_F32, f, float_zero);
+                let p = self.b.bin_new(OP_AND, TY_I8, above, positive);
+                let n = self.b.bin_new(OP_AND, TY_I8, below, negative);
+                self.b.bin_new(OP_OR, TY_I8, p, n)
+            }
+        };
+        let moved = match mode {
+            1 => self.choose(OP_JMP_SLT, TY_I16, h, zero, less, |_| more),
+            2 => self.choose(OP_JMP_SLT, TY_I16, h, zero, more, |_| less),
+            _ => less,
+        };
+        let r = self.tmp(TY_I16);
+        let done = self.b.new_block();
+        self.b.copy(TY_I16, r, h);
+        self.b.jmp_z(wrong, done);
+        self.b.copy(TY_I16, r, moved);
+        self.goto(done);
+        self.b.place(done);
+        r
+    }
+
     /// `bextr`, `bzhi`, `pdep` and `pext` of 32 and 64 bits.
     fn x86_bits(&mut self, op: &str, argn: &[u32]) -> R<Option<V>> {
         let (name, ty, bits) = match op.split_once('.') {

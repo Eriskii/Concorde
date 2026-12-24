@@ -276,12 +276,14 @@ impl Fx<'_, '_, '_> {
             // F16C `vcvtps2ph.{128,256}` (`f32x4|8 -> i16x8`) and `vcvtph2ps.{128,256}` (`i16x8 -> f32x4|8`).
             "llvm.x86.vcvtps2ph.128" | "llvm.x86.vcvtps2ph.256" => {
                 let (ap, atl) = self.vec_arg(argn[0])?;
-                let _ = self.expr_t(argn[1])?;
+                let imm = self.vec_imm_u32(argn[1])?;
                 let (out, rtl) = self.vec_out(ret)?;
                 self.zero(out, rtl.size);
                 for i in 0..(atl.size / 4) {
                     let f = self.ld(ap.at(i * 4), TY_F32);
                     let h = self.half_from(f, TY_F32);
+                    // (4: as the processor is set, which is to the nearest.)
+                    let h = if imm & 4 == 0 { self.half_toward(imm & 3, f, h) } else { h };
                     self.st(out.at(i * 2), TY_I16, h);
                 }
                 Ok(Some(self.load_v(out, &rtl)))

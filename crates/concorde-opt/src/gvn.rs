@@ -5271,19 +5271,21 @@ fn dom_gvn_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: 
         unwind_to(table, undo, pure_calls, undo_calls, mark, mark_calls);
     }
 
-    dfs(
-        f,
-        dom,
-        preds,
-        attrs,
-        BlockId::ENTRY,
-        &mut repl,
-        &mut table,
-        &mut undo,
-        &mut pure_calls,
-        &mut undo_calls,
-        &mut changed,
-    );
+    crate::deep::walk(f.blocks.len(), || {
+        dfs(
+            f,
+            dom,
+            preds,
+            attrs,
+            BlockId::ENTRY,
+            &mut repl,
+            &mut table,
+            &mut undo,
+            &mut pure_calls,
+            &mut undo_calls,
+            &mut changed,
+        );
+    });
     if changed {
         apply_val_replacements(f, &mut repl);
     }

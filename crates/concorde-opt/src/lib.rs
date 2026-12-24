@@ -41,6 +41,7 @@ pub mod attrs;
 pub mod classes;
 pub mod clone;
 pub mod cond;
+mod deep;
 pub mod dump;
 #[cfg(test)]
 mod interp;

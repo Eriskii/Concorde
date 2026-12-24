@@ -6994,7 +6994,7 @@ fn forward_and_rle_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
         bfs_queue: &mut bfs_queue,
         changed: &mut changed,
     };
-    dfs(&mut ctx, BlockId::ENTRY, MemState::default(), false);
+    crate::deep::walk(nb, || dfs(&mut ctx, BlockId::ENTRY, MemState::default(), false));
     if changed {
         apply_val_replacements(f, &mut repl);
     }

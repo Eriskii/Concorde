@@ -43,6 +43,9 @@ const SLOTS: usize = 8;
 /// How long a batch that is wanted now waits for a place on the GPU while other sessions of the process have all of them.
 const PATIENCE: Duration = Duration::from_millis(100);
 
+/// From this much work on (ms) a measured command buffer may take half of it only.
+pub const LARGE: f64 = 4.9;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
     Batch,
@@ -122,6 +125,8 @@ pub struct Slot {
     pub threads: usize,
     pub cap: u32,
     pool: u32,
+    /// Its time on the GPU.
+    pub ms: f64,
     state: State,
 }
 
@@ -151,6 +156,8 @@ pub struct Use {
     pub worst: f64,
     pub ms: f64,
     pub longest: f64,
+    /// The largest part of its worst case a command buffer took, of those whose work may take [`LARGE`] or more.
+    pub part: f64,
     /// Batches done again because their pool was empty.
     pub again: u64,
     /// Batches the CPU did because there was no place on the GPU.
@@ -165,6 +172,16 @@ pub struct Session {
     pub used: [Use; 5],
     /// The most steps one thread took, by kernel (only the CPU versions count them).
     pub most: [u32; 5],
+    /// While the kernels are measured (`CONCORDE_SUPEROPT_USE`), the first command buffer that takes too long ends the
+    /// session: nothing more goes to the GPU.
+    strict: bool,
+    stop: Option<String>,
+}
+
+/// Whether a command buffer whose work may take `work` ms took longer than a measured one may: the delay any command
+/// buffer can meet (`bound::DELAY_MS`), and half of its work, or all of it if that is little.
+pub fn too_long(ms: f64, work: f64) -> bool {
+    ms > bound::DELAY_MS + if work < LARGE { work } else { work / 2.0 }
 }
 
 // SAFETY: the context, the buffers and the batches in flight stay inside the session, which one thread at a time uses
@@ -196,13 +213,17 @@ impl Session {
     }
 
     fn with(ctx: MetalContext, twin: bool) -> Self {
-        Session { ctx, twin, slots: vec![], next: 1, used: Default::default(), most: [0; 5] }
+        let strict = !twin && std::env::var_os("CONCORDE_SUPEROPT_USE").is_some();
+        Session { ctx, twin, slots: vec![], next: 1, used: Default::default(), most: [0; 5], strict, stop: None }
     }
 
     /// Puts a batch into the queue; `None` when all slots are taken.
     pub fn submit(&mut self, job: &Job, n_cands: usize) -> Result<Option<Ticket>, String> {
         bound::check(job.kernel, job.cap, job.pool)?;
         self.pump();
+        if let Some(why) = &self.stop {
+            return Err(why.clone());
+        }
         let slot = match self.slots.iter().position(|s| matches!(s.state, State::Free)) {
             Some(i) => i,
             None if self.slots.len() < SLOTS => {
@@ -219,6 +240,7 @@ impl Session {
                     threads: 0,
                     cap: 0,
                     pool: 0,
+                    ms: 0.0,
                     state: State::Free,
                 });
                 self.slots.len() - 1
@@ -277,6 +299,9 @@ impl Session {
             *most = gpu_eval::twin(s.kernel, s).max(*most);
             return State::Done(self.account(i, 0.0));
         };
+        if let Some(why) = &self.stop {
+            return State::Done(Err(why.clone()));
+        }
         let commit = || {
             bound::check(s.kernel, s.cap, s.pool)?;
             let batch = self.ctx.begin_batch()?;
@@ -307,15 +332,33 @@ impl Session {
 
     /// Notes what the command buffer took; an error if threads ran out of fuel.
     fn account(&mut self, i: usize, ms: f64) -> Result<(), String> {
-        let s = &self.slots[i];
+        let s = &mut self.slots[i];
+        s.ms = ms;
         let [pool, dry] = [s.fuel.as_slice()[0], s.fuel.as_slice()[1]];
+        let (worst, work) = (bound::ms(s.kernel, s.cap, s.pool), bound::work_ms(s.kernel, s.cap, s.pool));
         let u = &mut self.used[s.kernel as usize];
         u.buffers += 1;
         u.threads += s.threads as u64;
         u.steps += (s.pool - pool.min(s.pool)) as u64;
         u.ms += ms;
         u.longest = u.longest.max(ms);
-        u.worst = u.worst.max(bound::ms(s.kernel, s.cap, s.pool));
+        u.worst = u.worst.max(worst);
+        if work >= LARGE {
+            u.part = u.part.max(ms / worst);
+        }
+        if self.strict && self.stop.is_none() && too_long(ms, work) {
+            let why = format!(
+                "TOO LONG: {}, {} threads of at most {} steps: {ms:.2} ms, worst case {worst:.2}",
+                s.kernel.name(),
+                s.threads,
+                s.cap
+            );
+            eprintln!("{why}");
+            self.stop = Some(why);
+        }
+        if let Some(why) = &self.stop {
+            return Err(why.clone());
+        }
         if dry > 0 { Err(format!("{}: {dry} threads out of fuel", s.kernel.name())) } else { Ok(()) }
     }
 
@@ -332,7 +375,7 @@ impl Session {
         }
         let mut end = self.wait(t.slot);
         let s = &self.slots[t.slot];
-        if end.is_err() && s.kernel == Kernel::Mutate && s.fuel.as_slice()[1] > 0 {
+        if end.is_err() && self.stop.is_none() && s.kernel == Kernel::Mutate && s.fuel.as_slice()[1] > 0 {
             end = self.again(t.slot);
         }
         let r = end.map(|()| read(&self.slots[t.slot]));
@@ -392,7 +435,8 @@ impl Session {
             if u.buffers > 0 {
                 out += &format!(
                     "{}{}: {} buffers, {} threads, {:.1} steps a thread (most {most}), {:.1}M a buffer, worst case {:.1} \
-                     ms, {:.2} ms a buffer (longest {:.2}), {} done again, {} by the CPU\n",
+                     ms, {:.2} ms a buffer (longest {:.2}, large ones at most {:.0} % of the worst case), {} done again, {} by \
+                     the CPU\n",
                     k.name(),
                     if self.twin { " (CPU)" } else { "" },
                     u.buffers,
@@ -402,6 +446,7 @@ impl Session {
                     u.worst,
                     u.ms / u.buffers as f64,
                     u.longest,
+                    u.part * 100.0,
                     u.again,
                     u.cpu,
                 );

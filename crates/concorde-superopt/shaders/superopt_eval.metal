@@ -1136,9 +1136,10 @@ struct GpuStokeParams {
     uint base;
     // The most steps a thread may take.
     uint cap;
-    // Words of `found`: 4 for each thread.
+    // Words of `found`: 4 for each program number.
     uint room;
-    uint pad;
+    // Trials of a thread: a seed's trials are divided among threads side by side.
+    uint share;
 };
 
 __attribute__((always_inline)) static inline ulong stoke_rng_next(thread ulong& state) {
@@ -1309,7 +1310,14 @@ kernel void superopt_stoke_mutate_score(
     ulong mask = vecs.mask;
     uint n_vecs = min(vecs.n_vecs, 64u);
 
-    uint id = params->base + tid;
+    // This thread's trials, `first` to `last`, of the `n_trials` of program number `id`.
+    uint n_trials = clamp(params->n_trials, 1u, 4u);
+    uint share = clamp(params->share, 1u, 2u);
+    uint shares = (n_trials + share - 1u) / share;
+    uint number = params->base + tid;
+    uint id = number / shares;
+    uint first = number % shares * share;
+    uint last = min(first + share, n_trials);
     uint seed_idx = id % params->n_seeds;
     uint header = seeds[seed_idx].header;
     uint orig_n_insts = min(header & 0xFFu, eff_max_ops);
@@ -1323,18 +1331,18 @@ kernel void superopt_stoke_mutate_score(
     device const GpuSuperInst* dseed = seeds[seed_idx].insts;
     threadgroup GpuSuperInst* linsts = tg_insts[lid];
     uint max_keep = params->max_keep_dist;
-    uint n_trials = clamp(params->n_trials, 1u, 4u);
     uint target_words = (params->target_max_words > 0u) ? min(params->target_max_words, eff_max_ops) : orig_n_insts;
-    ulong rng = params->rng_seed ^ ((ulong)id * 0x9E3779B97F4A7C15ul) ^ 0xD1B54A32D192ED03ul;
     ulong regs[20];
     GpuFuel f = fuel_begin_chunk(fuel, params->cap, 0u, 512u);
     f.chunk = 64u;
     bool dry = false;
 
-    // Multi-trial per-thread loop reusing L1-cached `vecs`, `params`, and `dseed` across `2-4`
-    // independent mutations per GPU thread (2x-4x sustained Metal throughput with zero extra dispatch overhead!).
+    // At most 2 trials a thread: the longest thread bounds the command buffer.
     #pragma clang loop unroll(disable)
-    for (uint trial = 0u; trial < n_trials && !dry; ++trial) {
+    for (uint trial = first; trial < last && !dry; ++trial) {
+        // (Every trial has its own random numbers: how the trials are divided changes nothing.)
+        ulong rng = params->rng_seed ^ ((ulong)(id * 4u + trial) * 0x9E3779B97F4A7C15ul) ^ 0xD1B54A32D192ED03ul;
+        rng = stoke_rng_next(rng);
         uint n_insts = orig_n_insts;
         uint out_reg = orig_out_reg;
         if (!so_pay(f, 1u + n_insts)) {

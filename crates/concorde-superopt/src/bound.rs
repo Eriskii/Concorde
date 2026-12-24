@@ -16,13 +16,20 @@ const MS: f64 = 49.0;
 /// instructions read, 64 vectors of 8 inputs, 24 instructions and a comparison.
 const WHOLE: u32 = 1 + 24 + 64 * (8 + 24 + 1);
 
-/// The most trials of a thread that mutates (more, and the longest thread alone would take too long).
+/// The most trials of a program number that is mutated, and of a thread: the others are done by the threads next to it,
+/// because the longest thread bounds the command buffer.
 pub const TRIALS: u32 = 4;
+pub const SHARE: u32 = 2;
+
+/// What the machine adds to any command buffer now and then, whatever is in it (ms): up to 10.8 was measured on chains of
+/// plain fills (`tests/kernels.rs`, `clock`).
+pub const DELAY_MS: f64 = 12.0;
 
 /// What the longest thread may take, in ms. 32 threads run in step, and when each has another instruction the
 /// evaluator's `switch` takes their cases one after the other, so a step costs more than in the branchy class (500 ns).
 /// These are twice what `tests/kernels.rs`, `alone`, measured on an M5 Pro with 32 different programs of the slowest
 /// instructions side by side: 0.6 us in `superopt_eval_batch`, 2.3 us in the others, 0.09 us for a turn over lanes.
+/// (Threads that do nearly the same: 1.4 us, `clock_same`.)
 fn thread_ms(k: Kernel, cap: u32) -> f64 {
     let ns = match k {
         Kernel::Batch => cap as f64 * 1300.0,
@@ -32,9 +39,15 @@ fn thread_ms(k: Kernel, cap: u32) -> f64 {
     ns / 1e6
 }
 
-/// The worst case of a command buffer in ms: its longest thread, and then all steps at the branchy class's throughput.
-pub fn ms(k: Kernel, cap: u32, pool: u32) -> f64 {
+/// The worst case of a command buffer's work in ms: its longest thread, and then all steps at the branchy class's
+/// throughput.
+pub fn work_ms(k: Kernel, cap: u32, pool: u32) -> f64 {
     thread_ms(k, cap) + safety::branchy_buffer_ms(&[], 0, pool as u64)
+}
+
+/// The worst case of a command buffer in ms: its work, and the delay.
+pub fn ms(k: Kernel, cap: u32, pool: u32) -> f64 {
+    DELAY_MS + work_ms(k, cap, pool)
 }
 
 /// The steps all threads of a command buffer may take together when one of them may take `cap`.
@@ -72,12 +85,12 @@ pub fn super_steps(c: &GpuSuperCand, v: &GpuSuperVecs) -> (u32, u32) {
     (per_vec, 1 + n + v.n_vecs.min(64) * per_vec)
 }
 
-/// The most steps a thread of `superopt_stoke_mutate_score` takes: per trial the seed copied, three mutations that move
-/// every instruction, every vector, and the comparison with the seed.
+/// The most steps a thread of `superopt_stoke_mutate_score` takes: for each trial of its share the seed copied, three
+/// mutations that move every instruction, every vector, and the comparison with the seed.
 pub fn mutate_cap(p: &GpuStokeParams, v: &GpuSuperVecs) -> u32 {
     let n_in = v.n_inputs.min(8);
     let ops = p.max_ops.min(16).min(20 - n_in);
-    p.n_trials.clamp(1, TRIALS) * (5 * (1 + ops) + v.n_vecs.min(64) * (n_in + ops + 1))
+    p.n_trials.clamp(1, TRIALS).min(p.share.clamp(1, SHARE)) * (5 * (1 + ops) + v.n_vecs.min(64) * (n_in + ops + 1))
 }
 
 /// Cuts `need` (steps by thread) into runs of at most `most` threads that fit a command buffer each. A thread that does
@@ -160,7 +173,7 @@ mod tests {
             mutate = mutate.max(mutate_cap(&p, &GpuSuperVecs { n_inputs, ..scalar }));
         }
         let caps = [batch_steps(&c, &v).1, super_steps(&s, &scalar).1, super_steps(&s, &vector).1, mutate];
-        assert_eq!(caps, [841, WHOLE, 25177, 5716]);
+        assert_eq!(caps, [841, WHOLE, 25177, 2858]);
         for (cap, k) in caps.into_iter().zip([Kernel::Batch, Kernel::Super, Kernel::Print, Kernel::Mutate]) {
             assert!(check(k, cap, room(k, cap) as u32).is_ok() && room(k, cap) > 20_000_000, "{cap}");
             assert!(check(k, cap, room(k, cap) as u32 + 2_000_000).is_err());

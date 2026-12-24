@@ -213,9 +213,26 @@ pub struct GpuStokeParams {
     /// The first thread's number (a batch done again in parts), and the most steps a thread may take (`bound`).
     pub base: u32,
     pub cap: u32,
-    /// Words the kernel may write: 4 for each thread, by its number.
+    /// Words the kernel may write: 4 for each program number.
     pub room: u32,
-    pub pad: u32,
+    /// Trials of a thread ([`GpuStokeParams::divide`]).
+    pub share: u32,
+}
+
+impl GpuStokeParams {
+    /// The threads that do one program number's trials.
+    pub fn shares(&self) -> u32 {
+        self.n_trials.clamp(1, bound::TRIALS).div_ceil(self.share.clamp(1, bound::SHARE))
+    }
+
+    /// From `n_cands` program numbers of `n_trials` trials each to threads that do `share` of them.
+    pub fn divide(mut self, share: u32, vecs: &GpuSuperVecs) -> Self {
+        (self.n_trials, self.share) = (self.n_trials.clamp(1, bound::TRIALS), share);
+        self.room = self.n_cands * 4;
+        self.n_cands *= self.shares();
+        self.cap = bound::mutate_cap(&self, vecs);
+        self
+    }
 }
 
 impl Default for GpuStokeParams {
@@ -238,7 +255,7 @@ impl Default for GpuStokeParams {
             base: 0,
             cap: 0,
             room: 0,
-            pad: 0,
+            share: bound::SHARE,
         }
     }
 }
@@ -873,7 +890,7 @@ pub(crate) fn twin(kernel: Kernel, s: &mut Slot) -> u32 {
                 let p = &view::<GpuStokeParams>(&s.params, 1)[0];
                 let seeds = view::<GpuSuperCand>(&s.input, p.n_seeds as usize);
                 let out = view_mut::<u32>(&mut s.out, p.room as usize);
-                mutate_thread(seeds, &vecs[0], p, i as u32, None, &mut fuel, &mut |tier, hit| {
+                mutate_thread(seeds, &vecs[0], p, i as u32, &mut fuel, &mut |tier, hit| {
                     if let Some(o) = out.get_mut((hit.cand.pad / 8 * 4 + hit.cand.pad % 8) as usize) {
                         *o = found_word(tier, &hit);
                     }
@@ -1254,7 +1271,7 @@ impl Evaluator {
         self.collect(ticket, |s| read_prints(s, ticket.n_cands, out))
     }
 
-    /// Hands in up to `params.n_cands` threads that each mutate a seed `params.n_trials` times and score what comes out;
+    /// Mutates a seed `params.n_trials` times for each of up to `params.n_cands` numbers and scores what comes out;
     /// `n_cands` of the ticket says how many programs that is. The pool is all a command buffer may take: threads mostly
     /// stop at the first vectors, and a batch that needs more is done again in parts (`Session::again`).
     pub fn try_submit_stoke_mutate_score(
@@ -1263,16 +1280,15 @@ impl Evaluator {
         vecs: &GpuSuperVecs,
         params: &GpuStokeParams,
     ) -> Option<StokeMutTicket> {
-        let threads = (params.n_cands as usize).min(MAX_GPU_STOKE_CANDS);
-        if !self.use_gpu || vecs.ty == 4 || vecs.n_inputs == 0 || seeds.is_empty() || threads == 0 {
+        let numbers = (params.n_cands as usize).min(MAX_GPU_STOKE_CANDS);
+        if !self.use_gpu || vecs.ty == 4 || vecs.n_inputs == 0 || seeds.is_empty() || numbers == 0 {
             return None;
         }
         self.ensure_gpu();
         let seeds = &seeds[..seeds.len().min(MAX_GPU_STOKE_SEEDS)];
-        let cap = bound::mutate_cap(params, vecs);
-        let (n_seeds, n_cands, room) = (seeds.len() as u32, threads as u32, threads as u32 * 4);
-        let mut p = GpuStokeParams { n_seeds, n_cands, cap, room, base: 0, ..*params };
-        p.n_trials = p.n_trials.clamp(1, bound::TRIALS);
+        let p = GpuStokeParams { n_seeds: seeds.len() as u32, n_cands: numbers as u32, base: 0, ..*params };
+        let p = p.divide(bound::SHARE, vecs);
+        let (threads, cap) = (p.n_cands as usize, p.cap);
         let job = Job {
             kernel: Kernel::Mutate,
             input: bytes(seeds),
@@ -1283,7 +1299,7 @@ impl Evaluator {
             cap,
             pool: bound::room(Kernel::Mutate, cap).min(threads as u64 * cap as u64) as u32,
         };
-        self.hand_in(&job, threads * p.n_trials as usize)
+        self.hand_in(&job, numbers * p.n_trials as usize)
     }
 
     /// Waits for the mutations and gives their hits: right and shorter, right and as long, near misses by island. The
@@ -1353,8 +1369,7 @@ pub fn found_hits(
         }
         let mut pool = u32::MAX;
         let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
-        let from = GpuStokeParams { base: id, ..*p };
-        mutate_thread(seeds, vecs, &from, 0, Some(trial), &mut fuel, &mut |_, hit| {
+        mutate(seeds, vecs, p, id, trial, false, &mut fuel, &mut |_, hit| {
             let (bit_err, vec_mismatches, approx_words) = (w & 0xffff, w >> 16 & 31, w >> 21 & 31);
             tiers[tier].push(GpuStokeHit { bit_err, vec_mismatches, approx_words, ..hit });
         });
@@ -1369,26 +1384,46 @@ pub fn stoke_mutate_score_cpu(
     params: &GpuStokeParams,
 ) -> Vec<GpuStokeHit> {
     let mut tiers: [Vec<GpuStokeHit>; 2 + GPU_STOKE_NEAR_BINS] = Default::default();
-    for thread in 0..params.n_cands {
-        let mut pool = u32::MAX;
-        let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
-        mutate_thread(seeds, vecs, params, thread, None, &mut fuel, &mut |tier, hit| {
-            if tiers[tier].len() < tier_room(tier) {
-                tiers[tier].push(hit);
-            }
-        });
+    for id in 0..params.n_cands {
+        for trial in 0..params.n_trials.clamp(1, bound::TRIALS) {
+            let mut pool = u32::MAX;
+            let mut fuel = Fuel::new(&mut pool, u32::MAX, u32::MAX, u32::MAX);
+            mutate(seeds, vecs, params, id, trial, true, &mut fuel, &mut |tier, hit| {
+                if tiers[tier].len() < tier_room(tier) {
+                    tiers[tier].push(hit);
+                }
+            });
+        }
     }
     tiers.concat()
 }
 
-/// One thread of `superopt_stoke_mutate_score`: `hit` gets each program found and its tier. With `only`, it gets the
-/// program of that trial, not scored, and nothing else. `false` without fuel.
+/// One thread of `superopt_stoke_mutate_score`, its share of a program number's trials: `hit` gets each program found and
+/// its tier. `false` without fuel.
 fn mutate_thread(
     seeds: &[GpuSuperCand],
     vecs: &GpuSuperVecs,
     params: &GpuStokeParams,
     thread: u32,
-    only: Option<u32>,
+    fuel: &mut Fuel,
+    hit: &mut dyn FnMut(usize, GpuStokeHit),
+) -> bool {
+    let (number, shares, share) = (params.base + thread, params.shares(), params.share.clamp(1, bound::SHARE));
+    let first = number % shares * share;
+    let last = (first + share).min(params.n_trials.clamp(1, bound::TRIALS));
+    (first..last).all(|trial| mutate(seeds, vecs, params, number / shares, trial, true, fuel, hit))
+}
+
+/// Trial `trial` of program number `id`: `hit` gets the program and its tier if it is worth it, and without `score` the
+/// program in any case. `false` without fuel.
+#[allow(clippy::too_many_arguments)]
+fn mutate(
+    seeds: &[GpuSuperCand],
+    vecs: &GpuSuperVecs,
+    params: &GpuStokeParams,
+    id: u32,
+    trial: u32,
+    score: bool,
     fuel: &mut Fuel,
     hit: &mut dyn FnMut(usize, GpuStokeHit),
 ) -> bool {
@@ -1513,11 +1548,9 @@ fn mutate_thread(
     let mask = vecs.mask;
     let n_vecs = (vecs.n_vecs as usize).min(N_FAST_VECS);
 
-    let n_trials = params.n_trials.clamp(1, bound::TRIALS);
     let mut regs = [GpuVal128::default(); 32];
 
-    let tid = params.base + thread;
-    let seed_idx = (tid as usize) % n_seeds;
+    let seed_idx = (id as usize) % n_seeds;
     let island_bin = seed_idx & 7;
     let seed = &seeds[seed_idx];
     let orig_n_insts = (seed.header & 0xFF).min(eff_max_ops);
@@ -1532,291 +1565,291 @@ fn mutate_thread(
     } else {
         orig_n_insts
     };
-    let mut rng = params.rng_seed ^ (tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+    let number = (id * 4 + trial) as u64;
+    let mut rng = params.rng_seed ^ number.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+    rng = rng_next(&mut rng);
 
-    for trial in 0..n_trials {
-        let mut n_insts = orig_n_insts;
-        let mut out_reg = orig_out_reg;
+    let mut n_insts = orig_n_insts;
+    let mut out_reg = orig_out_reg;
+    if !fuel.pay(1 + n_insts) {
+        return false;
+    }
+    let mut linsts = [GpuSuperInst::default(); 16];
+    for k in 0..(n_insts as usize) {
+        linsts[k] = seed.insts[k];
+    }
+    let r_steps = rng_next(&mut rng);
+    let n_steps = if (r_steps & 3) < 2 { 1 } else if (r_steps & 3) == 2 { 2 } else { 3 };
+    let mut changed = false;
+
+    for _ in 0..n_steps {
         if !fuel.pay(1 + n_insts) {
             return false;
         }
-        let mut linsts = [GpuSuperInst::default(); 16];
-        for k in 0..(n_insts as usize) {
-            linsts[k] = seed.insts[k];
+        let r_mv = rng_next(&mut rng);
+        let mut mv = (r_mv % 7) as u32;
+        if n_insts == 0 {
+            mv = 4;
+        } else if mv == 4 && n_insts >= target_words && trial != 0 {
+            mv = if (r_mv & 8) == 0 { 6 } else if (r_mv & 16) == 0 { 3 } else { 0 };
         }
-        let r_steps = rng_next(&mut rng);
-        let n_steps = if (r_steps & 3) < 2 { 1 } else if (r_steps & 3) == 2 { 2 } else { 3 };
-        let mut changed = false;
-
-        for _ in 0..n_steps {
-            if !fuel.pay(1 + n_insts) {
-                return false;
+        if mv == 0 && n_insts > 0 {
+            let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
+            let plen = params.palette_len.clamp(1, 64) as u64;
+            let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
+            let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
+            let w0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
+            if w0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
+                changed = true;
             }
-            let r_mv = rng_next(&mut rng);
-            let mut mv = (r_mv % 7) as u32;
-            if n_insts == 0 {
-                mv = 4;
-            } else if mv == 4 && n_insts >= target_words && trial != 0 {
-                mv = if (r_mv & 8) == 0 { 6 } else if (r_mv & 16) == 0 { 3 } else { 0 };
-            }
-            if mv == 0 && n_insts > 0 {
-                let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                let plen = params.palette_len.clamp(1, 64) as u64;
-                let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
-                let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
-                let w0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
-                if w0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
+            linsts[pos] = GpuSuperInst { word0: w0, imm: new_imm };
+        } else if mv == 1 && n_insts > 0 {
+            let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
+            let ar = op_arity(linsts[pos].word0 & 0xFF);
+            if ar > 0 {
+                let avail = (n_in + pos as u32).max(1) as u64;
+                let r = rng_next(&mut rng);
+                let which = (r % (ar as u64)) as u32;
+                let reg = ((r >> 8) % avail) as u32;
+                let old_w0 = linsts[pos].word0;
+                let mut w0 = old_w0;
+                if which == 0 { w0 = (w0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8); }
+                else if which == 1 { w0 = (w0 & 0xFF00_FFFF) | ((reg & 0xFF) << 16); }
+                else { w0 = (w0 & 0x00FF_FFFF) | ((reg & 0xFF) << 24); }
+                if w0 != old_w0 {
                     changed = true;
                 }
-                linsts[pos] = GpuSuperInst { word0: w0, imm: new_imm };
-            } else if mv == 1 && n_insts > 0 {
+                linsts[pos].word0 = w0;
+            }
+        } else if mv == 2 && n_insts > 0 {
+            let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
+            let op = linsts[pos].word0 & 0xFF;
+            if op == 1 || op == 128 || (28..=52).contains(&op) || (61..=63).contains(&op) || (84..=86).contains(&op) {
+                let (out_op, new_imm) = pick_imm(op, params, bits, sm, &mut rng);
+                let nw0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
+                if nw0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
+                    changed = true;
+                }
+                linsts[pos].word0 = nw0;
+                linsts[pos].imm = new_imm;
+            } else {
+                let avail = (n_in + pos as u32).max(1) as u64;
+                let reg = (rng_next(&mut rng) % avail) as u32;
+                let nw0 = (linsts[pos].word0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8);
+                if nw0 != linsts[pos].word0 {
+                    changed = true;
+                }
+                linsts[pos].word0 = nw0;
+            }
+        } else if mv == 3 && n_insts > 1 {
+            let r_del = rng_next(&mut rng);
+            let pos = (r_del % (n_insts as u64)) as usize;
+            let dead = n_in + pos as u32;
+            let ra = (linsts[pos].word0 >> 8) & 0xFF;
+            let rb = (linsts[pos].word0 >> 16) & 0xFF;
+            let cand_repl = if ((r_del >> 32) & 1) == 0 { ra } else { rb };
+            let repl = if cand_repl < dead { cand_repl } else if ra < dead { ra } else { 0 };
+            for k in pos..(n_insts as usize - 1) {
+                let ni = linsts[k + 1];
+                let op_k = ni.word0 & 0xFF;
+                let ak = remap_del((ni.word0 >> 8) & 0xFF, dead, repl);
+                let bk = remap_del((ni.word0 >> 16) & 0xFF, dead, repl);
+                let ck = remap_del((ni.word0 >> 24) & 0xFF, dead, repl);
+                linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: ni.imm };
+            }
+            out_reg = remap_del(out_reg, dead, repl);
+            n_insts -= 1;
+            changed = true;
+        } else if mv == 6 && n_insts >= 2 {
+            let r_f = rng_next(&mut rng);
+            let pos = (r_f % ((n_insts - 1) as u64)) as usize;
+            let r_p = n_in + pos as u32;
+            let r_p1 = r_p + 1;
+            let w0 = linsts[pos].word0;
+            let w1 = linsts[pos + 1].word0;
+            let mut a0 = (w0 >> 8) & 0xFF;
+            let mut b0 = (w0 >> 16) & 0xFF;
+            let a1 = (w1 >> 8) & 0xFF;
+            let b1 = (w1 >> 16) & 0xFF;
+            if a0 >= r_p { a0 = 0; }
+            if b0 >= r_p { b0 = a0; }
+            let u1 = if a1 < r_p { a1 } else { a0 };
+            let u2 = if b1 < r_p { b1 } else { b0 };
+            let na = if ((r_f >> 16) & 1) == 0 { if a1 == r_p { a0 } else { u1 } } else { a0 };
+            let nb = if ((r_f >> 17) & 1) == 0 { if b1 == r_p { a0 } else { u2 } } else { b0 };
+            let nc = if ((r_f >> 18) & 1) == 0 { u1 } else { u2 };
+            let plen = params.palette_len.clamp(1, 64) as u64;
+            let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
+            let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
+            linsts[pos] = GpuSuperInst {
+                word0: (out_op & 0xFF) | ((na & 0xFF) << 8) | ((nb & 0xFF) << 16) | ((nc & 0xFF) << 24),
+                imm: new_imm,
+            };
+            for k in (pos + 1)..(n_insts as usize - 1) {
+                let ni = linsts[k + 1];
+                let op_k = ni.word0 & 0xFF;
+                let ak = remap_del((ni.word0 >> 8) & 0xFF, r_p1, r_p);
+                let bk = remap_del((ni.word0 >> 16) & 0xFF, r_p1, r_p);
+                let ck = remap_del((ni.word0 >> 24) & 0xFF, r_p1, r_p);
+                linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: ni.imm };
+            }
+            out_reg = remap_del(out_reg, r_p1, r_p);
+            n_insts -= 1;
+            changed = true;
+        } else if mv == 4 && n_insts < eff_max_ops {
+            let pos = (rng_next(&mut rng) % ((n_insts + 1) as u64)) as usize;
+            let ins = n_in + pos as u32;
+            for k in ((pos + 1)..=(n_insts as usize)).rev() {
+                let pi = linsts[k - 1];
+                let op_k = pi.word0 & 0xFF;
+                let mut ak = (pi.word0 >> 8) & 0xFF;
+                let mut bk = (pi.word0 >> 16) & 0xFF;
+                let mut ck = (pi.word0 >> 24) & 0xFF;
+                if ak >= ins { ak += 1; }
+                if bk >= ins { bk += 1; }
+                if ck >= ins { ck += 1; }
+                linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: pi.imm };
+            }
+            linsts[pos] = make_rand(ins, params, bits, sm, &mut rng);
+            if out_reg >= ins { out_reg += 1; }
+            n_insts += 1;
+            changed = true;
+        } else if n_insts > 0 {
+            let sub = (rng_next(&mut rng) & 3) as u32;
+            if sub < 2 {
                 let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                let ar = op_arity(linsts[pos].word0 & 0xFF);
-                if ar > 0 {
-                    let avail = (n_in + pos as u32).max(1) as u64;
-                    let r = rng_next(&mut rng);
-                    let which = (r % (ar as u64)) as u32;
-                    let reg = ((r >> 8) % avail) as u32;
-                    let old_w0 = linsts[pos].word0;
-                    let mut w0 = old_w0;
-                    if which == 0 { w0 = (w0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8); }
-                    else if which == 1 { w0 = (w0 & 0xFF00_FFFF) | ((reg & 0xFF) << 16); }
-                    else { w0 = (w0 & 0x00FF_FFFF) | ((reg & 0xFF) << 24); }
-                    if w0 != old_w0 {
-                        changed = true;
-                    }
-                    linsts[pos].word0 = w0;
+                let nr = make_rand(n_in + pos as u32, params, bits, sm, &mut rng);
+                if nr.word0 != linsts[pos].word0 || nr.imm != linsts[pos].imm {
+                    changed = true;
                 }
-            } else if mv == 2 && n_insts > 0 {
-                let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                let op = linsts[pos].word0 & 0xFF;
-                if op == 1 || op == 128 || (28..=52).contains(&op) || (61..=63).contains(&op) || (84..=86).contains(&op) {
-                    let (out_op, new_imm) = pick_imm(op, params, bits, sm, &mut rng);
-                    let nw0 = (linsts[pos].word0 & 0xFFFF_FF00) | (out_op & 0xFF);
-                    if nw0 != linsts[pos].word0 || new_imm != linsts[pos].imm {
-                        changed = true;
-                    }
-                    linsts[pos].word0 = nw0;
-                    linsts[pos].imm = new_imm;
-                } else {
-                    let avail = (n_in + pos as u32).max(1) as u64;
-                    let reg = (rng_next(&mut rng) % avail) as u32;
-                    let nw0 = (linsts[pos].word0 & 0xFFFF_00FF) | ((reg & 0xFF) << 8);
-                    if nw0 != linsts[pos].word0 {
-                        changed = true;
-                    }
-                    linsts[pos].word0 = nw0;
-                }
-            } else if mv == 3 && n_insts > 1 {
-                let r_del = rng_next(&mut rng);
-                let pos = (r_del % (n_insts as u64)) as usize;
-                let dead = n_in + pos as u32;
-                let ra = (linsts[pos].word0 >> 8) & 0xFF;
-                let rb = (linsts[pos].word0 >> 16) & 0xFF;
-                let cand_repl = if ((r_del >> 32) & 1) == 0 { ra } else { rb };
-                let repl = if cand_repl < dead { cand_repl } else if ra < dead { ra } else { 0 };
-                for k in pos..(n_insts as usize - 1) {
-                    let ni = linsts[k + 1];
-                    let op_k = ni.word0 & 0xFF;
-                    let ak = remap_del((ni.word0 >> 8) & 0xFF, dead, repl);
-                    let bk = remap_del((ni.word0 >> 16) & 0xFF, dead, repl);
-                    let ck = remap_del((ni.word0 >> 24) & 0xFF, dead, repl);
-                    linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: ni.imm };
-                }
-                out_reg = remap_del(out_reg, dead, repl);
-                n_insts -= 1;
-                changed = true;
-            } else if mv == 6 && n_insts >= 2 {
-                let r_f = rng_next(&mut rng);
-                let pos = (r_f % ((n_insts - 1) as u64)) as usize;
-                let r_p = n_in + pos as u32;
-                let r_p1 = r_p + 1;
-                let w0 = linsts[pos].word0;
+                linsts[pos] = nr;
+            } else if sub == 2 && n_insts >= 2 {
+                let pos = (rng_next(&mut rng) % ((n_insts - 1) as u64)) as usize;
+                let r0 = n_in + pos as u32;
+                let r1 = r0 + 1;
                 let w1 = linsts[pos + 1].word0;
-                let mut a0 = (w0 >> 8) & 0xFF;
-                let mut b0 = (w0 >> 16) & 0xFF;
                 let a1 = (w1 >> 8) & 0xFF;
                 let b1 = (w1 >> 16) & 0xFF;
-                if a0 >= r_p { a0 = 0; }
-                if b0 >= r_p { b0 = a0; }
-                let u1 = if a1 < r_p { a1 } else { a0 };
-                let u2 = if b1 < r_p { b1 } else { b0 };
-                let na = if ((r_f >> 16) & 1) == 0 { if a1 == r_p { a0 } else { u1 } } else { a0 };
-                let nb = if ((r_f >> 17) & 1) == 0 { if b1 == r_p { a0 } else { u2 } } else { b0 };
-                let nc = if ((r_f >> 18) & 1) == 0 { u1 } else { u2 };
-                let plen = params.palette_len.clamp(1, 64) as u64;
-                let new_op = params.palette[(rng_next(&mut rng) % plen) as usize] & 0xFF;
-                let (out_op, new_imm) = pick_imm(new_op, params, bits, sm, &mut rng);
-                linsts[pos] = GpuSuperInst {
-                    word0: (out_op & 0xFF) | ((na & 0xFF) << 8) | ((nb & 0xFF) << 16) | ((nc & 0xFF) << 24),
-                    imm: new_imm,
-                };
-                for k in (pos + 1)..(n_insts as usize - 1) {
-                    let ni = linsts[k + 1];
-                    let op_k = ni.word0 & 0xFF;
-                    let ak = remap_del((ni.word0 >> 8) & 0xFF, r_p1, r_p);
-                    let bk = remap_del((ni.word0 >> 16) & 0xFF, r_p1, r_p);
-                    let ck = remap_del((ni.word0 >> 24) & 0xFF, r_p1, r_p);
-                    linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: ni.imm };
-                }
-                out_reg = remap_del(out_reg, r_p1, r_p);
-                n_insts -= 1;
-                changed = true;
-            } else if mv == 4 && n_insts < eff_max_ops {
-                let pos = (rng_next(&mut rng) % ((n_insts + 1) as u64)) as usize;
-                let ins = n_in + pos as u32;
-                for k in ((pos + 1)..=(n_insts as usize)).rev() {
-                    let pi = linsts[k - 1];
-                    let op_k = pi.word0 & 0xFF;
-                    let mut ak = (pi.word0 >> 8) & 0xFF;
-                    let mut bk = (pi.word0 >> 16) & 0xFF;
-                    let mut ck = (pi.word0 >> 24) & 0xFF;
-                    if ak >= ins { ak += 1; }
-                    if bk >= ins { bk += 1; }
-                    if ck >= ins { ck += 1; }
-                    linsts[k] = GpuSuperInst { word0: op_k | (ak << 8) | (bk << 16) | (ck << 24), imm: pi.imm };
-                }
-                linsts[pos] = make_rand(ins, params, bits, sm, &mut rng);
-                if out_reg >= ins { out_reg += 1; }
-                n_insts += 1;
-                changed = true;
-            } else if n_insts > 0 {
-                let sub = (rng_next(&mut rng) & 3) as u32;
-                if sub < 2 {
-                    let pos = (rng_next(&mut rng) % (n_insts as u64)) as usize;
-                    let nr = make_rand(n_in + pos as u32, params, bits, sm, &mut rng);
-                    if nr.word0 != linsts[pos].word0 || nr.imm != linsts[pos].imm {
-                        changed = true;
+                let c1 = (w1 >> 24) & 0xFF;
+                if a1 != r0 && b1 != r0 && c1 != r0 {
+                    linsts.swap(pos, pos + 1);
+                    for k in (pos + 2)..(n_insts as usize) {
+                        let wk = linsts[k].word0;
+                        let op_k = wk & 0xFF;
+                        let ak = remap_swap((wk >> 8) & 0xFF, r0, r1);
+                        let bk = remap_swap((wk >> 16) & 0xFF, r0, r1);
+                        let ck = remap_swap((wk >> 24) & 0xFF, r0, r1);
+                        linsts[k].word0 = op_k | (ak << 8) | (bk << 16) | (ck << 24);
                     }
-                    linsts[pos] = nr;
-                } else if sub == 2 && n_insts >= 2 {
-                    let pos = (rng_next(&mut rng) % ((n_insts - 1) as u64)) as usize;
-                    let r0 = n_in + pos as u32;
-                    let r1 = r0 + 1;
-                    let w1 = linsts[pos + 1].word0;
-                    let a1 = (w1 >> 8) & 0xFF;
-                    let b1 = (w1 >> 16) & 0xFF;
-                    let c1 = (w1 >> 24) & 0xFF;
-                    if a1 != r0 && b1 != r0 && c1 != r0 {
-                        linsts.swap(pos, pos + 1);
-                        for k in (pos + 2)..(n_insts as usize) {
-                            let wk = linsts[k].word0;
-                            let op_k = wk & 0xFF;
-                            let ak = remap_swap((wk >> 8) & 0xFF, r0, r1);
-                            let bk = remap_swap((wk >> 16) & 0xFF, r0, r1);
-                            let ck = remap_swap((wk >> 24) & 0xFF, r0, r1);
-                            linsts[k].word0 = op_k | (ak << 8) | (bk << 16) | (ck << 24);
-                        }
-                        out_reg = remap_swap(out_reg, r0, r1);
-                        changed = true;
-                    }
-                } else {
-                    let total_r = n_in + n_insts;
-                    let r = rng_next(&mut rng);
-                    let new_out = if (r & 3) < 2 { total_r - 1 } else { ((r >> 8) % (total_r as u64)) as u32 };
-                    if new_out != out_reg {
-                        changed = true;
-                    }
-                    out_reg = new_out;
+                    out_reg = remap_swap(out_reg, r0, r1);
+                    changed = true;
                 }
+            } else {
+                let total_r = n_in + n_insts;
+                let r = rng_next(&mut rng);
+                let new_out = if (r & 3) < 2 { total_r - 1 } else { ((r >> 8) % (total_r as u64)) as u32 };
+                if new_out != out_reg {
+                    changed = true;
+                }
+                out_reg = new_out;
             }
         }
-        if !changed || only.is_some_and(|t| trial < t) {
-            continue;
+    }
+    if !changed {
+        return true;
+    }
+    let mut cand = GpuSuperCand {
+        header: (n_insts & 0xFF) | ((out_reg & 0xFF) << 8),
+        pad: id * 8 + trial,
+        insts: [GpuSuperInst::default(); MAX_SUPER_GPU_OPS],
+    };
+    cand.insts[..(n_insts as usize)].copy_from_slice(&linsts[..(n_insts as usize)]);
+    let mut found = GpuStokeHit { seed_idx: seed_idx as u32, cand, ..Default::default() };
+    if !score {
+        hit(0, found);
+        return true;
+    }
+
+    let fast_vecs = n_vecs.min(16);
+    let mut bit_err = 0u32;
+    let mut vec_mismatches = 0u32;
+    let mut pruned = false;
+    for v in 0..fast_vecs {
+        if !fuel.pay(n_in + n_insts + 1) {
+            return false;
         }
-        let mut cand = GpuSuperCand {
-            header: (n_insts & 0xFF) | ((out_reg & 0xFF) << 8),
-            pad: tid * 8 + trial,
-            insts: [GpuSuperInst::default(); MAX_SUPER_GPU_OPS],
-        };
-        cand.insts[..(n_insts as usize)].copy_from_slice(&linsts[..(n_insts as usize)]);
-        let mut found = GpuStokeHit { seed_idx: seed_idx as u32, cand, ..Default::default() };
-        if only.is_some() {
-            hit(0, found);
+        for i in 0..(n_in as usize) {
+            regs[i] = GpuVal128 { lo: vecs.inputs[v][i].lo & mask, hi: 0 };
+        }
+        for k in 0..(n_insts as usize) {
+            regs[n_in as usize + k] = eval_super_one_cpu(linsts[k], &regs, vecs);
+        }
+        let got_lo = regs[out_reg as usize].lo & mask;
+        let exp_lo = vecs.expected[v].lo & mask;
+        let xor_lo = got_lo ^ exp_lo;
+        if xor_lo != 0 {
+            vec_mismatches += 1;
+            let ham = xor_lo.count_ones();
+            let d1 = got_lo.wrapping_sub(exp_lo);
+            let d2 = exp_lo.wrapping_sub(got_lo);
+            let diff = d1.min(d2);
+            let arith = 64 - diff.leading_zeros();
+            bit_err = bit_err.wrapping_add(ham * 4 + arith);
+            if bit_err > params.max_keep_dist {
+                pruned = true;
+                break;
+            }
+        }
+    }
+    if pruned {
+        return true;
+    }
+    let eff_words = if out_reg < n_in { 0 } else { n_insts };
+    if vec_mismatches == 0 {
+        if n_insts > target_words {
             return true;
         }
-
-        let fast_vecs = n_vecs.min(16);
-        let mut bit_err = 0u32;
-        let mut vec_mismatches = 0u32;
-        let mut pruned = false;
-        for v in 0..fast_vecs {
-            if !fuel.pay(n_in + n_insts + 1) {
-                return false;
-            }
-            for i in 0..(n_in as usize) {
-                regs[i] = GpuVal128 { lo: vecs.inputs[v][i].lo & mask, hi: 0 };
-            }
-            for k in 0..(n_insts as usize) {
-                regs[n_in as usize + k] = eval_super_one_cpu(linsts[k], &regs, vecs);
-            }
-            let got_lo = regs[out_reg as usize].lo & mask;
-            let exp_lo = vecs.expected[v].lo & mask;
-            let xor_lo = got_lo ^ exp_lo;
-            if xor_lo != 0 {
-                vec_mismatches += 1;
-                let ham = xor_lo.count_ones();
-                let d1 = got_lo.wrapping_sub(exp_lo);
-                let d2 = exp_lo.wrapping_sub(got_lo);
-                let diff = d1.min(d2);
-                let arith = 64 - diff.leading_zeros();
-                bit_err = bit_err.wrapping_add(ham * 4 + arith);
-                if bit_err > params.max_keep_dist {
+        if n_vecs > fast_vecs {
+            for v in fast_vecs..n_vecs {
+                if !fuel.pay(n_in + n_insts + 1) {
+                    return false;
+                }
+                for i in 0..(n_in as usize) {
+                    regs[i] = GpuVal128 { lo: vecs.inputs[v][i].lo & mask, hi: 0 };
+                }
+                for k in 0..(n_insts as usize) {
+                    regs[n_in as usize + k] = eval_super_one_cpu(linsts[k], &regs, vecs);
+                }
+                if (regs[out_reg as usize].lo & mask) != (vecs.expected[v].lo & mask) {
                     pruned = true;
                     break;
                 }
             }
-        }
-        if pruned {
-            continue;
-        }
-        let eff_words = if out_reg < n_in { 0 } else { n_insts };
-        if vec_mismatches == 0 {
-            if n_insts > target_words {
-                continue;
-            }
-            if n_vecs > fast_vecs {
-                for v in fast_vecs..n_vecs {
-                    if !fuel.pay(n_in + n_insts + 1) {
-                        return false;
-                    }
-                    for i in 0..(n_in as usize) {
-                        regs[i] = GpuVal128 { lo: vecs.inputs[v][i].lo & mask, hi: 0 };
-                    }
-                    for k in 0..(n_insts as usize) {
-                        regs[n_in as usize + k] = eval_super_one_cpu(linsts[k], &regs, vecs);
-                    }
-                    if (regs[out_reg as usize].lo & mask) != (vecs.expected[v].lo & mask) {
-                        pruned = true;
-                        break;
-                    }
-                }
-                if pruned {
-                    continue;
-                }
+            if pruned {
+                return true;
             }
         }
-        let near = n_insts <= target_words || (trial == 0 && (tid & 3) == 0);
-        let tier = if vec_mismatches != 0 {
-            near.then_some(2 + island_bin)
-        } else if eff_words < target_words {
-            Some(0)
-        } else if eff_words == target_words {
-            if !fuel.pay(1 + n_insts) {
-                return false;
-            }
-            let n = n_insts as usize;
-            if n_insts == orig_n_insts && out_reg == orig_out_reg && linsts[..n] == seed.insts[..n] {
-                continue;
-            }
-            Some(1)
-        } else {
-            None
-        };
-        if let Some(tier) = tier {
-            (found.bit_err, found.vec_mismatches, found.approx_words) = (bit_err, vec_mismatches, eff_words);
-            hit(tier, found);
+    }
+    let near = n_insts <= target_words || (trial == 0 && (id & 3) == 0);
+    let tier = if vec_mismatches != 0 {
+        near.then_some(2 + island_bin)
+    } else if eff_words < target_words {
+        Some(0)
+    } else if eff_words == target_words {
+        if !fuel.pay(1 + n_insts) {
+            return false;
         }
+        let n = n_insts as usize;
+        if n_insts == orig_n_insts && out_reg == orig_out_reg && linsts[..n] == seed.insts[..n] {
+            return true;
+        }
+        Some(1)
+    } else {
+        None
+    };
+    if let Some(tier) = tier {
+        (found.bit_err, found.vec_mismatches, found.approx_words) = (bit_err, vec_mismatches, eff_words);
+        hit(tier, found);
     }
     true
 }

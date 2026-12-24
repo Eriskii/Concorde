@@ -787,7 +787,13 @@ impl Inst {
             | Inst::VecBsl { dst, .. }
             | Inst::VecExtract { dst, .. }
             | Inst::VecInsert { dst, .. }
-            | Inst::VecReduceAdd { dst, .. } => f(dst),
+            | Inst::VecReduceAdd { dst, .. }
+            | Inst::VecConst { dst, .. }
+            | Inst::VecReduce { dst, .. }
+            | Inst::VecAnyTrue { dst, .. }
+            | Inst::VecFirstTrue { dst, .. }
+            | Inst::VecExt { dst, .. }
+            | Inst::VecTbl { dst, .. } => f(dst),
             Inst::Store { .. }
             | Inst::StoreIdx { .. }
             | Inst::SlotStore { .. }

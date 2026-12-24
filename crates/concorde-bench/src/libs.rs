@@ -70,7 +70,7 @@ impl LinuxLinker {
 /// Builds `tests/lib/library.rs` (std, thread-locals, threads, a caught panic, callbacks) as a shared and as a static
 /// library with both compilers, calls each from the C program beside it, and compares what they print. The shared library
 /// is loaded with `dlopen`, as a plugin is. Then the other way round: `tests/lib/program.rs` is a program with C code in it
-/// that calls it back. rustc's side always runs on this Mac: the output is the same everywhere.
+/// that calls it back, with and without its symbols. rustc's side always runs on this Mac: the output is the same everywhere.
 pub fn check(t: &Target, mode: &str, concorde: &str, dir: &Path, path: &str) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let tests = root().join("crates/concorde-driver/tests/lib");
@@ -141,21 +141,25 @@ pub fn check(t: &Target, mode: &str, concorde: &str, dir: &Path, path: &str) -> 
         compare(kind, &outs)?;
     }
 
-    let mut outs = vec![];
-    for (who, t) in [("rustc", &host), ("concorde", t)] {
-        let (exe, made) = (dir.join(format!("{who}-program")), dir.join(format!("{who}-c")));
-        std::fs::create_dir_all(&made).map_err(|e| e.to_string())?;
-        let mut c = Command::new("cc");
-        c.arg(format!("--target={}", if t.triple == HOST { "arm64-apple-macos11" } else { &t.triple }));
-        ok(run(c.args(["-O1", "-fPIC", "-c", "-o"]).arg(made.join("program_c.o")).arg(tests.join("program.c"))))?;
-        // (This Mac's `ar` cannot make an index of Linux objects; Concorde does not need one.)
-        let index = if t.ssh.is_some() { "crS" } else { "crs" };
-        ok(run(Command::new("ar").current_dir(&made).args([index, "libprogram_c.a", "program_c.o"])))?;
-        let mut c = compiler(who, t);
-        c.arg("-L").arg(format!("native={}", made.display())).arg("-o").arg(&exe).arg(tests.join("program.rs"));
-        ok(run_for(&mut c, BUILD_TIME)).map_err(|e| format!("{who} program: build: {e}"))?;
-        outs.push(output(t, &exe, &exe, false));
+    // (Without its symbols a program must still have the names that the C code looks up.)
+    for (kind, how) in [("program", &[][..]), ("program without symbols", &["-C", "strip=symbols"])] {
+        let mut outs = vec![];
+        for (who, t) in [("rustc", &host), ("concorde", t)] {
+            let (exe, made) = (dir.join(format!("{who}-{}", kind.replace(' ', "-"))), dir.join(format!("{who}-c")));
+            std::fs::create_dir_all(&made).map_err(|e| e.to_string())?;
+            let mut c = Command::new("cc");
+            c.arg(format!("--target={}", if t.triple == HOST { "arm64-apple-macos11" } else { &t.triple }));
+            ok(run(c.args(["-O1", "-fPIC", "-c", "-o"]).arg(made.join("program_c.o")).arg(tests.join("program.c"))))?;
+            // (This Mac's `ar` cannot make an index of Linux objects; Concorde does not need one.)
+            let index = if t.ssh.is_some() { "crS" } else { "crs" };
+            ok(run(Command::new("ar").current_dir(&made).args([index, "libprogram_c.a", "program_c.o"])))?;
+            let mut c = compiler(who, t);
+            c.args(how).arg("-L").arg(format!("native={}", made.display()));
+            c.arg("-o").arg(&exe).arg(tests.join("program.rs"));
+            ok(run_for(&mut c, BUILD_TIME)).map_err(|e| format!("{who} {kind}: build: {e}"))?;
+            outs.push(output(t, &exe, &exe, false));
+        }
+        compare(kind, &outs)?;
     }
-    compare("program", &outs)?;
     if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
 }

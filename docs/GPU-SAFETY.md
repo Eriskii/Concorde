@@ -348,6 +348,10 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   they go, in runs of 64 to 512, from a pool with the most steps of every thread.
 - **Status word.** `fuel[1]` counts the threads that ran out. A batch with one is an error, the session ends and the CPU
   version does the work.
+- **Sixteen vectors.** The mutation kernel scores by the first 16 vectors and looks at others only to confirm a program
+  that is right on all 16. The search hands it those 16 alone, so its longest thread takes 674 steps and not 2,306, and
+  the host tries the right ones on the others (`gpu_eval::found_hits`), at most until it has the 320 it keeps. What is
+  found is the same.
 - **Parts.** A batch of mutations (up to 49,152 program numbers, 98,304 threads) takes as many command buffers as it needs,
   one after the other. A thread's number decides its mutations, and it writes one word for each of its trials at its own
   place and nothing else, so the parts leave what the whole would, in any order; the host makes the programs of the hits
@@ -380,8 +384,9 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
 
   | command buffer on 20 cores | steps of the longest | threads | work | with the delay |
   | --- | --- | --- | --- | --- |
-  | mutations of up to 12 instructions, 4 inputs | 2,306 | 7,680 | 32.9 ms | 44.9 ms |
-  | mutations of up to 16 instructions | 2,858 | 5,120 | 32.2 ms | 44.2 ms |
+  | mutations of up to 12 instructions, 4 inputs, 16 vectors | 674 | 40,960 | 35.8 ms | 47.8 ms |
+  | mutations of up to 16 instructions, 4 inputs, 16 vectors | 842 | 30,720 | 34.7 ms | 46.7 ms |
+  | mutations of up to 16 instructions, 64 vectors (only the tests) | 2,858 | 5,120 | 32.2 ms | 44.2 ms |
   | scores of 24 instructions, 64 vectors | 2,137 | 15,360 | 35.5 ms | 47.5 ms |
   | scores of 24 instructions, 16 vectors | 553 | 81,920 | 36.4 ms | 48.4 ms |
 - **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify` in the process, and none beside the
@@ -395,7 +400,7 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   another process has the GPU, one thread of this one stands in the queue for it (`wait_for_lock`), and the batches wait:
   they are not done on the CPU instead. A batch that is still waiting when the whole search is over is dropped, and
   what comes back late is used all the same.
-  `--superopt-stats` prints how long the process held the lock, in all and at a time.
+  `--superopt-stats` prints how long the search had the lock and stood in line for it, and how many batches came too late.
 - **While measuring** (`CONCORDE_SUPEROPT_USE=1`, which also prints what each kernel took) every command buffer is compared
   with its own calculated work: the first one that takes longer than the delay + all of its work, or + half of it from 5
   ms of work on (`gpu_run::too_long`), ends the session. Nothing more goes to the GPU, and the CPU versions do the rest.

@@ -251,9 +251,9 @@ mod tests {
             }
         }
         // (What the search sends: docs/GPU-SAFETY.md.)
-        let rooms = [(Kernel::Mutate, 2306), (Kernel::Mutate, 2858), (Kernel::Score, 2137), (Kernel::Score, 553)]
+        let rooms = [(Kernel::Mutate, 674), (Kernel::Mutate, 842), (Kernel::Mutate, 2858), (Kernel::Score, 2137)]
             .map(|(k, cap)| MEASURED.room(k, cap));
-        assert_eq!(rooms, [7_680, 5_120, 15_360, 81_920]);
+        assert_eq!(rooms, [40_960, 30_720, 5_120, 15_360]);
     }
 
     /// No command buffer with different programs side by side took longer than its price without the margin

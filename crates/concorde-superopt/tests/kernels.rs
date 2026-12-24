@@ -288,6 +288,11 @@ fn mutate_part(m: &(Vec<GpuSuperCand>, GpuSuperVecs, GpuStokeParams), share: u32
     (p, Part { threads: p.n_cands as usize, cap: p.cap, pool: u32::MAX })
 }
 
+/// The first vectors, all that the kernel gets from the search.
+fn first_vecs(v: &GpuSuperVecs) -> GpuSuperVecs {
+    GpuSuperVecs { n_vecs: v.n_vecs.min(N_FIRST_VECS as u32), ..*v }
+}
+
 /// What both sides find, program by program, however the trials are divided among threads, and the hits kept of it.
 /// Returns how many were found.
 fn mutate_both(
@@ -312,6 +317,13 @@ fn mutate_both(
             assert_eq!(go(g), cpu, "share {share}");
         }
         assert_eq!(*first.get_or_insert_with(|| cpu.0.clone()), cpu.0, "share {share}");
+    }
+    // With the first vectors only, as the search has it: the same hits once those that are right are tried on the others.
+    let few = first_vecs(vecs);
+    let (p, part) = mutate_part(&(seeds.clone(), few, *all), 2);
+    for s in std::iter::once(twin).chain(gpu) {
+        let got = outcome(s, Kernel::Mutate, bytes(seeds), bytes(&[few]), bytes(&[p]), part.threads, part).unwrap();
+        assert_eq!(found_hits(&got.0[..p.room as usize], seeds, vecs, &p), hits, "the first vectors");
     }
     first.unwrap().iter().filter(|w| **w != 0).count()
 }
@@ -416,7 +428,10 @@ fn mutations_in_parts() {
     }
     if let Some(g) = &mut g {
         // What the search gets from the GPU: the time from handing a batch in until it is back.
-        let vecs = bytes(std::slice::from_ref(&m.1));
+        let few = (m.0.clone(), first_vecs(&m.1), m.2);
+        let (p, part) = mutate_part(&few, 2);
+        let parts = part.threads.div_ceil(bound::room(Kernel::Mutate, p.cap));
+        let vecs = bytes(std::slice::from_ref(&few.1));
         let ms: Vec<_> = [(); 9]
             .map(|()| {
                 let t = std::time::Instant::now();

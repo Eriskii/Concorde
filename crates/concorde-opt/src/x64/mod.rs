@@ -11,6 +11,7 @@
 
 pub mod check;
 pub mod emit;
+mod ipra;
 pub mod isel;
 pub mod mir;
 pub mod peep;
@@ -26,9 +27,16 @@ pub use target::{X64Features, X64Target};
 
 /// Compiles one optimized `SsaFn` to raw [`X64CompiledFn`] bytes (`None` -> seamless fallback to stencils).
 pub fn compile_fn_raw(f: &SsaFn, t: &X64Target) -> Option<X64CompiledFn> {
+    compile_raw_with(f, t, None)
+}
+
+fn compile_raw_with(f: &SsaFn, t: &X64Target, known: Option<&crate::ipra::Clobbers>) -> Option<X64CompiledFn> {
     let time = scope("x64.isel");
     let mut mf = isel::select_fn(f, t)?;
     drop(time);
+    if let Some(known) = known {
+        ipra::narrow_calls(&mut mf, f.func_id, known);
+    }
     check::after("isel", &f.name, &mf, false);
     let time = scope("x64.regalloc");
     if !regalloc::allocate(&mut mf) {
@@ -41,7 +49,11 @@ pub fn compile_fn_raw(f: &SsaFn, t: &X64Target) -> Option<X64CompiledFn> {
     drop(time);
     check::after("peep", &f.name, &mf, true);
     let _time = scope("x64.emit");
-    emit::emit_fn(&mf)
+    let compiled = emit::emit_fn(&mf)?;
+    if let Some(known) = known {
+        known.publish(f.func_id, ipra::overwritten(&mf, f.func_id, known));
+    }
+    Some(compiled)
 }
 
 /// Converts an [`X64CompiledFn`] into a linker-ready [`NativeFn`] (`bytes` + `X64*` relocs + DWARF unwind info).
@@ -89,9 +101,9 @@ pub fn compile_fn(f: &SsaFn, t: &X64Target) -> Option<NativeFn> {
 pub(crate) fn compile_fn_with(
     f: &SsaFn,
     t: &X64Target,
-    _clobbers: Option<&crate::ipra::Clobbers>,
+    clobbers: Option<&crate::ipra::Clobbers>,
 ) -> Option<NativeFn> {
-    compile_fn_raw(f, t).map(into_native_fn)
+    compile_raw_with(f, t, clobbers).map(into_native_fn)
 }
 
 #[cfg(test)]

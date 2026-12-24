@@ -18,7 +18,7 @@
 use concorde_cpu::FxMap;
 
 use super::mir::{
-    CALLEE_SAVED_GPR_MASK, CALLER_SAVED_GPR_MASK, RBP, RCX, RSP, SCRATCH_GPR, SCRATCH_XMM, X64AluOp, X64CallTarget, X64Cc,
+    CALLEE_SAVED_GPR_MASK, RBP, RCX, RSP, SCRATCH_GPR, SCRATCH_XMM, X64AluOp, X64CallTarget, X64Cc,
     X64Func, X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64ShiftOp, X64UnaryOp,
 };
 
@@ -494,7 +494,7 @@ fn compute_live_in_gpr_x64(mf: &X64Func) -> Vec<u16> {
                     }
                     X64Inst::Call { target, arg_gpr_mask, lpad, .. } => {
                         let lp_live = lpad.map_or(0, |lp| get_live(&live_in, lp) & CALLEE_SAVED_GPR_MASK);
-                        live = ((live | lp_live) & !CALLER_SAVED_GPR_MASK) | *arg_gpr_mask;
+                        live = ((live | lp_live) & !insts[i].clobber_gpr_mask()) | *arg_gpr_mask;
                         if let X64CallTarget::Indirect(r) = *target
                             && r.is_phys()
                             && r.phys_num() < 16
@@ -865,7 +865,7 @@ fn run_backward_mov_pass_x64(insts: &mut [X64Inst], bi: usize, live_in_gpr: &[u1
             }
             X64Inst::Call { target, arg_gpr_mask, lpad, .. } => {
                 let lp_live = lpad.map_or(0, |lp| get_live(lp) & CALLEE_SAVED_GPR_MASK);
-                live_gpr = ((live_gpr | lp_live) & !CALLER_SAVED_GPR_MASK) | *arg_gpr_mask;
+                live_gpr = ((live_gpr | lp_live) & !insts[i].clobber_gpr_mask()) | *arg_gpr_mask;
                 if let X64CallTarget::Indirect(r) = *target
                     && r.is_phys()
                     && r.phys_num() < 16
@@ -2203,6 +2203,7 @@ fn prep_entry_shrink_wrap_x64(mf: &mut X64Func) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::x64::mir::{CALLER_SAVED_GPR_MASK, CALLER_SAVED_XMM_MASK};
     use crate::ir::SlotId;
     use crate::x64::mir::{RAX, RCX, RDX, X64Block};
 
@@ -2479,6 +2480,8 @@ mod tests {
                         arg_xmm_mask: 0,
                         ret_gpr_mask: 1 << RAX,
                         ret_xmm_mask: 0,
+                        clobber_gpr: CALLER_SAVED_GPR_MASK,
+                        clobber_xmm: CALLER_SAVED_XMM_MASK,
                         lpad: None,
                         lpad_catch: false,
                     },
@@ -2760,6 +2763,8 @@ mod tests {
                     arg_xmm_mask: 0,
                     ret_gpr_mask: 1 << RAX,
                     ret_xmm_mask: 0,
+                    clobber_gpr: CALLER_SAVED_GPR_MASK,
+                    clobber_xmm: CALLER_SAVED_XMM_MASK,
                     lpad: None,
                     lpad_catch: false,
                 },

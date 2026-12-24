@@ -1152,16 +1152,21 @@ impl<'a> SelCx<'a> {
                     if self.target.macos || self.target.lib {
                         self.mf.has_calls = true;
                         self.mf.set_hint(d, RAX);
+                        // Darwin's thunk keeps every general register but these two (LLVM's CSR_64_TLS_Darwin). A
+                        // descriptor's function on Linux counts as any other call.
+                        let (target, clobber_gpr) = if self.target.macos {
+                            (X64CallTarget::Tlv(tlv), 1 << RAX | 1 << RDI)
+                        } else {
+                            (X64CallTarget::TlsDesc(tlv), CALLER_SAVED_GPR_MASK)
+                        };
                         out.push(X64Inst::Call {
-                            target: if self.target.macos {
-                                X64CallTarget::Tlv(tlv)
-                            } else {
-                                X64CallTarget::TlsDesc(tlv)
-                            },
+                            target,
                             arg_gpr_mask: 0,
                             arg_xmm_mask: 0,
                             ret_gpr_mask: 1 << RAX,
                             ret_xmm_mask: 0,
+                            clobber_gpr,
+                            clobber_xmm: CALLER_SAVED_XMM_MASK,
                             lpad: None,
                             lpad_catch: false,
                         });
@@ -2435,6 +2440,8 @@ impl<'a> SelCx<'a> {
                     arg_xmm_mask,
                     ret_gpr_mask,
                     ret_xmm_mask,
+                    clobber_gpr: CALLER_SAVED_GPR_MASK,
+                    clobber_xmm: CALLER_SAVED_XMM_MASK,
                     lpad: ci.lpad.map(|b| b.0),
                     lpad_catch: ci.lpad_catch,
                 });
@@ -3254,6 +3261,28 @@ mod tests {
                 .any(|i| matches!(i, X64Inst::MovImm { dst, is64: false, val: 0 } if *dst == X64Reg::phys(RAX))),
             "external call must zero %al for SysV variadic ABI"
         );
+    }
+
+    /// Only Darwin promises that the call for a thread-local's address keeps registers.
+    #[test]
+    fn a_linux_thread_local_descriptor_may_overwrite_what_any_call_may() {
+        let mut f = SsaFn::new(0, "tls".into());
+        let b = f.new_block();
+        let v = f.new_val(Ty::I64);
+        f.blocks[b.index()].insts.push(Inst::GlobalAddr { dst: v, kind: GlobalKind::Tls(3) });
+        f.blocks[b.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v)]);
+        let clobbers = |t: X64Target| {
+            let mf = select_fn(&f, &t).unwrap();
+            mf.blocks[0].insts.iter().find_map(|i| match *i {
+                X64Inst::Call { target, clobber_gpr, clobber_xmm, .. } => Some((target, clobber_gpr, clobber_xmm)),
+                _ => None,
+            })
+        };
+        let lib = X64Target { lib: true, ..X64Target::LINUX };
+        let all = (CALLER_SAVED_GPR_MASK, CALLER_SAVED_XMM_MASK);
+        assert_eq!(clobbers(lib), Some((X64CallTarget::TlsDesc(3), all.0, all.1)));
+        assert_eq!(clobbers(X64Target::MACOS), Some((X64CallTarget::Tlv(3), 1 << RAX | 1 << RDI, all.1)));
+        assert_eq!(clobbers(X64Target::LINUX), None);
     }
 
     #[test]

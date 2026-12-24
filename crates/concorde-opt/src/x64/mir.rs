@@ -508,6 +508,10 @@ pub enum X64Inst {
         ret_gpr_mask: u16,
         /// Physical XMM ret regs defined by this call (`1<<0`, `1<<1`).
         ret_xmm_mask: u16,
+        /// Physical GPRs / XMMs this call may overwrite, its results included (`1 << r`). Everything the ABI lets it,
+        /// unless the callee's code is known (`x64::ipra`).
+        clobber_gpr: u16,
+        clobber_xmm: u16,
         lpad: Option<u32>,
         lpad_catch: bool,
     },
@@ -603,7 +607,7 @@ impl X64Inst {
     #[inline]
     pub fn clobber_gpr_mask(&self) -> u16 {
         match *self {
-            X64Inst::Call { .. } => CALLER_SAVED_GPR_MASK,
+            X64Inst::Call { clobber_gpr, .. } => clobber_gpr,
             X64Inst::MulHi { .. } | X64Inst::DivMod { .. } => (1 << RAX) | (1 << RDX),
             X64Inst::AtomicCas { .. } => 1 << RAX,
             X64Inst::AtomicRmw { op, .. }
@@ -619,7 +623,7 @@ impl X64Inst {
     #[inline]
     pub fn clobber_xmm_mask(&self) -> u16 {
         match *self {
-            X64Inst::Call { .. } => CALLER_SAVED_XMM_MASK,
+            X64Inst::Call { clobber_xmm, .. } => clobber_xmm,
             _ => 0,
         }
     }

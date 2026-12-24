@@ -73,6 +73,7 @@ pub mod sccp;
 pub mod sched_a64;
 pub mod sink;
 pub mod sroa;
+pub mod split;
 pub mod states;
 pub mod sums;
 pub mod timing;
@@ -611,6 +612,29 @@ where
                 }
                 if !bisect.skip_gvn {
                     post_mem_ch |= gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+                }
+            }
+            // Fields beside arrays that are indexed, as values: the counter of `for x in [a, b, c]`.
+            // Tables that are copied to the stack to be read there: the constant itself.
+            if cfg.opt_mode >= 2 && !bisect.skip_mem2reg && !bisect.skip_gvn && !bisect.skip_sccp {
+                let clean = |g: &mut SsaFn| {
+                    mem2reg::run(g);
+                    sccp::run_with_all_data(g, vt_opt, rodata_opt, ro_post_opt);
+                    gvn::run_with_attrs(g, cfg.opt_mode, fn_attrs_opt);
+                };
+                let constant = |kind, off: i64, len| match kind {
+                    ir::GlobalKind::Rodata(o) => {
+                        off >= 0 && rodata_opt.is_some_and(|r| o as i64 + off + len <= r.len() as i64)
+                    }
+                    ir::GlobalKind::Data(o) => ro_post_opt.is_some_and(|d| d.never_written(o, off, len)),
+                    _ => false,
+                };
+                if check::pass(f, "split", |f| split::run(f, constant, clean)) {
+                    post_mem_ch = true;
+                    if !bisect.skip_sroa && sroa::run_with_attrs(f, fn_attrs_opt) > 0 {
+                        mem2reg::run(f);
+                        gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+                    }
                 }
             }
             // `ranges` (in `gvn`) has used what unreachable arms say about their conditions.

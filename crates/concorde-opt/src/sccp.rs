@@ -396,6 +396,8 @@ enum UseSite {
 pub(crate) struct ReadOnlyData<'a> {
     data: &'a [u8],
     ro_ranges: Vec<(u32, u32)>,
+    /// The items those are in, whole: also with the addresses in them.
+    ro_items: Vec<(u32, u32)>,
     /// Places in those items that hold the address of a function, and which, in order: `const F: fn() = ..`.
     fn_slots: Vec<(u32, u32)>,
 }
@@ -416,10 +418,10 @@ impl<'a> ReadOnlyData<'a> {
         let data = m.data.as_slice();
         let data_len = data.len();
         if data_len == 0 || m.n_funcs == 0 {
-            return Self { data, ro_ranges: Vec::new(), fn_slots: Vec::new() };
+            return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         }
         let Ok(data_len_u32) = u32::try_from(data_len) else {
-            return Self { data, ro_ranges: Vec::new(), fn_slots: Vec::new() };
+            return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         };
 
         let n_funcs = m.n_funcs.min(fns.len());
@@ -478,7 +480,7 @@ impl<'a> ReadOnlyData<'a> {
                 }
             }
             if offs.is_empty() {
-                return Self { data, ro_ranges: Vec::new(), fn_slots: Vec::new() };
+                return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
             }
             offs.sort_unstable();
             offs.dedup();
@@ -531,7 +533,7 @@ impl<'a> ReadOnlyData<'a> {
             }
         }
         if abort_all.load(Ordering::Relaxed) {
-            return Self { data, ro_ranges: Vec::new(), fn_slots: Vec::new() };
+            return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         }
 
         // 3. Parallel scan across ALL lifted & unlifted functions in the closed program.
@@ -702,7 +704,7 @@ impl<'a> ReadOnlyData<'a> {
         });
 
         if abort_all.load(Ordering::Relaxed) {
-            return Self { data, ro_ranges: Vec::new(), fn_slots: Vec::new() };
+            return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         }
 
         // 4. Carve out every 8-byte `m.relocs` slot `[r.at .. r.at + 8)` from immutable items.
@@ -715,6 +717,7 @@ impl<'a> ReadOnlyData<'a> {
         reloc_ats.dedup();
 
         let mut ro_ranges: Vec<(u32, u32)> = Vec::new();
+        let mut ro_items: Vec<(u32, u32)> = Vec::new();
         for (i, &(lo, len)) in items.iter().enumerate() {
             if len == 0 || mutable[i].load(Ordering::Relaxed) {
                 continue;
@@ -723,6 +726,7 @@ impl<'a> ReadOnlyData<'a> {
             if hi <= lo {
                 continue;
             }
+            ro_items.push((lo, hi));
             for s in slots.partition_point(|x| x.0 < lo)..slots.partition_point(|x| x.0.saturating_add(8) <= hi) {
                 let alone = |t: Option<&(u32, Option<u32>)>| t.is_none_or(|t| t.0.abs_diff(slots[s].0) >= 8);
                 if let (at, Some(fid)) = slots[s]
@@ -748,12 +752,19 @@ impl<'a> ReadOnlyData<'a> {
             }
         }
 
-        Self { data, ro_ranges, fn_slots }
+        Self { data, ro_ranges, ro_items, fn_slots }
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.ro_ranges.is_empty() && self.fn_slots.is_empty()
+    }
+
+    /// Whether nothing ever writes the `len` bytes from `base + off` on, all in one item.
+    pub(crate) fn never_written(&self, base: u32, off: i64, len: i64) -> bool {
+        let lo = base as i64 + off;
+        let k = self.ro_items.partition_point(|i| i.0 as i64 <= lo);
+        k > 0 && len >= 0 && lo + len <= self.ro_items[k - 1].1 as i64
     }
 
     /// The function whose address `base + off` holds, always.

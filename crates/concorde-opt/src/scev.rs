@@ -32,11 +32,14 @@ const PHI: u32 = 1 << 31;
 /// Where every value is defined. Valid until an instruction moves.
 pub struct Defs {
     at: Vec<(u32, u32)>,
+    /// How many edges lead to each block.
+    ways_in: Vec<u32>,
 }
 
 impl Defs {
     pub fn new(f: &SsaFn) -> Defs {
         let mut at = vec![(u32::MAX, 0); f.val_ty.len()];
+        let mut ways_in = vec![0; f.blocks.len()];
         // Parameters: defined at the top of the entry block, by no phi or instruction (an index no phi has).
         f.params.iter().for_each(|p| at[p.2.index()] = (0, u32::MAX));
         for (bi, b) in f.blocks.iter().enumerate() {
@@ -46,8 +49,9 @@ impl Defs {
             for (i, inst) in b.insts.iter().enumerate() {
                 inst.for_each_def(|v| at[v.index()] = (bi as u32, i as u32));
             }
+            b.for_each_succ(|s| ways_in[s.index()] += 1);
         }
-        Defs { at }
+        Defs { at, ways_in }
     }
 
     /// The block defining `v`, the entry block for a parameter ([`BlockId::INVALID`] if there is no definition).
@@ -390,6 +394,8 @@ pub struct Scev<'a> {
     /// The keys of `recs`, oldest first.
     order: Vec<u32>,
     nesting: u32,
+    /// Comparisons that hold when the loop is entered, once they were asked for.
+    entry: Option<Vec<(ICmpOp, Lin, Lin)>>,
 }
 
 /// How deep `lin` takes a value apart.
@@ -398,10 +404,13 @@ const DEPTH: u32 = 12;
 const NESTING: u32 = 32;
 /// How many exit tests of a loop `exits` looks at.
 const EXITS: usize = 16;
+/// How many blocks above a loop are searched for tests it is behind.
+const ABOVE: usize = 8;
 
 impl<'a> Scev<'a> {
     pub fn new(f: &'a SsaFn, dom: &'a DomTree, forest: &'a LoopForest, defs: &'a Defs, l: usize) -> Scev<'a> {
-        Scev { f, dom, forest, defs, l, lin: FxMap::default(), recs: FxMap::default(), order: Vec::new(), nesting: 0 }
+        let (lin, recs) = (FxMap::default(), FxMap::default());
+        Scev { f, dom, forest, defs, l, lin, recs, order: Vec::new(), nesting: 0, entry: None }
     }
 
     fn header(&self) -> BlockId {
@@ -530,10 +539,11 @@ impl<'a> Scev<'a> {
         if self.nesting == NESTING {
             return None;
         }
-        // While it is being worked out, nothing is known about it.
-        self.remember(v, None);
         self.nesting += 1;
         let r = if self.defs.block(v) == self.header() && self.defs.phi(self.f, v).is_some() {
+            // While it is being worked out, nothing is known about it. (Of no other value: every circle has a phi, and
+            // the tests that say how far a phi goes may be about the value this began with.)
+            self.remember(v, None);
             self.phi_rec(v)
         } else {
             self.lin(v, DEPTH).and_then(|l| self.over_iterations(&l))
@@ -679,10 +689,11 @@ impl<'a> Scev<'a> {
                 Err(c) => Some(Lin::konst_of(bits, c)),
             };
             // A test after the step says that every value but the first is within the limit: the first step needs room.
+            let entered = after && lim.is_some_and(|l| self.entered(op, &r.start, &l));
             let first = |sext: bool| {
                 let (lo, hi) = range(bits, sext);
                 let s = if sext { r.start.sconst().map(i128::from) } else { r.start.konst().map(i128::from) };
-                !after || s.is_some_and(|s| (lo..=hi).contains(&(s + k as i128)))
+                !after || entered || s.is_some_and(|s| (lo..=hi).contains(&(s + k as i128)))
             };
             if op == ICmpOp::Ne {
                 // One by one from 0 up to any limit, or from anywhere down to 0.
@@ -694,6 +705,66 @@ impl<'a> Scev<'a> {
             }
         }
         (nuw, nsw)
+    }
+
+    /// Whether `a op b` is known to hold when the loop is entered: a branch above it says so. A loop that tests at the
+    /// bottom has its first test there.
+    fn entered(&mut self, op: ICmpOp, a: &Lin, b: &Lin) -> bool {
+        if self.entry.is_none() {
+            let facts = self.entry_facts();
+            self.entry = Some(facts);
+        }
+        self.entry.iter().flatten().any(|&(o, x, y)| {
+            if (x, y) == (*a, *b) && o == op {
+                return true;
+            }
+            // `limit > 5` where `start` is 3; `limit != 0` where it is 0.
+            let (Some(k), Some(start)) = (y.konst(), a.konst()) else { return false };
+            let (sk, sstart) = (signed(k, y.bits), signed(start, a.bits));
+            x == *b
+                && match (op, o) {
+                    (ICmpOp::ULt, ICmpOp::Ne) => k == 0 && start == 0,
+                    (ICmpOp::ULt | ICmpOp::ULe, ICmpOp::UGt) => k >= start,
+                    (ICmpOp::ULt, ICmpOp::UGe) => k > start,
+                    (ICmpOp::ULe, ICmpOp::UGe) => k >= start,
+                    (ICmpOp::SLt | ICmpOp::SLe, ICmpOp::SGt) => sk >= sstart,
+                    (ICmpOp::SLt, ICmpOp::SGe) => sk > sstart,
+                    (ICmpOp::SLe, ICmpOp::SGe) => sk >= sstart,
+                    _ => false,
+                }
+        })
+    }
+
+    fn entry_facts(&mut self) -> Vec<(ICmpOp, Lin, Lin)> {
+        let mut facts = Vec::new();
+        let (h, mut at) = (self.header(), self.header());
+        for _ in 0..ABOVE {
+            if at == BlockId::ENTRY {
+                break;
+            }
+            let above = BlockId(self.dom.idom[at.index()]);
+            let back = if at == h { self.forest.loops[self.l].latches.len() as u32 } else { 0 };
+            // Where one edge leads in, it comes from the immediate dominator.
+            if self.defs.ways_in[at.index()] == back + 1
+                && let Some((cmp, then_bb, else_bb)) = branch_cmp(self.f, self.defs, above)
+                && then_bb != else_bb
+                && cmp.ty.is_scalar_gpr()
+            {
+                let op = if then_bb == at { cmp.op } else { cmp.op.invert() };
+                let bits = cmp.ty.bits();
+                let mut side = |x: Val| self.lin(x, DEPTH).filter(|l| l.bits == bits);
+                let l = side(cmp.lhs);
+                let r = match cmp.rhs {
+                    Ok(v) => side(v),
+                    Err(k) => Some(Lin::konst_of(bits, k)),
+                };
+                if let (Some(l), Some(r)) = (l, r) {
+                    facts.extend([(op, l, r), (op.swap(), r, l)]);
+                }
+            }
+            at = above;
+        }
+        facts
     }
 
     /// Whether a counter for which `counter op limit` holds can step by `k` and stay in the range `op` compares in.
@@ -861,6 +932,9 @@ impl<'a> Scev<'a> {
             _ => false,
         } {
             n.guard = None;
+        } else if it.start.sub(&it.step).is_some_and(|before| self.entered(op, &before, &lim)) {
+            // The step before the first test was within the limit, so the first test is less than a step beyond it.
+            n.guard = None;
         }
         Some(n)
     }
@@ -1024,6 +1098,8 @@ mod tests {
         next: bool,
         /// `limit op counter`, and the branch leaves where the inverse holds.
         swapped: bool,
+        /// The loop is only entered if `start op limit`.
+        guarded: bool,
         start: Src,
         limit: Src,
     }
@@ -1056,7 +1132,13 @@ mod tests {
         let start = source(&mut f, s.start, ps[0], None);
         let limit = source(&mut f, s.limit, ps[1], Some(start));
         f.blocks[0].insts.extend(pre);
-        f.blocks[0].term = Terminator::Jump(BlockId(1));
+        f.blocks[0].term = match s.guarded {
+            false => Terminator::Jump(BlockId(1)),
+            true => {
+                let (then_bb, else_bb) = (BlockId(1), BlockId(3));
+                Terminator::BrICmp { ty, op: s.op, lhs: start, rhs: limit, then_bb, else_bb }
+            }
+        };
         let (i, next) = (f.new_val(ty), f.new_val(ty));
         f.blocks[1].phis.push(Phi { dst: i, ty, args: vec![(BlockId(0), start), (BlockId(2), next)] });
         let mut body = Vec::new();
@@ -1109,6 +1191,10 @@ mod tests {
         let recs = [i, z, x].map(|v| se.rec(v));
         let ri = recs[0].expect("a counter");
         assert_eq!((recs[1].is_some(), recs[2].is_some()), (ri.nuw, ri.nsw), "{s:?}");
+        // It does not matter what is asked first.
+        let mut other = Scev::new(&f, &dom, &forest, &defs, 0);
+        other.exits();
+        assert_eq!([x, z, i].map(|v| other.rec(v)), [recs[2], recs[1], recs[0]], "{s:?}");
         let trip = se.trip();
         // The same function, computing the count at the end of the entry block.
         let mut g = f.clone();
@@ -1146,6 +1232,10 @@ mod tests {
             });
             let Some(n) = n else { continue };
             assert_eq!(r.end, End::Ret(Vec::new()), "{}", what());
+            if iter == 0 {
+                assert!(s.guarded);
+                continue;
+            }
             assert_eq!(first[n.index()], Some(iter - 1), "{}", what());
             if let Some(b) = bound
                 && trip.unwrap().guard.is_none()
@@ -1169,8 +1259,9 @@ mod tests {
         let mut found = 0;
         for op in OPS {
             for step in [1, -1, 2, -2, 3, -3, 4, 5, -7, 16, 100, -128] {
-                for flags in 0..8 {
+                for flags in 0..16 {
                     let (top, next, swapped) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                    let guarded = flags & 8 != 0;
                     for (start, limit) in [
                         (Src::Param, Src::Param),
                         (Src::Param, Src::Masked(0x3f)),
@@ -1181,7 +1272,8 @@ mod tests {
                         (Src::Masked(0x7f), Src::Const(100)),
                         (Src::Param, Src::Const(0)),
                     ] {
-                        found += u32::from(check(Shape { op, step, top, next, swapped, start, limit }, &args).0);
+                        found +=
+                            u32::from(check(Shape { op, step, top, next, swapped, guarded, start, limit }, &args).0);
                     }
                 }
             }
@@ -1194,12 +1286,12 @@ mod tests {
         let ends = [0u64, 1, 2, 3, 5, 100, 126, 127, 128, 129, 200, 252, 254, 255];
         for op in OPS {
             for step in [1, -1, 2, 3, -4, 7, 64, -128] {
-                for flags in 0..4 {
+                for flags in 0..8 {
                     for a in ends {
                         for b in ends {
                             let (start, limit) = (Src::Const(a), Src::Const(b));
-                            let (top, next) = (flags & 1 != 0, flags & 2 != 0);
-                            check(Shape { op, step, top, next, swapped: false, start, limit }, &[(0, 0)]);
+                            let (top, next, guarded) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                            check(Shape { op, step, top, next, swapped: false, guarded, start, limit }, &[(0, 0)]);
                         }
                     }
                 }
@@ -1209,7 +1301,10 @@ mod tests {
 
     #[test]
     fn what_is_known_and_what_is_not() {
-        let shape = |op, step, next, start, limit| Shape { op, step, top: true, next, swapped: false, start, limit };
+        let shape = |op, step, next, start, limit| {
+            let (top, swapped, guarded) = (true, false, false);
+            Shape { op, step, top, next, swapped, guarded, start, limit }
+        };
         let known = |s| check(s, &[(0, 9)]);
         // `for i in s..n`: a count, and no wrap in the order that is compared.
         assert_eq!(known(shape(ICmpOp::ULt, 1, false, Src::Param, Src::Param)), (true, true, false));
@@ -1225,6 +1320,9 @@ mod tests {
         // `loop { i += 1; if i >= n { break } }` steps once before it looks: from 255 that wraps, and is counted from 0.
         assert_eq!(known(shape(ICmpOp::ULt, 1, true, Src::Param, Src::Param)), (true, false, false));
         assert_eq!(known(shape(ICmpOp::ULt, 1, true, Src::Const(0), Src::Param)), (true, true, false));
+        // Behind `if i < n` it is the loop with its test at the top.
+        let rotated = Shape { top: false, guarded: true, ..shape(ICmpOp::ULt, 1, true, Src::Param, Src::Param) };
+        assert_eq!(known(rotated), (true, true, false));
     }
 
     #[test]

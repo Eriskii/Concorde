@@ -623,7 +623,10 @@ impl<'a> Scev<'a> {
         }
         let (start, step) = (start?, step?);
         if !step.terms().iter().all(|t| self.atom_outside(t.0)) {
-            return None;
+            // What another recurrence was one iteration ago, if it began one step further on (rotation copies the step in
+            // front of a loop, and a value from before the step then takes a phi of its own).
+            let of = self.over_iterations(&step.add(&me)?)?;
+            return (of.start.sub(&of.step)? == start).then_some(Rec { start, step: of.step, nuw: false, nsw: false });
         }
         let mut r = Rec { start, step, nuw: step.is_zero(), nsw: step.is_zero() };
         if let Some(k) = step.sconst().filter(|&k| k != 0) {
@@ -779,7 +782,19 @@ impl<'a> Scev<'a> {
         self.exits().pop()
     }
 
-    fn count(&mut self, block: BlockId) -> Option<Count> {
+    /// The count of the exit test in `block`. Where the test does not run on every iteration, the loop goes on at least as
+    /// long, as far as this test is concerned.
+    pub fn count(&mut self, block: BlockId) -> Option<Count> {
+        self.count_or_less(block, false)
+    }
+
+    /// Like [`Scev::count`]; also a smaller number than the count for a test for equality that may step past its limit,
+    /// like that of a moving pointer for null.
+    pub fn at_least(&mut self, block: BlockId) -> Option<Count> {
+        self.count_or_less(block, true)
+    }
+
+    fn count_or_less(&mut self, block: BlockId, less: bool) -> Option<Count> {
         let (cmp, then_bb, else_bb) = branch_cmp(self.f, self.defs, block)?;
         let (stay, exit, op) = match (self.forest.contains(self.l, then_bb), self.forest.contains(self.l, else_bb)) {
             (true, false) => (then_bb, else_bb, cmp.op),
@@ -810,7 +825,11 @@ impl<'a> Scev<'a> {
                 return None;
             }
             // Unless every solution's power of two is in there, it may step past 0 forever.
-            n.dist.div_exact(1 << s)?;
+            if n.dist.div_exact(1 << s).is_none() {
+                n.exact = false;
+                n.konst = n.dist.konst().map(|d| d / n.by);
+                return less.then_some(n);
+            }
             n.konst = n.dist.konst().map(|d| ((d >> s).wrapping_mul(inverse(n.by >> s))) & mask(bits - s));
             return Some(n);
         }
@@ -1206,6 +1225,34 @@ mod tests {
         // `loop { i += 1; if i >= n { break } }` steps once before it looks: from 255 that wraps, and is counted from 0.
         assert_eq!(known(shape(ICmpOp::ULt, 1, true, Src::Param, Src::Param)), (true, false, false));
         assert_eq!(known(shape(ICmpOp::ULt, 1, true, Src::Const(0), Src::Param)), (true, true, false));
+    }
+
+    #[test]
+    fn a_value_from_the_iteration_before() {
+        // `late` is `i` one iteration ago, and began one step before it, or somewhere else.
+        for (before, known) in [(7, true), (8, false)] {
+            let mut f = SsaFn::new(0, "late".into());
+            for _ in 0..3 {
+                f.new_block();
+            }
+            let [n, a, b, i, late, next] = [(); 6].map(|_| f.new_val(Ty::I64));
+            f.params.push((crate::ir::AbiReg::Gpr(0), Ty::I64, n));
+            let konst = |dst, val| Inst::Const { dst, ty: Ty::I64, val };
+            f.blocks[0].insts =
+                vec![Inst::Param { dst: n, ty: Ty::I64, reg: crate::ir::AbiReg::Gpr(0) }, konst(a, 10), konst(b, before)];
+            f.blocks[0].term = Terminator::Jump(BlockId(1));
+            let phi = |dst, from, back| Phi { dst, ty: Ty::I64, args: vec![(BlockId(0), from), (BlockId(1), back)] };
+            f.blocks[1].phis = vec![phi(i, a, next), phi(late, b, i)];
+            f.blocks[1].insts = vec![Inst::IntBinImm { dst: next, ty: Ty::I64, op: IntBinOp::Add, lhs: i, imm: 3 }];
+            let (then_bb, else_bb) = (BlockId(1), BlockId(2));
+            f.blocks[1].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Ne, lhs: next, rhs: n, then_bb, else_bb };
+            f.blocks[2].term = Terminator::Ret(Vec::new());
+            let (dom, preds) = DomTree::compute_with_preds(&f);
+            let (forest, defs) = (LoopForest::build(&f, &dom, &preds), Defs::new(&f));
+            let r = Scev::new(&f, &dom, &forest, &defs, 0).rec(late);
+            let want = (Lin::konst_of(64, before), Lin::konst_of(64, 3));
+            assert_eq!(r.map(|r| (r.start, r.step)), known.then_some(want));
+        }
     }
 
     #[test]

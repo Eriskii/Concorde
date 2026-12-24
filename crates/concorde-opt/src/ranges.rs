@@ -1574,7 +1574,7 @@ mod tests {
 
     /// Two accesses through `p0` around a call that may unwind, then a null check in its pad and in the next block.
     fn unwinding(load_first: bool) -> Vec<bool> {
-        let (mut b, p) = Build::new(1, 4);
+        let (mut b, p) = Build::new(1, 5);
         let load = |b: &mut Build| b.def(Ty::I64, |dst| Inst::Load { dst, ty: Ty::I64, ptr: p[0], off: 0 });
         if load_first {
             load(&mut b);
@@ -1586,6 +1586,8 @@ mod tests {
             lpad: Some(BlockId(1)),
             lpad_catch: true,
         })));
+        b.jump(4);
+        b.to(4);
         load(&mut b);
         b.jump(2);
         for at in [1, 2] {
@@ -1600,7 +1602,7 @@ mod tests {
     #[test]
     fn a_landing_pad_knows_only_what_ran_before_the_call() {
         assert_eq!(unwinding(true), [true, true]);
-        assert_eq!(unwinding(false), [false, false]);
+        assert_eq!(unwinding(false), [false, true]);
     }
 
     #[test]

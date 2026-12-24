@@ -1139,7 +1139,7 @@ mod tests {
 
     fn all_args() -> Vec<(u64, u64)> {
         // Every value near the ends and the middle of the range, some between.
-        let pick = |x: &u64| [0u64, 127, 255].iter().any(|e| x.abs_diff(*e) < 4) || x % 29 == 0;
+        let pick = |x: &u64| [0u64, 127, 255].iter().any(|e| x.abs_diff(*e) < 4) || x.is_multiple_of(29);
         let xs: Vec<u64> = (0..256).filter(pick).collect();
         xs.iter().flat_map(|&a| xs.iter().map(move |&b| (a, b))).collect()
     }

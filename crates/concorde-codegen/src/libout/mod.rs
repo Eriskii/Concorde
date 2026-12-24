@@ -164,7 +164,7 @@ mod elf_staticlib;
 mod macho_cdylib;
 mod macho_staticlib;
 
-pub(crate) use macho_cdylib::{build_chained_fixups, write_adhoc_codesig};
+pub(crate) use macho_cdylib::{build_chained_fixups, build_export_trie_exact, live_exports, write_adhoc_codesig};
 use elf_staticlib::compile_elf_staticlib_inner;
 use macho_cdylib::compile_macho_cdylib_inner;
 use macho_staticlib::compile_macho_staticlib_inner;

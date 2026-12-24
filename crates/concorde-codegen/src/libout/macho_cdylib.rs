@@ -21,8 +21,17 @@ use super::{
     push_section, push_segment, push_uleb, uleb_len, write_or_return,
 };
 
+/// The functions and statics `m` offers to other images: names, and the function or the offset in its data.
+pub(crate) fn live_exports(m: &ModuleBuf, is_live: impl Fn(u32) -> bool) -> [Vec<(String, u32)>; 2] {
+    let named = |items: &[(String, u32)], keep: &dyn Fn(u32) -> bool| -> Vec<(String, u32)> {
+        let keep = |e: &&(String, u32)| !e.0.is_empty() && !e.0.contains('\0') && keep(e.1);
+        items.iter().filter(keep).map(|(name, at)| (ensure_macho_sym(name), *at)).collect()
+    };
+    [named(&m.exports, &is_live), named(&m.data_exports, &|off| off as usize <= m.data.len())]
+}
+
 /// Build an exact `LC_DYLD_EXPORTS_TRIE` radix trie from `(symbol_name, image_offset)` pairs.
-fn build_export_trie_exact(items_in: &[(String, u64)]) -> Vec<u8> {
+pub(crate) fn build_export_trie_exact(items_in: &[(String, u64)]) -> Vec<u8> {
     if items_in.is_empty() {
         return Vec::new();
     }
@@ -450,18 +459,7 @@ pub(super) fn compile_macho_cdylib_inner(
     let extra_dylibs_size: u32 = m.dylibs.iter().map(|p| extra_len(p)).sum();
 
     // Collect live exports for `LC_DYLD_EXPORTS_TRIE` and `LC_SYMTAB`.
-    let mut live_fn_exports: Vec<(String, u32)> = Vec::new();
-    for (name, f) in &m.exports {
-        if !name.is_empty() && !name.contains('\0') && fn_is_live(*f) {
-            live_fn_exports.push((ensure_macho_sym(name), *f));
-        }
-    }
-    let mut live_data_exports: Vec<(String, u32)> = Vec::new();
-    for (name, off) in &m.data_exports {
-        if !name.is_empty() && !name.contains('\0') && (*off as usize) <= m.data.len() {
-            live_data_exports.push((ensure_macho_sym(name), *off));
-        }
-    }
+    let [live_fn_exports, live_data_exports] = live_exports(m, fn_is_live);
     let has_exports = !live_fn_exports.is_empty() || !live_data_exports.is_empty();
 
     let size_cmds: u32 = (72 + 80 * n_tsect)

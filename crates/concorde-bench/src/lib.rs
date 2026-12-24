@@ -188,10 +188,11 @@ pub fn parallel<T: Sync, R: Send>(jobs: usize, items: &[T], f: impl Fn(&T) -> R 
     done.into_iter().map(|m| m.into_inner().unwrap().expect("every item ran")).collect()
 }
 
-/// Keeps a build at -O4 and above off the GPU: the superoptimizer's kernels have no bound on how long they run yet
-/// (docs/GPU-SAFETY.md). `mode` is an -O level without the dash (`O3`).
+/// Keeps a build at -O4 and above off the GPU, until the superoptimizer's kernels have passed their tests there. (Those
+/// tests set `CONCORDE_SUPEROPT_GPU=1`.) `mode` is an -O level without the dash (`O3`).
 pub fn no_gpu_for_superopt(c: &mut std::process::Command, mode: &str) {
-    if mode.strip_prefix('O').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 4) {
+    let asked = std::env::var_os("CONCORDE_SUPEROPT_GPU").is_some_and(|v| v == "1");
+    if !asked && mode.strip_prefix('O').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 4) {
         c.env("CONCORDE_UNITS", "no-gpu");
     }
 }

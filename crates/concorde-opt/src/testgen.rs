@@ -559,6 +559,10 @@ impl Build {
         v
     }
 
+    pub fn push(&mut self, i: Inst) {
+        self.f.blocks[self.at].insts.push(i);
+    }
+
     pub fn konst(&mut self, val: u64) -> Val {
         self.def(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val })
     }
@@ -602,4 +606,33 @@ impl Build {
         let vs = vs.iter().enumerate().map(|(i, &v)| (AbiReg::Gpr(i as u8), self.f.val_ty(v), v)).collect();
         self.f.blocks[self.at].term = Terminator::Ret(vs);
     }
+}
+
+/// Loops that double a number, once and then up to `n` times, each one the exit of the one before it. All but the first
+/// have another way in. `op` compares the counter with the number.
+pub fn loops_in_a_row(loops: u32, op: ICmpOp) -> SsaFn {
+    let (mut b, ps) = Build::new(3, loops as usize + 2);
+    let (n, zero) = (b.imm(IntBinOp::And, ps[0], 31), b.konst(0));
+    let n = b.imm(IntBinOp::Add, n, 1);
+    b.br_imm(ICmpOp::ULt, ps[1], 5, 1, 2);
+    let mut x = ps[2];
+    for l in 1..=loops {
+        b.to(l);
+        let mut ways = vec![(l - 1, zero)];
+        let mut from = vec![(l - 1, x)];
+        if l == 2 {
+            ways = vec![(0, zero), (1, zero)];
+            from = vec![(0, ps[2]), (1, x)];
+        }
+        let (i, v) = (b.phi(&ways), b.phi(&from));
+        x = b.bin(IntBinOp::Add, v, v);
+        let j = b.imm(IntBinOp::Add, i, 1);
+        b.arg(i, l, j);
+        b.arg(v, l, x);
+        b.br(op, j, n, l, l + 1);
+    }
+    b.to(loops + 1);
+    b.ret(&[x]);
+    assert_eq!(b.f.verify(), Ok(()));
+    b.f
 }

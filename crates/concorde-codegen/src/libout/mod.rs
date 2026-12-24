@@ -159,10 +159,6 @@ pub(super) fn ensure_macho_sym(name: &str) -> String {
     if name.starts_with('_') { name.to_string() } else { format!("_{name}") }
 }
 
-pub(super) fn strip_leading_us(name: &str) -> &str {
-    name.strip_prefix('_').unwrap_or(name)
-}
-
 
 mod elf_staticlib;
 mod macho_cdylib;

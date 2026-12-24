@@ -18,7 +18,7 @@ use crate::x86::macho_x86::x86_cfi_for_prologue;
 
 use super::{
     DualCodePlan, align_up, align16, build_lsda_table, clear_arm64_adrp_pair, clear_arm64_tlsdesc_seq,
-    collect_live_fns, live_op_ranges, strip_leading_us, wrap_gnu_archive, write_or_return,
+    collect_live_fns, live_op_ranges, wrap_gnu_archive, write_or_return,
 };
 
 // ============================================================================
@@ -212,9 +212,8 @@ pub(super) fn compile_elf_staticlib_inner(
         if !name.is_empty() && !name.contains('\0') {
             if let Some(&first) = ffo.get(*f as usize) {
                 if is_func_live(fr, *f, first) {
-                    let raw = strip_leading_us(name).to_string();
-                    let noff = add_str(&raw);
-                    exported_names.push(raw);
+                    let noff = add_str(name);
+                    exported_names.push(name.clone());
                     syms.push(ElfSym { name: noff, info: (1 << 4) | 2, shndx: SH_TEXT, value: func_byte(*f), size: 0 });
                 }
             }
@@ -222,9 +221,8 @@ pub(super) fn compile_elf_staticlib_inner(
     }
     for (name, off) in &m.data_exports {
         if !name.is_empty() && !name.contains('\0') && (*off as usize) <= m.data.len() {
-            let raw = strip_leading_us(name).to_string();
-            let noff = add_str(&raw);
-            exported_names.push(raw);
+            let noff = add_str(name);
+            exported_names.push(name.clone());
             syms.push(ElfSym { name: noff, info: (1 << 4) | 1, shndx: SH_DATA, value: *off as u64, size: 0 });
         }
     }
@@ -234,7 +232,7 @@ pub(super) fn compile_elf_staticlib_inner(
         *imp_to_sym.entry(imp_idx).or_insert_with(|| {
             let idx = syms.len() as u32;
             let raw = m.imports.get(imp_idx as usize).map(String::as_str).unwrap_or("abort");
-            let noff = add_str(strip_leading_us(raw));
+            let noff = add_str(raw);
             let bind = if m.weak_imports.iter().any(|n| n == raw) { STB_WEAK } else { STB_GLOBAL };
             syms.push(ElfSym { name: noff, info: bind << 4, shndx: 0, value: 0, size: 0 });
             idx

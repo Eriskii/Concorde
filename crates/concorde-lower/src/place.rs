@@ -129,14 +129,22 @@ impl Fx<'_, '_, '_> {
         self.b.konst_new(ty, v)
     }
 
-    /// `pl`, whose address goes into a raw pointer: `&raw mut local.field` may step back to the whole of `local`. The
-    /// optimizer takes a frame address for the start of all it leads to, so such an address is a step from the start of
-    /// the object. (References may not leave their field.)
-    pub fn raw_base(&mut self, pl: Pl) -> Pl {
+    /// `pl`, under the `&` expression `borrow`. A raw pointer from `&raw mut local.field` may step back to the whole of
+    /// `local`, so its address is a step from the start of the object. (References may not leave their field.)
+    ///
+    /// The optimizer takes a frame address for the start of all it leads to. The fast back end does so too, but only
+    /// objects of up to 32 bytes (`Base::Fr`) have slots it reads and writes directly: `OP_FRAMEADDR` keeps the 32
+    /// bytes from its address on in memory (`peephole/classify.rs`, `record_op_slots`), and stores to the fields before
+    /// them were dropped as never read (`peephole/regalloc.rs`, `pin_callee_saved_slots`).
+    pub fn raw_base(&mut self, pl: Pl, borrow: u32) -> Pl {
         if pl.off == 0
-            || matches!(pl.b, Base::Ptr(_))
+            || match pl.b {
+                Base::Ptr(_) => true,
+                Base::Fr(_) => false,
+                _ => !self.cx.opt_policy().mid_opt.any(),
+            }
             || self.cx.ceval.mode
-            || !self.cx.opt_policy().mid_opt.any()
+            || !self.gives_raw(borrow)
         {
             return pl;
         }

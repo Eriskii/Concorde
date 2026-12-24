@@ -300,7 +300,7 @@ impl Fx<'_, '_, '_> {
             let pb = self.panic_block("panic_bounds_check", &[idx, len]);
             self.b.jmp_cmp(OP_JMP_ULE, TY_I64, len, idx, pb);
             let tl = self.tl(et)?;
-            let bp = if self.place_ext == Under::Raw { self.raw_base(bp) } else { bp };
+            let bp = if let Under::Ref(n) = self.place_ext { self.raw_base(bp, n) } else { bp };
             let base = self.addr(bp);
             let p = self.scaled_ptr(base, idx, tl.size);
             return Ok((Pl::ptr(p), et));
@@ -311,7 +311,7 @@ impl Fx<'_, '_, '_> {
         let want_mut = self.is_mut_context(n);
         let t = self.tb.body.tok[kids[1] as usize];
         self.site_tok = (t > 0 && t != concorde_check::ast::NONE).then(|| t - 1);
-        let bp = if self.place_ext == Under::Raw { self.raw_base(bp) } else { bp };
+        let bp = if let Under::Ref(n) = self.place_ext { self.raw_base(bp, n) } else { bp };
         let r = self.index_call(bp, bt, iv, it, et, want_mut);
         self.site_tok = None;
         Ok((r?, et))

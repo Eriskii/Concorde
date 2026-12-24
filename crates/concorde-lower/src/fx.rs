@@ -33,10 +33,8 @@ pub struct Pl {
 pub enum Under {
     /// It is read or written.
     Value,
-    /// It is the operand of a `&`.
-    Ref,
-    /// It is the operand of a `&raw` ([`Fx::raw_base`]).
-    Raw,
+    /// It is the operand of this `&` expression.
+    Ref(u32),
 }
 
 /// Active inlined callee frame (`inline.rs`): redirects early `return` to `ret_dst` + `exit_blk`.

@@ -38,6 +38,29 @@ impl Fx<'_, '_, '_> {
         Ok(t)
     }
 
+    /// Whether the `&` expression `n` gives a raw pointer: `&raw`, and `&mut x as *mut T` or a `&mut x` where a `*mut T`
+    /// is expected, whose pointer may leave its field as well.
+    pub fn gives_raw(&mut self, n: u32) -> bool {
+        if self.fl(n) & k::F_REF_RAW != 0 {
+            return true;
+        }
+        let mut e = n;
+        loop {
+            if self.tb.adj.get(&e).is_some_and(|a| a.contains(&Adj::MutToConst)) {
+                return true;
+            }
+            let up = self.tb.body.parent[e as usize];
+            match if up == u32::MAX { k::E_REF } else { self.nk(up) } {
+                k::E_PAREN => e = up,
+                k::E_CAST => {
+                    let to = self.tb.ty[up as usize];
+                    return matches!(self.cx.tkind(to), tk::PTR_CONST | tk::PTR_MUT);
+                }
+                _ => return false,
+            }
+        }
+    }
+
     pub fn ref_expr(&mut self, n: u32) -> R<V> {
         let op = self.kids(n)[0];
         let saved = self.extending;
@@ -64,8 +87,7 @@ impl Fx<'_, '_, '_> {
         let (pl, t) = match pc {
             Some(x) => x,
             None => {
-                let under = if self.fl(n) & k::F_REF_RAW != 0 { Under::Raw } else { Under::Ref };
-                let pe = std::mem::replace(&mut self.place_ext, under);
+                let pe = std::mem::replace(&mut self.place_ext, Under::Ref(n));
                 let r = self.ref_operand(op, promoted, min_align);
                 self.place_ext = pe;
                 r?
@@ -76,7 +98,7 @@ impl Fx<'_, '_, '_> {
         }
         self.extending = saved;
         let _ = t;
-        let pl = if self.fl(n) & k::F_REF_RAW != 0 { self.raw_base(pl) } else { pl };
+        let pl = self.raw_base(pl, n);
         Ok(self.ptr_v(pl))
     }
 

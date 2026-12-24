@@ -958,29 +958,34 @@ fn native_staticlib_and_cdylib() {
     assert!(ar.windows(20).any(|w| w == b"_concorde_native_api"), "missing exported symbol in staticlib .a");
 
     // Part B: Cdylib `.dylib` loaded LIVE via `dlopen` + `dlsym` and executed in-process!
-    let dylib = tmp_path("native_cdylib", ".dylib");
-    compile_macho_arm64_cdylib_collect(&m, &dylib, true).unwrap();
-
     unsafe extern "C" {
         fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn dlclose(handle: *mut c_void) -> c_int;
     }
-    let cpath = CString::new(dylib.as_str()).unwrap();
-    let csym = CString::new("concorde_native_api").unwrap();
-    // SAFETY: valid signed arm64 Mach-O dylib exporting `extern "C" fn(u64) -> u64`.
-    let res = unsafe {
-        let h = dlopen(cpath.as_ptr(), 1);
-        assert!(!h.is_null(), "dlopen({dylib}) failed");
-        let p = dlsym(h, csym.as_ptr());
-        assert!(!p.is_null(), "dlsym(concorde_native_api) failed");
-        let f: extern "C" fn(u64) -> u64 = std::mem::transmute(p);
-        let r = f(10);
-        dlclose(h);
-        r
-    };
-    let _ = std::fs::remove_file(&dylib);
-    assert_eq!(res, 42, "10 * 3 + strlen(\"hello_native\") == 42");
+    let dylib = tmp_path("native_cdylib", ".dylib");
+    // Once more with thread-locals that take more pages in memory than in the file: what follows them has to move.
+    for zeroed in [0, 40_000] {
+        if zeroed > 0 {
+            m.add_tlv(None, zeroed, 16);
+        }
+        compile_macho_arm64_cdylib_collect(&m, &dylib, true).unwrap();
+        let cpath = CString::new(dylib.as_str()).unwrap();
+        let csym = CString::new("concorde_native_api").unwrap();
+        // SAFETY: valid signed arm64 Mach-O dylib exporting `extern "C" fn(u64) -> u64`.
+        let res = unsafe {
+            let h = dlopen(cpath.as_ptr(), 1);
+            assert!(!h.is_null(), "dlopen({dylib}) failed");
+            let p = dlsym(h, csym.as_ptr());
+            assert!(!p.is_null(), "dlsym(concorde_native_api) failed");
+            let f: extern "C" fn(u64) -> u64 = std::mem::transmute(p);
+            let r = f(10);
+            dlclose(h);
+            r
+        };
+        let _ = std::fs::remove_file(&dylib);
+        assert_eq!(res, 42, "10 * 3 + strlen(\"hello_native\") == 42");
+    }
 }
 
 /// 7. Regression for Wave 63B Bug #1: ICF-aliased `FuncId`s sharing one `OP_PROLOGUE` where one alias is a

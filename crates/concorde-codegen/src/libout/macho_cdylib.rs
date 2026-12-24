@@ -620,7 +620,8 @@ pub(super) fn compile_macho_cdylib_inner(
     if dplan.tbss_size > 0 {
         push_section(&mut hdr, "__thread_bss", "__DATA", data_off + dplan.tbss_off as u64, dplan.tbss_size as u64, 0, 4, 0x12);
     }
-    push_segment(&mut hdr, "__LINKEDIT", le_off, le_vmsize, le_off, le_size, 1, 0, 0);
+    // (`__DATA` may take more pages in memory than in the file: zeroed thread-locals.)
+    push_segment(&mut hdr, "__LINKEDIT", data_off + data_seg_size, le_vmsize, le_off, le_size, 1, 0, 0);
 
     hdr.u32(0x8000_0034); // LC_DYLD_CHAINED_FIXUPS
     hdr.u32(16);
@@ -727,7 +728,8 @@ pub(super) fn compile_macho_cdylib_inner(
     }
 
     // Data + chained rebase entries (`DYLD_CHAINED_PTR_64_OFFSET`)
-    par_copy_bytes(&mut out[data_off as usize..data_off as usize + dplan.bytes.len()], &dplan.bytes);
+    let in_file = &dplan.bytes[..dplan.tbss_off as usize];
+    par_copy_bytes(&mut out[data_off as usize..data_off as usize + in_file.len()], in_file);
     for &(at, next, r) in &dplan.rebases {
         let target = match r.target {
             RelocTarget::Func(f) => text_off + func_byte(f.0),

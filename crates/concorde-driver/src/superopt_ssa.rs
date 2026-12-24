@@ -1675,9 +1675,11 @@ fn splice_one_patch(
             out_ty = Some(Ty::I8);
         }
     }
+    // (The value is a pointer, so that loads take the addition into their address. The addition stays one of type I64: it
+    // may stand for `wrapping_add`, and one of type Ptr would say that it stays inside of an object.)
     if out_ty == Some(Ty::I64)
         && root_ty == Ty::Ptr
-        && matches!(new_insts.last(), Some(Inst::PtrIdx { dst, .. }) if *dst == mut_out)
+        && matches!(new_insts.last(), Some(Inst::IntBin { dst, op: IntBinOp::Add, .. }) if *dst == mut_out)
     {
         f.val_ty[mut_out.index()] = Ty::Ptr;
         out_ty = Some(Ty::Ptr);
@@ -4258,6 +4260,9 @@ mod tests {
         patched.verify().expect("patched ptridx_stride valid");
         let new_words = native_code_metric(patched, cfg.target).unwrap();
         assert!(new_words < orig_words, "fused PtrIdx(scale=3) + LdrReg must shrink ARM64 words ({new_words} vs {orig_words})");
+        // (The proof is about the number: the new addition does not say that it stays inside of the object.)
+        let steps = |i: &Inst| matches!(i, Inst::PtrIdx { .. } | Inst::IntBin { ty: Ty::Ptr, .. } | Inst::MAdd { ty: Ty::Ptr, .. });
+        assert!(!patched.blocks[0].insts.iter().any(steps), "{:?}", patched.blocks[0].insts);
 
         // 2. Pointer-typed 2-arm diamond (`if p != fb { PtrIdx(p, i, 3) } else { fb + 8 }`) -> branchless `Select`!
         use concorde_opt::ir::Phi;

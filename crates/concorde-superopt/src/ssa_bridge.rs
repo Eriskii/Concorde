@@ -1246,17 +1246,9 @@ pub fn lower_prog_to_ssa_nodes(
                 emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Ror, a(), (inst.imm as u32 & prog.ty.shift_mask()) as u64)
             }
 
-            // ---- Shifted-Reg ALU (`isel.rs` fuses `PtrIdx` into `ldr/str [base, idx, lsl #s]` / `add base, idx, lsl #s`!) ----
-            SuperOp::AddLsl => {
-                let amt = (inst.imm as u32) & prog.ty.shift_mask();
-                if prog.ty == SuperType::I64 && (1..=4).contains(&amt) {
-                    let d = alloc(next_val);
-                    out.push(SsaNode::PtrIdx { dst: d, base: a(), idx: b(), scale: amt as u8 });
-                    d
-                } else {
-                    emit_shifted(&mut out, next_val, ty, SsaBinOp::Add, SsaBinOp::Shl, a(), b(), inst.imm, prog.ty)
-                }
-            }
+            // ---- Shifted-Reg ALU (`isel.rs` fuses the two into `ldr/str [base, idx, lsl #s]` / `add base, idx, lsl #s`!) ----
+            // (Never a `PtrIdx`, which says that the result is a place inside of an object: the proof is about the number.)
+            SuperOp::AddLsl => emit_shifted(&mut out, next_val, ty, SsaBinOp::Add, SsaBinOp::Shl, a(), b(), inst.imm, prog.ty),
             SuperOp::AddLsr => emit_shifted(&mut out, next_val, ty, SsaBinOp::Add, SsaBinOp::LShr, a(), b(), inst.imm, prog.ty),
             SuperOp::AddAsr => emit_shifted(&mut out, next_val, ty, SsaBinOp::Add, SsaBinOp::AShr, a(), b(), inst.imm, prog.ty),
             SuperOp::SubLsl => emit_shifted(&mut out, next_val, ty, SsaBinOp::Sub, SsaBinOp::Shl, a(), b(), inst.imm, prog.ty),

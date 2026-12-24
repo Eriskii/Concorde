@@ -19,7 +19,7 @@
 //! function before the pass touches of it, with these arguments and whatever contents of memory.
 
 use concorde_codegen::ir::{ModuleBuf, RelocTarget};
-use concorde_cpu::{FxMap, FxSet};
+use concorde_cpu::FxMap;
 use std::ops::Range;
 
 use crate::ir::*;
@@ -681,7 +681,7 @@ impl Run<'_, '_> {
         let f = self.f;
         // (A value nobody has computed is undefined, not 0: that is what a use its definition does not reach gets.)
         let mut vals = vec![V::undef(128); f.val_ty.len()];
-        let nonnull: FxSet<Val> = f.nonnull.iter().copied().collect();
+        let any_nonnull = !f.nonnull.is_empty();
         let (mut at, mut from) = (BlockId::ENTRY, BlockId::INVALID);
         let mut moves = vec![];
         'blocks: loop {
@@ -705,11 +705,11 @@ impl Run<'_, '_> {
             for inst in &b.insts {
                 self.m.burn(1)?;
                 match self.step(inst, &mut vals)? {
-                    Then::Go if nonnull.is_empty() => {}
+                    Then::Go if !any_nonnull => {}
                     Then::Go => {
                         let mut zero = None;
                         inst.for_each_def(|v| {
-                            if nonnull.contains(&v) && vals[v.index()].v == 0 {
+                            if f.nonnull.contains(v) && vals[v.index()].v == 0 {
                                 zero = Some(v);
                             }
                         });
@@ -879,6 +879,7 @@ impl Run<'_, '_> {
     }
 
     fn step(&mut self, inst: &Inst, vals: &mut [V]) -> Res<Then> {
+        let from = inst.address_step().map(|s| vals[s.1.index()].v);
         let get = |v: Val| vals[v.index()];
         let (dst, v) = match *inst {
             Inst::Const { dst, ty, val } => (dst, imm_of(ty, val)),
@@ -900,11 +901,7 @@ impl Run<'_, '_> {
             }
             Inst::ParamAddr { dst, off } => (dst, V::new((self.stack_args + off as u64) as u128, 64)),
             Inst::IntBin { dst, ty, op, lhs, rhs } => (dst, int_bin(op, ty.bits(), get(lhs), get(rhs))?),
-            Inst::IntBinImm { dst, ty, op, lhs, imm } => {
-                let r = int_bin(op, ty.bits(), get(lhs), imm_of(ty, imm))?;
-                let step = ty == Ty::Ptr && op == IntBinOp::Add && imm < 4096;
-                (dst, if step { in_object(get(lhs), r) } else { r })
-            }
+            Inst::IntBinImm { dst, ty, op, lhs, imm } => (dst, int_bin(op, ty.bits(), get(lhs), imm_of(ty, imm))?),
             Inst::IntUn { dst, ty, op, src } => (dst, int_un(op, ty.bits(), get(src))),
             Inst::FltBin { dst, ty, op, lhs, rhs } => {
                 let r = float(
@@ -1003,9 +1000,7 @@ impl Run<'_, '_> {
                 vals[dst_val.index()] = v;
                 (dst_ovf, o)
             }
-            Inst::PtrIdx { dst, base, idx, scale } => {
-                (dst, in_object(get(base), self.index(get(base), get(idx), scale)?))
-            }
+            Inst::PtrIdx { dst, base, idx, scale } => (dst, self.index(get(base), get(idx), scale)?),
             Inst::Load { dst, ty, ptr, off } => {
                 let a = self.addr(get(ptr), off as i64)?;
                 (dst, self.m.read(a, ty.bytes())?)
@@ -1192,7 +1187,9 @@ impl Run<'_, '_> {
                 (dst, sum.cut(dst_ty.bits()))
             }
         };
-        vals[dst.index()] = v;
+        // No object ends at address 0: a step that does has no value (`Inst::address_step`).
+        let nowhere = from.is_some_and(|p| p != 0) && v.u == 0 && v.v == 0;
+        vals[dst.index()] = if nowhere { V::undef(64) } else { v };
         Ok(Then::Go)
     }
 
@@ -1250,11 +1247,6 @@ fn fcmp(op: FCmpOp, a: f64, b: f64) -> bool {
         FCmpOp::Gt => a > b,
         FCmpOp::Ge => a >= b,
     }
-}
-
-/// `to`, where a step from pointer `from` ended. No object ends at address 0, so such a step has no value (`PtrIdx`).
-fn in_object(from: V, to: V) -> V {
-    if to.u == 0 && to.v == 0 && from.v != 0 { V::undef(64) } else { to }
 }
 
 fn int_bin(op: IntBinOp, bits: u32, a: V, b: V) -> Res<V> {

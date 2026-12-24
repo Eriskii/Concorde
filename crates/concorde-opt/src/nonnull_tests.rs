@@ -122,7 +122,7 @@ fn chunks(marked: bool) -> SsaFn {
     b.jump(2, 1);
     b.ret(3, sum);
     if marked {
-        b.f.nonnull.push(xs);
+        b.f.nonnull.insert(xs);
     }
     b.f
 }
@@ -162,7 +162,7 @@ fn a_step_inside_of_an_object_does_not_end_at_null() {
         b.push(2, Inst::IntBinImm { dst: next, ty: Ty::I64, op: IntBinOp::Add, lhs: i, imm: 1 });
         b.jump(2, 1);
         b.ret(3, sum);
-        b.f.nonnull.push(xs);
+        b.f.nonnull.insert(xs);
         b.f
     };
     assert_eq!(left(&build(true), gvn), 0);
@@ -201,7 +201,7 @@ fn the_pointer_may_go_through_several_phis() {
         b.jump(4, 1);
         b.ret(5, one);
         if marked {
-            b.f.nonnull.push(xs);
+            b.f.nonnull.insert(xs);
         }
         b.f
     };
@@ -226,9 +226,9 @@ fn what_a_loop_loads_is_not_what_it_started_with() {
         b.push(2, Inst::IntBinImm { dst: m, ty: Ty::I64, op: IntBinOp::Add, lhs: n, imm: 1 });
         b.jump(2, 1);
         b.ret(3, n);
-        b.f.nonnull.push(first);
+        b.f.nonnull.insert(first);
         if next_marked {
-            b.f.nonnull.push(next);
+            b.f.nonnull.insert(next);
         }
         b.f
     };
@@ -250,7 +250,7 @@ fn option_in_memory() -> SsaFn {
     let r = b.load(2, Ty::Ptr, opt, 0);
     let x = b.load(2, Ty::I64, r, 0);
     b.ret(2, x);
-    b.f.nonnull.push(r);
+    b.f.nonnull.insert(r);
     b.f
 }
 
@@ -287,7 +287,7 @@ fn a_hoisted_load_loses_its_mark() {
     b.push(4, Inst::IntBinImm { dst: i2, ty: Ty::I64, op: IntBinOp::Add, lhs: i, imm: 1 });
     b.jump(4, 1);
     b.ret(5, sum);
-    b.f.nonnull.push(r);
+    b.f.nonnull.insert(r);
     let all = |f: &mut SsaFn| {
         for _ in 0..3 {
             loop_opt::run(f, &OptConfig::for_mode(3));
@@ -318,7 +318,7 @@ fn caller_and_callee(guarded: bool) -> Vec<Option<SsaFn>> {
     c.ret(1, nothing);
     let x = c.load(2, Ty::I64, p, 0);
     c.ret(2, x);
-    c.f.nonnull.push(p);
+    c.f.nonnull.insert(p);
 
     let mut b = B::new(0, 3);
     let q = b.param(Ty::Ptr);
@@ -349,12 +349,161 @@ fn inlining_keeps_what_is_known_of_a_parameter() {
         assert_eq!(inline::run(&mut fns, &m, &OptConfig::for_mode(2)), 1);
         let world = World { fns: before.clone(), ..World::default() };
         let mut f = fns[0].take().unwrap();
-        assert_eq!(f.nonnull.len(), 1);
+        assert_eq!(f.nonnull.iter().count(), 1);
         gvn(&mut f);
         f.verify().unwrap();
         assert_eq!(differs(&world, before[0].as_ref().unwrap(), &f, 0..60, &mut Ran::default()), None);
         assert_eq!(null_tests(&f), usize::from(guarded), "{f:?}");
     }
+}
+
+/// `let mut q = p; while !q.is_null() && n < 50 { q = <q + 1>; n += 1 }; n` with a `p` that is not null.
+fn count_to_null(next: impl Fn(&mut B, Val) -> Val) -> SsaFn {
+    let mut b = B::new(0, 5);
+    let p = b.param(Ty::Ptr);
+    b.f.nonnull.insert(p);
+    let zero = b.konst(0, 0);
+    b.jump(0, 1);
+    let [q, n, n1] = [Ty::Ptr, Ty::I64, Ty::I64].map(|t| b.val(t));
+    b.null_test(1, q, 4, 2);
+    let (then_bb, else_bb) = (BlockId(3), BlockId(4));
+    b.f.blocks[2].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: n, imm: 50, then_bb, else_bb };
+    let q1 = next(&mut b, q);
+    b.push(3, Inst::IntBinImm { dst: n1, ty: Ty::I64, op: IntBinOp::Add, lhs: n, imm: 1 });
+    b.jump(3, 1);
+    b.phi(1, q, &[(0, p), (3, q1)]);
+    b.phi(1, n, &[(0, zero), (3, n1)]);
+    b.ret(4, n);
+    b.f
+}
+
+/// `ptr::add` stays inside of an object and never gets to null, `wrapping_add` does.
+#[test]
+fn only_a_step_inside_of_an_object_never_gets_to_null() {
+    assert_eq!(left(&count_to_null(|b, q| b.step(3, q, 1)), gvn), 0);
+    let wrapping = |b: &mut B, q| {
+        let (at, sum) = (b.cast(3, Ty::I64, q), b.val(Ty::I64));
+        b.push(3, Inst::IntBinImm { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: at, imm: 1 });
+        b.cast(3, Ty::Ptr, sum)
+    };
+    let f = count_to_null(wrapping);
+    assert_eq!(left(&f, gvn), 1);
+    assert_eq!(left(&f, |f| _ = loop_opt::run(f, &OptConfig::for_mode(3))), 1);
+    // By a distance the loop does not change: a sum, and a product and a sum.
+    for wraps in [false, true] {
+        let ty = if wraps { Ty::I64 } else { Ty::Ptr };
+        let by = |b: &mut B, q| {
+            let (n, size, sum) = (b.param(Ty::I64), b.konst(3, 24), b.val(ty));
+            let base = if wraps { b.cast(3, Ty::I64, q) } else { q };
+            let bytes = b.val(Ty::I64);
+            b.push(3, Inst::IntBin { dst: bytes, ty: Ty::I64, op: IntBinOp::Mul, lhs: n, rhs: size });
+            b.push(3, Inst::IntBin { dst: sum, ty, op: IntBinOp::Add, lhs: base, rhs: bytes });
+            if wraps { b.cast(3, Ty::Ptr, sum) } else { sum }
+        };
+        assert_eq!(left(&count_to_null(by), gvn), usize::from(wraps));
+    }
+}
+
+/// `p.add(1).wrapping_sub(2)` is null for a `p` of 8, and so is `p.wrapping_sub(1).add(0)`: folding the two into one
+/// must not make a step of them that stays inside of an object.
+#[test]
+fn folded_steps_are_no_steps() {
+    for (there, back) in [(8, 16), (0, 8), (16, 8)] {
+        for step_first in [true, false] {
+            let mut b = B::new(0, 3);
+            let p = b.param(Ty::Ptr);
+            b.f.nonnull.insert(p);
+            let sub = |b: &mut B, lhs| {
+                let dst = b.val(Ty::Ptr);
+                b.push(0, Inst::IntBinImm { dst, ty: Ty::Ptr, op: IntBinOp::Sub, lhs, imm: back });
+                dst
+            };
+            let q = if step_first {
+                let q = b.step(0, p, there);
+                sub(&mut b, q)
+            } else {
+                let q = sub(&mut b, p);
+                b.step(0, q, there)
+            };
+            b.null_test(0, q, 1, 2);
+            let (one, two) = (b.konst(1, 1), b.konst(2, 2));
+            b.ret(1, one);
+            b.ret(2, two);
+            // `p + 16 - 8` is between `p` and `p + 16`; a step from `p - 8` by more than nothing does not end at null.
+            let sure = if step_first { there >= back } else { there > 0 };
+            assert_eq!(left(&b.f, gvn), usize::from(!sure), "{there} {back} {step_first}");
+        }
+    }
+}
+
+/// `(p + late) + i` as `(p + i) + late`: `p + i` is no address inside of the object.
+#[test]
+fn the_parts_of_an_address_are_plain_sums() {
+    let mut b = B::new(0, 1);
+    let (p, i) = (b.param(Ty::Ptr), b.param(Ty::I64));
+    let x = b.load(0, Ty::I64, p, 0);
+    let late = b.load(0, Ty::I64, p, 8);
+    let [mul, q, r] = [Ty::I64, Ty::Ptr, Ty::Ptr].map(|t| b.val(t));
+    b.push(0, Inst::IntBin { dst: mul, ty: Ty::I64, op: IntBinOp::Mul, lhs: x, rhs: late });
+    b.push(0, Inst::IntBin { dst: q, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p, rhs: mul });
+    b.push(0, Inst::IntBin { dst: r, ty: Ty::Ptr, op: IntBinOp::Add, lhs: q, rhs: i });
+    let out = b.cast(0, Ty::I64, r);
+    b.ret(0, out);
+    let mut f = b.f.clone();
+    assert!(gvn::reassociate_late_operand(&mut f));
+    f.verify().unwrap();
+    assert_eq!(differs(&World::default(), &b.f, &f, 0..60, &mut Ran::default()), None);
+    let steps = f.blocks[0].insts.iter().filter_map(|i| i.address_step());
+    assert_eq!(steps.map(|s| s.0).collect::<Vec<_>>(), [r]);
+}
+
+/// `if x != 0 { c = copy of x, marked; r = c & 7 } else { r = 9 }; if x == 0 { r + 1000 } else { r }`, with both arms
+/// moved up into the header: the copy then runs for an `x` of 0 too.
+#[test]
+fn a_test_survives_the_copy_behind_it_moving_up() {
+    let mut b = B::new(0, 6);
+    let x = b.param(Ty::Ptr);
+    b.null_test(0, x, 2, 1);
+    let copy = b.val(Ty::Ptr);
+    b.push(1, Inst::Copy { dst: copy, ty: Ty::Ptr, src: x });
+    b.f.nonnull.insert(copy);
+    let (a, low) = (b.cast(1, Ty::I64, copy), b.val(Ty::I64));
+    b.push(1, Inst::IntBinImm { dst: low, ty: Ty::I64, op: IntBinOp::And, lhs: a, imm: 7 });
+    b.jump(1, 3);
+    let nine = b.konst(2, 9);
+    b.jump(2, 3);
+    let r = b.val(Ty::I64);
+    b.phi(3, r, &[(1, low), (2, nine)]);
+    b.null_test(3, x, 4, 5);
+    let more = b.val(Ty::I64);
+    b.push(4, Inst::IntBinImm { dst: more, ty: Ty::I64, op: IntBinOp::Add, lhs: r, imm: 1000 });
+    b.ret(4, more);
+    b.ret(5, r);
+    let up = |f: &mut SsaFn| assert!(gvn::if_convert_diamonds(f));
+    left(&b.f, |f| {
+        up(f);
+        assert!(f.nonnull.is_empty());
+        gvn(f);
+    });
+    // Had the mark stayed, the interpreter would say so.
+    let mut bad = b.f.clone();
+    up(&mut bad);
+    bad.nonnull.insert(copy);
+    let why = differs(&World::default(), &b.f, &bad, 0..60, &mut Ran::default());
+    assert!(why.as_ref().is_some_and(|w| w.contains("is 0, which its Rust type does not allow")), "{why:?}");
+}
+
+#[test]
+fn a_set_of_values() {
+    let mut s = ValSet::default();
+    let all = [0, 63, 64, 200].map(Val);
+    all.into_iter().rev().for_each(|v| s.insert(v));
+    assert_eq!(s.iter().collect::<Vec<_>>(), all);
+    s.remove(Val(64));
+    s.remove(Val(9999));
+    assert!(s.contains(Val(200)) && !s.contains(Val(64)) && !s.contains(Val(9999)));
+    [0, 63, 200].map(Val).into_iter().for_each(|v| s.remove(v));
+    assert!(s.is_empty());
 }
 
 /// `if c { use(copy of p as a reference) }` made straight: the copy says nothing about `p` then.
@@ -373,7 +522,7 @@ fn a_copy_that_leaves_its_branch_loses_its_mark() {
     let zero = b.konst(3, 100);
     b.ret(3, zero);
     b.ret(4, r);
-    b.f.nonnull.push(copy);
+    b.f.nonnull.insert(copy);
     assert!(left(&b.f, gvn) >= 1);
 }
 

@@ -159,8 +159,8 @@ impl Fx<'_, '_, '_> {
             }
             Base::Ptr(s) if p.off == 0 => s,
             Base::Ptr(s) => {
-                let d = self.tmp(TY_PTR);
-                self.b.imm(OP_ADDI, TY_I64, d, s, p.off);
+                let (d, ty) = (self.tmp(TY_PTR), self.step_ty());
+                self.b.imm(OP_ADDI, ty, d, s, p.off);
                 d
             }
         }

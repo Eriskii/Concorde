@@ -200,7 +200,7 @@ fn tsz(ty: u8) -> u32 {
 /// `CONCORDE_OPT_NONNULL=trap`: a value in `f.nonnull` that is 0 stops the program (a load from address 8), instead of
 /// telling the passes something false.
 fn trap_null(f: &mut SsaFn) {
-    let marked: FxSet<Val> = std::mem::take(&mut f.nonnull).into_iter().collect();
+    let marked = std::mem::take(&mut f.nonnull);
     let mut behind: Vec<(BlockId, Val)> = Vec::new();
     for bi in 0..f.blocks.len() {
         let insts = std::mem::take(&mut f.blocks[bi].insts);
@@ -226,7 +226,7 @@ fn trap_null(f: &mut SsaFn) {
             }
             let mut defs = Vec::new();
             inst.for_each_def(|v| {
-                if marked.contains(&v) {
+                if marked.contains(v) {
                     defs.push(v);
                 }
             });
@@ -1320,7 +1320,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     let dst = f.new_val(ty);
                     f.blocks[cur_bb].insts.push(Inst::Load { dst, ty, ptr, off: op.b as i32 });
                     if op.flags & FLAG_NONNULL != 0 {
-                        f.nonnull.push(dst);
+                        f.nonnull.insert(dst);
                     }
                     emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
                 }
@@ -1376,7 +1376,8 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                         _ => IntBinOp::MulHS,
                     };
                     let lhs = emit_slot_load(&mut f, cur_bb, op.a, ty)?;
-                    let rhs = emit_slot_load(&mut f, cur_bb, op.b, ty)?;
+                    // (`OP_ADD` of type `TY_PTR`: a pointer and a distance.)
+                    let rhs = emit_slot_load(&mut f, cur_bb, op.b, if ty == Ty::Ptr { Ty::I64 } else { ty })?;
                     let dst = f.new_val(ty);
                     f.blocks[cur_bb].insts.push(Inst::IntBin { dst, ty, op: bop, lhs, rhs });
                     emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
@@ -1672,7 +1673,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                         f.blocks[cur_bb].insts.push(Inst::Param { dst: v, ty, reg });
                         f.params.push((reg, ty, v));
                         if op.flags & FLAG_NONNULL != 0 {
-                            f.nonnull.push(v);
+                            f.nonnull.insert(v);
                         }
                         emit_slot_store(&mut f, cur_bb, op.d, ty, v)?;
                     }
@@ -1790,7 +1791,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                                 let v = f.new_val(rty);
                                 rets.push((AbiReg::Gpr(rsub), rty, v));
                                 if rop.flags & FLAG_NONNULL != 0 {
-                                    f.nonnull.push(v);
+                                    f.nonnull.insert(v);
                                 }
                                 ret_stores.push((rop.d, rty, v));
                             }

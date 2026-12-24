@@ -442,11 +442,13 @@ pub(super) fn fuse_ptridx_mem(sc: &mut Scratch, ops: &mut [Op], max_off: usize) 
 
 /// Pass B: Intra-BB copy propagation, `OP_ADDI` pointer-offset folding into `OP_LOAD`/`OP_STORE`, and `OP_CONST` ->
 /// immediate arithmetic, pow2 strength reduction, and constant-branch folding. Returns `true` if any op changed.
+/// `step_ty`: the type of the `OP_ADDI` that replaces an `OP_PTRIDX`, `TY_PTR` if `concorde-opt` reads it.
 pub(super) fn pass_b_copy_const_fold(
     sc: &mut Scratch,
     ops: &mut [Op],
     max_off: usize,
     has_copy: &mut bool,
+    step_ty: u8,
 ) -> bool {
     let len = ops.len();
     let mut pass_b_changed = false;
@@ -812,9 +814,9 @@ pub(super) fn pass_b_copy_const_fold(
                                 && base.is_multiple_of(8)
                                 && base + 8 <= reach(8)
                             {
-                                *op = Op { code: OP_ADDI, ty: TY_I64, flags: 0, d: op.d, a: base, b: sum };
+                                *op = Op { code: OP_ADDI, ty: step_ty, flags: 0, d: op.d, a: base, b: sum };
                             } else {
-                                *op = Op { code: OP_ADDI, ty: TY_I64, flags: 0, d: op.d, a: op.a, b: bo };
+                                *op = Op { code: OP_ADDI, ty: step_ty, flags: 0, d: op.d, a: op.a, b: bo };
                             }
                         }
                     }

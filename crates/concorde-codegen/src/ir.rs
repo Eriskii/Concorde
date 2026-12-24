@@ -24,6 +24,15 @@ pub struct Op {
     pub b: u32,
 }
 
+impl Op {
+    /// An addition that stays inside of an object (`IR.md`), which only `concorde-opt` tells from a plain one: the same
+    /// op as the plain one, for which there is a stencil.
+    #[inline]
+    pub fn step_as_plain(&self) -> Option<Op> {
+        (matches!(self.code, OP_ADD | OP_ADDI) && self.ty == TY_PTR).then_some(Op { ty: TY_I64, ..*self })
+    }
+}
+
 /// What a pointer-sized static (a rebase fixup in `__DATA`) points at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelocTarget {
@@ -411,9 +420,13 @@ impl ModuleBuf {
         }
     }
 
-    /// Removes the marks of `mark_nonnull` from the ops in `range`: codegen reads the bit in its own way.
+    /// Removes what only `concorde-opt` reads from the ops in `range`: the marks of `mark_nonnull` (codegen reads the bit
+    /// in its own way), and the type `TY_PTR` of additions, for which there are no stencils.
     pub fn clear_nonnull(&mut self, range: std::ops::Range<usize>) {
         for op in &mut self.ops.as_mut_slice()[range] {
+            if let Some(plain) = op.step_as_plain() {
+                *op = plain;
+            }
             if matches!(op.code, OP_LOAD | OP_PARAM | OP_RETVAL) && unpack_cb(op.flags) == 0 {
                 op.flags &= !FLAG_NONNULL;
             }

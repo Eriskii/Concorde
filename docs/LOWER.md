@@ -218,7 +218,9 @@ words (`item.rs`, `va_list_param`, the op `ParamAddr`). `va_arg` loads the value
 - **Never null** (`nonnull.rs`, only from `-O1` on): references, `Box`, `NonNull` and other words with a niche at 0 are
   marked for the optimizer where they come in: parameters, results of calls, loads through a pointer. That is what
   removes the test for `None` from the `next` of a slice iterator. No mark on a read of the frame's own slots, where
-  `undef` values are read. `CONCORDE_OPT_NONNULL=trap` checks every mark when the program runs, `=off` ignores them.
+  `undef` values are read, nor on one of a coroutine's state. Additions that stay inside of an object have type `TY_PTR`
+  (`Fx::step_ty`), `wrapping_add` has `TY_I64`: only the first never gets to null. `CONCORDE_OPT_NONNULL=trap` checks
+  every mark when the program runs, `=off` ignores them.
 
 ### Stack colouring
 

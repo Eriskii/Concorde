@@ -1580,6 +1580,10 @@ fn lower_dirty_fns_with_cx<'a>(
         }
 
         let op_end = scratch_mod.n_ops;
+        if scratch_mod.has_nonnull {
+            // (Patched functions come from the stencils.)
+            scratch_mod.clear_nonnull(op_start..op_end);
+        }
         let mut fops = scratch_mod.ops.as_slice()[op_start..op_end].to_vec();
         if raw_start > 0 {
             for op in &mut fops {

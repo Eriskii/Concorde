@@ -170,7 +170,8 @@ impl Fx<'_, '_, '_> {
         }
         c.addr_ops.push((at, o, off));
         c.events.push((at as u32, kind, o));
-        self.b.imm(OP_ADDI, TY_I64, d, env, off);
+        let ty = self.step_ty();
+        self.b.imm(OP_ADDI, ty, d, env, off);
         d
     }
 
@@ -408,14 +409,14 @@ impl Fx<'_, '_, '_> {
             ops[i] = new;
         };
         for &(i, o, off) in &addr_ops {
-            let d = ops[i].d;
+            let (d, ty) = (ops[i].d, ops[i].ty);
             let o = o as usize;
             let new = if o < n_up {
-                Op { code: OP_ADDI, ty: TY_I64, flags: 0, d, a: env, b: up_offs[o] as u32 + off }
+                Op { code: OP_ADDI, ty, flags: 0, d, a: env, b: up_offs[o] as u32 + off }
             } else if o == n_up {
-                Op { code: OP_ADDI, ty: TY_I64, flags: 0, d, a: env, b: lay.tag_offset as u32 + off }
+                Op { code: OP_ADDI, ty, flags: 0, d, a: env, b: lay.tag_offset as u32 + off }
             } else if an.obj_local[o] != u32::MAX {
-                Op { code: OP_ADDI, ty: TY_I64, flags: 0, d, a: env, b: lay.local_offsets[an.obj_local[o] as usize] as u32 + off }
+                Op { code: OP_ADDI, ty, flags: 0, d, a: env, b: lay.local_offsets[an.obj_local[o] as usize] as u32 + off }
             } else {
                 Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d, a: base + fr[o] + off, b: 0 }
             };

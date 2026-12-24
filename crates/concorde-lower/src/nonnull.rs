@@ -3,9 +3,14 @@
 //! parameters, results of calls, and loads through a pointer (`FLAG_NONNULL`; rustc's `nonnull` attributes and
 //! `!nonnull` / `!range` metadata, from the same layouts). A read of such a place that finds 0 is undefined behavior,
 //! so a mark holds wherever the op it is on has run. Nothing is marked on the frame's own slots (a slot may be read
-//! where the program has no value yet, `Fx::undef`), nor in the C ABI's code.
+//! where the program has no value yet, `Fx::undef`; the same goes for the state of a coroutine, whose locals are objects,
+//! `Base::Obj`, though they lie behind a pointer in the end), nor in the C ABI's code.
+//!
+//! What stays inside of an object does not get to null either: with optimization on, the additions that make the address
+//! of a field or of an element have type `TY_PTR` (`Fx::step_ty`), `wrapping_add` and other arithmetic has `TY_I64`.
 
 use concorde_codegen::ir::Slot;
+use concorde_codegen::opcodes::{TY_I64, TY_PTR};
 use concorde_layout::abi::Scalar;
 use concorde_layout::data::BackendRepr;
 
@@ -31,6 +36,15 @@ fn nonzero_words(tl: &TL) -> [bool; 2] {
 }
 
 impl Fx<'_, '_, '_> {
+    /// The type of an `OP_ADD` or `OP_ADDI` from a pointer to another place in the same object, or to its end.
+    pub fn step_ty(&mut self) -> u8 {
+        if !self.nonnull {
+            return TY_I64;
+        }
+        self.b.m.has_nonnull = true;
+        TY_PTR
+    }
+
     /// Marks the words of a value with layout `tl` that ops from `from` on read into slot `d` and the one behind it.
     pub fn note_words(&mut self, from: usize, d: Slot, tl: &TL) {
         if self.nonnull {

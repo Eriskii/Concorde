@@ -370,7 +370,8 @@ impl Fx<'_, '_, '_> {
         } else {
             let sz = self.konst(TY_I64, size as u64);
             let off = self.b.bin_new(OP_MUL, TY_I64, idx, sz);
-            self.b.bin(OP_ADD, TY_I64, d, base, off);
+            let ty = self.step_ty();
+            self.b.bin(OP_ADD, ty, d, base, off);
         }
         d
     }

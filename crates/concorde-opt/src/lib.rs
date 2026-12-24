@@ -38,6 +38,7 @@ impl<T> DisjointMut<T> {
 }
 
 pub mod attrs;
+pub mod dump;
 pub mod emit_a64;
 pub mod gvn;
 pub mod inline;

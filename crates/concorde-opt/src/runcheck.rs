@@ -191,6 +191,8 @@ struct Machine<'w> {
     world: &'w World,
     seed: u64,
     given: Given,
+    /// Numbers the function compares with ([`words_of`]).
+    words: &'w [u64],
     /// What made-up memory holds everywhere, instead of contents from the seed.
     fill: Option<u64>,
     /// Other contents of memory with the same arguments.
@@ -270,11 +272,12 @@ fn wild(h: u64) -> u64 {
 }
 
 impl<'w> Machine<'w> {
-    fn new(world: &'w World, seed: u64, given: Given, fuel: u64) -> Self {
+    fn new(world: &'w World, seed: u64, given: Given, words: &'w [u64], fuel: u64) -> Self {
         Machine {
             world,
             seed,
             given,
+            words,
             fill: None,
             other: 0,
             touched: Touched::default(),
@@ -305,7 +308,7 @@ impl<'w> Machine<'w> {
             5 if !self.heap.get((addr - HEAP) as usize >> 20).is_some_and(|b| b.zeroed) => (0, !0),
             7 => (0, if addr < ARGS + (1 << 20) { 0 } else { !0 }),
             5 => (0, 0),
-            4 => (wild(hash(self.seed, word)), 0),
+            4 => (self.wild(hash(self.seed, word)), 0),
             _ => (self.fill.unwrap_or_else(|| self.contents(word)), 0),
         }
     }
@@ -322,8 +325,33 @@ impl<'w> Machine<'w> {
             4 => object((h >> 8) % 256),
             // The end of what the word before points to: slices as two pointers.
             _ if h % 16 == 9 && before >> 40 == WILD >> 40 => before + ((h >> 8) % 68) * STEPS[(h >> 20) as usize % 6],
-            _ => wild(h),
+            _ => self.wild(h),
         }
+    }
+
+    /// Now and then a number from the function: enum tags, limits, the impossible values that stand for `None`.
+    fn own_word(&self, h: u64) -> Option<u64> {
+        let r = hash(h, 11);
+        if self.words.is_empty() || !r.is_multiple_of(4) {
+            return None;
+        }
+        let w = self.words[(r >> 8) as usize % self.words.len()];
+        Some(match (r >> 40) % 8 {
+            0 => w.wrapping_sub(1),
+            1 => w.wrapping_add(1),
+            // A small one can be a field in the middle of a word.
+            2 if w < 256 => w << 8,
+            3 if w < 256 => w << 32,
+            _ => w,
+        })
+    }
+
+    fn wild(&self, h: u64) -> u64 {
+        self.own_word(h).unwrap_or_else(|| wild(h))
+    }
+
+    fn number(&self, h: u64) -> u64 {
+        self.own_word(h).unwrap_or_else(|| number(h))
     }
 
     fn touch(&mut self, addr: u64, len: u32) {
@@ -480,9 +508,9 @@ impl<'w> Machine<'w> {
         if unwinds.unwrap_or(h.is_multiple_of(4)) {
             return Ok(End::Unwind);
         }
+        let gpr = [0, 1].map(|r| (AbiReg::Gpr(r), V::new(self.wild(hash(h, 100 + r as u64)) as u128, 64)));
         let reg = |r: u8| wild(hash(h, 100 + r as u64)) as u128;
-        let gpr = (0..2).map(|r| (AbiReg::Gpr(r), V::new(reg(r), 64)));
-        Ok(End::Return(gpr.chain((0..4).map(|r| (AbiReg::Fpr(r), V::new(reg(r), 64)))).collect()))
+        Ok(End::Return(gpr.into_iter().chain((0..4).map(|r| (AbiReg::Fpr(r), V::new(reg(r), 64)))).collect()))
     }
 
     /// A call of an imported function.
@@ -790,8 +818,8 @@ impl Run<'_, '_> {
                 }
                 AbiReg::Stack { off, .. } => {
                     let word = |k: u64| match hash(self.m.seed, 3 << 32 | (off as u64 + k)) {
-                        h if h.is_multiple_of(3) => number(h >> 2),
-                        h => wild(h),
+                        h if h.is_multiple_of(3) => self.m.number(h >> 2),
+                        h => self.m.wild(h),
                     };
                     word(0) as u128 | (word(8) as u128) << 64
                 }
@@ -851,7 +879,7 @@ impl Run<'_, '_> {
                 return self.gpr(of) + ((k >> 8) % 68) * STEPS[(k >> 20) as usize % 6];
             }
         }
-        number(k)
+        self.m.number(k)
     }
 
     fn addr(&self, v: V, off: i64) -> Res<u64> {
@@ -1426,6 +1454,29 @@ fn vec_bin(op: VecBinOp, ty: Ty, a: V, b: V) -> Res<V> {
 /// How long the function before a pass may run.
 const FUEL: u64 = 10_000;
 
+/// The numbers a function compares with.
+fn words_of(f: &SsaFn) -> Vec<u64> {
+    let mut words = vec![];
+    for b in &f.blocks {
+        words.extend(b.insts.iter().filter_map(|i| match *i {
+            Inst::ICmpImm { imm, .. } => Some(imm),
+            // (Lifting has them as constants.)
+            Inst::Const { val, .. } => Some(val),
+            _ => None,
+        }));
+        match &b.term {
+            Terminator::BrICmpImm { imm, .. } => words.push(*imm),
+            Terminator::Switch { cases, .. } => words.extend(cases.iter().map(|c| c.0)),
+            _ => {}
+        }
+    }
+    words.sort_unstable();
+    words.dedup();
+    // (Those come up anyway.)
+    words.retain(|w| *w > 8);
+    words
+}
+
 /// Which registers a function reads or writes through.
 fn pointers(world: &World, f: &SsaFn) -> u32 {
     let params = f.params.iter().filter_map(|p| match p.0 {
@@ -1436,7 +1487,7 @@ fn pointers(world: &World, f: &SsaFn) -> u32 {
     let mut found = 0;
     for guess in std::iter::once(all).chain(params) {
         if guess & !found != 0 {
-            let mut m = Machine::new(world, 0, Given::Probe(guess | found), 1000);
+            let mut m = Machine::new(world, 0, Given::Probe(guess | found), &[], 1000);
             let _ = m.run(f, None);
             let used = |r: &u64| m.touched.contains_key(&(object(PARAMS + r) >> 20));
             found |= (0..9).filter(used).fold(0, |a, r| a | 1 << r);
@@ -1457,13 +1508,14 @@ pub struct Ran {
 /// Runs `before` and `after` on the made-up inputs `inputs`. The first difference, if there is one.
 pub fn differs(world: &World, before: &SsaFn, after: &SsaFn, mut inputs: Range<u64>, ran: &mut Ran) -> Option<String> {
     let given = Given::Seed(pointers(world, before));
+    let words = words_of(before);
     inputs.find_map(|seed| {
-        let mut a = Machine::new(world, seed, given, FUEL);
+        let mut a = Machine::new(world, seed, given, &words, FUEL);
         let want = a.run(before, None).ok()?;
         ran.inputs += 1;
         ran.blocks.resize(before.blocks.len(), false);
         ran.blocks.iter_mut().zip(&a.reached).for_each(|(all, &one)| *all |= one);
-        let mut b = Machine::new(world, seed, given, 8 * (FUEL - a.fuel) + 4000);
+        let mut b = Machine::new(world, seed, given, &words, 8 * (FUEL - a.fuel) + 4000);
         let why = match b.run(after, None) {
             Ok(got) => compare(&a, &want, &b, &got).or_else(|| strays(before, &mut a, &b)),
             Err(Stop::Ub(what)) => Some(what),
@@ -1495,7 +1547,7 @@ fn strays(before: &SsaFn, a: &mut Machine, b: &Machine) -> Option<String> {
     }
     let fills = [Some(0), Some(!0), Some(1), Some(object(7)), None, None, None, None];
     for (k, fill) in fills.into_iter().enumerate() {
-        let mut m = Machine::new(a.world, a.seed, a.given, FUEL);
+        let mut m = Machine::new(a.world, a.seed, a.given, a.words, FUEL);
         (m.fill, m.other) = (fill, k as u64 + 1);
         let _ = m.run(before, None);
         for (o, (lo, hi)) in m.touched {
@@ -1510,7 +1562,8 @@ fn strays(before: &SsaFn, a: &mut Machine, b: &Machine) -> Option<String> {
 /// is one the program never has.
 pub fn undefined(world: &World, f: &SsaFn, mut inputs: Range<u64>) -> Option<String> {
     let given = Given::Seed(pointers(world, f));
-    inputs.find_map(|seed| match Machine::new(world, seed, given, FUEL).run(f, None) {
+    let words = words_of(f);
+    inputs.find_map(|seed| match Machine::new(world, seed, given, &words, FUEL).run(f, None) {
         Err(Stop::Ub(what)) if what.contains("undefined") => Some(format!("on input {seed}: {what}")),
         _ => None,
     })
@@ -1707,5 +1760,28 @@ mod tests {
         let w = World::default();
         assert_eq!(differs(&w, &good, &good, 0..4, &mut Ran::default()), None);
         assert!(differs(&w, &good, &wrong, 0..4, &mut Ran::default()).is_some());
+    }
+
+    /// `if x == 0x8000_0000_0000_0123 { 1 } else { 2 }`: nobody guesses that.
+    #[test]
+    fn numbers_of_the_function_are_tried() {
+        let build = |yes: u64| {
+            let mut f = unary(Ty::I64, IntBinOp::Add, 0);
+            let (a, b) = (f.new_val(Ty::I64), f.new_val(Ty::I64));
+            let (then_bb, else_bb) = (f.new_block(), f.new_block());
+            let imm = 1 << 63 | 0x123;
+            f.blocks[0].term =
+                Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: Val(0), imm, then_bb, else_bb };
+            for (b, v, val) in [(then_bb, a, yes), (else_bb, b, 2)] {
+                f.blocks[b.index()].insts.push(Inst::Const { dst: v, ty: Ty::I64, val });
+                f.blocks[b.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v)]);
+            }
+            f
+        };
+        let w = World::default();
+        let mut ran = Ran::default();
+        assert_eq!(differs(&w, &build(1), &build(1), 0..24, &mut ran), None);
+        assert_eq!(ran.blocks, [true; 3]);
+        assert!(differs(&w, &build(1), &build(3), 0..24, &mut Ran::default()).is_some());
     }
 }

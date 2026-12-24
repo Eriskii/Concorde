@@ -75,6 +75,7 @@ fn main() {
         let mut c = Command::new("python3");
         c.arg(root.join(p.script)).args(&p.args).env("PATH", &path);
         c.env("CONCORDE_TEST_OPT", &p.mode).env("CONCORDE_BIN", &concorde);
+        concorde_bench::no_gpu_for_superopt(&mut c, &p.mode);
         if p.x64 {
             c.env("CONCORDE_TEST_TARGET", "x86_64-apple-darwin");
         }

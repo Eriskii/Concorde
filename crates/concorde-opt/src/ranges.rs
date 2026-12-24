@@ -160,7 +160,10 @@ struct Walk<'a> {
 
 /// Removes what the facts decide. Leaves unreachable blocks behind if [`Stats::branches`] is not 0.
 pub fn run(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> Stats {
-    let decides = |t: &Terminator| !matches!(t, Terminator::Jump(_) | Terminator::Ret(_) | Terminator::TailCall { .. });
+    let decides = |t: &Terminator| {
+        use Terminator::{BrICmp, BrICmpImm, BrIf, Switch};
+        matches!(t, BrIf { .. } | BrICmp { .. } | BrICmpImm { .. } | Switch { .. })
+    };
     if !f.blocks.iter().any(|b| decides(&b.term)) {
         return Stats::default();
     }

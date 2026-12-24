@@ -30,9 +30,12 @@ def text(b):
 
 
 def launch_noise(err):
-    """Whether stderr holds nothing but what the OS prints when a process fails at launch under load (macOS's objc
-    runtime: `task_restartable_ranges_register failed ... service not supported`)."""
-    return all("task_restartable_ranges_register" in l for l in text(err).strip().splitlines())
+    """Whether stderr holds nothing but what a process that dies at launch may print: macOS's objc runtime under load
+    (`task_restartable_ranges_register failed ... service not supported`), and Concorde's note that it waits for the GPU
+    lock (a program on this machine injects threads into new processes, which now and then crash in their first
+    milliseconds: `extMods` in the crash report)."""
+    noise = ("task_restartable_ranges_register", "another process holds the GPU lock")
+    return all(any(n in l for n in noise) for l in text(err).strip().splitlines())
 
 
 def died_at_launch(rc, err):

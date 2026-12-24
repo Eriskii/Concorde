@@ -40,6 +40,7 @@ fn round(f: &mut SsaFn) -> bool {
                         Some((dst, Inst::Const { dst, ty, val: 0 }))
                     }
                     Before::Add(ty, x, k) => {
+                        let ty = plain(ty);
                         let dst = f.new_val(ty);
                         Some((dst, Inst::IntBinImm { dst, ty, op: IntBinOp::Add, lhs: x, imm: k }))
                     }
@@ -89,6 +90,11 @@ enum Before {
     Zero(Ty),
     /// The value plus a constant.
     Add(Ty, Val, u64),
+}
+
+/// The type of an addition that has nothing to do with an object: one of type `Ptr` stays inside of it.
+fn plain(ty: Ty) -> Ty {
+    if ty == Ty::Ptr { Ty::I64 } else { ty }
 }
 
 fn simpler(f: &SsaFn, defs: &Defs, inst: &Inst) -> Option<(Inst, Before)> {
@@ -435,6 +441,7 @@ fn join(f: &mut SsaFn, defs: &Defs, preds: &mut [Vec<BlockId>], b: usize) -> boo
         let (add, op, imm) = s.test();
         let mut lhs = x;
         if add != 0 {
+            let ty = plain(ty);
             lhs = f.new_val(ty);
             f.blocks[b].insts.push(Inst::IntBinImm { dst: lhs, ty, op: IntBinOp::Add, lhs: x, imm: add });
         }
@@ -494,7 +501,7 @@ fn split(f: &mut SsaFn, defs: &Defs, b: usize) -> bool {
     let (loop_depth, is_cold) = (f.blocks[b].loop_depth, f.blocks[b].is_cold || f.blocks[not.index()].is_cold);
     let n = &mut f.blocks[new.index()];
     (n.loop_depth, n.is_cold) = (loop_depth, is_cold);
-    let ty = if ty == Ty::Ptr { Ty::I64 } else { ty };
+    let ty = plain(ty);
     n.term = Terminator::BrICmpImm { ty, op: ICmpOp::Eq, lhs: x, imm: 0, then_bb: zero, else_bb: not };
     for p in &mut f.blocks[zero.index()].phis {
         if let Some(&(_, v)) = p.args.iter().find(|a| a.0 == from) {

@@ -516,6 +516,17 @@ impl Gen {
     }
 }
 
+/// Additions that say they stay inside of an object: `PtrIdx`, and those of type `Ptr`. A pass that makes new ones for
+/// anything else breaks tests for null.
+pub fn object_steps(f: &SsaFn) -> usize {
+    let step = |i: &&Inst| match **i {
+        Inst::PtrIdx { .. } | Inst::MAdd { ty: Ty::Ptr, .. } => true,
+        Inst::IntBin { ty, op, .. } | Inst::IntBinImm { ty, op, .. } => ty == Ty::Ptr && op == IntBinOp::Add,
+        _ => false,
+    };
+    f.blocks.iter().flat_map(|b| &b.insts).filter(step).count()
+}
+
 /// Runs both functions with many arguments; what they do must be the same, as far as both run.
 pub fn same(a: &SsaFn, b: &SsaFn, seed: u64) -> Result<(), String> {
     let mut r = Rng(seed);

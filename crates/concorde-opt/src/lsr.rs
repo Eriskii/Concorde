@@ -341,14 +341,17 @@ fn apply(f: &mut SsaFn, plans: Vec<Plan>) {
             let mut out = Vec::new();
             let start = emit(f, &mut out, &g.start, Ty::Ptr);
             let (ptr, next) = (f.new_val(Ty::Ptr), f.new_val(Ty::Ptr));
+            // Plain arithmetic, as in `emit`, not `Inst::address_step`: the last step leads past the object's end, and the
+            // start may lie in front of it.
+            let ty = Ty::I64;
             let step = match g.step.sconst() {
                 Some(s) if s < 0 => {
-                    Inst::IntBinImm { dst: next, ty: Ty::Ptr, op: IntBinOp::Sub, lhs: ptr, imm: s.unsigned_abs() }
+                    Inst::IntBinImm { dst: next, ty, op: IntBinOp::Sub, lhs: ptr, imm: s.unsigned_abs() }
                 }
-                Some(s) => Inst::IntBinImm { dst: next, ty: Ty::Ptr, op: IntBinOp::Add, lhs: ptr, imm: s as u64 },
+                Some(s) => Inst::IntBinImm { dst: next, ty, op: IntBinOp::Add, lhs: ptr, imm: s as u64 },
                 None => {
-                    let rhs = emit(f, &mut out, &g.step, Ty::I64);
-                    Inst::IntBin { dst: next, ty: Ty::Ptr, op: IntBinOp::Add, lhs: ptr, rhs }
+                    let rhs = emit(f, &mut out, &g.step, ty);
+                    Inst::IntBin { dst: next, ty, op: IntBinOp::Add, lhs: ptr, rhs }
                 }
             };
             steps.push((p.latch, step));
@@ -521,6 +524,7 @@ mod tests {
             downs += countdown(&mut g);
             g.verify().unwrap_or_else(|e| panic!("{seed}: {e}\n{}", crate::dump::text(&g)));
             testgen::same(&f, &g, seed).unwrap_or_else(|e| panic!("{seed}: {e}\n{}", crate::dump::text(&g)));
+            assert!(testgen::object_steps(&g) <= testgen::object_steps(&f), "{seed}: {}", crate::dump::text(&g));
             let (a, b) = (stats(&f).0, stats(&g).0);
             assert!(b <= a + 1, "{seed}: {a} {b}\n{}", crate::dump::text(&g));
             less += a as i64 - b as i64;

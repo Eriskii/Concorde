@@ -1087,7 +1087,8 @@ impl<'a> Walk<'a> {
         };
         self.term[node(flag) as usize] = (ZERO, 0);
         let zero = Inst::Const { dst: flag, ty: self.f.val_ty(flag), val: 0 };
-        self.edits.push(Edit::Inst(b, i, Inst::IntBin { dst: v, ty, op, lhs: l, rhs: r }, Some(zero)));
+        let int = if ty == Ty::Ptr { Ty::I64 } else { ty };
+        self.edits.push(Edit::Inst(b, i, Inst::IntBin { dst: v, ty: int, op, lhs: l, rhs: r }, Some(zero)));
         self.binary_of(b, i, v, ty, op, x, y);
     }
 

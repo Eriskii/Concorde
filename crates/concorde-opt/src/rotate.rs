@@ -11,7 +11,7 @@
 //! second and third test of `a.iter().zip(b)`, or the test of an iterator's niche.
 
 use crate::clone::{Cloned, clone_blocks, definitions, redirect, repair};
-use crate::ir::{Block, BlockId, DomTree, Inst, IntBinOp, Phi, SsaFn, Terminator, Val};
+use crate::ir::{Block, BlockId, DomTree, Inst, IntBinOp, Phi, SsaFn, Terminator, Ty, Val};
 use crate::loops::{LoopForest, NONE};
 use crate::sccp::fold_int_bin;
 use crate::scev::Defs;
@@ -98,6 +98,9 @@ fn counter(f: &SsaFn, defs: &Defs, b: usize) -> Option<(usize, Inst)> {
             same && has(f, defs, p, next.dst)
                 && next.args.iter().all(|&(from, y)| arg(p, from).is_some_and(|x| steps(x, y)))
         })?;
+        // (An addition of type `Ptr` stays inside of an object: only if every one of those it stands for did.)
+        let is_step = |v: Val| matches!(defs.inst(f, v), Some(Inst::IntBinImm { .. }));
+        let ty = if ty == Ty::Ptr && !next.args.iter().all(|a| is_step(a.1)) { Ty::I64 } else { ty };
         Some((n, Inst::IntBinImm { dst: next.dst, ty, op, lhs: this.dst, imm }))
     })
 }

@@ -24,7 +24,6 @@ use std::ops::Range;
 
 use crate::ir::*;
 
-/// What the functions of a module refer to, as it was before the first pass.
 /// What passes may take for granted about a parameter because of its Rust type.
 #[derive(Clone, Copy, Default)]
 pub struct Known {
@@ -37,6 +36,7 @@ pub struct Known {
     pub deref: u32,
 }
 
+/// What the functions of a module refer to, as it was before the first pass.
 #[derive(Default)]
 pub struct World {
     pub fns: Vec<Option<SsaFn>>,

@@ -3347,7 +3347,15 @@ fn try_unroll_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
             }
         });
     }
-    let iv_unused_in_body = iv_body_uses == 1 && iv_latch_body_uses == 0;
+    // Another phi of the header may take a value over from phi `p`: the one before or after this iteration's step
+    // (`last = i; i += 1`). It has to be right in every copy then, and a countdown or a part of a sum is not.
+    let taken_over = |p: usize| {
+        let (phi, from_body) = (&hdr_phis_scan[p], |q: &Phi| q.args.iter().find(|a| a.0 == body_bb).map(|a| a.1));
+        let next = from_body(phi);
+        let others = hdr_phis_scan.iter().enumerate().filter(|&(q, _)| q != p);
+        others.filter_map(|(_, q)| from_body(q)).any(|v| v == phi.dst || Some(v) == next)
+    };
+    let iv_unused_in_body = iv_body_uses == 1 && iv_latch_body_uses == 0 && !taken_over(iv_pidx_scan);
 
     let mut split_reds: Vec<SplitRed> = Vec::new();
     let mut affine_steps: Vec<AffineStep> = Vec::new();
@@ -3413,6 +3421,7 @@ fn try_unroll_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
         if let Some(op) = red_op
             && phi_use_cnt == 1
             && latch_use_cnt == 0
+            && !taken_over(pidx)
         {
             let ident = match op {
                 IntBinOp::And => phi.ty.mask_u64(),
@@ -4868,6 +4877,55 @@ mod tests {
         assert!(f.blocks.iter().any(|b| {
             b.insts.iter().filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. })).count() == 4
         }));
+    }
+
+    /// `loop { h = (h ^ last) * K; s = s + h; last = X; j += STEP; i += 1 }`, where `X` is the counter, the sum or `j`,
+    /// after or before the step: the copies of the body need the right one each. (optfuzz seed 50037: no valid SSA, or
+    /// wrong numbers. `j` was right.)
+    #[test]
+    fn unrolled_loops_hand_on_the_counter_and_the_sum() {
+        // (`j` starts anywhere, so it wraps around, up and down.)
+        for (which, step) in (0..6).map(|w| (w, 3)).chain([(4, 3u64.wrapping_neg()), (5, 3u64.wrapping_neg())]) {
+            let mut f = SsaFn::new(0, "hands_on".into());
+            let [b_pre, b_hdr, b_body, b_exit] = [(); 4].map(|_| f.new_block());
+            let [n, seed, zero, iv, h, s, j, last, x, h2, s2, j2, iv2, out] = [(); 14].map(|_| f.new_val(Ty::I64));
+            let ty = Ty::I64;
+            f.params = vec![(AbiReg::Gpr(0), ty, n), (AbiReg::Gpr(1), ty, seed)];
+            let few = f.new_val(ty);
+            f.blocks[b_pre.index()].insts = vec![
+                Inst::Param { dst: n, ty, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: seed, ty, reg: AbiReg::Gpr(1) },
+                Inst::Const { dst: zero, ty, val: 0 },
+                Inst::IntBinImm { dst: few, ty, op: IntBinOp::And, lhs: n, imm: 63 },
+            ];
+            f.blocks[b_pre.index()].term = Terminator::Jump(b_hdr);
+            let phi = |dst: Val, first: Val, next: Val| Phi { dst, ty, args: vec![(b_pre, first), (b_body, next)] };
+            let kept = [iv2, iv, s2, s, j2, j][which];
+            f.blocks[b_hdr.index()].phis =
+                vec![phi(iv, zero, iv2), phi(h, seed, h2), phi(s, zero, s2), phi(j, seed, j2), phi(last, n, kept)];
+            let (then_bb, else_bb) = (b_body, b_exit);
+            f.blocks[b_hdr.index()].term =
+                Terminator::BrICmp { ty, op: ICmpOp::ULt, lhs: iv, rhs: few, then_bb, else_bb };
+            f.blocks[b_body.index()].insts = vec![
+                Inst::IntBin { dst: x, ty, op: IntBinOp::Xor, lhs: h, rhs: last },
+                Inst::IntBinImm { dst: h2, ty, op: IntBinOp::Mul, lhs: x, imm: 0x517c_c1b7_2722_0a95 },
+                Inst::IntBin { dst: s2, ty, op: IntBinOp::Add, lhs: s, rhs: h2 },
+                Inst::IntBinImm { dst: j2, ty, op: IntBinOp::Add, lhs: j, imm: step },
+                Inst::IntBinImm { dst: iv2, ty, op: IntBinOp::Add, lhs: iv, imm: 1 },
+            ];
+            f.blocks[b_body.index()].term = Terminator::Jump(b_hdr);
+            f.blocks[b_exit.index()].insts = vec![Inst::IntBin { dst: out, ty, op: IntBinOp::Add, lhs: h, rhs: last }];
+            f.blocks[b_exit.index()].term =
+                Terminator::Ret(vec![(AbiReg::Gpr(0), ty, out), (AbiReg::Gpr(1), ty, s), (AbiReg::Gpr(2), ty, j)]);
+            f.verify().expect("valid before");
+            let before = f.clone();
+            run(&mut f, &OptConfig::for_mode(3));
+            f.verify().unwrap_or_else(|e| panic!("{which}: {e}"));
+            let muls = |b: &Block| b.insts.iter().filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. })).count();
+            assert!(f.blocks.iter().any(|b| muls(b) > 1), "{which}: several iterations in one");
+            let world = crate::runcheck::World::default();
+            assert_eq!(crate::runcheck::differs(&world, &before, &f, 0..60, &mut Default::default()), None, "{which}");
+        }
     }
 
     #[test]

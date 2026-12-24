@@ -13,6 +13,8 @@
 //!   that breaks a program; `CONCORDE_OPT_TRACE=1` prints the number and the name of each pass on that function.
 //! - `CONCORDE_OPT_NONNULL=trap`: the words lowering marked as never 0 (`SsaFn::nonnull`) are checked when the program
 //!   runs; one that is 0 is a wrong mark and ends it with a load from address 8. `=off`: the marks are ignored.
+//! - `CONCORDE_OPT_SKIP=gvn.thread_jumps,..`: these passes, or steps of passes, do not run. A name none of them has is
+//!   reported at the end. (`lower.*` names are lowering's, `WorkPolicy::without_skipped`.)
 //! - `CONCORDE_OPT_DUMP=1`: with these functions, the IR after every pass that changed it.
 //!
 //! `optfuzz --file F.rs` (crates/concorde-bench) does the searches.
@@ -36,6 +38,8 @@ struct Switches {
     /// `CONCORDE_OPT_FN`.
     fns: Option<(u32, u32)>,
     steps: Option<u32>,
+    /// `CONCORDE_OPT_SKIP`, and whether a pass had the name.
+    skip: Vec<(String, AtomicBool)>,
     /// Passes entered so far, per function id.
     count: Vec<AtomicU32>,
     broken: AtomicUsize,
@@ -51,6 +55,10 @@ static BLOCKS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 /// Function ids at or above this are not counted apart (none of the programs under test come near).
 const MAX_FNS: usize = 1 << 21;
+
+/// What `CONCORDE_OPT_SKIP` turns off by a flag of its own (`OptBisect` in lib.rs).
+const MAIN_PASSES: [&str; 11] =
+    ["mem2reg", "sroa", "sccp", "rodata", "gvn", "mem_opt", "attrs", "loop_opt", "layout", "peep", "sched"];
 
 /// `lo..hi`, `lo..`, `..hi` or one number.
 pub(crate) fn range(s: &str) -> Option<(u32, u32)> {
@@ -72,11 +80,14 @@ fn switches() -> &'static Switches {
             Some((1, 2)) => Some((0, 24)),
             r => r,
         };
-        let any = run.is_some() || verify || trace || dump || fns.is_some() || steps.is_some();
+        let skip = std::env::var("CONCORDE_OPT_SKIP").unwrap_or_default();
+        let skip = skip.split(',').map(str::trim).filter(|n| !n.is_empty() && !n.starts_with("lower."));
+        let skip: Vec<_> = skip.map(|n| (n.to_string(), AtomicBool::new(MAIN_PASSES.contains(&n)))).collect();
+        let any = run.is_some() || verify || trace || dump || fns.is_some() || steps.is_some() || !skip.is_empty();
         let n = if any { MAX_FNS } else { 0 };
         let count = (0..n).map(|_| AtomicU32::new(0)).collect();
         let said = (0..if run.is_some() { MAX_FNS } else { 0 }).map(|_| AtomicBool::new(false)).collect();
-        Switches { any, verify, run, trace, dump, fns, steps, count, broken: AtomicUsize::new(0), said }
+        Switches { any, verify, run, trace, dump, fns, steps, skip, count, broken: AtomicUsize::new(0), said }
     })
 }
 
@@ -114,10 +125,15 @@ fn last(s: &Switches, id: u32) -> bool {
     s.fns.is_none_or(|(_, hi)| hi == id + 1)
 }
 
+/// Whether `CONCORDE_OPT_SKIP` names this pass.
+fn skipped(s: &Switches, name: &str) -> bool {
+    s.skip.iter().any(|(n, met)| n == name && (met.load(Ordering::Relaxed) || !met.swap(true, Ordering::Relaxed)))
+}
+
 /// Counts a pass on function `id`; false if a switch turns it off.
 fn enter(s: &Switches, id: u32, name: &str, f: &str) -> bool {
     let n = s.count.get(id as usize).map_or(0, |c| c.fetch_add(1, Ordering::Relaxed)) + 1;
-    let run = named(s, id) && (!last(s, id) || s.steps.is_none_or(|steps| n <= steps));
+    let run = named(s, id) && (!last(s, id) || s.steps.is_none_or(|steps| n <= steps)) && !skipped(s, name);
     if s.trace && last(s, id) {
         eprintln!("[opt] fn {id} step {n} {name} {f}{}", if run { "" } else { " (off)" });
     }
@@ -211,6 +227,9 @@ fn as_lifted(s: &Switches, f: &SsaFn, by: &str) {
 pub(crate) fn finish(fns: &[Option<SsaFn>]) {
     static SAID: AtomicBool = AtomicBool::new(false);
     let s = switches();
+    for (name, _) in s.skip.iter().filter(|(_, met)| !met.load(Ordering::Relaxed)) {
+        eprintln!("[opt] CONCORDE_OPT_SKIP: no pass called `{name}` ran");
+    }
     if s.run.is_some() {
         shared_pool().for_each_claimed(fns.len(), 8, |i| {
             if let Some(f) = &fns[i] {

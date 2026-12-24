@@ -4,7 +4,7 @@
 //! A step is one turn of any loop: an input read, an instruction evaluated (as many steps as its lanes are looped over),
 //! a comparison, an instruction moved. The formulas here are the ones the shader charges by; [`Fuel`] is its counter,
 //! and the CPU versions of the kernels run on it, so that they stop where the kernels stop.
-use concorde_gpu::safety;
+use concorde_gpu::{chip, safety};
 
 use crate::gpu_eval::{GpuCand, GpuStokeParams, GpuSuperCand, GpuSuperVecs, GpuVecs};
 use crate::gpu_run::Kernel;
@@ -25,41 +25,101 @@ pub const SHARE: u32 = 2;
 /// plain fills (`tests/kernels.rs`, `clock`).
 pub const DELAY_MS: f64 = 12.0;
 
-/// What the longest thread may take, in ms. 32 threads run in step, and when each has another instruction the
-/// evaluator's `switch` takes their cases one after the other, so a step costs more than in the branchy class (500 ns).
-/// Measured on an M5 Pro with different programs of the slowest instructions side by side (`tests/kernels.rs`, `alone`
-/// and `clock_differ`): up to 1.7 us in `superopt_eval_batch`, 4.4 us in the others, 0.09 us for a turn over lanes. At
-/// most two thirds of the charge may be used, and nothing below 8.5 us is charged for the large `switch` without a
-/// measurement that shows it.
-fn thread_ms(k: Kernel, cap: u32) -> f64 {
-    let ns = match k {
-        Kernel::Batch => cap as f64 * 2500.0,
-        Kernel::Mutate => cap as f64 * 8500.0,
-        _ => cap.min(WHOLE) as f64 * 8500.0 + cap.saturating_sub(WHOLE) as f64 * 200.0,
-    };
-    ns / 1e6
+/// Threads that run in step.
+const SIMD: usize = 32;
+
+/// The GPU as far as the time of a command buffer depends on it.
+#[derive(Clone, Copy, Debug)]
+struct Gpu {
+    cores: usize,
+    /// How much longer a step takes than on the GPU the prices were measured on.
+    slower: f64,
 }
 
-/// The worst case of a command buffer's work in ms: its longest thread, and then all steps at the branchy class's
-/// throughput.
-pub fn work_ms(k: Kernel, cap: u32, pool: u32) -> f64 {
-    thread_ms(k, cap) + safety::branchy_buffer_ms(&[], 0, pool as u64)
+fn this_gpu() -> Gpu {
+    Gpu { cores: chip::cores() as usize, slower: chip::slower() }
+}
+
+/// What a step takes on a core, in ns: `lone` if one SIMD group is there, and `share` more for every one the core gets.
+#[derive(Clone, Copy, Debug)]
+struct Price {
+    lone: f64,
+    share: f64,
+}
+
+/// The steps of a thread and of a turn of a loop over lanes. A step costs most when 32 threads each have another
+/// instruction: the evaluator's `switch` takes their cases one after the other. `share` is the least that a measurement
+/// with such programs proves, its time divided by the SIMD groups a core had, as if they had filled the core
+/// (docs/GPU-SAFETY.md).
+fn price(k: Kernel) -> Price {
+    match k {
+        Kernel::Batch => Price { lone: 1700.0, share: 52.0 },
+        Kernel::Mutate => Price { lone: 4800.0, share: 680.0 },
+        _ => Price { lone: 4800.0, share: 430.0 },
+    }
+}
+
+const LANE: Price = Price { lone: 100.0, share: 45.0 };
+
+/// What is charged over the prices: the medians of one size of command buffer differ by up to 8 %.
+const MARGIN: f64 = 1.1;
+
+impl Gpu {
+    /// The time (ns) of a thread of `cap` steps by the prices: with no other SIMD group on its core, and what each one
+    /// that the core gets adds.
+    fn thread_ns(self, k: Kernel, cap: u32) -> Price {
+        let lanes = if matches!(k, Kernel::Batch | Kernel::Mutate) { 0 } else { cap.saturating_sub(WHOLE) };
+        let (whole, lanes, step) = ((cap - lanes) as f64, lanes as f64, price(k));
+        let all = MARGIN * self.slower;
+        Price {
+            lone: (whole * step.lone + lanes * LANE.lone) * all,
+            share: (whole * step.share + lanes * LANE.share) * all,
+        }
+    }
+
+    /// The most SIMD groups a core gets of `threads`: threadgroups go to the cores in turn.
+    fn on_a_core(self, k: Kernel, threads: usize) -> usize {
+        if threads <= k.group() {
+            threads.div_ceil(SIMD)
+        } else {
+            threads.div_ceil(k.group()).div_ceil(self.cores) * (k.group() / SIMD)
+        }
+    }
+
+    fn work_ms(self, k: Kernel, cap: u32, threads: usize) -> f64 {
+        let t = self.thread_ns(k, cap);
+        (t.lone + t.share * self.on_a_core(k, threads) as f64) / 1e6
+    }
+
+    fn room(self, k: Kernel, cap: u32) -> usize {
+        let t = self.thread_ns(k, cap.max(1));
+        let on_a_core = (((MS - DELAY_MS) * 1e6 - t.lone) / t.share).max(0.0) as usize;
+        let groups = on_a_core / (k.group() / SIMD);
+        let threads = if groups > 0 { groups * self.cores * k.group() } else { on_a_core * SIMD };
+        // (The pool of all their steps has to be one.)
+        threads.min((safety::POOL_MAX - 1) as usize / cap.max(1) as usize)
+    }
+}
+
+/// The worst case of a command buffer's work in ms: every thread as long as the longest may be. So it does not matter
+/// which core gets which, and how the steps are spread.
+pub fn work_ms(k: Kernel, cap: u32, threads: usize) -> f64 {
+    this_gpu().work_ms(k, cap, threads)
 }
 
 /// The worst case of a command buffer in ms: its work, and the delay.
-pub fn ms(k: Kernel, cap: u32, pool: u32) -> f64 {
-    DELAY_MS + work_ms(k, cap, pool)
+pub fn ms(k: Kernel, cap: u32, threads: usize) -> f64 {
+    DELAY_MS + work_ms(k, cap, threads)
 }
 
-/// The steps all threads of a command buffer may take together when one of them may take `cap`.
-pub fn room(k: Kernel, cap: u32) -> u64 {
-    let steps_per_ms = 1.0 / safety::branchy_buffer_ms(&[], 0, 1);
-    (((MS - ms(k, cap, 0)) * steps_per_ms).max(0.0) as u64).min(safety::POOL_MAX - 1)
+/// The most threads of a command buffer in which one may take `cap` steps.
+pub fn room(k: Kernel, cap: u32) -> usize {
+    this_gpu().room(k, cap)
 }
 
 /// Fails if the command buffer could take longer than the target.
-pub fn check(k: Kernel, cap: u32, pool: u32) -> Result<(), String> {
-    safety::check_budget(k.name(), ms(k, cap, pool))
+pub fn check(k: Kernel, cap: u32, threads: usize) -> Result<(), String> {
+    safety::check_budget(k.name(), ms(k, cap, threads))
 }
 
 /// The steps of evaluating the instruction `op` (`so_weight`).
@@ -101,7 +161,7 @@ pub fn split(k: Kernel, need: impl IntoIterator<Item = u32>, most: usize) -> Vec
     for n in need {
         if let Some(p) = out.last_mut()
             && p.threads < most
-            && p.pool as u64 + n as u64 <= room(k, p.cap.max(n))
+            && p.threads < room(k, p.cap.max(n))
         {
             *p = Part { threads: p.threads + 1, cap: p.cap.max(n), pool: p.pool + n };
         } else {
@@ -159,6 +219,11 @@ impl<'a> Fuel<'a> {
 mod tests {
     use super::*;
 
+    /// The GPU the prices were measured on (M5 Pro), and the one that counts if the machine does not say.
+    const MEASURED: Gpu = Gpu { cores: chip::CORES_MEASURED as usize, slower: 1.0 };
+    const LEAST: Gpu =
+        Gpu { cores: chip::CORES_LEAST as usize, slower: chip::MHZ_MEASURED as f64 / chip::MHZ_LEAST as f64 };
+
     /// The most a thread can cost in any kernel, and that every such command buffer fits.
     #[test]
     fn worst_cases_fit() {
@@ -175,9 +240,42 @@ mod tests {
         }
         let caps = [batch_steps(&c, &v).1, super_steps(&s, &scalar).1, super_steps(&s, &vector).1, mutate];
         assert_eq!(caps, [841, WHOLE, 25177, 2858]);
-        for (cap, k) in caps.into_iter().zip([Kernel::Batch, Kernel::Super, Kernel::Print, Kernel::Mutate]) {
-            assert!(check(k, cap, room(k, cap) as u32).is_ok() && room(k, cap) > 12_000_000, "{cap}");
-            assert!(check(k, cap, room(k, cap) as u32 + 2_000_000).is_err());
+        for gpu in [MEASURED, LEAST] {
+            for (cap, k) in caps.into_iter().zip([Kernel::Batch, Kernel::Super, Kernel::Print, Kernel::Mutate]) {
+                for cap in [cap, cap / 2, 100, 1] {
+                    let n = gpu.room(k, cap);
+                    assert!(n >= SIMD && gpu.work_ms(k, cap, n) <= MS - DELAY_MS, "{k:?} {cap}");
+                    let full = n as u64 * cap as u64 + cap as u64 >= safety::POOL_MAX;
+                    assert!(full || gpu.work_ms(k, cap, n + 1) > MS - DELAY_MS, "{k:?} {cap}");
+                }
+            }
+        }
+        // (What the search sends: docs/GPU-SAFETY.md.)
+        let rooms = [(Kernel::Mutate, 2306), (Kernel::Mutate, 2858), (Kernel::Score, 2137), (Kernel::Score, 553)]
+            .map(|(k, cap)| MEASURED.room(k, cap));
+        assert_eq!(rooms, [7_680, 5_120, 15_360, 81_920]);
+    }
+
+    /// No command buffer with different programs side by side took longer than its price without the margin
+    /// (docs/GPU-SAFETY.md, "What a step costs" and "Fuller cores"): threads, steps of the longest, ms at the GPU's slow
+    /// clock (the last two lines ran at the fast one and stand here with twice their time).
+    #[test]
+    fn the_prices_hold_for_what_was_measured() {
+        let rows = [
+            (Kernel::Batch, &[(1024, 201, 0.33), (1024, 777, 1.06), (2744, 777, 0.67), (11_481, 777, 1.23)][..]),
+            (Kernel::Batch, &[(26_371, 777, 2.08), (45_711, 777, 3.06), (61_500, 777, 3.86)]),
+            (Kernel::Score, &[(2280, 322, 1.43), (1084, 883, 4.20), (1217, 1741, 7.60), (4429, 2137, 9.33)]),
+            (Kernel::Score, &[(8483, 2137, 12.01), (17_641, 2137, 12.84), (1381, 25_177, 2.4)]),
+            (Kernel::Mutate, &[(1024, 320, 1.51), (1024, 866, 3.58), (1024, 1732, 7.06), (1248, 2824, 11.82)]),
+            (Kernel::Mutate, &[(4279, 2824, 12.85), (3726, 5716, 13.93)]),
+            (Kernel::Mutate, &[(7680, 376, 2.54), (10_240, 376, 3.08), (12_800, 376, 4.00), (15_360, 376, 4.80)]),
+            (Kernel::Score, &[(5120, 421, 1.78), (10_240, 421, 2.58), (15_360, 421, 3.96)]),
+        ];
+        for (k, of) in rows {
+            for &(threads, cap, ms) in of {
+                let price = MEASURED.work_ms(k, cap, threads) / MARGIN;
+                assert!(ms <= price, "{k:?} {threads} x {cap}: {ms} ms, charged {price:.2}");
+            }
         }
     }
 
@@ -188,7 +286,7 @@ mod tests {
         assert_eq!(parts.iter().map(|p| p.threads).sum::<usize>(), 20_000);
         let mut at = 0;
         for p in &parts {
-            assert!(p.threads <= 5_000 && check(Kernel::Score, p.cap, p.pool).is_ok());
+            assert!(p.threads <= 5_000 && check(Kernel::Score, p.cap, p.threads).is_ok());
             let all: Vec<u32> = (at..at + p.threads as u32).map(need).collect();
             assert_eq!((p.cap, p.pool), (*all.iter().max().unwrap(), all.iter().sum()));
             at += p.threads as u32;

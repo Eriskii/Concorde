@@ -5,8 +5,9 @@
 //! anyone looks at the queue ([`Session::pump`]). Every command buffer holds one dispatch and is refused unless its worst
 //! case is under the target (`bound::check`).
 //!
-//! A batch whose threads ran out of fuel is an error, except for the mutations: their steps are not known beforehand, so
-//! such a batch is done again in parts that cannot run out, with the same result.
+//! A batch of programs has as many threads as one command buffer may have (`bound::split`). A batch of mutations keeps
+//! its slot for as many command buffers as it needs, one after the other: a thread's number decides what it does and
+//! where it writes, so they leave what one would. Threads that run out of fuel are an error.
 //!
 //! The same queue can run the CPU versions of the kernels instead ([`Session::twin`]): on every program the search meets,
 //! what the threads take is measured without a GPU (`CONCORDE_SUPEROPT_TWIN=1`).
@@ -73,7 +74,8 @@ impl Kernel {
         SPEC.kernels[self as usize]
     }
 
-    fn group(self) -> usize {
+    /// Threads of a threadgroup.
+    pub fn group(self) -> usize {
         // (The mutations keep their programs in threadgroup memory, 128 of them.)
         if self == Kernel::Mutate { 128 } else { 256 }
     }
@@ -97,8 +99,10 @@ pub struct Job<'a> {
     pub params: &'a [u8],
     /// Bytes the kernel writes.
     pub out: usize,
+    /// More than one command buffer may have only for the mutations.
     pub threads: usize,
     pub cap: u32,
+    /// The most steps the threads of a command buffer may take together.
     pub pool: u32,
 }
 
@@ -133,12 +137,42 @@ pub struct Slot {
     pub fuel: GpuBuffer<u32>,
     id: u64,
     kernel: Kernel,
+    /// The threads of the command buffer that waits or runs, and those that come after it.
     pub threads: usize,
+    left: usize,
     pub cap: u32,
     pool: u32,
+    most_pool: u32,
     /// Its time on the GPU.
     pub ms: f64,
     state: State,
+}
+
+impl Slot {
+    /// Puts as many of the threads that are left into a command buffer as may be there at once.
+    fn fill(&mut self) {
+        let threads = if self.kernel == Kernel::Mutate {
+            // (One thread that is too much for a command buffer: `bound::check` refuses it.)
+            let n = self.left.min(bound::room(self.kernel, self.cap).max(1));
+            view_mut::<GpuStokeParams>(&mut self.params, 1)[0].n_cands = n as u32;
+            n
+        } else {
+            self.left
+        };
+        let all = u32::try_from(threads as u64 * self.cap as u64).unwrap_or(u32::MAX);
+        (self.threads, self.left, self.pool) = (threads, self.left - threads, self.most_pool.min(all));
+        self.state = State::Queued;
+    }
+
+    /// What comes after a command buffer that ended with `r`: the next threads of its batch, or the batch's end.
+    fn go_on(&mut self, r: Result<(), String>) {
+        if r.is_err() || self.left == 0 {
+            self.state = State::Done(r);
+        } else {
+            view_mut::<GpuStokeParams>(&mut self.params, 1)[0].base += self.threads as u32;
+            self.fill();
+        }
+    }
 }
 
 enum State {
@@ -198,9 +232,7 @@ pub struct Use {
     pub longest: f64,
     /// The largest part of its worst case a command buffer took, of those whose work may take [`LARGE`] or more.
     pub part: f64,
-    /// Batches done again because their pool was empty.
-    pub again: u64,
-    /// Batches the CPU did because there was no place on the GPU.
+    /// Command buffers' work the CPU did because there was no place on the GPU.
     pub cpu: u64,
 }
 
@@ -266,7 +298,9 @@ impl Session {
 
     /// Puts a batch into the queue; `None` when all slots are taken.
     pub fn submit(&mut self, job: &Job, n_cands: usize) -> Result<Option<Ticket>, String> {
-        bound::check(job.kernel, job.cap, job.pool)?;
+        if job.kernel != Kernel::Mutate {
+            bound::check(job.kernel, job.cap, job.threads)?;
+        }
         self.pump();
         if let Some(why) = &self.stop {
             return Err(why.clone());
@@ -285,8 +319,10 @@ impl Session {
                     id: 0,
                     kernel: job.kernel,
                     threads: 0,
+                    left: 0,
                     cap: 0,
                     pool: 0,
+                    most_pool: 0,
                     ms: 0.0,
                     state: State::Free,
                 });
@@ -308,8 +344,9 @@ impl Session {
             // (A thread writes only what it finds.)
             view_mut::<u8>(&mut s.out, job.out).fill(0);
         }
-        (s.kernel, s.threads, s.cap, s.pool) = (job.kernel, job.threads, job.cap, job.pool);
-        (s.id, s.state) = (self.next, State::Queued);
+        (s.kernel, s.left, s.cap, s.most_pool, s.ms) = (job.kernel, job.threads, job.cap, job.pool, 0.0);
+        s.fill();
+        s.id = self.next;
         self.next += 1;
         let ticket = Ticket { id: s.id, slot, n_cands };
         self.pump();
@@ -327,12 +364,12 @@ impl Session {
         // later one would fit beside what is running.)
         while let Some(i) = self.oldest(|s| matches!(s, State::Queued)) {
             let s = &self.slots[i];
-            let work = bound::work_ms(s.kernel, s.cap, s.pool);
+            let work = bound::work_ms(s.kernel, s.cap, s.threads);
             let place = if self.twin { None } else { self.place(work) };
             if place.is_none() && !self.twin {
                 break;
             }
-            self.slots[i].state = self.start(i, place);
+            self.start(i, place);
             if !self.twin {
                 // The lock goes back when the last batch that is on the GPU ends, whatever this process does then.
                 concorde_gpu::release_lock_when_idle();
@@ -371,19 +408,20 @@ impl Session {
     }
 
     /// Commits slot `i`'s dispatch, or runs the CPU version if it has no place on the GPU.
-    fn start(&mut self, i: usize, place: Option<(Place, Beside)>) -> State {
+    fn start(&mut self, i: usize, place: Option<(Place, Beside)>) {
         let s = &mut self.slots[i];
         s.fuel.as_mut_slice().copy_from_slice(&[s.pool, 0]);
         let Some((place, beside)) = place else {
             let most = &mut self.most[s.kernel as usize];
             *most = gpu_eval::twin(s.kernel, s).max(*most);
-            return State::Done(self.account(i, 0.0));
+            let r = self.account(i, 0.0);
+            return self.slots[i].go_on(r);
         };
-        if let Some(why) = &self.stop {
-            return State::Done(Err(why.clone()));
-        }
         let commit = || {
-            bound::check(s.kernel, s.cap, s.pool)?;
+            if let Some(why) = &self.stop {
+                return Err(why.clone());
+            }
+            bound::check(s.kernel, s.cap, s.threads)?;
             let batch = self.ctx.begin_batch()?;
             batch.bind_pipeline(self.ctx.pipeline(s.kernel.name()));
             for (at, buf) in [&s.input, &s.vecs, &s.out].into_iter().enumerate() {
@@ -395,31 +433,32 @@ impl Session {
             batch.dispatch_threads(s.threads, s.kernel.group());
             Ok(batch.commit_queued(place, || {}))
         };
-        match commit() {
+        let state = match commit() {
             Ok(p) => State::Running(p, beside),
             Err(e) => State::Done(Err(e)),
-        }
+        };
+        self.slots[i].state = state;
     }
 
-    /// Waits for the batch in slot `i` if it is on the GPU.
+    /// Waits for the command buffer of slot `i` if it is on the GPU.
     fn finish(&mut self, i: usize) {
-        let state = std::mem::replace(&mut self.slots[i].state, State::Free);
-        self.slots[i].state = match state {
+        match std::mem::replace(&mut self.slots[i].state, State::Free) {
             State::Running(p, beside) => {
                 let end = p.wait();
                 drop(beside);
-                State::Done(end.and_then(|ms| self.account(i, ms)))
+                let r = end.and_then(|ms| self.account(i, ms));
+                self.slots[i].go_on(r);
             }
-            other => other,
-        };
+            other => self.slots[i].state = other,
+        }
     }
 
     /// Notes what the command buffer took; an error if threads ran out of fuel.
     fn account(&mut self, i: usize, ms: f64) -> Result<(), String> {
         let s = &mut self.slots[i];
-        s.ms = ms;
+        s.ms += ms;
         let [pool, dry] = [s.fuel.as_slice()[0], s.fuel.as_slice()[1]];
-        let (worst, work) = (bound::ms(s.kernel, s.cap, s.pool), bound::work_ms(s.kernel, s.cap, s.pool));
+        let (worst, work) = (bound::ms(s.kernel, s.cap, s.threads), bound::work_ms(s.kernel, s.cap, s.threads));
         let u = &mut self.used[s.kernel as usize];
         u.buffers += 1;
         u.threads += s.threads as u64;
@@ -457,12 +496,7 @@ impl Session {
         if self.slots.get(t.slot).is_none_or(|s| s.id != t.id || matches!(s.state, State::Free)) {
             return Err("no such batch".to_string());
         }
-        let mut end = self.wait(t.slot);
-        let s = &self.slots[t.slot];
-        if end.is_err() && self.stop.is_none() && s.kernel == Kernel::Mutate && s.fuel.as_slice()[1] > 0 {
-            end = self.again(t.slot);
-        }
-        let r = end.map(|()| read(&self.slots[t.slot]));
+        let r = self.wait(t.slot).map(|()| read(&self.slots[t.slot]));
         self.pump();
         r
     }
@@ -470,7 +504,8 @@ impl Session {
     /// Waits until slot `i` is done and frees it (its buffers stay as they are until the next `submit`): the batches on
     /// the GPU end one by one and make room for it. If other sessions keep the places for long, the CPU does it.
     fn wait(&mut self, i: usize) -> Result<(), String> {
-        let start = Instant::now();
+        // (Since when nothing has moved.)
+        let mut start = Instant::now();
         loop {
             match std::mem::replace(&mut self.slots[i].state, State::Free) {
                 State::Done(end) => return end,
@@ -479,6 +514,7 @@ impl Session {
             }
             if let Some(oldest) = self.oldest(|s| matches!(s, State::Running(..))) {
                 self.finish(oldest);
+                start = Instant::now();
             } else if self.kept_out {
                 if !concorde_gpu::wait_for_lock(self.until) {
                     self.slots[i].state = State::Free;
@@ -486,37 +522,17 @@ impl Session {
                 }
                 self.pump();
                 concorde_gpu::release_lock_when_idle();
+                start = Instant::now();
                 continue;
             } else if start.elapsed() > PATIENCE {
                 self.used[self.slots[i].kernel as usize].cpu += 1;
-                self.slots[i].state = self.start(i, None);
+                self.start(i, None);
                 continue;
             } else {
                 std::thread::sleep(Duration::from_micros(200));
             }
             self.pump();
         }
-    }
-
-    /// The mutations of slot `i` once more, in parts whose threads all have their most steps in the pool.
-    fn again(&mut self, i: usize) -> Result<(), String> {
-        self.used[Kernel::Mutate as usize].again += 1;
-        let (threads, cap) = (self.slots[i].threads, self.slots[i].cap);
-        let part = (bound::room(Kernel::Mutate, cap) / cap as u64).max(1) as usize;
-        let first = view::<GpuStokeParams>(&self.slots[i].params, 1)[0].base;
-        let mut at = 0;
-        while at < threads {
-            let n = part.min(threads - at);
-            let s = &mut self.slots[i];
-            let p = &mut view_mut::<GpuStokeParams>(&mut s.params, 1)[0];
-            (p.base, p.n_cands) = (first + at as u32, n as u32);
-            (s.threads, s.pool) = (n, n as u32 * cap);
-            (s.id, s.state) = (self.next, State::Queued);
-            self.next += 1;
-            self.wait(i)?;
-            at += n;
-        }
-        Ok(())
     }
 
     /// How many of the session's batches are on the GPU.
@@ -532,8 +548,7 @@ impl Session {
             if u.buffers > 0 {
                 out += &format!(
                     "{}{}: {} buffers, {} threads, {:.1} steps a thread (most {most}), {:.1}M a buffer, worst case {:.1} \
-                     ms, {:.2} ms a buffer (longest {:.2}, large ones at most {:.0} % of the worst case), {} done again, {} by \
-                     the CPU\n",
+                     ms, {:.2} ms a buffer (longest {:.2}, large ones at most {:.0} % of the worst case), {} by the CPU\n",
                     k.name(),
                     if self.twin { " (CPU)" } else { "" },
                     u.buffers,
@@ -544,7 +559,6 @@ impl Session {
                     u.ms / u.buffers as f64,
                     u.longest,
                     u.part * 100.0,
-                    u.again,
                     u.cpu,
                 );
             }

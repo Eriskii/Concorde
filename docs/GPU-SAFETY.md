@@ -330,12 +330,12 @@ reviewed again: then the kernels run only with `CONCORDE_SUPEROPT_GPU=1` (the cr
 their CPU versions in `gpu_eval.rs` do the work, with the same results.
 Every command buffer holds one dispatch.
 
-| kernel | loops, all charged before they turn | most steps of a thread | threads |
+| kernel | loops, all charged before they turn | most steps of a thread | threads then (M5 Pro) |
 | --- | --- | --- | --- |
-| `superopt_eval_batch` | 8 instructions read, 64 vectors x (4 inputs + 8 instructions + 1) | 841 | at most 262,144 |
-| `superopt_eval_super`, `superopt_fingerprint_super`, `superopt_score_super_batch` | 24 instructions read, 64 vectors x (8 inputs + 24 instructions + 1) | 2,137 | at most 262,144 |
-| the same on 128-bit vectors | an instruction with a loop over lanes counts its turns: 16 (bytes) or 8 (halves, the byte sum) | 25,177 | at most 262,144 |
-| `superopt_stoke_mutate_score` | 2 trials x (the seed copied, 3 mutations that move every instruction, 64 vectors x (inputs + instructions + 1), the comparison with the seed) | 2,858 | at most 98,304 |
+| `superopt_eval_batch` | 8 instructions read, 64 vectors x (4 inputs + 8 instructions + 1) | 841 | 262,144, never more |
+| `superopt_eval_super`, `superopt_fingerprint_super`, `superopt_score_super_batch` | 24 instructions read, 64 vectors x (8 inputs + 24 instructions + 1) | 2,137 | 15,360 |
+| the same on 128-bit vectors | an instruction with a loop over lanes counts its turns: 16 (bytes) or 8 (halves, the byte sum) | 25,177 | 5,120 |
+| `superopt_stoke_mutate_score` | 2 trials x (the seed copied, 3 mutations that move every instruction, 64 vectors x (inputs + instructions + 1), the comparison with the seed) | 2,858 | 5,120 |
 
 A batch of mutations asks for up to 4 trials of each program number. A thread does at most `bound::SHARE` (2) of them and
 the thread next to it the others, because the longest thread bounds the command buffer. Every trial has random numbers of
@@ -345,19 +345,45 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   evaluating kernel knows its steps when it has read its program: it prepays all of them with one atomic (two for
   vectors), and the host's pool is the exact sum of what the threads need (`bound::super_steps`, the same formula), so a
   drained pool there is a bug. A thread that finds the pool empty leaves before its first loop. The mutations pay as
-  they go, in runs of 64 to 512.
-- **Status word.** `fuel[1]` counts the threads that ran out. An evaluating batch is then an error, the session ends and
-  the CPU version does the work. A batch of mutations is done again in parts whose threads all have their most steps in
-  the pool; a trial's number decides its mutations, so the parts find what the whole would have. A thread writes one
-  word for each of its trials at its own place and nothing else, so what is kept does not depend on the order in which
-  threads run; the host makes the programs of the hits it keeps again from their numbers.
-- **Time.** `bound::ms` = 12 ms for the delay any command buffer can meet (`bound::DELAY_MS`, measured below) + the
-  longest thread + all steps at the branchy class's throughput; `bound::split` cuts a batch into command buffers under
-  49 ms, and `gpu_run.rs` checks each again before its commit. The longest thread is charged more than the branchy
-  class's 500 ns a step: 32 threads run in step, and when each has another instruction the `switch` takes their cases one
-  after the other. Charged are 2.5 us a step in `superopt_eval_batch`, 8.5 us in the others and 0.2 us for a turn over
-  lanes; a measurement with different programs of the slowest instructions side by side has to stay below two thirds of
-  that (below).
+  they go, in runs of 64 to 512, from a pool with the most steps of every thread.
+- **Status word.** `fuel[1]` counts the threads that ran out. A batch with one is an error, the session ends and the CPU
+  version does the work.
+- **Parts.** A batch of mutations (up to 49,152 program numbers, 98,304 threads) takes as many command buffers as it needs,
+  one after the other. A thread's number decides its mutations, and it writes one word for each of its trials at its own
+  place and nothing else, so the parts leave what the whole would, in any order; the host makes the programs of the hits
+  it keeps again from their numbers.
+- **Time.** `bound::ms` = 12 ms for the delay any command buffer can meet (`bound::DELAY_MS`, measured below) +
+  *longest thread* x (*L* + *n* x *t*) x 1.1 x the clock factor (`chip::slower`). *n* is the most SIMD groups of 32
+  threads a core gets: the threadgroups divided by the cores (`chip::cores`), rounded up, times the SIMD groups of one.
+  *L* is what a step takes when its SIMD group is alone on the core, *t* what each group of the core adds. Every thread is
+  charged as if it were the longest, so it does not matter which core gets which, nor how the steps are spread.
+  `bound::room` turns that around: the most threads that stay under 49 ms. `bound::split` cuts a batch by it, and
+  `gpu_run.rs` checks each command buffer again before its commit.
+
+  | ns a step | *L* | *t* | full core (*n* = 24), with the 10 % |
+  | --- | --- | --- | --- |
+  | `superopt_eval_batch` | 1,700 | 52 | 3,243 |
+  | the three that evaluate a `GpuSuperCand` | 4,800 | 430 | 16,632 |
+  | their turns of a loop over lanes | 100 | 45 | 1,298 |
+  | `superopt_stoke_mutate_score` | 4,800 | 680 | 23,232 |
+
+  Why this is an upper bound: *t* is the time of a measured row divided by the SIMD groups a core had in it, as if they had
+  filled it. So it contains whatever limits how many groups a core runs at a time: registers, threadgroup memory (16 KB
+  for 128 threads of the mutations), or the machine's 24. Groups that fill the core again and again cost *n* x *t*
+  together, and a last round that does not fill it at most *L* more. This rests on two things: the threadgroups are spread
+  evenly over the cores at the start, and a fuller core does not need more time per group than the row that *t* comes from.
+  Rows with up to 24 groups a core confirm the second ("Fuller cores" below). The prices are those of the slower of the two
+  clocks the GPU was seen to run at.
+  Until 2026-12-24 the bound was the longest thread + all steps at the throughput of the whole GPU. That is none when the
+  long threads share a core or come one block of 480 SIMD groups after the other: the command buffers of the mutations could
+  have taken over 100 ms by it (they took 9.60 ms at most).
+
+  | command buffer on 20 cores | steps of the longest | threads | work | with the delay |
+  | --- | --- | --- | --- | --- |
+  | mutations of up to 12 instructions, 4 inputs | 2,306 | 7,680 | 32.9 ms | 44.9 ms |
+  | mutations of up to 16 instructions | 2,858 | 5,120 | 32.2 ms | 44.2 ms |
+  | scores of 24 instructions, 64 vectors | 2,137 | 15,360 | 35.5 ms | 47.5 ms |
+  | scores of 24 instructions, 16 vectors | 553 | 81,920 | 36.4 ms | 48.4 ms |
 - **In flight.** At most `MAX_IN_FLIGHT` (2) command buffers with `commit_notify` in the process, and none beside the
   front end's or code generation's (the guard's turns); other batches wait on the host, at most 8 a session. Two that run
   side by side share the machine, and each one's time can hold the other's work, so a second one goes out only if the
@@ -375,7 +401,8 @@ its own (from its number `4 id + trial`), so what is found does not depend on ho
   ms of work on (`gpu_run::too_long`), ends the session. Nothing more goes to the GPU, and the CPU versions do the rest.
 
 Each kernel alone on the GPU, one command buffer at a time (`tests/kernels.rs`, `alone`; M5 Pro, median of 5, the longest
-in brackets; measured when a command buffer held up to 49 ms of calculated work, 37 today, and a thread did all 4 trials):
+in brackets; measured with the old bound and its larger command buffers, "calculated work" in this section is that one's, and
+a thread did all 4 trials):
 
 | kernel | programs | threads | steps | measured | calculated work |
 | --- | --- | --- | --- | --- | --- |
@@ -423,7 +450,8 @@ ms + 0.21 to 0.36 ns a step of all threads for `superopt_eval_batch` (charged 1.
 command buffer changes a median by at most 12 %. Longer command buffers met the delay more often, so a full one may meet
 it more than once: of the full ones measured above, none took over 13.95 ms.
 
-**What a step costs.** The same with 64 different programs of the slowest instructions, so that threads side by side differ
+**What a step costs.** (*L* and *t* are from these rows; `bound.rs` holds its formula against each of them in a test.)
+The same with 64 different programs of the slowest instructions, so that threads side by side differ
 as much as they can (`clock_differ`; every row a process of its own; load 30 to 48): 20 times one command buffer alone after
 a pause of 0.1 s, then 20 times two at once, of which the longer one counts. "Charged" is the calculated work of the steps
 really taken (for two at once: the longest thread and the steps of both).
@@ -452,12 +480,32 @@ The largest part of a charge that was used is 49 %. Two at once take hardly long
 longest thread decides, not the number of steps. In the kernels with the large `switch` it takes 4.1 to 4.8 us a step after
 a pause (at least 1,024 threads, up to 3.3M steps together); 4.6 us were too little to charge. In some sizes the
 first run, right behind other work and not after a pause, was much shorter (2.19 ms for a median of 4.20, 3.70 for 7.60,
-5.89 for 11.82), so part of the cost may be a lower clock of the GPU after a pause; that was not measured.
+5.89 for 11.82). That is the GPU's clock: 100 fills took 2.1 to 2.25 ms beside these medians, and 1.32 ms on a day when
+other compilers kept the GPU busy. So the same command buffer takes up to 2.0 times as long at the slow clock as at the
+fast one, and *L* and *t* are from rows at the slow one.
+
+**Fuller cores.** 64 different programs of the slowest instructions as above, with few steps a thread, so that every core
+is given up to 24 SIMD groups in a short time (`clock_full`; median of 20, each after a pause of 0.1 s; load 60 to 80).
+All of them ran at the fast clock (100 fills: 1.32 ms). At the slow one they would take up to twice as long: the last
+column.
+
+| command buffer | threads x longest | SIMD groups a core | median / slowest (ms) | us a step and group | twice the median, of what is charged |
+| --- | --- | --- | --- | --- | --- |
+| `superopt_stoke_mutate_score` | 7,680 x 376 | 12 | 1.27 / 4.94 | 0.283 | 48 % |
+| `superopt_stoke_mutate_score` | 10,240 x 376 | 16 | 1.54 / 8.30 | 0.255 | 47 % |
+| `superopt_stoke_mutate_score` | 12,800 x 376 | 20 | 2.00 / 9.02 | 0.266 | 52 % |
+| `superopt_stoke_mutate_score` | 15,360 x 376 | 24 | 2.40 / 10.27 | 0.265 | 55 % |
+| `superopt_score_super_batch` | 5,120 x 421 | 8 | 0.89 / 4.08 | 0.264 | 47 % |
+| `superopt_score_super_batch` | 10,240 x 421 | 16 | 1.29 / 6.55 | 0.192 | 48 % |
+| `superopt_score_super_batch` | 15,360 x 421 | 24 | 1.98 / 8.78 | 0.196 | 57 % |
+
+From 12 to 24 groups a core (8 to 24 for the scores) a group costs no more on a fuller core. The prices stay as they are:
+at the slow clock these rows give 0.57 for the mutations' 0.68 and, on full cores, 0.39 for the scores' 0.43.
 
 Real programs (`-O4` with a budget of 30 s on the benchmark files `heap.rs` and `numeric.rs`, the CPU versions counting
 in place of the kernels, `CONCORDE_SUPEROPT_TWIN=1 CONCORDE_SUPEROPT_USE=1`): at most 357 steps a thread for
 fingerprints and 721 for scores of 2,137 (no pool ran dry), at most 3,422 of 5,784 for the mutations with 4 trials a
-thread, 285 to 336 on average; 1 to 5 in 100 of their batches needed more than their pool and were done again in parts.
+thread, 285 to 336 on average.
 
 ## Status: every default-path command buffer
 

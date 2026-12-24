@@ -282,11 +282,10 @@ fn mutations(
     (seeds, vecs, p)
 }
 
-/// The command buffer for the mutations `m`, a thread doing `share` of a number's trials.
+/// The threads for the mutations `m`, each doing `share` of a number's trials.
 fn mutate_part(m: &(Vec<GpuSuperCand>, GpuSuperVecs, GpuStokeParams), share: u32) -> (GpuStokeParams, Part) {
     let p = m.2.divide(share, &m.1);
-    let pool = bound::room(Kernel::Mutate, p.cap).min(p.n_cands as u64 * p.cap as u64) as u32;
-    (p, Part { threads: p.n_cands as usize, cap: p.cap, pool })
+    (p, Part { threads: p.n_cands as usize, cap: p.cap, pool: u32::MAX })
 }
 
 /// What both sides find, program by program, however the trials are divided among threads, and the hits kept of it.
@@ -373,7 +372,7 @@ fn mutated_programs() {
     print!("{}{}", twin.report(), g.map_or(String::new(), |g| g.report()));
 }
 
-/// A pool that runs dry: the evaluating kernels fail, the mutations are done again in parts and find the same.
+/// A pool that runs dry is an error, whatever the kernel.
 #[test]
 fn empty_pools() {
     let (cands, vecs) = sample(77, 3, 500, 2, 32, 6);
@@ -385,26 +384,49 @@ fn empty_pools() {
     let (p, full) = mutate_part(&m, 2);
     let mut sides = vec![Session::twin()];
     sides.extend(gpu());
-    let mut found = vec![];
     for s in &mut sides {
+        let dry = |r: Result<Left, String>| assert!(r.is_err_and(|e| e.contains("out of fuel")));
         for kernel in [Kernel::Super, Kernel::Print, Kernel::Score] {
             for part in
                 [Part { pool: part.pool / 2, ..part }, Part { pool: 1, ..part }, Part { cap: part.cap / 2, ..part }]
             {
                 let run = Run { cap: part.cap, ..run };
-                let r = outcome(s, kernel, bytes(&cands), bytes(std::slice::from_ref(&vecs)), bytes(&[run]), 500, part);
-                assert!(r.is_err_and(|e| e.contains("out of fuel")), "{kernel:?} {part:?}");
+                dry(outcome(s, kernel, bytes(&cands), bytes(std::slice::from_ref(&vecs)), bytes(&[run]), 500, part));
             }
         }
-        // (A tenth of what they took with a full pool.)
-        for pool in [1000, full.pool] {
+        for pool in [1, 1000] {
             let part = Part { pool, ..full };
-            let r = outcome(s, Kernel::Mutate, bytes(&m.0), bytes(&[m.1]), bytes(&[p]), part.threads, part);
-            found.push(r.unwrap().1);
+            dry(outcome(s, Kernel::Mutate, bytes(&m.0), bytes(&[m.1]), bytes(&[p]), part.threads, part));
         }
-        assert_eq!(s.used[Kernel::Mutate as usize].again, 1);
     }
-    assert!(found.iter().all(|f| f == &found[0]), "{found:?}");
+}
+
+/// As many mutations as the search hands in at once take several command buffers, and those leave what the CPU version
+/// finds in one go.
+#[test]
+fn mutations_in_parts() {
+    let (mut g, mut twin) = (gpu(), Session::twin());
+    let m = mutations(5, 3, 49_152, 64, 12);
+    let (p, part) = mutate_part(&m, 2);
+    let parts = part.threads.div_ceil(bound::room(Kernel::Mutate, p.cap)) as u64;
+    assert!(parts > 1);
+    assert!(mutate_both(&mut g, &mut twin, &m) > 1000);
+    for s in std::iter::once(&twin).chain(&g) {
+        assert!(s.used[Kernel::Mutate as usize].buffers >= parts);
+    }
+    if let Some(g) = &mut g {
+        // What the search gets from the GPU: the time from handing a batch in until it is back.
+        let vecs = bytes(std::slice::from_ref(&m.1));
+        let ms: Vec<_> = [(); 9]
+            .map(|()| {
+                let t = std::time::Instant::now();
+                outcome(g, Kernel::Mutate, bytes(&m.0), vecs, bytes(&[p]), part.threads, part).unwrap();
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .into();
+        println!("{} candidates in {parts} command buffers: {}", m.2.n_cands * m.2.n_trials, times(&ms));
+    }
+    print!("{}{}", twin.report(), g.map_or(String::new(), |g| g.report()));
 }
 
 /// More batches than slots, from several threads.
@@ -491,7 +513,7 @@ fn large_batches_take_turns() {
         cap,
         pool: 1024 * cap,
     };
-    assert!(bound::DELAY_MS + 2.0 * bound::work_ms(Kernel::Score, cap, 1024 * cap) > bound::MS);
+    assert!(bound::DELAY_MS + 2.0 * bound::work_ms(Kernel::Score, cap, 1024) > bound::MS);
     let tickets = [(); 4].map(|()| {
         let t = g.submit(&job, 1024).unwrap().unwrap();
         when_free(&mut g);
@@ -544,10 +566,24 @@ fn times(v: &[f64]) -> String {
     format!("{m:.2}, slowest {:.2}, {late} of {} over 1 ms later", v.iter().copied().fold(0.0, f64::max), v.len())
 }
 
+/// As many whole threadgroups as `ms` of calculated work allow when a thread may take `cap` steps, at least 1,024 threads.
+fn threads_for(k: Kernel, cap: u32, ms: f64) -> usize {
+    let most = ms.min(bound::MS - bound::DELAY_MS);
+    (1024..).step_by(k.group()).take_while(|&n| n == 1024 || bound::work_ms(k, cap, n) <= most).last().unwrap()
+}
+
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
+}
+
+/// What a series measures: one program for all threads, 64 slow ones, or those with few steps on full cores.
+#[derive(Clone, Copy, PartialEq)]
+enum Rows {
+    Same,
+    Differ,
+    Full,
 }
 
 /// What a command buffer costs besides its steps, and what a step costs: a few sizes, each 20 times by itself after a
@@ -555,7 +591,8 @@ fn median(v: &[f64]) -> f64 {
 /// once. Two command buffers that share nothing they write to run side by side, and each one's time then holds the
 /// other's work: a pair is compared with the longest thread and the steps of both. The first run of each kernel counts
 /// apart. A command buffer over the limit of `gpu_run::too_long` ends it.
-fn series(differ: bool) {
+fn series(rows: Rows) {
+    let differ = rows != Rows::Same;
     let mut g = gpu();
     let fills = g.is_some().then(Fills::new);
     let check = |what: &str, ms: f64, work: f64| {
@@ -578,7 +615,7 @@ fn series(differ: bool) {
         let t = twin.submit(&job, part.threads).unwrap().unwrap();
         twin.collect(t, |_| ()).unwrap();
         let (most, steps) = (twin.most[k as usize], twin.used[k as usize].steps);
-        let work = bound::work_ms(k, part.cap, part.pool);
+        let work = bound::work_ms(k, part.cap, part.threads);
         println!(
             "{}: work at most {work:.2} ms, {} threads of at most {} steps, the longest took {most}, together {steps}",
             k.name(),
@@ -606,16 +643,19 @@ fn series(differ: bool) {
         println!("  alone: {}\n  {n_fills} fills: {}", times(&own), times(&control));
         // (The longest thread decides the mutations' time, all steps together that of the others.)
         points.push((k, if k == Kernel::Mutate || differ { most as f64 } else { steps as f64 }, median(&own)));
-        // What a step is charged is confirmed if there is a third to spare, by the steps really taken.
+        // What a step is charged is confirmed if there is a fifth to spare, by the steps the longest thread took.
         let holds = |what: &str, ms: f64, work: f64| {
             println!(
                 "  {what}: {:.0} % of the {work:.2} ms its steps are charged, {:.2} us a step of the longest thread",
                 ms / work * 100.0,
                 ms * 1e3 / most as f64
             );
-            assert!(!differ || ms < work * 2.0 / 3.0, "TOO LONG: over two thirds of what the steps are charged");
+            assert!(!differ || ms < work * 0.8, "TOO LONG: over four fifths of what the steps are charged");
         };
-        holds("alone", median(&own), bound::work_ms(k, most, steps as u32));
+        holds("alone", median(&own), bound::work_ms(k, most, part.threads));
+        if rows == Rows::Full {
+            return;
+        }
         // (Two at once only as far as both fit the bound of one.)
         if bound::DELAY_MS + 2.0 * work > bound::MS {
             return println!("  no pairs: two are over {:.0} ms", bound::MS);
@@ -627,10 +667,25 @@ fn series(differ: bool) {
             })
             .collect();
         println!("  the longer of two at once: {}", times(&pairs));
-        holds("two at once", median(&pairs), bound::work_ms(k, most, 2 * steps as u32));
+        holds("two at once", median(&pairs), bound::work_ms(k, most, 2 * part.threads));
     };
-    let copy = GpuSuperInst { word0: 2, imm: 0 };
     let slow = [9, 10, 11, 12, 13, 14, 53, 54, 55, 57, 59, 60, 61, 62, 63, 82, 83];
+    if rows == Rows::Full {
+        // Few steps a thread, so that full cores take little time: whole threadgroups for every one of 20 cores.
+        for (i, groups) in [3, 4, 5, 6].into_iter().enumerate() {
+            if !skip("mutate", i) {
+                let (seeds, vecs, p, part) = slow_mutations(&slow, 64, 2, 8, 12, |_| groups * 20 * 128);
+                row(Kernel::Mutate, bytes(&seeds), bytes(&[vecs]), bytes(&[p]), p.room as usize * 4, part);
+            }
+        }
+        for (i, groups) in [1, 2, 3].into_iter().enumerate() {
+            if !skip("score", i) {
+                let (cands, vecs, run, part) = slow_programs(&slow, 12, |_| groups * 20 * 256);
+                row(Kernel::Score, bytes(&cands), bytes(&[vecs]), bytes(&[run]), part.threads * 8, part);
+            }
+        }
+        return;
+    }
     // Trials, vectors, and how much work (ms) the threads are to fill.
     let sizes: &[(u32, u32, f64)] =
         &[(1, 12, 3.5), (1, 38, 8.5), (2, 38, 17.0), (2, 64, 28.0), (2, 64, 99.0)][..if differ { 5 } else { 3 }];
@@ -638,64 +693,19 @@ fn series(differ: bool) {
         if skip("mutate", i) {
             continue;
         }
-        let mut r = Rng(9);
-        let (_, _, mut p) = mutations(4, 3, 1024, 64, 16);
-        // An input is the result, whatever becomes of the instructions: every vector is looked at.
-        let input = GpuSuperCand { header: 1 | 4 << 8, insts: [copy; 24], pad: 0 };
-        let vecs = vectors(&mut r, 3, 4, n_vecs, |_| input);
-        let mut seeds = vec![GpuSuperCand { header: 16, ..input }; if differ { 64 } else { 1 }];
-        for s in &mut seeds {
-            for k in 0..16 {
-                s.insts[k] = program(&mut r, 3, 4 + k as u32, 1).insts[0];
-                if differ {
-                    s.insts[k].word0 = s.insts[k].word0 & !0xff | slow[r.below(slow.len() as u32) as usize];
-                }
-            }
-        }
-        if differ {
-            p.palette.iter_mut().for_each(|o| *o = slow[r.below(slow.len() as u32) as usize]);
-        }
-        (p.max_ops, p.target_max_words, p.max_keep_dist) = (16, 16, u32::MAX);
-        (p.n_seeds, p.n_trials) = (seeds.len() as u32, n_trials);
-        let cap = p.divide(2, &vecs).cap;
-        if bound::work_ms(Kernel::Mutate, cap, 1024 * cap) < ms - 0.5 {
-            // (One thread a number: as many as the command buffer holds, or `ms` of them.)
-            let steps = bound::room(Kernel::Mutate, cap) as f64;
-            let most = bound::work_ms(Kernel::Mutate, cap, steps as u32) - bound::work_ms(Kernel::Mutate, cap, 0);
-            let some = (ms - bound::work_ms(Kernel::Mutate, cap, 0)).min(most);
-            p.n_cands = (steps * some / most) as u32 / cap;
-        }
-        let p = p.divide(2, &vecs);
-        let part = Part { threads: p.n_cands as usize, cap, pool: p.n_cands * cap };
+        let ops = if differ { &slow[..] } else { &[] };
+        let threads = |cap| threads_for(Kernel::Mutate, cap, ms);
+        let (seeds, vecs, p, part) = slow_mutations(ops, if differ { 64 } else { 1 }, n_trials, n_vecs, 16, threads);
         row(Kernel::Mutate, bytes(&seeds), bytes(&[vecs]), bytes(&[p]), p.room as usize * 4, part);
     }
     for (i, &(_, _, ms)) in sizes.iter().enumerate().filter(|_| differ) {
         if skip("score", i) {
             continue;
         }
-        // 64 programs of 24 of the slowest instructions; the first three sizes by the number of vectors.
-        let mut r = Rng(5);
-        let input = GpuSuperCand { header: 1 | 8 << 8, insts: [copy; 24], pad: 0 };
-        let vecs = vectors(&mut r, 3, 8, [9, 26, 52, 64, 64][i], |_| input);
-        let some: Vec<_> = (0..64)
-            .map(|_| {
-                let mut c = GpuSuperCand { header: 24 | 31 << 8, ..input };
-                for k in 0..23 {
-                    c.insts[k] = program(&mut r, 3, 8 + k as u32, 1).insts[0];
-                    c.insts[k].word0 = c.insts[k].word0 & !0xff | slow[r.below(slow.len() as u32) as usize];
-                }
-                c
-            })
-            .collect();
-        let steps = bound::super_steps(&some[0], &vecs).1;
-        let mut n = 1024;
-        while bound::work_ms(Kernel::Score, steps, (n + 1) * steps) <= ms.min(37.0) {
-            n += 1;
-        }
-        let cands: Vec<_> = some.iter().cycle().take(n as usize).copied().collect();
-        let part = Part { threads: n as usize, cap: steps, pool: n * steps };
-        let run = Run { n, max_matches: 8192, cap: steps, pad: 0 };
-        row(Kernel::Score, bytes(&cands), bytes(&[vecs]), bytes(&[run]), n as usize * 8, part);
+        // (The first three sizes by the number of vectors.)
+        let threads = |cap| threads_for(Kernel::Score, cap, ms);
+        let (cands, vecs, run, part) = slow_programs(&slow, [9, 26, 52, 64, 64][i], threads);
+        row(Kernel::Score, bytes(&cands), bytes(&[vecs]), bytes(&[run]), part.threads * 8, part);
     }
     // Few threads, so that the longest decides, with a quarter of the vectors and with all: the difference is the cost of
     // its steps, without what every command buffer takes.
@@ -718,11 +728,9 @@ fn series(differ: bool) {
             continue;
         }
         let (cands, v) = legacy(8, 3, 1 << 17);
-        let mut part = bound::split(Kernel::Batch, cands.iter().map(|c| bound::batch_steps(c, &v).1), 1 << 17)[0];
-        while bound::work_ms(Kernel::Batch, part.cap, part.pool) > ms {
-            part.threads -= 1;
-            part.pool -= bound::batch_steps(&cands[part.threads], &v).1;
-        }
+        let most = cands.iter().map(|c| bound::batch_steps(c, &v).1).max().unwrap();
+        let threads = threads_for(Kernel::Batch, most, ms).min(cands.len());
+        let part = bound::split(Kernel::Batch, cands.iter().map(|c| bound::batch_steps(c, &v).1), threads)[0];
         let run = Run { n: part.threads as u32, max_matches: 8192, cap: part.cap, pad: 0 };
         row(Kernel::Batch, bytes(&cands[..part.threads]), bytes(&[v]), bytes(&[run]), 8192 * 4, part);
     }
@@ -746,13 +754,77 @@ fn series(differ: bool) {
     }
 }
 
+/// Mutations of `n_seeds` programs of `n_ops` instructions, all of `ops` if there are any, that look at every vector: an
+/// input is the result, whatever becomes of the instructions. `threads` by the steps of the longest.
+fn slow_mutations(
+    ops: &[u32],
+    n_seeds: usize,
+    n_trials: u32,
+    n_vecs: u32,
+    n_ops: u32,
+    threads: impl Fn(u32) -> usize,
+) -> (Vec<GpuSuperCand>, GpuSuperVecs, GpuStokeParams, Part) {
+    let mut r = Rng(9);
+    let (_, _, mut p) = mutations(4, 3, 1024, 64, 16);
+    let copy = GpuSuperInst { word0: 2, imm: 0 };
+    let input = GpuSuperCand { header: 1 | 4 << 8, insts: [copy; 24], pad: 0 };
+    let vecs = vectors(&mut r, 3, 4, n_vecs, |_| input);
+    let mut seeds = vec![GpuSuperCand { header: n_ops, ..input }; n_seeds];
+    for s in &mut seeds {
+        for k in 0..n_ops as usize {
+            s.insts[k] = program(&mut r, 3, 4 + k as u32, 1).insts[0];
+            if !ops.is_empty() {
+                s.insts[k].word0 = s.insts[k].word0 & !0xff | ops[r.below(ops.len() as u32) as usize];
+            }
+        }
+    }
+    if !ops.is_empty() {
+        p.palette.iter_mut().for_each(|o| *o = ops[r.below(ops.len() as u32) as usize]);
+    }
+    (p.max_ops, p.target_max_words, p.max_keep_dist) = (n_ops, n_ops, u32::MAX);
+    (p.n_seeds, p.n_trials) = (n_seeds as u32, n_trials);
+    // (One thread a number.)
+    p.n_cands = threads(p.divide(2, &vecs).cap) as u32;
+    let p = p.divide(2, &vecs);
+    let part = Part { threads: p.n_cands as usize, cap: p.cap, pool: u32::MAX };
+    assert!(p.shares() == 1 && part.threads <= bound::room(Kernel::Mutate, p.cap), "one command buffer");
+    (seeds, vecs, p, part)
+}
+
+/// 64 programs of 24 instructions of `ops`, over and over.
+fn slow_programs(
+    ops: &[u32],
+    n_vecs: u32,
+    threads: impl Fn(u32) -> usize,
+) -> (Vec<GpuSuperCand>, GpuSuperVecs, Run, Part) {
+    let mut r = Rng(5);
+    let copy = GpuSuperInst { word0: 2, imm: 0 };
+    let input = GpuSuperCand { header: 1 | 8 << 8, insts: [copy; 24], pad: 0 };
+    let vecs = vectors(&mut r, 3, 8, n_vecs, |_| input);
+    let some: Vec<_> = (0..64)
+        .map(|_| {
+            let mut c = GpuSuperCand { header: 24 | 31 << 8, ..input };
+            for k in 0..23 {
+                c.insts[k] = program(&mut r, 3, 8 + k as u32, 1).insts[0];
+                c.insts[k].word0 = c.insts[k].word0 & !0xff | ops[r.below(ops.len() as u32) as usize];
+            }
+            c
+        })
+        .collect();
+    let cap = bound::super_steps(&some[0], &vecs).1;
+    let n = threads(cap);
+    let cands: Vec<_> = some.iter().cycle().take(n).copied().collect();
+    let run = Run { n: n as u32, max_matches: 8192, cap, pad: 0 };
+    (cands, vecs, run, Part { threads: n, cap, pool: n as u32 * cap })
+}
+
 /// The mutations start from one program, so that threads side by side do nearly the same: up to 17 ms of work. Not a
 /// test: `CONCORDE_SUPEROPT_GPU=1 CONCORDE_GPU_MAX_MS=100 cargo test --release -p concorde-superopt --test kernels
 /// clock_same -- --ignored --nocapture`.
 #[test]
 #[ignore = "measures"]
 fn clock_same() {
-    series(false);
+    series(Rows::Same);
 }
 
 /// 64 different programs of the slowest instructions, so that threads side by side differ as much as they can: up to a
@@ -762,7 +834,15 @@ fn clock_same() {
 #[test]
 #[ignore = "measures"]
 fn clock_differ() {
-    series(true);
+    series(Rows::Differ);
+}
+
+/// The same programs on fuller cores, with few steps a thread: 12, 16, 20 and 24 SIMD groups a core for the mutations,
+/// 8, 16 and 24 for the scores (docs/GPU-SAFETY.md). Not a test; `CLOCK=mutate,0` to `mutate,3`, `score,0` to `score,2`.
+#[test]
+#[ignore = "measures"]
+fn clock_full() {
+    series(Rows::Full);
 }
 
 /// Each kernel's own time on the GPU, one command buffer at a time: from one thread to a full command buffer. The
@@ -780,27 +860,28 @@ fn alone() {
     );
     let mut row = |k: Kernel, what: &str, part: Part, input: &[u8], vecs: &[u8], params: &[u8]| {
         let mut ms = vec![];
-        let (mut steps, mut again) = (0, 0);
+        let mut steps = 0;
         for _ in 0..5 {
             let before = g.used[k as usize];
             outcome(&mut g, k, input, vecs, params, part.threads, part).unwrap();
             let now = g.used[k as usize];
             let n = now.buffers - before.buffers;
-            (steps, again) = ((now.steps - before.steps) / n, now.again - before.again);
+            steps = (now.steps - before.steps) / n;
             ms.push((now.ms - before.ms) / n as f64);
             assert!(now.longest < 100.0, "{k:?} {what}: {} ms", now.longest);
         }
         ms.sort_by(f64::total_cmp);
-        let model = bound::ms(k, part.cap, steps as u32);
+        // (Mutations can take several command buffers: the time of one.)
+        let threads = part.threads.min(bound::room(k, part.cap));
+        let model = bound::ms(k, part.cap, threads);
         println!(
-            "{:28} {what:14} {:>7} {:>7} {steps:>10} {:>8.2} {:>8.2} {model:>8.2} {:>8.0}{}",
+            "{:28} {what:14} {:>7} {:>7} {steps:>10} {:>8.2} {:>8.2} {model:>8.2} {:>8.0}",
             k.name(),
-            part.threads,
+            threads,
             part.cap,
             ms[2],
             ms[4],
             ms[2] * 1e6 / part.cap as f64,
-            if again > 0 { "  in parts" } else { "" },
         );
     };
     let sizes = [1, 32, 128, 1024, 8192, 262_144];

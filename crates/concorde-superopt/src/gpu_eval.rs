@@ -210,7 +210,7 @@ pub struct GpuStokeParams {
     pub shifts: [u32; 16],
     pub n_trials: u32,
     pub target_max_words: u32,
-    /// The first thread's number (a batch done again in parts), and the most steps a thread may take (`bound`).
+    /// The first thread's number (a batch goes out in parts), and the most steps a thread may take (`bound`).
     pub base: u32,
     pub cap: u32,
     /// Words the kernel may write: 4 for each program number.
@@ -1282,8 +1282,8 @@ impl Evaluator {
     }
 
     /// Mutates a seed `params.n_trials` times for each of up to `params.n_cands` numbers and scores what comes out;
-    /// `n_cands` of the ticket says how many programs that is. The pool is all a command buffer may take: threads mostly
-    /// stop at the first vectors, and a batch that needs more is done again in parts (`Session::again`).
+    /// `n_cands` of the ticket says how many programs that is. They take as many command buffers as they need, one after
+    /// the other (`gpu_run::Slot`).
     pub fn try_submit_stoke_mutate_score(
         &mut self,
         seeds: &[GpuSuperCand],
@@ -1307,7 +1307,7 @@ impl Evaluator {
             out: p.room as usize * 4,
             threads,
             cap,
-            pool: bound::room(Kernel::Mutate, cap).min(threads as u64 * cap as u64) as u32,
+            pool: u32::MAX,
         };
         self.hand_in(&job, numbers * p.n_trials as usize)
     }

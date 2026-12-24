@@ -41,7 +41,10 @@ pub mod attrs;
 pub mod dump;
 #[cfg(test)]
 mod interp;
+#[cfg(test)]
+mod testgen;
 pub mod loops;
+pub mod ranges;
 pub mod scev;
 pub mod emit_a64;
 pub mod gvn;
@@ -542,7 +545,7 @@ where
                 false
             };
             // When `mem_opt` forwards `sret_copy`/`field_once_written`/`RLE` loads in `r == 0`, fold & CSE them via
-            // `sccp + gvn` BEFORE `loop_opt` runs `run_bce -> vectorize -> unroll -> loop_rotation` so `run_bce` and
+            // `sccp + gvn` BEFORE `loop_opt` runs `ranges -> vectorize -> unroll -> loop_rotation` so `ranges` and
             // `vectorize` see 100% clean SSA bounds before loop shapes are rotated or unrolled!
             let mut post_mem_ch = false;
             if r == 0 && mem_ch && cfg.opt_mode >= 2 {

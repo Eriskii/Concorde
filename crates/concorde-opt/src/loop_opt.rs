@@ -5,7 +5,7 @@
 use crate::OptConfig;
 use crate::attrs::FnAttrs;
 use crate::ir::{
-    AbiReg, Block, BlockId, CallTarget, DomTree, ICmpOp, Inst, IntBinOp, OvfOp, Phi, SlotId, SsaFn,
+    AbiReg, Block, BlockId, CallTarget, DomTree, ICmpOp, Inst, IntBinOp, Phi, SlotId, SsaFn,
     Terminator, Ty, Val,
 };
 use crate::mem_opt::{MemBase, PtrTable};
@@ -15,7 +15,6 @@ use concorde_cpu::{FxMap, FxSet};
 const MAX_LOOP_OPT_INSTS: usize = 32_768;
 const MAX_LOOPS: usize = 64;
 const MAX_LICM_LOOPS: usize = 128;
-const MAX_BCE_LOOPS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoopOptStats {
@@ -142,20 +141,15 @@ pub fn run_with_attrs(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>)
         }
     }
 
-    // 4. Induction-Variable Bounds-Check Elimination (`BCE`).
+    // 4. Bounds checks, overflow checks and comparisons that value ranges decide.
     if cfg.opt_mode >= 2 {
-        if loops_dirty {
-            loops = find_loops(f);
-            loops_dirty = false;
-        }
-        if loops.len() <= MAX_BCE_LOOPS {
-            let removed = run_bce(f, &loops);
-            if removed > 0 {
-                stats.bce_removed += removed;
-                stats.changed = true;
-                crate::sccp::simplify_cfg(f);
-                loops_dirty = true;
-            }
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        let s = crate::ranges::run(f, &dom, &preds);
+        stats.bce_removed += s.branches;
+        stats.changed |= s != Default::default();
+        if s.branches > 0 {
+            crate::sccp::simplify_cfg(f);
+            loops_dirty = true;
         }
     }
 
@@ -1225,188 +1219,6 @@ fn run_licm(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAttrs]>)
     any_changed
 }
 
-// ── 3. Induction Variable & Bounds-Check Elimination (BCE) ───────────────────────────────────────────────
-
-#[derive(Clone, Copy)]
-struct CanonicalIv {
-    iv: Val,
-    ty: Ty,
-    init: Val,
-    step: u64,
-    next: Val,
-    limit: Option<Val>,
-    limit_imm: Option<u64>,
-    signed: bool,
-}
-
-/// Identifies a canonical counted induction variable `iv = Phi(init, iv + step)` guarded at `lp.header` by
-/// `iv < limit`, `iv < K`, or Rust's `Range::next` `iv != limit` / `iv != K` (with `init == 0 && step == 1`),
-/// optionally allowing multi-latch loops (`for i in 0..n { if ... { continue; } }`)
-/// where every backedge passes the exact same `next = iv + step` SSA value and every outside entry passes the
-/// same `init` value (sound for BCE!).
-fn find_canonical_iv_inner(f: &SsaFn, lp: &NaturalLoop, allow_multi_latch: bool) -> Option<CanonicalIv> {
-    if lp.latches.is_empty() || (!allow_multi_latch && lp.latches.len() != 1) {
-        return None;
-    }
-    let hdr = &f.blocks[lp.header.index()];
-    enum HdrCmp {
-        Bin(Ty, ICmpOp, Val, Val, BlockId, BlockId),
-        Imm(Ty, ICmpOp, Val, u64, BlockId, BlockId),
-    }
-    let hcmp = match hdr.term {
-        Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => HdrCmp::Bin(ty, op, lhs, rhs, then_bb, else_bb),
-        Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-            HdrCmp::Imm(ty, op, lhs, imm & ty.mask_u64(), then_bb, else_bb)
-        }
-        Terminator::BrIf { cond, then_bb, else_bb } => hdr.insts.iter().rev().find_map(|i| match *i {
-            Inst::ICmp { dst, ty, op, lhs, rhs } if dst == cond => {
-                Some(HdrCmp::Bin(ty, op, lhs, rhs, then_bb, else_bb))
-            }
-            Inst::ICmpImm { dst, ty, op, lhs, imm } if dst == cond => {
-                Some(HdrCmp::Imm(ty, op, lhs, imm & ty.mask_u64(), then_bb, else_bb))
-            }
-            _ => None,
-        })?,
-        _ => return None,
-    };
-
-    let (ty, op, lhs, rhs_opt, imm_opt, then_bb, else_bb) = match hcmp {
-        HdrCmp::Bin(ty, op, l, r, t, e) => (ty, op, l, Some(r), None, t, e),
-        HdrCmp::Imm(ty, op, l, k, t, e) => (ty, op, l, None, Some(k), t, e),
-    };
-
-    // Normalize so `body_entry` is inside `lp.body` and the other target exits `lp.body`.
-    let (cond_op, body_entry) = if lp.body.contains(&then_bb.0) && !lp.body.contains(&else_bb.0) {
-        (op, then_bb)
-    } else if lp.body.contains(&else_bb.0) && !lp.body.contains(&then_bb.0) {
-        (op.invert(), else_bb)
-    } else {
-        return None;
-    };
-
-    let (iv_val, limit, limit_imm, signed, is_ne_guard) = match (cond_op, rhs_opt, imm_opt) {
-        (ICmpOp::ULt, Some(r), None) => (lhs, Some(r), None, false, false),
-        (ICmpOp::UGt, Some(r), None) => (r, Some(lhs), None, false, false),
-        (ICmpOp::SLt, Some(r), None) => (lhs, Some(r), None, true, false),
-        (ICmpOp::SGt, Some(r), None) => (r, Some(lhs), None, true, false),
-        (ICmpOp::Ne, Some(r), None) => {
-            // Rust `for i in 0..n` compiles `Range::next` as `iv != limit`: pick whichever side is the header Phi!
-            let lhs_phi = hdr.phis.iter().any(|p| p.dst == lhs && p.ty == ty);
-            let rhs_phi = hdr.phis.iter().any(|p| p.dst == r && p.ty == ty);
-            if lhs_phi && !rhs_phi {
-                (lhs, Some(r), None, false, true)
-            } else if rhs_phi && !lhs_phi {
-                (r, Some(lhs), None, false, true)
-            } else {
-                return None;
-            }
-        }
-        (ICmpOp::ULt, None, Some(k)) => (lhs, None, Some(k), false, false),
-        (ICmpOp::SLt, None, Some(k)) => (lhs, None, Some(k), true, false),
-        (ICmpOp::Ne, None, Some(k)) => (lhs, None, Some(k), false, true),
-        _ => return None,
-    };
-
-    // Check `limit` (if SSA value) is loop-invariant (not defined inside `lp.body`).
-    if let Some(lim_v) = limit {
-        for &bi in &lp.body {
-            for phi in &f.blocks[bi as usize].phis {
-                if phi.dst == lim_v {
-                    return None;
-                }
-            }
-            for inst in &f.blocks[bi as usize].insts {
-                let mut hit = false;
-                inst.for_each_def(|d| hit |= d == lim_v);
-                if hit {
-                    return None;
-                }
-            }
-        }
-    }
-
-    // Find `iv_val` Phi in `lp.header`: single-latch requires exactly 2 args; multi-latch requires all
-    // in-loop backedges to carry the exact same `next` value and all outside entries to carry the same `init`.
-    let phi = hdr.phis.iter().find(|p| p.dst == iv_val && p.ty == ty)?;
-    let (init, next) = if !allow_multi_latch {
-        let latch = lp.latches[0];
-        if phi.args.len() != 2 {
-            return None;
-        }
-        if phi.args[0].0 == latch && !lp.body.contains(&phi.args[1].0.0) {
-            (phi.args[1].1, phi.args[0].1)
-        } else if phi.args[1].0 == latch && !lp.body.contains(&phi.args[0].0.0) {
-            (phi.args[0].1, phi.args[1].1)
-        } else {
-            return None;
-        }
-    } else {
-        let mut init_v: Option<Val> = None;
-        let mut next_v: Option<Val> = None;
-        for &(pred, arg) in &phi.args {
-            if lp.body.contains(&pred.0) {
-                match next_v {
-                    None => next_v = Some(arg),
-                    Some(prev) if prev == arg => {}
-                    _ => return None,
-                }
-            } else {
-                match init_v {
-                    None => init_v = Some(arg),
-                    Some(prev) if prev == arg => {}
-                    _ => return None,
-                }
-            }
-        }
-        (init_v?, next_v?)
-    };
-
-    // Find `next = iv + step` (`IntBinImm`, `IntBin(Add, Const)`, or `IntOvf(AddU, Const(1))`) in `lp.body`.
-    let mut step = None;
-    for &bi in &lp.body {
-        for inst in &f.blocks[bi as usize].insts {
-            match *inst {
-                Inst::IntBinImm { dst, ty: ity, op: IntBinOp::Add, lhs: a, imm }
-                    if dst == next && ity == ty && a == iv_val && imm >= 1 && imm <= 16 =>
-                {
-                    step = Some(imm);
-                }
-                Inst::IntBin { dst, ty: ity, op: IntBinOp::Add, lhs: a, rhs: b } if dst == next && ity == ty => {
-                    if a == iv_val
-                        && let Some(c) = find_const_val(f, b)
-                        && (1..=16).contains(&c)
-                    {
-                        step = Some(c);
-                    } else if b == iv_val
-                        && let Some(c) = find_const_val(f, a)
-                        && (1..=16).contains(&c)
-                    {
-                        step = Some(c);
-                    }
-                }
-                Inst::IntOvf { dst_val, ty: ity, op: OvfOp::AddU, lhs: a, rhs: b, .. }
-                    if dst_val == next && ity == ty =>
-                {
-                    if a == iv_val && find_const_val(f, b) == Some(1) {
-                        step = Some(1);
-                    } else if b == iv_val && find_const_val(f, a) == Some(1) {
-                        step = Some(1);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let step = step?;
-    // Soundness for `iv != limit`: requires `init == 0` AND `step == 1` so `iv` counts `0, 1, ..., limit - 1`
-    // without ever stepping past `limit` or wrapping!
-    if is_ne_guard && (step != 1 || find_const_val(f, init) != Some(0)) {
-        return None;
-    }
-    let lim_c = limit_imm.or_else(|| limit.and_then(|v| find_const_val(f, v)));
-    Some(CanonicalIv { iv: iv_val, ty, init, step, next, limit, limit_imm: lim_c, signed, body_entry })
-}
-
 /// Returns `Some(c)` if `v` is defined by an `Inst::Const` anywhere in `f`.
 fn find_const_val(f: &SsaFn, v: Val) -> Option<u64> {
     for b in &f.blocks {
@@ -1419,276 +1231,6 @@ fn find_const_val(f: &SsaFn, v: Val) -> Option<u64> {
         }
     }
     None
-}
-
-fn run_bce(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
-    let mut removed = 0usize;
-    // Fast O(1) def-site index so `run_bce` avoids repeated O(I) scans across `f`.
-    let nv = f.val_ty.len();
-    let mut val_def: Vec<Option<(u32, u32)>> = vec![None; nv];
-    for (bi, blk) in f.blocks.iter().enumerate() {
-        for (ii, inst) in blk.insts.iter().enumerate() {
-            inst.for_each_def(|d| {
-                if d.index() < nv {
-                    val_def[d.index()] = Some((bi as u32, ii as u32));
-                }
-            });
-        }
-    }
-    let def_of = |f: &SsaFn, v: Val| -> Option<Inst> {
-        let (bi, ii) = val_def.get(v.index()).copied().flatten()?;
-        f.blocks.get(bi as usize)?.insts.get(ii as usize).cloned()
-    };
-    let fast_unwrap = |f: &SsaFn, mut v: Val| -> Val {
-        for _ in 0..4 {
-            match def_of(f, v) {
-                Some(Inst::Copy { src, .. }) => v = src,
-                Some(Inst::Bitcast { dst_ty, src, .. }) if dst_ty.bytes() == f.val_ty[src.index()].bytes() => {
-                    v = src;
-                }
-                _ => break,
-            }
-        }
-        v
-    };
-    let fast_const = |f: &SsaFn, v: Val| -> Option<u64> {
-        match def_of(f, fast_unwrap(f, v)) {
-            Some(Inst::Const { ty, val, .. }) => Some(val & ty.mask_u64()),
-            _ => None,
-        }
-    };
-    let fast_zext_from = |f: &SsaFn, v: Val, src_ty: Ty| -> Option<Val> {
-        let u = fast_unwrap(f, v);
-        match def_of(f, u) {
-            Some(Inst::ZExt { src_ty: st, src, .. }) if st == src_ty => Some(fast_unwrap(f, src)),
-            _ => None,
-        }
-    };
-
-    for lp in loops {
-        let Some(civ) = find_canonical_iv_inner(f, lp, true) else { continue };
-        // For signed header `iv <s limit`, ensure `init >= 0` so `iv <u limit` also holds!
-        if civ.signed {
-            let Some(init_c) = fast_const(f, civ.init) else { continue };
-            if crate::sccp::sext_i64(civ.ty, init_c) < 0 {
-                continue;
-            }
-        }
-        let lim_val_canon = civ.limit.map(|v| fast_unwrap(f, v));
-        let lim_const = civ.limit_imm;
-        let is_le_limit_bound = |f: &SsaFn, lv: Val, bv_canon: Val| -> bool {
-            if bv_canon == lv {
-                return true;
-            }
-            // Look through monotonic unsigned upper bounds on `civ.limit` (`min(a, b)` Select, `And`, `LShr`, `UDiv`),
-            // e.g. `for i in 0..a.len().min(b.len()) { ... a[i] ... b[i] ... }`!
-            match def_of(f, lv) {
-                Some(Inst::IntBinImm { op: IntBinOp::And | IntBinOp::LShr, lhs: a, .. }) => {
-                    fast_unwrap(f, a) == bv_canon
-                }
-                Some(Inst::IntBinImm { op: IntBinOp::UDiv, lhs: a, imm, .. }) if imm >= 1 => {
-                    fast_unwrap(f, a) == bv_canon
-                }
-                Some(Inst::IntBin { op: IntBinOp::And, lhs: a, rhs: b, .. }) => {
-                    fast_unwrap(f, a) == bv_canon || fast_unwrap(f, b) == bv_canon
-                }
-                Some(Inst::Select { ty: sty, cond, tval, fval, .. }) if sty == civ.ty => {
-                    let ta = fast_unwrap(f, tval);
-                    let fa = fast_unwrap(f, fval);
-                    if ta != bv_canon && fa != bv_canon {
-                        false
-                    } else {
-                        match def_of(f, fast_unwrap(f, cond)) {
-                            Some(Inst::ICmp { ty: cty, op: ICmpOp::ULt | ICmpOp::ULe, lhs, rhs, .. })
-                                if cty == civ.ty
-                                    && fast_unwrap(f, lhs) == ta
-                                    && fast_unwrap(f, rhs) == fa =>
-                            {
-                                true
-                            }
-                            Some(Inst::ICmp { ty: cty, op: ICmpOp::UGt | ICmpOp::UGe, lhs, rhs, .. })
-                                if cty == civ.ty
-                                    && fast_unwrap(f, lhs) == fa
-                                    && fast_unwrap(f, rhs) == ta =>
-                            {
-                                true
-                            }
-                            _ => false,
-                        }
-                    }
-                }
-                _ => false,
-            }
-        };
-        let bound_proven = |f: &SsaFn, cmp_ty: Ty, bound_val: Option<Val>, bound_imm: Option<u64>| -> bool {
-            if let (Some(lv), Some(bv)) = (lim_val_canon, bound_val) {
-                if cmp_ty == civ.ty {
-                    let bvc = fast_unwrap(f, bv);
-                    if is_le_limit_bound(f, lv, bvc) {
-                        return true;
-                    }
-                } else if cmp_ty.bits() > civ.ty.bits()
-                    && let Some(bvc) = fast_zext_from(f, bv, civ.ty)
-                    && is_le_limit_bound(f, lv, bvc)
-                {
-                    return true;
-                }
-            }
-            if let Some(l) = lim_const {
-                let bc = bound_imm.or_else(|| bound_val.and_then(|bv| fast_const(f, bv)));
-                if let Some(b) = bc
-                    && l <= b
-                {
-                    return true;
-                }
-            }
-            false
-        };
-
-        let body_blocks: Vec<u32> = lp.body.iter().copied().collect();
-        for bi in body_blocks {
-            if bi == lp.header.0 {
-                continue;
-            }
-            // Fold `IntOvf(AddU, iv, 1)` AND `IntOvf(SubU, limit, iv)` inside the loop body:
-            // `iv <u limit <= ty::MAX` proves both `iv + 1` never overflows and `limit - iv` never underflows!
-            let mut ovf_extras: Vec<(usize, Inst)> = Vec::new();
-            let mut folded_ovfs: Vec<Val> = Vec::new();
-            for ii in 0..f.blocks[bi as usize].insts.len() {
-                let inst = f.blocks[bi as usize].insts[ii].clone();
-                if let Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } = inst
-                    && ty == civ.ty
-                {
-                    match op {
-                        OvfOp::AddU => {
-                            let is_iv_plus_1 = (lhs == civ.iv && fast_const(f, rhs) == Some(1))
-                                || (rhs == civ.iv && fast_const(f, lhs) == Some(1));
-                            if is_iv_plus_1 {
-                                let ovf_ty = f.val_ty[dst_ovf.index()];
-                                f.blocks[bi as usize].insts[ii] =
-                                    Inst::IntBinImm { dst: dst_val, ty, op: IntBinOp::Add, lhs: civ.iv, imm: 1 };
-                                ovf_extras.push((ii, Inst::Const { dst: dst_ovf, ty: ovf_ty, val: 0 }));
-                                folded_ovfs.push(dst_ovf);
-                                removed += 1;
-                            }
-                        }
-                        OvfOp::SubU => {
-                            if fast_unwrap(f, rhs) == civ.iv && bound_proven(f, ty, Some(lhs), None) {
-                                let ovf_ty = f.val_ty[dst_ovf.index()];
-                                f.blocks[bi as usize].insts[ii] =
-                                    Inst::IntBin { dst: dst_val, ty, op: IntBinOp::Sub, lhs, rhs };
-                                ovf_extras.push((ii, Inst::Const { dst: dst_ovf, ty: ovf_ty, val: 0 }));
-                                folded_ovfs.push(dst_ovf);
-                                removed += 1;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if !ovf_extras.is_empty() {
-                for (ii, c_inst) in ovf_extras.into_iter().rev() {
-                    f.blocks[bi as usize].insts.insert(ii + 1, c_inst);
-                }
-                if let Terminator::BrIf { cond, else_bb, .. } = f.blocks[bi as usize].term
-                    && folded_ovfs.contains(&cond)
-                {
-                    f.blocks[bi as usize].term = Terminator::Jump(else_bb);
-                    removed += 1;
-                    continue;
-                }
-            }
-
-            // Match `BrICmp`, `BrICmpImm`, `BrIf(ICmp)`, or `BrIf(ICmpImm)` comparing `v <=u civ.iv`
-            // (`iv`, `ZExt(iv)`, `iv & mask`, `iv >> k`, `iv /u k`) or `civ.next` (`iv + 1 <=u bound`) against `bound`.
-            let ty_ok = |ty: Ty| ty == civ.ty || ty.bits() > civ.ty.bits();
-            let check = match f.blocks[bi as usize].term {
-                Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if ty_ok(ty) => {
-                    Some((ty, op, lhs, Some(rhs), None, then_bb, else_bb))
-                }
-                Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if ty_ok(ty) => {
-                    Some((ty, op, lhs, None, Some(imm & ty.mask_u64()), then_bb, else_bb))
-                }
-                Terminator::BrIf { cond, then_bb, else_bb } => f.blocks[bi as usize]
-                    .insts
-                    .iter()
-                    .rev()
-                    .find_map(|i| match *i {
-                        Inst::ICmp { dst, ty, op, lhs, rhs } if dst == cond && ty_ok(ty) => {
-                            Some((ty, op, lhs, Some(rhs), None, then_bb, else_bb))
-                        }
-                        Inst::ICmpImm { dst, ty, op, lhs, imm } if dst == cond && ty_ok(ty) => {
-                            Some((ty, op, lhs, None, Some(imm & ty.mask_u64()), then_bb, else_bb))
-                        }
-                        _ => None,
-                    }),
-                _ => None,
-            };
-            let Some((cmp_ty, op, lhs, rhs_opt, imm_opt, then_bb, else_bb)) = check else { continue };
-
-            // Determine whether `v <=u civ.iv` (in `cmp_ty`), allowing monotonic unsigned reductions
-            // (`v & mask`, `v >> k`, `v /u k`) on `civ.iv` or `ZExt(civ.iv)`.
-            let is_direct_iv = |v: Val| -> bool {
-                if cmp_ty == civ.ty {
-                    v == civ.iv || fast_unwrap(f, v) == civ.iv
-                } else {
-                    fast_zext_from(f, v, civ.ty) == Some(civ.iv)
-                }
-            };
-            let is_le_iv = |v: Val| -> bool {
-                if is_direct_iv(v) {
-                    return true;
-                }
-                let u = fast_unwrap(f, v);
-                match def_of(f, u) {
-                    Some(Inst::IntBinImm { op: IntBinOp::And | IntBinOp::LShr, lhs: a, .. }) => is_direct_iv(a),
-                    Some(Inst::IntBinImm { op: IntBinOp::UDiv, lhs: a, imm, .. }) if imm >= 1 => is_direct_iv(a),
-                    Some(Inst::IntBin { op: IntBinOp::And, lhs: a, rhs: b, .. }) => is_direct_iv(a) || is_direct_iv(b),
-                    Some(Inst::ZExt { src_ty: st, src, .. }) if st == civ.ty => match def_of(f, fast_unwrap(f, src)) {
-                        Some(Inst::IntBinImm { op: IntBinOp::And | IntBinOp::LShr, lhs: a, .. }) => {
-                            fast_unwrap(f, a) == civ.iv
-                        }
-                        Some(Inst::IntBin { op: IntBinOp::And, lhs: a, rhs: b, .. }) => {
-                            fast_unwrap(f, a) == civ.iv || fast_unwrap(f, b) == civ.iv
-                        }
-                        _ => false,
-                    },
-                    _ => false,
-                }
-            };
-            // Also recognize `iv + 1` (exact `civ.next` when `step == 1`), which satisfies `iv + 1 <=u bound`!
-            let is_iv_plus_1 = |v: Val| -> bool {
-                civ.step == 1
-                    && if cmp_ty == civ.ty {
-                        v == civ.next || fast_unwrap(f, v) == civ.next
-                    } else {
-                        fast_zext_from(f, v, civ.ty) == Some(civ.next)
-                    }
-            };
-            let lhs_is_iv = is_le_iv(lhs);
-            let rhs_is_iv = rhs_opt.is_some_and(is_le_iv);
-            let lhs_is_next = !lhs_is_iv && is_iv_plus_1(lhs);
-            let rhs_is_next = !rhs_is_iv && rhs_opt.is_some_and(is_iv_plus_1);
-            let (in_bounds_bb, bound_val, bound_imm) = match op {
-                // `v <=u civ.iv <u bound` proves `v <u bound`, `v <=u bound`, `v != bound`!
-                ICmpOp::ULt | ICmpOp::ULe | ICmpOp::Ne if lhs_is_iv => (then_bb, rhs_opt, imm_opt),
-                ICmpOp::UGt | ICmpOp::UGe | ICmpOp::Ne if rhs_is_iv => (then_bb, Some(lhs), None),
-                ICmpOp::UGe | ICmpOp::UGt | ICmpOp::Eq if lhs_is_iv => (else_bb, rhs_opt, imm_opt),
-                ICmpOp::ULe | ICmpOp::ULt | ICmpOp::Eq if rhs_is_iv => (else_bb, Some(lhs), None),
-                // `civ.iv <u bound` proves `(civ.iv + 1) <=u bound` (kills `&slice[..i + 1]` / `&slice[i + 1..]` checks!).
-                ICmpOp::ULe if lhs_is_next => (then_bb, rhs_opt, imm_opt),
-                ICmpOp::UGe if rhs_is_next => (then_bb, Some(lhs), None),
-                ICmpOp::UGt if lhs_is_next => (else_bb, rhs_opt, imm_opt),
-                ICmpOp::ULt if rhs_is_next => (else_bb, Some(lhs), None),
-                _ => continue,
-            };
-            if bound_proven(f, cmp_ty, bound_val, bound_imm) {
-                f.blocks[bi as usize].term = Terminator::Jump(in_bounds_bb);
-                removed += 1;
-            }
-        }
-    }
-    removed
 }
 
 // ── 5. Induction-Variable Strength Reduction (IVSR) ──────────────────────────────────────────────────────
@@ -3575,6 +3117,7 @@ fn remap_inst_defs(f: &mut SsaFn, inst: &mut Inst, map: &mut FxMap<u32, Val>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::{IntUnOp, OvfOp, VecBinOp, VecElem, VecUnOp};
     use crate::ir::AbiReg;
 
     #[test]

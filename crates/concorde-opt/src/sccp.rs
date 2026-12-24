@@ -11,7 +11,7 @@ use concorde_codegen::opcodes::OP_GLOBALADDR;
 use crate::attrs::FnAttrs;
 use crate::inline::compute_fn_op_ranges;
 use crate::ir::{
-    BlockId, CallTarget, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, SsaFn,
+    Block, BlockId, CallTarget, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, SsaFn,
     Terminator, Ty, Val,
 };
 use concorde_cpu::{FxMap, FxSet, shared_pool};
@@ -1564,6 +1564,7 @@ pub(crate) fn simplify_cfg(f: &mut SsaFn) -> bool {
         round |= compact_unreachable_blocks(f);
         round |= simplify_trivial_phis(f);
         round |= thread_empty_jumps(f);
+        round |= drop_empty_blocks(f);
         round |= merge_single_pred_blocks(f);
         if !round {
             break;
@@ -1716,6 +1717,47 @@ fn thread_empty_jumps(f: &mut SsaFn) -> bool {
                 changed = true;
             }
         });
+    }
+    changed
+}
+
+/// Takes out blocks `T` that only lead on to an `S` with phis: the edges `P -> T` lead to `S`, unless `P` does already
+/// (`S` could not tell its two edges apart). Instruction selection splits an edge that needs copies.
+fn drop_empty_blocks(f: &mut SsaFn) -> bool {
+    let empty = |b: &Block| b.phis.is_empty() && b.insts.is_empty() && matches!(b.term, Terminator::Jump(_));
+    if !f.blocks[1..].iter().any(empty) {
+        return false;
+    }
+    let mut preds = f.preds();
+    let is_lpad = collect_lpad_targets(f);
+    let mut changed = false;
+    for t in 1..f.blocks.len() {
+        let Terminator::Jump(s) = f.blocks[t].term else { continue };
+        let si = s.index();
+        if !empty(&f.blocks[t])
+            || si == t
+            || is_lpad[t]
+            || is_lpad[si]
+            || f.blocks[si].phis.is_empty()
+            || preds[t].is_empty()
+            || preds[t].iter().any(|p| p.index() == t || preds[si].contains(p))
+        {
+            continue;
+        }
+        let from = std::mem::take(&mut preds[t]);
+        for p in &from {
+            f.blocks[p.index()].term.remap_succs(|x| *x = if x.index() == t { s } else { *x });
+        }
+        for phi in &mut f.blocks[si].phis {
+            if let Some(at) = phi.args.iter().position(|a| a.0.index() == t) {
+                let v = phi.args.remove(at).1;
+                phi.args.extend(from.iter().map(|&p| (p, v)));
+            }
+        }
+        preds[si].retain(|p| p.index() != t);
+        preds[si].extend(from);
+        f.blocks[t].term = Terminator::Unreachable;
+        changed = true;
     }
     changed
 }

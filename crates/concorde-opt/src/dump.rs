@@ -1,5 +1,6 @@
 //! Readable text form of [`SsaFn`] for debugging: `CONCORDE_OPT_DUMP=<substring of a function name>` prints every
 //! matching function after each stage of the post-inline pipeline to stderr (`lib.rs` calls [`stage`]).
+//! `CONCORDE_OPT_DUMP=1` prints after every pass instead, the functions that `CONCORDE_OPT_FN` names (`check.rs`).
 
 use std::fmt::Write;
 use std::sync::OnceLock;
@@ -8,7 +9,7 @@ use crate::ir::{CallTarget, Inst, SsaFn, Terminator};
 
 pub fn wanted() -> Option<&'static str> {
     static WANT: OnceLock<Option<String>> = OnceLock::new();
-    WANT.get_or_init(|| std::env::var("CONCORDE_OPT_DUMP").ok().filter(|s| !s.is_empty())).as_deref()
+    WANT.get_or_init(|| std::env::var("CONCORDE_OPT_DUMP").ok().filter(|s| !s.is_empty() && s != "1")).as_deref()
 }
 
 /// Prints `f` under the heading `what` when `CONCORDE_OPT_DUMP` names it.

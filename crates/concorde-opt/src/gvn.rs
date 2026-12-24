@@ -2,6 +2,7 @@
 //! branchless diamond if-conversion (`Select`), and Dead Code Elimination (DCE).
 
 use crate::attrs::FnAttrs;
+use crate::check;
 use crate::ir::{
     AbiReg, BlockId, CallTarget, DomTree, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp,
     SlotId, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem, VecUnOp,
@@ -292,8 +293,14 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
     let mut changed = false;
     let (mut dom, mut preds) = DomTree::compute_with_preds(f);
     if opt_mode >= 2 {
+        changed |= check::pass(f, "gvn.cond", crate::cond::values);
+        if check::pass(f, "gvn.cond_branches", |f| crate::cond::branches(f, &mut preds)) {
+            changed = true;
+            crate::sccp::simplify_cfg(f);
+            (dom, preds) = DomTree::compute_with_preds(f);
+        }
         // Run range/branch-fact BCE BEFORE `instcombine` lowers `URem(x, K)` into Granlund-Montgomery magic-mul!
-        let decided = crate::ranges::run(f, &dom, &preds);
+        let decided = check::pass(f, "gvn.ranges", |f| crate::ranges::run(f, &dom, &preds));
         changed |= decided != Default::default();
         if decided.branches > 0 {
             crate::sccp::simplify_cfg(f);
@@ -9993,7 +10000,7 @@ mod tests {
                 self_loop
             })
             .collect();
-        assert!(!loop_blks.is_empty(), "stride-40 Iter::next loop must rotate into a single-block bottom-tested loop: {:?}", f.blocks);
+        assert!(!loop_blks.is_empty(), "stride-40 Iter::next loop must rotate into a single-block bottom-tested loop: {}", crate::dump::text(&f));
         for &(_, blk) in &loop_blks {
             assert!(
                 !blk.insts.iter().any(|i| matches!(i, Inst::MAdd { .. } | Inst::IntUn { op: IntUnOp::Neg, .. })),

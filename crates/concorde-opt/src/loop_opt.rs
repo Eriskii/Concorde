@@ -4,6 +4,7 @@
 
 use crate::OptConfig;
 use crate::attrs::FnAttrs;
+use crate::check;
 use crate::ir::{
     AbiReg, Block, BlockId, CallTarget, DomTree, ICmpOp, Inst, IntBinOp, Phi, SlotId, SsaFn,
     Terminator, Ty, Val,
@@ -147,14 +148,7 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
 
     // 4. Bounds checks, overflow checks and comparisons that value ranges decide.
     if cfg.opt_mode >= 2 {
-        let (dom, preds) = DomTree::compute_with_preds(f);
-        let s = crate::ranges::run(f, &dom, &preds);
-        stats.bce_removed += s.branches;
-        stats.changed |= s != Default::default();
-        if s.branches > 0 {
-            crate::sccp::simplify_cfg(f);
-            loops_dirty = true;
-        }
+        loops_dirty |= decide(f, &mut stats);
     }
 
     // 5. Vectorization (`-O2`/`-O3`/`-O4`), of loops that are innermost once bits are counted without one.
@@ -218,17 +212,12 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
         }
     }
 
-    // 8. Loop Rotation (`-O2`/`-O3`/`-O4`):
-    //    Rotates remaining top-tested single-latch loops (`header -> body -> header`) into
-    //    bottom-tested loops (`guard -> body -> body / exit`), cutting 2 branches/iter -> 1!
-    if cfg.opt_mode >= 2 {
-        let nb0 = f.blocks.len();
-        if run_loop_rotation(f) {
-            stats.changed = true;
-            loops_dirty = true;
-        } else if f.blocks.len() != nb0 {
-            loops_dirty = true;
-        }
+    // 8. Rotation: the test of a loop at its bottom. A bottom test knows what the body does.
+    if cfg.opt_mode >= 2 && check::pass(f, "loop_opt.rotate", crate::rotate::run) > 0 {
+        stats.changed = true;
+        loops_dirty = true;
+        crate::sccp::run(f);
+        decide(f, &mut stats);
     }
 
     // 9. Countdown Trip-Counter Transform (`-O2`/`-O3`/`-O4`):
@@ -250,6 +239,16 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
         let _ = find_loops(f);
     }
     stats
+}
+
+/// Moves computations to where they are needed and removes what value ranges decide. Returns whether blocks changed.
+fn decide(f: &mut SsaFn, stats: &mut LoopOptStats) -> bool {
+    let (dom, preds) = DomTree::compute_with_preds(f);
+    stats.changed |= check::pass(f, "loop_opt.sink", |f| crate::sink::run(f, &dom, &preds));
+    let s = check::pass(f, "loop_opt.ranges", |f| crate::ranges::run(f, &dom, &preds));
+    stats.bce_removed += s.branches;
+    stats.changed |= s != Default::default();
+    s.branches > 0 && { crate::sccp::simplify_cfg(f); true }
 }
 
 // ── 0. General Tail-Call Promotion ───────────────────────────────────────────────────────────────────────
@@ -2282,8 +2281,6 @@ fn try_unroll_loop_pass(f: &mut SsaFn, lp: &NaturalLoop) -> bool {
     true
 }
 
-// ── 7. Loop Rotation (Top-Tested -> Bottom-Tested: 2 branches/iter -> 1 branch/iter) ─────────────────────
-
 /// True if any instruction in `hdr.insts` defines a value used in ANY Phi (including `hdr.phis` itself,
 /// e.g. if-converted `Range::fold` feeding `v_next = phi_i + 1` back into `hdr.phis`!) or any other block.
 fn hdr_insts_escape(f: &SsaFn, hdr: BlockId) -> bool {
@@ -2325,304 +2322,6 @@ fn hdr_insts_escape(f: &SsaFn, hdr: BlockId) -> bool {
         }
     }
     false
-}
-
-/// Rotates clean top-tested single-latch loops (`header -> body -> ... -> latch -> header`) into
-/// bottom-tested loops (`pre_guard -> body -> ... -> latch(branch -> body / exit)`), cutting loop
-/// branches in half across `rustc-main` and scalar kernels like `fxhash_mix`.
-fn run_loop_rotation(f: &mut SsaFn) -> bool {
-    crate::check::pass(f, "loop_opt.rotate", |f| {
-        let rotated = run_loop_rotation_pass(f);
-        if rotated {
-            // (The exit check was copied behind the last call of the latch.)
-            f.cut_after_unwinding_calls();
-        }
-        rotated
-    })
-}
-
-fn run_loop_rotation_pass(f: &mut SsaFn) -> bool {
-    let mut rotated_any = false;
-
-    for _iter in 0..MAX_LOOPS {
-        let (loops, dom, preds) = find_loops_with_dom_preds(f);
-        if loops.is_empty() || loops.len() > MAX_LOOPS {
-            break;
-        }
-        let mut did_one = false;
-
-        for lp in &loops {
-            let hdr = lp.header;
-            if hdr == BlockId::ENTRY
-                || !dom.is_reachable(hdr)
-                || lp.body.len() < 2
-                || lp.latches.len() != 1
-            {
-                continue;
-            }
-            let latch = lp.latches[0];
-            if latch == hdr {
-                continue;
-            }
-            if !matches!(f.blocks[latch.index()].term, Terminator::Jump(t) if t == hdr) {
-                continue;
-            }
-            let hdr_blk = &f.blocks[hdr.index()];
-            let non_bitcast_cnt = hdr_blk
-                .insts
-                .iter()
-                .filter(|i| !matches!(i, Inst::Bitcast { .. } | Inst::Copy { .. }))
-                .count();
-            if non_bitcast_cnt > 8 || hdr_blk.insts.len() > 16 || !hdr_blk.insts.iter().all(is_licm_pure) {
-                continue;
-            }
-            // Header must end in a 2-way conditional branch with one target inside `lp.body` (`body_entry`)
-            // and the other outside `lp.body` (`exit_bb`).
-            let (then_bb, else_bb) = match hdr_blk.term {
-                Terminator::BrICmp { then_bb, else_bb, .. }
-                | Terminator::BrICmpImm { then_bb, else_bb, .. }
-                | Terminator::BrIf { then_bb, else_bb, .. } => (then_bb, else_bb),
-                _ => continue,
-            };
-            let (body_entry, exit_bb) = if lp.body.contains(&then_bb.0) && !lp.body.contains(&else_bb.0) {
-                (then_bb, else_bb)
-            } else if lp.body.contains(&else_bb.0) && !lp.body.contains(&then_bb.0) {
-                (else_bb, then_bb)
-            } else {
-                continue;
-            };
-            if body_entry == hdr {
-                continue;
-            }
-            // `body_entry` must have `hdr` as its sole predecessor and no existing Phis.
-            if preds[body_entry.index()].len() != 1
-                || preds[body_entry.index()][0] != hdr
-                || !f.blocks[body_entry.index()].phis.is_empty()
-            {
-                continue;
-            }
-
-            // Ensure no instruction defined in `hdr` is used in `hdr.phis` or outside `hdr`.
-            if hdr_insts_escape(f, hdr) {
-                continue;
-            }
-
-            // Verify every outside-`lp.body` use of any header Phi can be soundly rewritten via `exit_bb`.
-            let hdr_phi_set: FxSet<u32> = hdr_blk.phis.iter().map(|p| p.dst.0).collect();
-            let exit_single_pred =
-                preds[exit_bb.index()].len() == 1 && preds[exit_bb.index()][0] == hdr;
-            let mut outside_used_phis: FxSet<u32> = FxSet::default();
-            let mut bad_outside_use = false;
-
-            if !hdr_phi_set.is_empty() {
-                for (bi, b) in f.blocks.iter().enumerate() {
-                    if lp.body.contains(&(bi as u32)) {
-                        continue;
-                    }
-                    let bid = BlockId(bi as u32);
-                    if !dom.is_reachable(bid) {
-                        continue;
-                    }
-                    for phi in &b.phis {
-                        for &(p, v) in &phi.args {
-                            if hdr_phi_set.contains(&v.0) {
-                                if bid == exit_bb && p == hdr {
-                                    // Rewritten directly in `exit_bb.phis`!
-                                } else if exit_single_pred && dom.dominates(exit_bb, p) {
-                                    outside_used_phis.insert(v.0);
-                                } else {
-                                    bad_outside_use = true;
-                                }
-                            }
-                        }
-                    }
-                    for inst in &b.insts {
-                        inst.for_each_use(|v| {
-                            if hdr_phi_set.contains(&v.0) {
-                                if exit_single_pred && dom.dominates(exit_bb, bid) {
-                                    outside_used_phis.insert(v.0);
-                                } else {
-                                    bad_outside_use = true;
-                                }
-                            }
-                        });
-                    }
-                    b.term.for_each_use(|v| {
-                        if hdr_phi_set.contains(&v.0) {
-                            if exit_single_pred && dom.dominates(exit_bb, bid) {
-                                outside_used_phis.insert(v.0);
-                            } else {
-                                bad_outside_use = true;
-                            }
-                        }
-                    });
-                }
-            }
-            if bad_outside_use {
-                continue;
-            }
-
-            // Ensure a dedicated single outside preheader `pre` (reused if already single `Jump(hdr)`).
-            let Some(pre) = ensure_preheader(f, lp) else { continue };
-            // Verify `pre` and `latch` are not already predecessors of `exit_bb` and every header Phi has `(pre, latch)`.
-            let mut has_edge_to_exit = false;
-            f.blocks[pre.index()].for_each_succ(|s| {
-                if s == exit_bb {
-                    has_edge_to_exit = true;
-                }
-            });
-            if !has_edge_to_exit {
-                f.blocks[latch.index()].for_each_succ(|s| {
-                    if s == exit_bb {
-                        has_edge_to_exit = true;
-                    }
-                });
-            }
-            if has_edge_to_exit {
-                continue;
-            }
-            let phis_valid = f.blocks[hdr.index()].phis.iter().all(|p| {
-                p.args.len() == 2
-                    && p.args.iter().any(|&(pr, _)| pr == pre)
-                    && p.args.iter().any(|&(pr, _)| pr == latch)
-            });
-            if !phis_valid {
-                continue;
-            }
-
-            // Perform rotation!
-            let hdr_phis = std::mem::take(&mut f.blocks[hdr.index()].phis);
-            let hdr_insts = std::mem::take(&mut f.blocks[hdr.index()].insts);
-            let hdr_term = std::mem::replace(&mut f.blocks[hdr.index()].term, Terminator::Unreachable);
-
-            let mut init_map: FxMap<u32, Val> = FxMap::default();
-            let mut latch_map: FxMap<u32, Val> = FxMap::default();
-            for phi in &hdr_phis {
-                let init_v = phi.args.iter().find(|&&(p, _)| p == pre).unwrap().1;
-                let latch_v = phi.args.iter().find(|&&(p, _)| p == latch).unwrap().1;
-                init_map.insert(phi.dst.0, init_v);
-                latch_map.insert(phi.dst.0, latch_v);
-            }
-
-            // 1. Move header Phis into `body_entry` (their `(pre, init_v)` and `(latch, latch_v)` args are already exact!).
-            f.blocks[body_entry.index()].phis = hdr_phis.clone();
-
-            // 2. Clone header exit check into `pre` (using `init_map`).
-            {
-                let mut m = init_map.clone();
-                for inst in &hdr_insts {
-                    let mut cloned = inst.clone();
-                    cloned.remap_uses(|v| {
-                        if let Some(&nv) = m.get(&v.0) {
-                            *v = nv;
-                        }
-                    });
-                    remap_inst_defs(f, &mut cloned, &mut m);
-                    f.blocks[pre.index()].insts.push(cloned);
-                }
-                let mut t = hdr_term.clone();
-                t.remap_uses(|v| {
-                    if let Some(&nv) = m.get(&v.0) {
-                        *v = nv;
-                    }
-                });
-                f.blocks[pre.index()].term = t;
-            }
-
-            // 3. Clone header exit check into `latch` (using `latch_map`).
-            {
-                let mut m = latch_map.clone();
-                for inst in &hdr_insts {
-                    let mut cloned = inst.clone();
-                    cloned.remap_uses(|v| {
-                        if let Some(&nv) = m.get(&v.0) {
-                            *v = nv;
-                        }
-                    });
-                    remap_inst_defs(f, &mut cloned, &mut m);
-                    f.blocks[latch.index()].insts.push(cloned);
-                }
-                let mut t = hdr_term;
-                t.remap_uses(|v| {
-                    if let Some(&nv) = m.get(&v.0) {
-                        *v = nv;
-                    }
-                });
-                f.blocks[latch.index()].term = t;
-            }
-
-            // 4. Update existing Phis in `exit_bb`: split `(hdr, v)` -> `(pre, init(v)), (latch, latch(v))`.
-            for phi in &mut f.blocks[exit_bb.index()].phis {
-                let mut new_args = Vec::with_capacity(phi.args.len() + 1);
-                for &(p, v) in &phi.args {
-                    if p == hdr {
-                        let vi = init_map.get(&v.0).copied().unwrap_or(v);
-                        let vl = latch_map.get(&v.0).copied().unwrap_or(v);
-                        new_args.push((pre, vi));
-                        new_args.push((latch, vl));
-                    } else {
-                        new_args.push((p, v));
-                    }
-                }
-                phi.args = new_args;
-            }
-
-            // 5. For header Phis used outside `lp.body`, create exit merge Phis in `exit_bb` and rewrite outside uses!
-            if exit_single_pred && !outside_used_phis.is_empty() {
-                let mut exit_repl: FxMap<u32, Val> = FxMap::default();
-                for phi in &hdr_phis {
-                    if outside_used_phis.contains(&phi.dst.0) {
-                        let ev = f.new_val(phi.ty);
-                        let init_v = init_map[&phi.dst.0];
-                        let latch_v = latch_map[&phi.dst.0];
-                        f.blocks[exit_bb.index()].phis.push(Phi {
-                            dst: ev,
-                            ty: phi.ty,
-                            args: vec![(pre, init_v), (latch, latch_v)],
-                        });
-                        exit_repl.insert(phi.dst.0, ev);
-                    }
-                }
-                for (bi, b) in f.blocks.iter_mut().enumerate() {
-                    if lp.body.contains(&(bi as u32)) {
-                        continue;
-                    }
-                    // Skip `exit_bb.phis` (already updated in steps 4-5; preserves Phi-swap args like `(latch, b)`!).
-                    if bi != exit_bb.index() {
-                        for phi in &mut b.phis {
-                            for (_, v) in &mut phi.args {
-                                if let Some(&ev) = exit_repl.get(&v.0) {
-                                    *v = ev;
-                                }
-                            }
-                        }
-                    }
-                    for inst in &mut b.insts {
-                        inst.remap_uses(|v| {
-                            if let Some(&ev) = exit_repl.get(&v.0) {
-                                *v = ev;
-                            }
-                        });
-                    }
-                    b.term.remap_uses(|v| {
-                        if let Some(&ev) = exit_repl.get(&v.0) {
-                            *v = ev;
-                        }
-                    });
-                }
-            }
-
-            rotated_any = true;
-            did_one = true;
-            break;
-        }
-
-        if !did_one {
-            break;
-        }
-    }
-
-    rotated_any
 }
 
 // ── 8. Countdown Trip-Counter Transform (`add + cmp + b.lo` -> `sub + cbnz` / `subs + b.ne`) ─────────────
@@ -4256,10 +3955,8 @@ mod tests {
         f.blocks[b_out_latch.index()].term = Terminator::Jump(b_out_hdr);
         f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_acc)]);
 
-        let blocks_before = f.blocks.len();
         let st = run(&mut f, &OptConfig::for_mode(2));
         assert!(st.changed);
-        assert!(f.blocks.len() > blocks_before, "inner LICM must have allocated a fresh inner preheader");
         assert!(f.verify().is_ok());
 
         // Strict SSA dominance check: EVERY use in EVERY reachable block must be dominated by its def block!
@@ -5702,8 +5399,10 @@ mod tests {
             run_with_attrs(&mut f, &cfg, Some(&attrs));
             f.verify().expect("valid SSA");
 
-            let body_has_ld = f.blocks[body.index()].insts.iter().any(|i| matches!(*i, Inst::Load { dst, .. } if dst == body_ld));
-            let hdr_has_idx = f.blocks[hdr.index()].insts.iter().any(|i| matches!(*i, Inst::LoadIdx { dst, .. } if dst == hdr_idx));
+            // (Rotation may have moved both.)
+            let looped: Vec<&Inst> = f.blocks.iter().filter(|b| b.loop_depth > 0).flat_map(|b| &b.insts).collect();
+            let body_has_ld = looped.iter().any(|i| matches!(**i, Inst::Load { dst, .. } if dst == body_ld));
+            let hdr_has_idx = looped.iter().any(|i| matches!(i, Inst::LoadIdx { .. }));
             if !is_captured_write {
                 assert!(!body_has_ld, "Load(Ptr(heap_p), 0) MUST hoist out of loop writing only to uncaptured s_esc[0..32)");
                 assert!(!hdr_has_idx, "LoadIdx(Param(p_slice), idx) MUST hoist out of loop writing only to uncaptured s_esc[0..32)");

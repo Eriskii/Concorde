@@ -8,6 +8,8 @@
 //! All loads of a bundle happen in the place of the first, all stores in the place of the last. What they move across
 //! must not touch the same bytes.
 
+use concorde_cpu::FxMap;
+
 use super::deps::{size, unordered};
 use super::expr::{Graph, Id, Node};
 use super::legal::{Access, Check, Plan, Stride};
@@ -94,7 +96,7 @@ pub fn find(p: &mut Plan) -> Result<(), &'static str> {
         if p.bundles[b].store {
             let Bundle { n, stores, .. } = p.bundles[b];
             let ids: Vec<Id> = stores[..n as usize].iter().map(|&s| p.accesses[s as usize].value.unwrap()).collect();
-            p.bundles[b].row = row(p, &ids, 0);
+            p.bundles[b].row = row(p, &ids, 0, &mut Rows::default());
         }
     }
     order(p)
@@ -136,8 +138,20 @@ pub fn element(p: &Plan, a: &Access) -> u32 {
     ((a.off - b.off) / size(a)) as u32
 }
 
+/// What [`row`] has found out so far, by its lanes: an operation may have the same operand twice, and so may that one.
+type Rows = FxMap<Vec<Id>, Option<Id>>;
+
 /// A node with the lanes `ids[0]` of iteration 0, `ids[1]` of iteration 0, .., `ids[0]` of iteration 1, ..
-fn row(p: &mut Plan, ids: &[Id], depth: u32) -> Option<Id> {
+fn row(p: &mut Plan, ids: &[Id], depth: u32, rows: &mut Rows) -> Option<Id> {
+    if let Some(&r) = rows.get(ids) {
+        return r;
+    }
+    let r = new_row(p, ids, depth, rows);
+    rows.insert(ids.to_vec(), r);
+    r
+}
+
+fn new_row(p: &mut Plan, ids: &[Id], depth: u32, rows: &mut Rows) -> Option<Id> {
     if depth > 24 {
         return None;
     }
@@ -146,9 +160,9 @@ fn row(p: &mut Plan, ids: &[Id], depth: u32) -> Option<Id> {
     }
     let n: Vec<Node> = ids.iter().map(|&i| p.graph.at(i)).collect();
     // One operand of each.
-    let sub = |p: &mut Plan, get: &dyn Fn(&Node) -> Option<Id>| {
+    let mut sub = |p: &mut Plan, get: &dyn Fn(&Node) -> Option<Id>| {
         let ids: Option<Vec<Id>> = n.iter().map(get).collect();
-        row(p, &ids?, depth + 1)
+        row(p, &ids?, depth + 1, rows)
     };
     Some(match n[0] {
         Node::Load { elem, acc } => {
@@ -195,7 +209,7 @@ fn row(p: &mut Plan, ids: &[Id], depth: u32) -> Option<Id> {
                 sides.push(if swap { (b, a) } else { (a, b) });
             }
             let (a, b): (Vec<Id>, Vec<Id>) = sides.into_iter().unzip();
-            let (a, b) = (row(p, &a, depth + 1)?, row(p, &b, depth + 1)?);
+            let (a, b) = (row(p, &a, depth + 1, rows)?, row(p, &b, depth + 1, rows)?);
             p.graph.bin(elem, op, a, b)
         }
         Node::Conv { from, to, op, .. } => {
@@ -206,7 +220,7 @@ fn row(p: &mut Plan, ids: &[Id], depth: u32) -> Option<Id> {
             p.graph.conv(from, to, op, a)
         }
         Node::Select { elem, .. } => {
-            let part = |p: &mut Plan, k: usize| {
+            let mut part = |p: &mut Plan, k: usize| {
                 sub(p, &|n| match *n {
                     Node::Select { elem: e, mask, t, f } if e == elem => Some([mask, t, f][k]),
                     _ => None,
@@ -216,7 +230,7 @@ fn row(p: &mut Plan, ids: &[Id], depth: u32) -> Option<Id> {
             p.graph.select(elem, m, t, f)
         }
         Node::Cmp { elem, op, .. } => {
-            let part = |p: &mut Plan, k: usize| {
+            let mut part = |p: &mut Plan, k: usize| {
                 sub(p, &|n| match *n {
                     Node::Cmp { elem: e, op: o, a, b } if (e, o) == (elem, op) => Some([a, b][k]),
                     _ => None,
@@ -253,13 +267,18 @@ fn commutes(op: VecBinOp) -> bool {
 
 /// Whether `n` is the same on every iteration.
 fn fixed(p: &Plan, n: Id) -> bool {
-    let mut all = match p.graph.at(n) {
-        Node::Iv { .. } | Node::Acc { .. } | Node::Raw { .. } | Node::Cycle { .. } => false,
-        Node::Load { acc, .. } => p.accesses[acc as usize].stride == Stride::Same,
-        _ => true,
-    };
-    if all {
-        Graph::operands(p.graph.at(n), |o| all &= fixed(p, o));
+    let (mut todo, mut seen) = (vec![n], vec![n]);
+    while let Some(n) = todo.pop() {
+        match p.graph.at(n) {
+            Node::Iv { .. } | Node::Acc { .. } | Node::Raw { .. } | Node::Cycle { .. } => return false,
+            Node::Load { acc, .. } if p.accesses[acc as usize].stride != Stride::Same => return false,
+            node => Graph::operands(node, |o| {
+                if !seen.contains(&o) {
+                    seen.push(o);
+                    todo.push(o);
+                }
+            }),
+        }
     }
-    all
+    true
 }

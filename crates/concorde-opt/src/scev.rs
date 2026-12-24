@@ -54,6 +54,15 @@ impl Defs {
         Defs { at, ways_in }
     }
 
+    /// Brings this up to date after the instructions of block `b` from number `from` on have changed; phis and branches
+    /// must be as they were. A value without a definition now keeps its old place: nobody may ask for it.
+    pub fn again(&mut self, f: &SsaFn, b: BlockId, from: usize) {
+        self.at.resize(f.val_ty.len(), (u32::MAX, 0));
+        for (i, inst) in f.blocks[b.index()].insts.iter().enumerate().skip(from) {
+            inst.for_each_def(|v| self.at[v.index()] = (b.0, i as u32));
+        }
+    }
+
     /// The block defining `v`, the entry block for a parameter ([`BlockId::INVALID`] if there is no definition).
     #[inline]
     pub fn block(&self, v: Val) -> BlockId {

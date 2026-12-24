@@ -16,7 +16,7 @@ mod tree;
 
 use crate::OptTarget;
 use crate::ir::{BlockId, DomTree, Inst, SsaFn, Terminator, Ty, VecElem};
-use crate::loops::LoopForest;
+use crate::loops::{LoopForest, NONE};
 use crate::scev::{Atom, Defs, Lin};
 use segment::{Segment, Values, View};
 use tree::Tree;
@@ -49,6 +49,20 @@ fn is_store(i: &Inst) -> bool {
     matches!(i, Inst::Store { .. } | Inst::StoreIdx { .. } | Inst::SlotStore { .. })
 }
 
+/// How many instructions are looked at again after changes, in one function: in very large blocks the rest stays as it is.
+const WORK: usize = 1 << 26;
+
+/// How often every value is used.
+fn all_uses(f: &SsaFn) -> Vec<u32> {
+    let mut uses = vec![0u32; f.val_ty.len()];
+    for b in &f.blocks {
+        b.phis.iter().flat_map(|p| &p.args).for_each(|a| uses[a.1.index()] += 1);
+        b.insts.iter().for_each(|i| i.for_each_use(|v| uses[v.index()] += 1));
+        b.term.for_each_use(|v| uses[v.index()] += 1);
+    }
+    uses
+}
+
 /// Whether there are two or more stores.
 fn stores<'a>(insts: impl Iterator<Item = &'a Inst>) -> bool {
     insts.filter(|i| is_store(i)).nth(1).is_some()
@@ -65,7 +79,9 @@ fn straight(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said) -> us
     let (dom, preds) = DomTree::compute_with_preds(f);
     let forest = LoopForest::build(f, &dom, &preds);
     let mut vals = Values::default();
-    let mut done = 0;
+    // Both for the whole function: what a change makes different is corrected.
+    let (mut defs, mut uses) = (Defs::new(f), all_uses(f));
+    let (mut done, mut work) = (0, 0);
     for b in 0..f.blocks.len() {
         if f.blocks[b].is_cold || !stores(f.blocks[b].insts.iter()) || dom.rpo_idx[b] == u32::MAX {
             continue;
@@ -79,15 +95,32 @@ fn straight(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said) -> us
                 let mut tried: Vec<Seed> = Vec::new();
                 let mut changed = false;
                 loop {
-                    let defs = Defs::new(f);
                     let w = View { f, defs: &defs, preds: &preds };
                     let mut seg = Segment::new(&w, &mut vals, b, start);
                     next = seg.end.max(start) + 1;
                     let at = (pre, &dom);
-                    let Some(plan) = pick(&w, &mut vals, &mut seg, target, at, least, &mut tried, said) else {
+                    let Some(plan) = pick(&w, &uses, &mut vals, &mut seg, target, at, least, &mut tried, said) else {
                         break;
                     };
+                    let (from, len) = (seg.start, f.blocks[b].insts.len());
+                    let early = pre.map(|p| (p, f.blocks[p.index()].insts.len()));
+                    let old = &f.blocks[b].insts[from..seg.end];
+                    old.iter().for_each(|i| i.for_each_use(|v| uses[v.index()] -= 1));
                     emit::write(f, (&defs, &preds), &seg, &plan, pre);
+                    uses.resize(f.val_ty.len(), 0);
+                    let end = seg.end + f.blocks[b].insts.len() - len;
+                    let mut new = f.blocks[b].insts[from..end].iter().collect::<Vec<_>>();
+                    defs.again(f, BlockId(b as u32), from);
+                    if let Some((p, n)) = early {
+                        new.extend(&f.blocks[p.index()].insts[n..]);
+                        defs.again(f, p, n);
+                    }
+                    new.into_iter().for_each(|i| i.for_each_use(|v| uses[v.index()] += 1));
+                    debug_assert!(f.val_ty.len() > 4096 || uses == all_uses(f));
+                    work += len;
+                    if work > WORK {
+                        return done + 1;
+                    }
                     debug_assert!(f.verify().is_ok(), "{:?}\n{}", f.verify(), crate::dump::text(f));
                     changed = true;
                     done += 1;
@@ -106,6 +139,7 @@ fn straight(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said) -> us
 #[allow(clippy::too_many_arguments)]
 fn pick(
     w: &View,
+    uses: &[u32],
     vals: &mut Values,
     seg: &mut Segment,
     target: OptTarget,
@@ -119,12 +153,6 @@ fn pick(
         return None;
     }
     seg.order(w, vals);
-    let mut uses = vec![0u32; w.f.val_ty.len()];
-    for b in &w.f.blocks {
-        b.phis.iter().flat_map(|p| &p.args).for_each(|a| uses[a.1.index()] += 1);
-        b.insts.iter().for_each(|i| i.for_each_use(|v| uses[v.index()] += 1));
-        b.term.for_each_use(|v| uses[v.index()] += 1);
-    }
     for r in &runs {
         // The most lanes first, from every start.
         let mut lanes = 16 / r.size as usize;
@@ -136,7 +164,7 @@ fn pick(
                     continue;
                 }
                 tried.push(seed);
-                let mut t = Tree::new(w, seg, &uses, target, pre);
+                let mut t = Tree::new(w, seg, uses, target, pre);
                 let gain = t.grow(at.iter().map(|x| x.1).collect()).map(|()| t.gain());
                 said(w.f, seg.block, lanes, gain);
                 if gain.is_some_and(|g| g >= least) {
@@ -196,9 +224,7 @@ fn runs(w: &View, seg: &Segment) -> Vec<Run> {
 
 /// The block that runs once before all loops around `b`, as far out as there is one.
 fn before_loops(f: &SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], b: usize) -> Option<BlockId> {
-    let mut l = (0..forest.loops.len())
-        .filter(|&l| forest.contains(l, BlockId(b as u32)))
-        .max_by_key(|&l| forest.loops[l].depth)?;
+    let mut l = Some(forest.of_block[b]).filter(|&l| l != NONE)? as usize;
     let mut found = None;
     loop {
         let Some(p) = forest.preheader(f, preds, l) else { return found };

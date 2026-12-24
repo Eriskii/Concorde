@@ -992,6 +992,22 @@ fn scan_no_capture_local(
     }
     let mut slot_g0_off: Vec<Option<Option<i32>>> = vec![None; f.slots.len()]; // None=unwritten, Some(Some(o))=uniform, Some(None)=conflict
     let mut slot_g8_off: Vec<Option<Option<i32>>> = vec![None; f.slots.len()];
+    // With a second store of such a pointer, or a copy, the offset is open from the start: around a loop it reaches
+    // loads that this pass sees before it.
+    let mut slot_stores = vec![[0u32; 2]; f.slots.len()];
+    for inst in rpo.iter().flat_map(|b| &f.blocks[b.index()].insts) {
+        if let Inst::SlotCopy { dst_slot, .. } = *inst {
+            (slot_g0_off[dst_slot.index()], slot_g8_off[dst_slot.index()]) = (Some(None), Some(None));
+        } else if let Inst::SlotStore { slot, val, .. } = *inst {
+            let si = slot.index();
+            for (k, bit, open) in [(0, 1u16, &mut slot_g0_off[si]), (1, 1 << 8, &mut slot_g8_off[si])] {
+                slot_stores[si][k] += (derived[val.index()] & bit != 0) as u32;
+                if slot_stores[si][k] > 1 {
+                    *open = Some(None);
+                }
+            }
+        }
+    }
     for &bb in &rpo {
         let blk = &f.blocks[bb.index()];
         for phi in &blk.phis {

@@ -133,6 +133,8 @@ struct Walk<'a> {
     forest: &'a LoopForest,
     /// The loop a block is the header of.
     header_of: Vec<u32>,
+    /// Entries of cycles with several: a block walked later leads here, so they are walked whatever is known before.
+    entered_later: Vec<BlockId>,
     lpad: Vec<bool>,
     loop_facts: Vec<Vec<LoopFact>>,
     stay_facts: Vec<StayFact>,
@@ -265,6 +267,8 @@ impl<'a> Walk<'a> {
         for (l, lp) in forest.loops.iter().enumerate() {
             header_of[lp.header.index()] = l as u32;
         }
+        let later = |b: BlockId, p: BlockId| dom.rpo_idx[p.index()] >= dom.rpo_idx[b.index()] && !dom.dominates(b, p);
+        let entered_later = |&b: &BlockId| preds[b.index()].iter().any(|&p| dom.is_reachable(p) && later(b, p));
         let n = f.val_ty.len() + 1;
         let mut w = Walk {
             f,
@@ -273,6 +277,7 @@ impl<'a> Walk<'a> {
             defs,
             forest,
             header_of,
+            entered_later: dom.rpo.iter().copied().filter(entered_later).collect(),
             lpad,
             loop_facts: Vec::new(),
             stay_facts: Vec::new(),
@@ -438,6 +443,7 @@ impl<'a> Walk<'a> {
         self.undo.clear();
         self.merges.iter_mut().for_each(|m| *m = None);
         self.live.fill(false);
+        self.entered_later.iter().for_each(|b| self.live[b.index()] = true);
         self.edits.clear();
         self.failed = false;
     }
@@ -1448,7 +1454,8 @@ impl<'a> Walk<'a> {
         while let Some(s) = todo.pop() {
             match s {
                 Step::Leave(m) => self.back_to(m),
-                // Never entered: neither are the blocks below it.
+                // Never entered: neither are the blocks below it. (All ways in were walked before, but for back edges,
+                // which come from below, and those to `entered_later`.)
                 Step::Enter(b) if !self.live[b.index()] => {}
                 Step::Enter(b) => {
                     todo.push(Step::Leave(self.mark()));
@@ -1676,6 +1683,36 @@ mod tests {
         ranges(&mut f);
         let left = Terminator::Switch { val: x, ty: Ty::I64, default: BlockId(2), cases: vec![(0, BlockId(1))] };
         assert_eq!(f.blocks[0].term, left);
+    }
+
+    /// `x = p & 1; loop { match x { 0 => return, 1 => B, _ => A } }`, where A goes on to B or round again with 2, and B
+    /// goes on to A: the cycle of A and B has two entries, and on the first round only B is entered.
+    #[test]
+    fn a_cycle_with_two_entries_is_entered_from_its_later_block_too() {
+        let (mut b, p) = Build::new(2, 6);
+        let [entry, header, first, second, exit] = [0, 1, 2, 3, 4].map(BlockId);
+        let bit = b.imm(IntBinOp::And, p[0], 1);
+        b.jump(1);
+        let (x, two) = (b.f.new_val(Ty::I64), b.f.new_val(Ty::I64));
+        b.f.blocks[1].phis.push(Phi { dst: x, ty: Ty::I64, args: vec![(entry, bit), (first, two)] });
+        let cases = vec![(0, exit), (1, second)];
+        b.f.blocks[1].term = Terminator::Switch { val: x, ty: Ty::I64, default: first, cases };
+        b.to(2);
+        b.f.blocks[2].insts.push(Inst::Const { dst: two, ty: Ty::I64, val: 2 });
+        b.br_imm(ICmpOp::Eq, p[1], 0, 3, 1);
+        b.to(3);
+        b.jump(2);
+        b.to(4);
+        b.ret(&[x]);
+        b.to(5);
+        b.ret(&[]);
+        let mut f = b.f;
+        f.verify().unwrap();
+        let (dom, _) = DomTree::compute_with_preds(&f);
+        assert!(dom.rpo_idx[first.index()] < dom.rpo_idx[second.index()], "the skipped block is the earlier one");
+        let term = f.blocks[header.index()].term.clone();
+        ranges(&mut f);
+        assert_eq!(f.blocks[header.index()].term, term);
     }
 
     #[test]

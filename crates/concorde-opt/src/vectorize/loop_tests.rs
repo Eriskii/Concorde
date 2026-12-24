@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use super::interp::{End, Mem, Region, run};
+use super::interp::{End, Mem, PAGE, Region, run};
 use super::vectorize_loops;
 use crate::OptTarget;
 use crate::ir::*;
@@ -158,6 +158,31 @@ impl Body<'_> {
         let (val, ptr) = (self.get(pool, ty), self.at[a]);
         self.arrays[a].written = true;
         self.b.out(Inst::Store { ty, ptr, off, val });
+    }
+
+    /// `if a[i + k] is something rare { a[i + k] = .. }`
+    fn update(&mut self, pool: &mut Pool) {
+        let l: Vec<usize> = (0..self.arrays.len()).filter(|&a| self.arrays[a].step.abs() == 1).collect();
+        if l.is_empty() {
+            return self.load(pool);
+        }
+        let a = self.r.pick(&l);
+        let ty = self.arrays[a].ty;
+        let (off, ptr) = ((self.place(a) * ty.bytes() as i64) as i32, self.at[a]);
+        let old = self.b.push(ty, |dst| Inst::Load { dst, ty, ptr, off });
+        pool.push(old);
+        let cond = if ty.is_float() {
+            let rhs = self.b.konst(ty, if ty == Ty::F32 { 7.5f32.to_bits() as u64 } else { 7.5f64.to_bits() });
+            self.b.push(Ty::I8, |dst| Inst::FCmp { dst, ty, op: FCmpOp::Gt, lhs: old, rhs })
+        } else {
+            self.b.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty, op: ICmpOp::Eq, lhs: old, imm: ty.mask_u64() })
+        };
+        let val = self.get(pool, ty);
+        self.arrays[a].written = true;
+        let (then, join) = (self.b.block(), self.b.block());
+        self.b.end(Terminator::BrIf { cond, then_bb: then, else_bb: join }, then);
+        self.b.out(Inst::Store { ty, ptr, off, val });
+        self.b.end(Terminator::Jump(join), join);
     }
 
     /// Stores all (or now and then not all) fields of a struct, computed alike or not, with other accesses in between.
@@ -572,8 +597,9 @@ pub fn random_case(r: &mut Rng) -> Case {
     let mut now = accs.clone();
     g.load(&mut pool);
     for _ in 0..1 + g.r.below(3) {
-        match g.r.below(6) {
+        match g.r.below(7) {
             0 | 1 => g.load(&mut pool),
+            6 => g.update(&mut pool),
             2 if g.r.one_in(2) => g.store_struct(&mut pool),
             2 => g.store(&pool),
             3 => g.branch(&mut pool, &mut now),
@@ -884,6 +910,14 @@ fn needed(regions: &[Region], seen: &[(u64, usize, bool)], size: u64) -> Vec<Reg
     out
 }
 
+/// The pages of `regions` that no access in `seen` writes to: they may be read-only.
+fn only_read(regions: &[Region], seen: &[(u64, usize, bool)]) -> Vec<u64> {
+    let pages = |at: u64, len: usize| at / PAGE..=(at + len.max(1) as u64 - 1) / PAGE;
+    let mut out: Vec<u64> = regions.iter().flat_map(|r| pages(r.base, r.data.len())).collect();
+    out.retain(|p| !seen.iter().any(|a| a.2 && pages(a.0, a.1).contains(p)));
+    out
+}
+
 /// Says which case it was if the vectorizer itself panics.
 struct Which(u64, usize);
 
@@ -948,9 +982,26 @@ fn compare(
 
 /// Runs the loop and `v`, made from it, with `n` iterations on the same random memory.
 fn same(r: &mut Rng, case: &Case, v: &SsaFn, n: u64, search: bool, name: &str) {
+    // What a vector loop computes of addresses (where it starts, steps to, ends) may be outside of the object, so it is no
+    // step along a pointer that says otherwise (see `Inst::PtrIdx`).
+    let step = |i: &Inst| {
+        matches!(
+            i,
+            Inst::PtrIdx { .. }
+                | Inst::IntBin { ty: Ty::Ptr, .. }
+                | Inst::IntBinImm { ty: Ty::Ptr, .. }
+                | Inst::MAdd { ty: Ty::Ptr, .. }
+        )
+    };
+    let new = &v.blocks[case.f.blocks.len()..];
+    assert!(!new.iter().any(|b| b.insts.iter().any(step)), "{name}: {}", crate::dump::text(v));
     // Searches read whole blocks.
     let size = if search { 128 } else { 64 };
-    let base = 0x10_0000 + if search { r.below(128) } else { 0 };
+    let mut base = 0x10_0000 + if search { r.below(128) } else { 0 };
+    if !search && r.one_in(2) {
+        // A page ends in one of the arrays, or near them.
+        base += PAGE - r.below(200 + 8 * n);
+    }
     let (mut regions, args) = setup(r, case, n, base);
     if search {
         widen(r, &mut regions, size);
@@ -958,6 +1009,7 @@ fn same(r: &mut Rng, case: &Case, v: &SsaFn, n: u64, search: bool, name: &str) {
     let mut a = Mem::new(regions.clone());
     let want = run(&case.f, &args, &mut a, 100_000);
     let mut b = Mem::new(needed(&regions, &a.1, size));
+    b.2 = only_read(&regions, &a.1);
     let after = needed(&a.0, &a.1, size);
     let got = run(v, &args, &mut b, 200_000);
     let show = || format!("{name}, n {n}\n{}\n{}", crate::dump::text(&case.f), crate::dump::text(v));
@@ -998,6 +1050,79 @@ fn stores_twice(ty: Ty, before: bool) -> Case {
     b.end(Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: next, rhs: n, then_bb: exit, else_bb: head }, exit);
     b.f.blocks[exit.index()].term = Terminator::Ret(Vec::new());
     Case { f: b.f, arrays: vec![Array { ty, step: 1, lo: 0, hi: 0, written: true }] }
+}
+
+/// `for i in 0..n { if p[i] == 5 { p[i] = 9 } }`, or from `p[0]` down.
+fn replaces(ty: Ty, down: bool) -> Case {
+    let mut b = Builder { f: SsaFn::new(0, "replaces".into()), cur: BlockId::ENTRY };
+    let (entry, head, then, join, exit) = (b.block(), b.block(), b.block(), b.block(), b.block());
+    let tys = [Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::I64, Ty::I64, Ty::Ptr, Ty::I64];
+    let params: Vec<Val> = tys.iter().map(|&t| b.f.new_val(t)).collect();
+    b.f.params = params.iter().enumerate().map(|(i, &v)| (AbiReg::Gpr(i as u8), tys[i], v)).collect();
+    b.f.blocks[0].insts = b.f.params.iter().map(|&(reg, ty, dst)| Inst::Param { dst, ty, reg }).collect();
+    let n = params[4];
+    let zero = b.konst(Ty::I64, 0);
+    b.end(Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: n, imm: 0, then_bb: exit, else_bb: head }, head);
+    let i = b.phi(head, Ty::I64, vec![(entry, zero)]);
+    let step = if down { -1 } else { 1 };
+    let imm = (ty.bytes() as i64 * step) as u64;
+    let idx = b.push(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Mul, lhs: i, imm });
+    let ptr = b.push(Ty::Ptr, |dst| Inst::PtrIdx { dst, base: params[0], idx, scale: 0 });
+    let nine = b.konst(ty, 9);
+    let lhs = b.push(ty, |dst| Inst::Load { dst, ty, ptr, off: 0 });
+    b.end(Terminator::BrICmpImm { ty, op: ICmpOp::Eq, lhs, imm: 5, then_bb: then, else_bb: join }, then);
+    b.out(Inst::Store { ty, ptr, off: 0, val: nine });
+    b.end(Terminator::Jump(join), join);
+    let next = b.push(Ty::I64, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: i, imm: 1 });
+    b.f.blocks[head.index()].phis[0].args.push((join, next));
+    b.end(Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: next, rhs: n, then_bb: exit, else_bb: head }, exit);
+    b.f.blocks[exit.index()].term = Terminator::Ret(Vec::new());
+    Case { f: b.f, arrays: vec![Array { ty, step, lo: 0, hi: 0, written: true }] }
+}
+
+#[test]
+fn nothing_is_written_on_a_page_without_a_hit() {
+    // The page border at every place in the array, with hits on one side of it, on the other, and on both.
+    let mut r = Rng(5);
+    let mut cold = 0;
+    for (ty, down, uf) in
+        INTS.iter().flat_map(|&t| [false, true].map(|d| (t, d))).flat_map(|(t, d)| [1, 2, 4].map(|u| (t, d, u)))
+    {
+        let case = replaces(ty, down);
+        case.f.verify().unwrap();
+        let mut v = case.f.clone();
+        let name = format!("{ty:?}, down: {down}, {uf} vectors");
+        assert_eq!(vectorize_loops(&mut v, OptTarget::Arm64Macos, Some(uf), &mut |_, _, _| ()), 1, "{name}");
+        v.verify().unwrap();
+        cold += v.blocks.iter().filter(|b| b.is_cold).count();
+        let size = ty.bytes() as u64;
+        for n in [16, 17, 31, 64, 65, 103] {
+            for border in 0..=n {
+                for hits in [[0, 6], [6, 0], [6, 6], [1, 0], [0, 0]] {
+                    // Elements not aligned now and then. (Then a hit may be on both pages.)
+                    let start = 5 * PAGE - border * size + if r.one_in(3) { r.below(size) } else { 0 };
+                    let mut data = Vec::new();
+                    for i in 0..n {
+                        let h = hits[(start + i * size >= 5 * PAGE) as usize];
+                        let x = if h == 1 || h != 0 && r.one_in(h) { 5 } else { r.below(100) | 8 };
+                        data.extend_from_slice(&x.to_le_bytes()[..size as usize]);
+                    }
+                    let regions = vec![Region { base: start, data, writable: true }];
+                    let first = start + if down { (n - 1) * size } else { 0 };
+                    let args = [first, 0, 0, 0, n, 0, 0, 0].map(|a| a as u128);
+                    let mut a = Mem::new(regions.clone());
+                    let mut b = Mem::new(regions.clone());
+                    run(&case.f, &args, &mut a, 100_000).unwrap();
+                    b.2 = only_read(&regions, &a.1);
+                    let got = run(&v, &args, &mut b, 200_000);
+                    let show = || format!("{name}, n {n}, border {border}, {hits:?}\n{}", crate::dump::text(&v));
+                    got.unwrap_or_else(|e| panic!("{e}, {}", show()));
+                    assert!(a.0 == b.0, "memory differs, {}", show());
+                }
+            }
+        }
+    }
+    assert!(cold > 0);
 }
 
 #[test]

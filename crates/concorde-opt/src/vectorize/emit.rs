@@ -20,6 +20,7 @@
 //! are at least VF iterations in all) add nothing and store what is there. It is only made for eight lanes and more:
 //! what is left over is short otherwise.
 
+mod rare;
 mod search;
 
 use concorde_cpu::FxMap;
@@ -87,7 +88,7 @@ pub fn run(
     target: OptTarget,
     force: Option<u32>,
 ) -> Result<(), &'static str> {
-    let (blocks, vals) = (f.blocks.len(), f.val_ty.len());
+    let (blocks, vals, slots) = (f.blocks.len(), f.val_ty.len(), f.slots.len());
     let r = match &p.search {
         Some(s) => search::generate(f, p, s, preds, target, force),
         None => generate(f, p, preds, target, force),
@@ -95,6 +96,7 @@ pub fn run(
     if r.is_err() {
         f.blocks.truncate(blocks);
         f.val_ty.truncate(vals);
+        f.slots.truncate(slots);
         f.vec_done.retain(|v| v.index() < vals);
     }
     r
@@ -960,7 +962,7 @@ impl<'a> Gen<'a> {
 
     fn cost(&self, blocks: &[BlockId]) -> Cost {
         let mut c = Cost { weight: 0.0, ops: 0 };
-        for b in blocks {
+        for b in blocks.iter().filter(|b| !self.f.blocks[b.index()].is_cold) {
             for i in &self.f.blocks[b.index()].insts {
                 let (w, vector) = match i {
                     Inst::VecBin { op: VecBinOp::FDiv, .. } | Inst::VecUn { op: VecUnOp::FSqrt, .. } => (8.0, true),
@@ -1128,8 +1130,9 @@ impl<'a> Gen<'a> {
         let parts = self.parts(a.elem);
         let mut vals: Vec<Val> = (0..parts).map(|k| self.value(value, k)).collect();
         let always = self.p.graph.at(a.mask) == Node::True;
-        let mut masks = Vec::new();
+        let mut join = None;
         if !always {
+            let mut masks = Vec::new();
             for k in 0..parts {
                 let m = self.mask(a.mask, a.elem.to_int(), k);
                 masks.push(self.only_active(m, a.elem, k));
@@ -1141,12 +1144,17 @@ impl<'a> Gen<'a> {
                     .map(|c| if c.len() == 2 { self.bin(VecElem::I8, VecBinOp::Or, c[0], c[1]) } else { c[0] })
                     .collect();
             }
-            // Memory that the loop would not write may not be writable: at least one lane must really be stored.
-            self.need(VecOp::AnyTrue, VecElem::I8);
-            let any = self.push(Ty::I64, |dst| Inst::VecAnyTrue { dst, vec: any[0] });
-            let (then_bb, else_bb) = (new_block(self.f), new_block(self.f));
-            self.f.blocks[self.cur.index()].term = br_imm(ICmpOp::Ne, any, 0, then_bb, else_bb);
-            self.cur = then_bb;
+            // Lanes that are not stored get their old value again. Other threads do not write it: the iteration reads or
+            // writes it in any case. But the memory may be read-only, unless the iteration writes it in any case.
+            if !self.p.stored_anyway(a) {
+                self.need(VecOp::AnyTrue, VecElem::I8);
+                let any = self.push(Ty::I64, |dst| Inst::VecAnyTrue { dst, vec: any[0] });
+                let (then_bb, else_bb) = (new_block(self.f), new_block(self.f));
+                self.f.blocks[self.cur.index()].term = br_imm(ICmpOp::Ne, any, 0, then_bb, else_bb);
+                self.cur = then_bb;
+                self.one_page_or(a, &masks, &vals, else_bb);
+                join = Some(else_bb);
+            }
             for (k, v) in vals.iter_mut().enumerate() {
                 let old = self.vload(a, k as u32);
                 *v = self.bsl(masks[k], *v, old);
@@ -1169,8 +1177,7 @@ impl<'a> Gen<'a> {
             let (ptr, off) = (self.st.ptrs[a.group as usize], self.offset(a, k as u32));
             self.out(Inst::VecStore { ptr, off, val: v });
         }
-        if !masks.is_empty() {
-            let join = BlockId(self.cur.0 + 1);
+        if let Some(join) = join {
             self.f.blocks[self.cur.index()].term = Terminator::Jump(join);
             self.cur = join;
         }

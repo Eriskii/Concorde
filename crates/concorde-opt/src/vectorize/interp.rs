@@ -29,16 +29,27 @@ pub struct Run {
     pub steps: u64,
 }
 
-/// The regions, and every access so far: address, length, whether it is a store.
-pub struct Mem(pub Vec<Region>, pub Vec<(u64, usize, bool)>);
+/// The regions, every access so far (address, length, whether it is a store), and the pages of [`PAGE`] bytes that may
+/// only be read, by number.
+pub struct Mem(pub Vec<Region>, pub Vec<(u64, usize, bool)>, pub Vec<u64>);
+
+/// Bytes whose protection is the same. (No target has smaller pages.)
+pub const PAGE: u64 = 4096;
+/// Where the stack slots are while a function runs, this far apart.
+const FRAME: u64 = 0x7000_0000;
+const APART: u64 = 0x1_0000;
 
 impl Mem {
     pub fn new(regions: Vec<Region>) -> Mem {
-        Mem(regions, Vec::new())
+        Mem(regions, Vec::new(), Vec::new())
     }
 
     fn at(&mut self, addr: u64, len: usize, write: bool) -> Result<&mut [u8], String> {
         self.1.push((addr, len, write));
+        let last = addr.wrapping_add(len as u64 - 1);
+        if write && self.2.iter().any(|&p| p == addr / PAGE || p == last / PAGE) {
+            return Err(format!("store of {len} bytes to a read-only page at {addr:#x}"));
+        }
         for r in &mut self.0 {
             let off = addr.wrapping_sub(r.base);
             if off <= r.data.len() as u64 && r.data.len() as u64 - off >= len as u64 {
@@ -429,6 +440,16 @@ pub fn eval(f: &SsaFn, i: &Inst, get: &dyn Fn(Val) -> u128) -> Option<u128> {
 
 /// Runs `f` on `args`. `Err` describes a memory error or a function that does not end in `max_steps` instructions.
 pub fn run(f: &SsaFn, args: &[u128], mem: &mut Mem, max_steps: u64) -> Result<Run, String> {
+    let regions = mem.0.len();
+    for (i, s) in f.slots.iter().enumerate() {
+        mem.0.push(Region { base: FRAME + i as u64 * APART, data: vec![0xA5; s.size as usize], writable: true });
+    }
+    let r = run_in(f, args, mem, max_steps);
+    mem.0.truncate(regions);
+    r
+}
+
+fn run_in(f: &SsaFn, args: &[u128], mem: &mut Mem, max_steps: u64) -> Result<Run, String> {
     let mut vals: Vec<Option<u128>> = vec![None; f.val_ty.len()];
     for (&(_, ty, v), &a) in f.params.iter().zip(args) {
         vals[v.index()] = Some(a & mask(ty));
@@ -455,6 +476,7 @@ pub fn run(f: &SsaFn, args: &[u128], mem: &mut Mem, max_steps: u64) -> Result<Ru
             let (dst, v) = match *i {
                 // `f.params` has given it its value.
                 Inst::Param { .. } => continue,
+                Inst::StackAddr { dst, slot, off } => (dst, (FRAME + slot.0 as u64 * APART + off as u64) as u128),
                 Inst::Load { dst, ty, ptr, off } => (dst, mem.load(addr(ptr, off as i64), ty.bytes() as usize)?),
                 Inst::LoadIdx { dst, ty, base, idx, scale } => {
                     (dst, mem.load(addr(base, ((get(idx) as u64) << scale) as i64), ty.bytes() as usize)?)

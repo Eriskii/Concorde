@@ -1085,6 +1085,14 @@ impl Plan {
         Ok(())
     }
 
+    /// Whether every iteration that stores or does not store `a` stores to the same bytes in any case.
+    pub fn stored_anyway(&self, a: &Access) -> bool {
+        self.accesses.iter().any(|b| {
+            (b.store && self.graph.at(b.mask) == Node::True)
+                && (b.group, b.off, b.elem.bits()) == (a.group, a.off, a.elem.bits())
+        })
+    }
+
     /// The nodes that the vector loop needs.
     pub fn needed(&self) -> Vec<bool> {
         let mut seen = vec![false; self.graph.nodes.len()];

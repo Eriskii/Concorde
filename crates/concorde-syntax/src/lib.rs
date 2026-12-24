@@ -19,6 +19,7 @@ mod pass;
 pub mod program;
 pub mod shaderdefs;
 pub mod tree;
+mod wgsl;
 
 use std::sync::OnceLock;
 
@@ -28,6 +29,7 @@ use concorde_gpu::MetalContext;
 /// a second cold, `tests/compile_time.rs`), with the scan, ops and compaction libraries it uses declared. Idempotent.
 pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
     concorde_gpu::compact::register(ctx)?;
+    wgsl::register(ctx)?;
     for spec in specs() {
         ctx.add_libraries(&[spec])?;
     }

@@ -30,6 +30,8 @@ pub const SIG_BIT: u32 = 1 << 31;
 /// `args[0]` of an `ANON_CONST` instance with this bit names the operand of a promoted `&` in a body (rustc's promoted
 /// constant): its value after its adjustments (`Fx::promoted_const`).
 pub const PROMOTED_BIT: u32 = 1 << 30;
+/// With `PROMOTED_BIT`, evaluate the promoted expression before its adjustments (`eval_promoted_raw`).
+pub const PROMOTED_RAW_BIT: u32 = 1 << 29;
 
 /// What const evaluation keeps in a `Cx` from one evaluation to the next. A new scratch module (Metal buffers) and
 /// interpreter stack (8 MiB) per evaluation cost more than most evaluations: the kernel's VM work behind allocating
@@ -271,6 +273,12 @@ impl Cx<'_> {
     /// The value of the promoted operand `node` of `owner`'s body (of type `t`, after adjustments).
     pub fn eval_promoted(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
         self.eval_anon_tagged(owner, node, PROMOTED_BIT | node, args, t)
+    }
+
+    /// The value of a promotable rvalue expression `node` before its borrow/unsize adjustments (temporary
+    /// promotion in an ordinary function body, e.g. `[A, B].iter()`).
+    pub fn eval_promoted_raw(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
+        self.eval_anon_tagged(owner, node, PROMOTED_BIT | PROMOTED_RAW_BIT | node, args, t)
     }
 
     /// The count `_` of an array repeat `[x; _]` (panic_unwind's `private: [ptr::null(); _]`), which the checker leaves

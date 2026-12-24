@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use concorde_cpu::shared_pool;
 use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext};
-use objc2_metal::MTLComputePipelineState;
 
 use crate::cpu::{BAD_ID_MSG, CompileError, NO_FIT_MSG, NO_STENCIL_MSG, par_chunks};
 use crate::ir::ModuleBuf;
@@ -20,6 +19,18 @@ use super::table::X86Tables;
 
 const CONSTS: &str = include_str!(concat!(env!("OUT_DIR"), "/cg_consts.metal"));
 const X86_METAL: &str = include_str!("../../shaders/cg_x86.metal");
+
+const CONSTS_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/cg_consts.wgsl"));
+const U64_WGSL: &str = include_str!("../../wgsl/u64.wgsl");
+const X86_COMMON_WGSL: &str = include_str!("../../wgsl/x86_common.wgsl");
+const X86_MEASURE_BINDINGS_WGSL: &str = include_str!("../../wgsl/x86_measure_bindings.wgsl");
+const X86_MEASURE_WGSL: &str = include_str!("../../wgsl/x86_measure.wgsl");
+const X86_EMIT_BINDINGS_WGSL: &str = include_str!("../../wgsl/x86_emit_bindings.wgsl");
+const X86_EMIT_WGSL: &str = include_str!("../../wgsl/x86_emit.wgsl");
+
+fn x86_wgsl_source(bindings: &str, entry: &str) -> String {
+    [CONSTS_WGSL, U64_WGSL, bindings, X86_COMMON_WGSL, entry].join("\n")
+}
 
 /// Max ops per Metal command buffer chunk (keeps worst-case GPU kernel time < 10 ms even on 7-core M1 GPUs).
 const GPU_CHUNK_OPS: usize = 1 << 19;
@@ -188,8 +199,17 @@ pub struct X86GpuBackend {
     bytes_buf: GpuBuffer<u8>,
 }
 
+/// Registers the x86_64 codegen WGSL kernels on the context (no-op on Metal) so a front's `prewarm` can build
+/// them with the other stage kernels instead of compiling them lazily at the end of lowering.
+pub fn register_wgsl(ctx: &mut MetalContext) -> Result<(), String> {
+    ctx.register_wgsl("x86_measure", &x86_wgsl_source(X86_MEASURE_BINDINGS_WGSL, X86_MEASURE_WGSL))?;
+    ctx.register_wgsl("x86_emit", &x86_wgsl_source(X86_EMIT_BINDINGS_WGSL, X86_EMIT_WGSL))?;
+    Ok(())
+}
+
 impl X86GpuBackend {
     pub fn new(ctx: &mut MetalContext) -> Result<Self, String> {
+        register_wgsl(ctx)?;
         let spec = LibrarySpec {
             label: "concorde-codegen/x86",
             sources: &[("cg_consts", CONSTS), ("cg_x86", X86_METAL)],
@@ -220,7 +240,7 @@ impl X86GpuBackend {
         let sizes_buf: GpuBuffer<u32> = ctx.alloc_buffer(n)?;
         let counts = [n as u32, m.n_funcs as u32, m.n_blocks as u32, strip_flag];
         let p = ctx.pipeline("x86_measure");
-        let tg = p.maxTotalThreadsPerThreadgroup().min(256);
+        let tg = ctx.pipeline_threads(p);
 
         // Chunked Metal command buffers for strict GPU Rule 0 (< 10 ms per CB).
         let mut base = 0usize;
@@ -301,7 +321,7 @@ impl X86GpuBackend {
         };
         let counts = [n as u32, m.n_funcs as u32, m.n_blocks as u32, strip_flag];
         let p = ctx.pipeline("x86_emit");
-        let tg = p.maxTotalThreadsPerThreadgroup().min(256);
+        let tg = ctx.pipeline_threads(p);
 
         let mut base = 0usize;
         while base < n {

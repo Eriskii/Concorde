@@ -23,6 +23,7 @@ fn cg_gpu_enabled(has_gpu: bool, build_script: bool, env: Option<&str>) -> bool 
 
 /// Whether code generation runs on the GPU: on by default whenever a Metal GPU is active (`Capabilities::has_gpu`),
 /// unless `CONCORDE_CG=cpu` selects the CPU twin.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 pub fn on_gpu() -> bool {
     on_gpu_for(false)
 }

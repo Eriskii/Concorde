@@ -55,9 +55,10 @@ pub struct Options {
     /// headers of items declared inside bodies resolve.
     pub bodies: bool,
     /// With `bodies`: skip eagerly parsing, macro-expanding, and splicing pure-expression, item-free `FN_BODY` (incl.
-    /// `DeferKind::Rules`/`DeferKind::Derive`) and `CONST_INIT` leaves of std-graph crates (leaving their token ranges
-    /// intact in `Expander` for lock-free on-demand materialization via `Expander::parse_lazy_body_ro`). 100% of
-    /// user/library crates, nested items inside bodies, and item/use/macro/semantic-attr-bearing `std` bodies stay eager.
+    /// `DeferKind::Rules`/`DeferKind::Derive`) and `CONST_INIT` leaves of std-graph and Cargo registry crates (leaving
+    /// their token ranges intact in `Expander` for lock-free on-demand materialization via
+    /// `Expander::parse_lazy_body_ro`). 100% of user and local library crates, nested items inside bodies, and
+    /// item/use/macro/semantic-attr-bearing bodies stay eager.
     pub lazy_std_bodies: bool,
     /// With `bodies`: leave every body's paths to the caller (`World::body_paths`, on the thread that owns the Metal
     /// context, about 20 ms of GPU time with the CPU idle), which can build the solver world and its tables on other
@@ -72,6 +73,8 @@ pub struct Options {
     pub target: TargetSpec,
     /// A program's world shared with its macro host (`run_shared`; docs/ARCHITECTURE.md, "Proc macros").
     pub share: Option<ShareOpts>,
+    /// Registers backend-specific GPU kernels (e.g. x86_64 codegen) before the front prewarms its pipelines.
+    pub register_gpu: Option<fn(&mut concorde_gpu::MetalContext) -> Result<(), String>>,
 }
 
 impl Options {
@@ -97,6 +100,7 @@ impl Options {
             max_rounds: 200,
             target: TargetSpec::HOST,
             share: None,
+            register_gpu: None,
         }
     }
 }
@@ -430,6 +434,13 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let caps = concorde_cpu::Capabilities::global();
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
+    if let Some(register) = opts.register_gpu {
+        register(&mut ctx)?;
+    }
+    // WebGPU compiles pipelines lazily and serially on first bind; warm the registered stage kernels in parallel
+    // while the front's CPU expansion still lies ahead. (Metal's boot constructor already prewarms its libraries.)
+    #[cfg(not(target_vendor = "apple"))]
+    ctx.prewarm_all()?;
     // Keep the GPU awake across the front's residency, body-parse, resolve, and collect commits unless
     // `CONCORDE_DEFER_GPU_LOCK=1` is set (concurrent Cargo `build_script_build` processes only hold the cross-process
     // GPU lock during short GPU bursts — `early` body parse and `resolve + collect` — releasing it immediately while
@@ -518,7 +529,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let (mut reserve, mut pending_tail) = if defer_tail_alloc {
         (None, None)
     } else {
-        let mc = if tiny_lazy_build {
+        let mut mc = if tiny_lazy_build {
             let cols_cap = ld.n_nodes * 22 / 10 + (1 << 16);
             let tok_cap = nt * 2 + (1 << 16);
             let src_cap = ns + ns / 2 + (1 << 20);
@@ -533,6 +544,16 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         } else {
             front_metal_caps(ld.n_nodes, nt, ns, est, g, opts.bodies, has_pm, concorde_cpu::host_memory_bytes())
         };
+        // WebGPU mirrors cover the whole backing allocation, so generous virtual capacities must stay within one
+        // device buffer; a smaller than actual capacity still grows in `fit` with a clear error if needed.
+        let max_buffer_bytes = ctx.gpu_caps().max_buffer_bytes;
+        let max_words = (max_buffer_bytes / std::mem::size_of::<u32>()).max(1);
+        mc.cols_cap = mc.cols_cap.min(max_words);
+        mc.tok_cap = mc.tok_cap.min(max_words);
+        mc.src_cap = mc.src_cap.min(max_buffer_bytes);
+        mc.cols_touch = mc.cols_touch.min(mc.cols_cap);
+        mc.tok_touch = mc.tok_touch.min(mc.tok_cap);
+        mc.src_touch = mc.src_touch.min(mc.src_cap);
         let prefault = splice::Cols::alloc(&ctx, mc.cols_cap)?.prefault_async(mc.cols_touch);
         let prefault_toks =
             upload::TokBufs::alloc_cap(&ctx, mc.tok_cap, mc.src_cap)?.prefault_async(mc.tok_touch, mc.src_touch);
@@ -696,7 +717,18 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)?;
             let first = tail.take().expect("the first world's buffers");
             let w = (Some(lo as usize), None);
-            let size = crate::world::NextTail::size_after(&ex, &ld);
+            let ((mut n_cap, mut nt_cap, mut ns_cap, mut res_cap), (mut n_touch, mut nt_touch, mut ns_touch)) =
+                crate::world::NextTail::size_after(&ex, &ld);
+            let max_buffer_bytes = ctx.gpu_caps().max_buffer_bytes;
+            let max_words = (max_buffer_bytes / std::mem::size_of::<u32>()).max(1);
+            n_cap = n_cap.min(max_words);
+            nt_cap = nt_cap.min(max_words);
+            ns_cap = ns_cap.min(max_buffer_bytes);
+            res_cap = res_cap.min(max_words);
+            n_touch = n_touch.min(n_cap);
+            nt_touch = nt_touch.min(nt_cap);
+            ns_touch = ns_touch.min(ns_cap);
+            let size = ((n_cap, nt_cap, ns_cap, res_cap), (n_touch, nt_touch, ns_touch));
             let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, rounds, w, awake.take(), side)?;
             let tw = Instant::now();
             // The whole world's buffers, made while the host's back end runs (`NextTail`).
@@ -803,15 +835,42 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     world_of(opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, own), awake.take(), side)
 }
 
-/// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): only std-graph
-/// crates (`0..STD_GRAPH.len()` in the loader), never user or library crates.
+/// Whether `root` is under Cargo's registry source cache (same test as the driver's `libs::in_registry`): a published
+/// crate whose non-own bodies are checked on demand like the std graph's.
+fn in_registry(root: &std::path::Path) -> bool {
+    let mut prev_registry = false;
+    for c in root.components() {
+        if let std::path::Component::Normal(s) = c {
+            if prev_registry && s == "src" {
+                return true;
+            }
+            prev_registry = s == "registry";
+        } else {
+            prev_registry = false;
+        }
+    }
+    false
+}
+
+/// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): std-graph crates
+/// (`0..STD_GRAPH.len()` in the loader) and published registry crates (checked on demand like std), never the user crate
+/// or local library crates.
 pub(crate) fn lazy_std_crates(opts: &Options, map: &CrateMap, n_crates: usize) -> Vec<bool> {
     if !opts.lazy_std_bodies {
         return vec![];
     }
     let std_n = concorde_load::graph::STD_GRAPH.len();
     (0..n_crates)
-        .map(|c| map.to_load.get(c).is_some_and(|&ld_c| (ld_c as usize) < std_n))
+        .map(|c| {
+            map.to_load.get(c).is_some_and(|&ld_c| {
+                let ld_c = ld_c as usize;
+                ld_c < std_n
+                    || opts
+                        .libs
+                        .get(ld_c - std_n)
+                        .is_some_and(|l| in_registry(&l.krate.root))
+            })
+        })
         .collect()
 }
 

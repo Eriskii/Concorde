@@ -33,6 +33,14 @@ use super::stubs::{
 };
 use super::*;
 
+/// The dynamic symbol name used for a libc import. Concorde's ELF images carry no `.gnu.version` metadata, so ld.so
+/// selects the oldest version of a multi-version glibc symbol; `realpath@GLIBC_2.2.5` rejects a null resolved buffer
+/// while std calls `realpath(path, NULL)`. `canonicalize_file_name` returns the same malloc'd path and has no old
+/// version that rejects it.
+fn dyn_import_name(name: &str) -> &str {
+    if name == "realpath" { "canonicalize_file_name" } else { name }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum DynExport {
     Func(u32),
@@ -436,7 +444,7 @@ pub(super) fn compile_inner(
                 lsm_existing_slot = Some(i);
             }
             let sym_idx = *name_to_dynsym.entry(name.clone()).or_insert_with(|| {
-                let off = dynstr.add(name);
+                let off = dynstr.add(dyn_import_name(name));
                 imp_sym_names.push(off);
                 imp_sym_names.len() as u32
             });
@@ -462,7 +470,7 @@ pub(super) fn compile_inner(
             got_static.push((slot, name.clone()));
         } else if is_dyn {
             let sym_idx = *name_to_dynsym.entry(name.clone()).or_insert_with(|| {
-                let off = dynstr.add(name);
+                let off = dynstr.add(dyn_import_name(name));
                 imp_sym_names.push(off);
                 imp_sym_names.len() as u32
             });
@@ -481,7 +489,7 @@ pub(super) fn compile_inner(
             continue;
         }
         if is_dyn && !name_to_dynsym.contains_key(name) {
-            let off = dynstr.add(name);
+            let off = dynstr.add(dyn_import_name(name));
             imp_sym_names.push(off);
             let sym_idx = imp_sym_names.len() as u32;
             name_to_dynsym.insert(name.clone(), sym_idx);

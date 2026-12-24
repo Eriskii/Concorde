@@ -1,7 +1,8 @@
 //! Small dispatch helpers: counts that may live on the GPU, with indirect dispatch sized from them.
 
 use crate::input::TyInput;
-use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, Scratch, ops, scan};
+use concorde_gpu::{CommandBatch, GpuBuffer, Len, MetalContext, ops, scan};
+use std::marker::PhantomData;
 
 pub const TG: usize = 256;
 pub const BLOCK_ITEMS: usize = 1024;
@@ -23,7 +24,10 @@ pub fn bind_len(b: &CommandBatch, index: usize, n: Len<'_>) {
 /// (one planning dispatch, shared by every kernel and 2-level scan of the operation).
 pub struct Launch<'a, 'b> {
     pub n: Len<'a>,
-    args: Option<Scratch<'b, u32>>,
+    /// A private plan buffer: never from the shared scratch pool, so the bridge cannot confuse it with a split
+    /// `ops_plan_chain` buffer that previously used the same scratch backing.
+    args: Option<GpuBuffer<u32>>,
+    _batch: PhantomData<&'b CommandBatch>,
 }
 
 impl<'a, 'b> Launch<'a, 'b> {
@@ -31,7 +35,7 @@ impl<'a, 'b> Launch<'a, 'b> {
         let args = match n {
             Len::Host(_) => None,
             Len::Device { count, at, .. } => {
-                let args = ctx.scratch::<u32>(batch, 128)?;
+                let args = ctx.alloc_buffer::<u32>(128)?;
                 batch.bind_pipeline(ctx.pipeline("ty_plan"));
                 batch.set_buffer_offset(0, count, at * 4);
                 batch.set_buffer(1, &args);
@@ -39,12 +43,12 @@ impl<'a, 'b> Launch<'a, 'b> {
                 Some(args)
             }
         };
-        Ok(Self { n, args })
+        Ok(Self { n, args, _batch: PhantomData })
     }
 
     /// Wraps a plan buffer already populated in `ty_plan`'s 128-u32 layout (e.g. `ty_inst_plan`).
-    pub fn from_plan(n: Len<'a>, args: Scratch<'b, u32>) -> Self {
-        Self { n, args: Some(args) }
+    pub fn from_plan(n: Len<'a>, args: GpuBuffer<u32>) -> Self {
+        Self { n, args: Some(args), _batch: PhantomData }
     }
 
     pub fn can_fast_scan(&self) -> bool {

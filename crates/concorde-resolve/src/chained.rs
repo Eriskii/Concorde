@@ -5,7 +5,7 @@
 //! and can run beside the resolver, and its paths pass. Each returns a handle to `finish` (wait and check, as the
 //! synchronous versions do, with the CPU twin for a pass that runs out of fuel) or `abandon`.
 
-use crate::bodies::{BodyCount, BodyRes, PATHS_MARGIN, PathsBegun, body_share, count_bufs, encode_count};
+use crate::bodies::{BodyCount, BodyRes, MERGE_STEPS, PATHS_MARGIN, PathsBegun, body_share, count_bufs, encode_count};
 use crate::consts::{cap, pool, slot, st};
 use crate::gpu::Gpu;
 use crate::input::{ArenaView, Hygiene};
@@ -13,6 +13,14 @@ use crate::submit::At;
 use crate::tables::Resolved;
 use concorde_gpu::{GpuBuffer, MetalContext};
 use std::time::Instant;
+
+/// The single-word copy kernel: the Metal build uses the shared `concorde-gpu` kernel (its host offset lands on the
+/// Metal buffer binding); the WebGPU port's static `ops_copy_u32` has no offset table, so unaligned word copies use
+/// the resolver's own offset-table kernel (registered only there).
+#[cfg(target_vendor = "apple")]
+const COPY_U32: &str = "ops_copy_u32";
+#[cfg(not(target_vendor = "apple"))]
+const COPY_U32: &str = "res_copy_u32";
 
 impl Resolved {
     /// The header pass (`resolve_body_heads`) as a chain of command buffers (`crate::gpu::Gpu`; one on the std graph),
@@ -35,7 +43,7 @@ impl Resolved {
         let t0 = Instant::now();
         let nb = bodies.len();
         if nb == 0 {
-            return Ok(HeadsBegun { paths: None, bodies: vec![], t0 });
+            return Ok(HeadsBegun { paths: None, bodies: vec![], t0, count_ok: true });
         }
         let bout = ctx.alloc_buffer::<[u32; 4]>(cap + nb)?;
         let params = self.body_params(hyg, nb, cap);
@@ -50,8 +58,10 @@ impl Resolved {
             g.need("res_head_count", bufs.cap, 0, Some((At::Count, value)))?;
             encode_count(ctx, &g.batch(), arena, &bufs, Some(flags), j, k)?;
         }
-        // The paths run only if the counting pass did not run out.
-        g.arm_from(&bufs.cstat, 1);
+        // The paths run only if the counting pass did not run out. Flush and wait for the counting pass first: on the
+        // WebGPU bridge its host mirrors have to be current before they are read or re-uploaded by the next buffer.
+        g.flush()?;
+        let count_alive = bufs.cstat.as_slice()[1] != 0;
         // `Params::n_defs`: the resolver's def count, known on the GPU only; one copy of the parameters per part.
         // `pool::HEAD_PATHS` is calibrated against `std` (sparse body-local items); proc-macro crates (`serde_derive`,
         // `bevy`, `mlua`) can have denser header paths per arena node, so floor the share by `cap * 256` (~6.8x std's
@@ -63,45 +73,62 @@ impl Resolved {
         for _ in 0..parts {
             pbufs.push(ctx.upload_slice(std::slice::from_ref(&params))?);
         }
-        g.threads_parts("res_head_paths", nb, 32, cap::HEAD_PATHS, share, |b, part, _| {
-            let pb = &pbufs[part as usize];
-            {
-                let mut p = pb.reinterpret::<crate::tables::Params>();
-                let p = &mut p.as_mut_slice()[0];
-                (p.pool, p.part, p.parts) = (g.pool_word() as u32, part, parts);
-            }
-            b.bind_pipeline(ctx.pipeline("ops_copy_u32"));
-            b.set_buffer_offset(0, &self.counts, slot::DEFS * 4);
-            b.set_buffer_offset(1, pb, std::mem::offset_of!(crate::tables::Params, n_defs));
-            b.set_bytes(2, &1u32);
-            b.dispatch_threads(1, 1);
-            b.bind_pipeline(ctx.pipeline("res_head_paths"));
-            self.bind_paths(b, hyg, &stat, arena, &bufs, &bout);
-            b.set_buffer(28, pb);
-            b.set_buffer(29, flags);
-        })?;
+        if count_alive {
+            g.threads_parts("res_head_paths", nb, 32, cap::HEAD_PATHS, share, |b, part, _| {
+                let pb = &pbufs[part as usize];
+                {
+                    let mut p = pb.reinterpret::<crate::tables::Params>();
+                    let p = &mut p.as_mut_slice()[0];
+                    (p.pool, p.part, p.parts) = (g.pool_word() as u32, part, parts);
+                }
+                b.bind_pipeline(ctx.pipeline(COPY_U32));
+                b.set_buffer_offset(0, &self.counts, slot::DEFS * 4);
+                b.set_buffer_offset(1, pb, std::mem::offset_of!(crate::tables::Params, n_defs));
+                b.set_bytes(2, &1u32);
+                b.dispatch_threads(1, 1);
+                b.bind_pipeline(ctx.pipeline("res_head_paths"));
+                self.bind_paths(b, hyg, &stat, arena, &bufs, &bout);
+                b.set_buffer(28, pb);
+                b.set_buffer(29, flags);
+            })?;
+        }
         // The merge, over the scanned record count at `counts[nb]`: copy into a 1-word buffer so `constant uint& total`
         // at buffer 6 is bound at offset 0 (256-byte aligned for `MTLGPUFamilyMac2`).
         let n_rec = ctx.alloc_zeroed::<u32>(1)?;
         {
             let b = g.batch();
-            b.bind_pipeline(ctx.pipeline("ops_copy_u32"));
+            b.bind_pipeline(ctx.pipeline(COPY_U32));
             b.set_buffer_offset(0, &bufs.counts, nb * 4);
             b.set_buffer(1, &n_rec);
             b.set_bytes(2, &1u32);
             b.dispatch_threads(1, 1);
         }
-        let share = (pool::MARGIN * pool::MERGE).saturating_mul(cap as u64).div_ceil(pool::BODY_RECS).max(pool::MIN);
         let merge_n = cap.max(1);
-        g.threads_parts("res_body_merge", merge_n, 64, cap::MERGE, share, |b, part, parts| {
+        let mut parts = 1u32;
+        let per = loop {
             let per = merge_n.div_ceil(parts as usize).max(1);
-            self.bind_merge(ctx, b, arena, &bout, (&stat, g.pool_word()));
-            b.set_buffer(6, &n_rec);
-            b.set_bytes(8, &((part as usize * per) as u32));
-        })?;
+            let need = Gpu::parts_for(cap::MERGE, (per as u64).saturating_mul(MERGE_STEPS));
+            if need <= parts {
+                break per;
+            }
+            parts = need;
+        };
+        let part_share = (per as u64).saturating_mul(MERGE_STEPS);
+        for part in 0..parts {
+            let base = part as usize * per;
+            if base >= merge_n {
+                break;
+            }
+            let len = (merge_n - base).min(per);
+            g.threads_tg("res_body_merge", len, 64, cap::MERGE, part_share, |b| {
+                self.bind_merge(ctx, b, arena, &bout, (&stat, g.pool_word()));
+                b.set_buffer(6, &n_rec);
+                b.set_bytes(8, &(base as u32));
+            })?;
+        }
         let sent = g.finish()?.into_iter().map(|s| (s, stat.reinterpret::<u32>())).collect();
         let paths = PathsBegun { nb, out_cap: cap, bufs, bout, gpu_ms: vec![], fuel: vec![], sent };
-        Ok(HeadsBegun { paths: Some(paths), bodies: bodies.to_vec(), t0 })
+        Ok(HeadsBegun { paths: Some(paths), bodies: bodies.to_vec(), t0, count_ok: count_alive })
     }
 
     /// Every body's paths (`resolve_bodies` without the merge), for a caller that waits later (`BodiesBegun::finish`):
@@ -172,9 +199,18 @@ pub struct HeadsBegun {
     paths: Option<PathsBegun>,
     bodies: Vec<u32>,
     t0: Instant,
+    /// Whether the counting pass completed without running out of fuel (known when `body_heads_begin` returns: it
+    /// waits for that pass). When false the GPU pass cannot produce records and the CPU twin will replace them.
+    count_ok: bool,
 }
 
 impl HeadsBegun {
+    /// Whether the GPU counting pass succeeded (`false`: `finish` will redo the header pass on the CPU twin, so a
+    /// caller can avoid committing work that reads the header path table, like collect, only to abandon it).
+    pub fn count_alive(&self) -> bool {
+        self.count_ok
+    }
+
     /// Waits for the command buffers; the records as `resolve_body_heads` returns them, or its errors. If the kernels
     /// ran out of fuel, the CPU twin's records (`BodyRes::redone`), which nothing merged yet: the caller merges them
     /// (`Resolved::merge_body_paths`) after what read the header path table behind the pass (collect) is abandoned.

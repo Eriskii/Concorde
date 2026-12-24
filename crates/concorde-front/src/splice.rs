@@ -45,6 +45,9 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 pub mod flag {
     /// A body node whose subtree holds no item: the type stage skips it (it lowers item headers only).
     pub const NOT_HEADER: u32 = 1;
+    /// No `TY_PATH`/`TRAIT_BOUND` in this subtree's header walk (nested bodies and `NOT_HEADER` subtrees excluded);
+    /// the resolver's header count/paths skip the subtree whole. Bit 0 remains the type stage's `dead` flag.
+    pub const NO_HEAD_PATH: u32 = 2;
 }
 
 /// `[head, parent, size, tok_lo, tok_hi, payload, old node, flag::*, len]` of what a file's walk emits: a node (`len`
@@ -445,7 +448,8 @@ pub fn splice(
             // SAFETY: as above; the range was just written.
             let (head, parent, size, flags) = unsafe {
                 let at = |c: usize| std::slice::from_raw_parts(dst[c].0.add(b as usize), w.n as usize);
-                (at(0), at(1), at(2), at(7))
+                let flags = std::slice::from_raw_parts_mut(dst[7].0.add(b as usize), w.n as usize);
+                (at(0), at(1), at(2), flags)
             };
             if let Err(at) = nested(parent, size, b) {
                 bad.fetch_min(b as usize + at, Ordering::Relaxed);

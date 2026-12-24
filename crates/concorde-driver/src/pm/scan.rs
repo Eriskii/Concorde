@@ -442,7 +442,7 @@ fn process_outer_attr(
             *cfg_enabled &= crate::cfgtext::eval_cfg(
                 &attr_text[clo..chi],
                 cfgs_with_pm,
-                concorde_load::TargetSpec::HOST,
+                crate::runtime_host_target(),
             )?;
         }
         "cfg_attr" if !is_path && attr_text.as_bytes().get(a_pos) == Some(&b'(') => {
@@ -452,7 +452,7 @@ fn process_outer_attr(
             }
             let parts = split_top_commas(&attr_text[clo..chi])?;
             let (pred, rest) = parts.split_first()?;
-            if crate::cfgtext::eval_cfg(pred, cfgs_with_pm, concorde_load::TargetSpec::HOST)? {
+            if crate::cfgtext::eval_cfg(pred, cfgs_with_pm, crate::runtime_host_target())? {
                 for inner in rest {
                     process_outer_attr(
                         inner,
@@ -579,7 +579,7 @@ fn find_exported_macro_rules(src: &str, cfgs: &[String], target: &str) -> Option
                         cfg_enabled &= crate::cfgtext::eval_cfg(
                             &attr[clo..chi],
                             cfgs,
-                            concorde_load::TargetSpec::HOST,
+                            crate::runtime_host_target(),
                         )
                         .unwrap_or(false);
                     } else {

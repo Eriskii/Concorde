@@ -3,13 +3,20 @@
 //! `MetalContext::wrap_pages` is the general entry: the CPU lexer and parser write their output into page-aligned
 //! memory (`concorde_cpu::PageBuf`) while the device boots, and the GPU reads it from there once the device exists.
 
-use std::any::Any;
 use std::ffi::c_void;
+
+#[cfg(target_vendor = "apple")]
+use std::any::Any;
+#[cfg(target_vendor = "apple")]
 use std::ptr::NonNull;
+#[cfg(target_vendor = "apple")]
 use std::sync::Mutex;
 
+#[cfg(target_vendor = "apple")]
 use block2::RcBlock;
+#[cfg(target_vendor = "apple")]
 use objc2::runtime::ProtocolObject;
+#[cfg(target_vendor = "apple")]
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResource, MTLResourceOptions, MTLStorageMode};
 
 use crate::buffer::GpuBuffer;
@@ -22,6 +29,7 @@ fn page_size() -> usize {
 
 impl MetalContext {
     /// The Metal device, for creating buffers of your own to hand to `GpuBuffer::from_metal_buffer`.
+    #[cfg(target_vendor = "apple")]
     pub fn metal_device(&self) -> &ProtocolObject<dyn MTLDevice> {
         self.device()
     }
@@ -67,26 +75,35 @@ impl MetalContext {
         map_len: usize,
         keepalive: impl Send + 'static,
     ) -> Result<RawBuffer, String> {
-        let Some(device) = self.device_opt() else {
-            return RawBuffer::wrap_host(ptr, map_len, keepalive);
-        };
-        let holder: Mutex<Option<Box<dyn Any + Send>>> = Mutex::new(Some(Box::new(keepalive)));
-        let dealloc = RcBlock::new(move |_p: NonNull<c_void>, _l: usize| {
-            drop(holder.lock().unwrap_or_else(|e| e.into_inner()).take());
-        });
-        unsafe {
-            device.newBufferWithBytesNoCopy_length_options_deallocator(
-                NonNull::new(ptr).ok_or("null memory")?,
-                map_len,
-                MTLResourceOptions::StorageModeShared,
-                Some(&dealloc),
-            )
+        #[cfg(target_vendor = "apple")]
+        {
+            let Some(device) = self.device_opt() else {
+                return RawBuffer::wrap_host(ptr, map_len, keepalive);
+            };
+            let holder: Mutex<Option<Box<dyn Any + Send>>> = Mutex::new(Some(Box::new(keepalive)));
+            let dealloc = RcBlock::new(move |_p: NonNull<c_void>, _l: usize| {
+                drop(holder.lock().unwrap_or_else(|e| e.into_inner()).take());
+            });
+            unsafe {
+                device.newBufferWithBytesNoCopy_length_options_deallocator(
+                    NonNull::new(ptr).ok_or("null memory")?,
+                    map_len,
+                    MTLResourceOptions::StorageModeShared,
+                    Some(&dealloc),
+                )
+            }
+            .map(RawBuffer::Metal)
+            .ok_or_else(|| format!("Metal refused to wrap {map_len} bytes without copying"))
         }
-        .map(RawBuffer::Metal)
-        .ok_or_else(|| format!("Metal refused to wrap {map_len} bytes without copying"))
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = self;
+            RawBuffer::wrap_host(ptr, map_len, keepalive)
+        }
     }
 }
 
+#[cfg(target_vendor = "apple")]
 impl<T: Copy> GpuBuffer<T> {
     /// Wraps a Metal buffer you created yourself (for instance with `MetalContext::metal_device`). It must use
     /// `StorageModeShared` and hold at least `len` elements; `len` may be smaller than the buffer.

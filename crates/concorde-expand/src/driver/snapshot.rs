@@ -174,6 +174,7 @@ impl Expander {
             attr_rule_names: p.attr_rule_names,
             derive_rule_names: p.derive_rule_names,
             attr_names_scanned: p.attr_names_scanned,
+            attr_alias_rev_scanned: 0,
             attr_pending: p.attr_pending,
             generic_assert: Default::default(),
             lanes: vec![],

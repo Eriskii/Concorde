@@ -162,8 +162,10 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.adv();
     a.close();
     // `x.0.$m(..)`: before a `$` the lexer makes `0.` a float, as rustc's does (ordered-float's `self.0.$method(
-    // other.0)`): the field, then the method or field the `.` ends in.
-    let (fmethod, ffield_name) = (a.label(), a.label());
+    // other.0)`): the field, then the method or field the `.` ends in. A `$n:tt` tuple index (`self.0.$n`) leaves a
+    // separate integer token after that float (`0.` + `1`), which is the second tuple field just like `0.1`.
+    let (fmethod, ffield_name, fintfield) = (a.label(), a.label(), a.label());
+    a.if_(int_s, fintfield);
     a.if_((s.ident, s.cc), fmethod);
     a.if_((s.ident, s.lparen), fmethod);
     a.if_(s.ident, ffield_name);
@@ -174,6 +176,7 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.jmp(top);
     wrap_loop(a, fmethod, k::E_METHOD, &|a| { a.call(r.path_seg_mod); a.call(r.call_args); });
     wrap_loop(a, ffield_name, k::E_FIELD, &|a| { a.paytok(); a.adv(); });
+    wrap_loop(a, fintfield, k::E_TUPLE_FIELD, &|a| { a.paypos(); a.adv(); });
     let _ = x;
     table
 }

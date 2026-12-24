@@ -13,6 +13,7 @@ mod lexer;
 mod output;
 mod slots;
 mod stages;
+mod wgsl;
 pub mod sym;
 pub mod token;
 mod unicode;

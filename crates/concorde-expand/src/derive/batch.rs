@@ -75,6 +75,10 @@ pub(crate) fn generate_with_custom(
             bodies.push(k as u32);
         }
     }
+    // Bounds and where-predicates copied from the item keep `$crate` as text (`push_token` prints it so); the derive
+    // lexer cannot lex `$` outside a macro, so rewrite it to the crate marker that `fix_derive_tokens_with` maps back
+    // to `$crate` after lexing.
+    let text = text.replace("$crate", &crate_marker);
     Ok(Some(Gen { text, bodies, crate_marker, body_marker }))
 }
 
@@ -446,7 +450,8 @@ impl Expander {
             let (name, is_const) = list.get(list_idx as usize).cloned().ok_or("derive list changed")?;
             let mut bd = Bd::new(BodyMode::Only, crate_marker.clone(), body_marker.clone());
             impls::derive(&info, &name, is_const, has_copy, &mut bd).ok_or("derive disappeared")?;
-            Ok((bd.captured.ok_or("derive has no body")?, crate_marker.clone()))
+            let body = bd.captured.ok_or("derive has no body")?;
+            Ok((body.replace("$crate", &crate_marker), crate_marker.clone()))
         };
         list_idxs.iter().map(|&i| text(i)).collect()
     }

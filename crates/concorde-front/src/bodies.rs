@@ -396,10 +396,10 @@ pub(crate) fn expand_all_with_hook(
     Ok(total)
 }
 
-/// Sound, conservative token-level filter for `Options::lazy_std_bodies`: identifies `FN_BODY` leaves in lazy crates
-/// that are guaranteed pure-expression, macro-free, `#[cfg]`-free, item-free, and `use`-free, so `concorde-front` can
-/// skip eagerly parsing, expanding, and splicing them while `Expander::parse_lazy_body_ro` parses them lock-free on
-/// demand if reachable.
+/// Sound, conservative token-level filter for `Options::lazy_std_bodies`: identifies `FN_BODY`/`CONST_INIT` leaves in
+/// lazy-eligible crates (std graph and Cargo registry) that are guaranteed pure-expression, macro-free, `#[cfg]`-free,
+/// item-free, and `use`-free, so `concorde-front` can skip eagerly parsing, expanding, and splicing them while
+/// `Expander::parse_lazy_body_ro` parses them lock-free on demand if reachable.
 pub(crate) struct LazyFilter<'a> {
     lazy_crates: &'a [bool],
     eager_bloom: u64,

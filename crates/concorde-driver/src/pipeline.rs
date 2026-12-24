@@ -295,6 +295,9 @@ pub(crate) fn front_options(
     let library = format!("{}library", cr.strip);
     let mut opts = Options::new(&library);
     opts.target = cfg.target;
+    if matches!(cfg.target.arch, concorde_load::Arch::X86_64) && crate::codegen::on_gpu_for(cfg.build_script) {
+        opts.register_gpu = Some(concorde_codegen::x86::gpu::register_wgsl);
+    }
     // Everything: `core_arch` and `core_simd` are compiled like the rest; every body is parsed, expanded and resolved
     // in the front (`Options::bodies`).
     opts.lazy = false;

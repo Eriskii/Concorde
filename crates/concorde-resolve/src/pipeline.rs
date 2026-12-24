@@ -144,6 +144,8 @@ struct Begun {
     /// Import rounds encoded so far.
     done_rounds: usize,
     t0: Instant,
+    /// A fuel error found while a pool emptied during encoding (the rest of the chain was not encoded).
+    err: Option<String>,
 }
 
 fn run(ctx: &MetalContext, input: &ResolveInput, lim: Limits) -> Result<Resolved, String> {
@@ -173,7 +175,8 @@ fn begin(
     r.explicit_pre.as_mut_slice()[nc + 1] = 0;
     let t0 = Instant::now();
     let r = r;
-    let g = Gpu::begin(ctx, &r)?;
+    let encoded = (|| -> Result<(Vec<Sent>, usize), String> {
+        let g = Gpu::begin(ctx, &r)?;
     let wide = lim.wide;
     let c = |name: &str| cap::of(name, wide);
     let dead = input.dead.unwrap_or(&r.dummy);
@@ -228,13 +231,13 @@ fn begin(
     g.plan();
     g.dispatch("res_sel_emit", slot::BLOCKS, sel_cap, sel_share, |b| {
         bind!(b; a.head, a.parent, dead, &bc_items, &bc_paths, &r.inode, &r.pnode, (bytes &sel),
-            &r.status, (off &r.status, g.pool_word() * 4), (at 29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4));
+            &r.status, (alias &r.status, g.pool_word() * 4), (at 29, &r.counts_aligned, slot::NODES * slot::STRIDE * 4));
     })?;
 
     // ---- 2. classify and number ---------------------------------------------------------------------------------
     g.dispatch_parts("res_classify", slot::ITEMS, c("CLASSIFY"), g.share(pool::CLASSIFY), |b, part, parts| {
         bind!(b; a.head, a.parent, a.size, a.payload, &r.inode, &r.crates, &r.wk, &r.iflags, &r.ipar,
-            &r.s_def, &r.s_imp, &r.s_ent, (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
+            &r.s_def, &r.s_imp, &r.s_ent, (bytes &pp(part, parts)), &r.status, (alias &r.status, g.pool_word() * 4));
     })?;
     let items = Len::device_at(&r.counts_aligned, slot::ITEMS * slot::STRIDE, lim.items);
     {
@@ -256,11 +259,11 @@ fn begin(
     // ---- 3. defs, containers, visibility ---------------------------------------------------------------------
     g.dispatch_parts("res_def_scatter", slot::ITEMS, c("DEF_SCATTER"), g.share(pool::DEF_SCATTER), |b, part, parts| {
         bind!(b; a.head, a.parent, a.size, a.payload, &r.inode, &r.crates, &r.cname, &r.wk, &r.iflags, &r.ipar,
-            &r.s_def, &r.dnode, &r.dinfo, (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
+            &r.s_def, &r.dnode, &r.dinfo, (bytes &pp(part, parts)), &r.status, (alias &r.status, g.pool_word() * 4));
     })?;
     g.dispatch_parts("res_def_parent", slot::DEFS, c("DEF_PARENT"), g.share(pool::DEF_PARENT), |b, part, parts| {
         bind!(b; a.head, a.parent, a.size, &r.dnode, &r.dinfo, &r.crates, &r.mf_file, &r.mf_decl, &r.d0, &r.s_cont,
-            (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
+            (bytes &pp(part, parts)), &r.status, (alias &r.status, g.pool_word() * 4));
     })?;
     let defs = Len::device_at(&r.counts_aligned, slot::DEFS * slot::STRIDE, lim.defs);
     {
@@ -272,7 +275,7 @@ fn begin(
     g.plan();
     g.dispatch_parts("res_def_module", slot::DEFS, c("DEF_MODULE"), g.share(pool::DEF_MODULE), |b, part, parts| {
         bind!(b; &r.d0, &r.s_cont, &r.crates, &r.d1, &r.cont_def, &r.cinfo,
-            (bytes &pp(part, parts)), &r.status, (off &r.status, g.pool_word() * 4));
+            (bytes &pp(part, parts)), &r.status, (alias &r.status, g.pool_word() * 4));
     })?;
     g.threads("res_croot", nc, c("CROOT"), g.share(pool::CROOT), |b| {
         bind!(b; &r.dnode, &r.d1, &r.crates, &r.croot, &r.croot_def, (bytes &params),
@@ -280,21 +283,21 @@ fn begin(
     })?;
     g.dispatch("res_def_vis", slot::DEFS, cap::DEF_VIS, g.share(pool::DEF_VIS), |b| {
         bind!(b; a.head, a.parent, a.size, a.payload, &r.d0, &r.d1, &r.cinfo, &r.croot, &r.dvis, &r.status,
-            (off &r.status, g.pool_word() * 4));
+            (alias &r.status, g.pool_word() * 4));
     })?;
 
     // ---- 4. entries of items -------------------------------------------------------------------------------------
     g.dispatch_parts("res_ent_items", slot::ITEMS, c("ENT_ITEMS"), g.share(pool::ENT_ITEMS), |b, part, parts| {
         bind!(b; a.head, a.parent, a.size, a.payload, dead, &r.iflags, &r.s_def, &r.s_ent, &r.d0, &r.d1, &r.dvis,
             &r.cinfo, &r.croot, &r.croot_def, &r.ext_key, &r.ext_val, &r.ekey, &r.pre_val, &r.pre_vis,
-            (bytes &pp(part, parts)), &r.status, &r.dyn_ext, (off &r.status, g.pool_word() * 4));
+            (bytes &pp(part, parts)), &r.status, &r.dyn_ext, (alias &r.status, g.pool_word() * 4));
     })?;
 
     // ---- 5. imports ------------------------------------------------------------------------------------------------
     g.dispatch("res_imp_scatter", slot::ITEMS, 0, 0, |b| bind!(b; &r.iflags, &r.s_imp, &r.imp_item))?;
     g.dispatch("res_imp_count", slot::IMP_REAL, cap::IMP_COUNT, g.share(pool::IMP_COUNT), |b| {
         bind!(b; a.head, a.parent, a.size, a.payload, &r.inode, &r.imp_item, &r.s_seg, &r.status,
-            (off &r.status, g.pool_word() * 4));
+            (alias &r.status, g.pool_word() * 4));
     })?;
     let imps = Len::device_at(&r.counts_aligned, slot::IMP_REAL * slot::STRIDE, lim.imports);
     {
@@ -311,7 +314,13 @@ fn begin(
             (bytes &pp(part, parts)), &r.counts);
     })?;
     g.threads("res_prelude_init", nc, 0, 0, |b| {
-        bind!(b; &r.croot, &r.synth, &r.crates, &r.explicit_pre, &r.imp0, &r.imp1, &r.cprelude, (bytes &params));
+        b.set_buffer(0, &r.croot);
+        b.set_buffer(1, &r.synth);
+        b.set_buffer(3, &r.explicit_pre);
+        b.set_buffer(4, &r.imp0);
+        b.set_buffer(5, &r.imp1);
+        b.set_buffer(6, &r.cprelude);
+        b.set_bytes(7, &params);
     })?;
 
     g.single("res_synth_entries", c("SYNTH"), g.share(pool::SYNTH).max(nc as u64 * 64), |b| {
@@ -350,16 +359,32 @@ fn begin(
     let done_rounds = encode_rounds(&g, &r, 0)?;
     // ---- 8. header paths ---------------------------------------------------------------------------------------------
     encode_paths(&g, &r, input)?;
-    let sent = g.finish()?;
+        let sent = g.finish()?;
+        Ok((sent, done_rounds))
+    })();
+    let (sent, done_rounds) = match encoded {
+        Ok(x) => x,
+        Err(e) if is_fuel(&e) => {
+            return Ok((r, Begun { sent: Vec::new(), done_rounds: 0, t0, err: Some(e) }));
+        }
+        Err(e) => return Err(e),
+    };
     let mut r = r;
     r.stats.encode_ms = t0.elapsed().as_secs_f64() * 1e3;
-    Ok((r, Begun { sent, done_rounds, t0 }))
+    // On the WebGPU bridge every command buffer has its own mirrored copies of the host buffers, uploaded when a
+    // dispatch binds them, so a later command buffer committed behind this chain sees the tables only after this
+    // chain completed and copied its writable mirrors back to host memory.
+    wait_all(&mut r, sent, t0)?;
+    Ok((r, Begun { sent: Vec::new(), done_rounds, t0, err: None }))
 }
 
 /// Waits for the first command buffers, then continues the import fixpoint until a round changes nothing and resolves
 /// what is blocked leniently. Returns the tables and whether any command buffer followed the first ones.
 fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begun) -> Result<(Resolved, bool), String> {
-    let Begun { sent, mut done_rounds, t0 } = begun;
+    let Begun { sent, mut done_rounds, t0, err } = begun;
+    if let Some(e) = err {
+        return Err(e);
+    }
     wait_all(&mut r, sent, t0)?;
     let mut more = false;
     // Continue until a round changes nothing; then resolve what is blocked leniently.

@@ -38,8 +38,12 @@ pub fn round_up_page(n: usize) -> usize {
 /// while keeping 8–16 independent VM objects for parallel first-touch faults); ranges below four pieces stay one.
 const PIECE: usize = 4 << 20;
 
-/// The `fd` argument of an anonymous `mmap` carries its VM tag (`VM_MAKE_TAG`, user tag 240).
+/// On macOS the `fd` argument of an anonymous `mmap` carries its VM tag (`VM_MAKE_TAG`, user tag 240); on Linux
+/// `MAP_ANONYMOUS` requires `-1`.
+#[cfg(target_os = "macos")]
 const TAG_FD: i32 = 240 << 24;
+#[cfg(not(target_os = "macos"))]
+const TAG_FD: i32 = -1;
 
 /// Maps `len` bytes (a multiple of the page size) of zero-filled anonymous memory as one contiguous range whose first
 /// `hot` bytes are made of separately faultable pieces (the rest is one plain mapping until `split_untouched`).
@@ -254,7 +258,12 @@ impl<T: Copy> PageBuf<T> {
         let lo = offset.div_ceil(page) * page;
         let hi = ((offset + bytes) / page * page).min(self.map_len);
         if hi > lo {
-            unsafe { libc::madvise(self.ptr.as_ptr().cast::<u8>().add(lo).cast(), hi - lo, libc::MADV_FREE) };
+            // Linux `MADV_FREE` leaves the old bytes readable until reclaimed; `MADV_DONTNEED` zero-fills immediately.
+            #[cfg(target_os = "macos")]
+            let advice = libc::MADV_FREE;
+            #[cfg(target_os = "linux")]
+            let advice = libc::MADV_DONTNEED;
+            unsafe { libc::madvise(self.ptr.as_ptr().cast::<u8>().add(lo).cast(), hi - lo, advice) };
         }
     }
 
@@ -327,10 +336,11 @@ mod tests {
     /// How many of the pages of `[addr, addr + len)` are resident.
     fn resident_pages(addr: *mut u8, len: usize) -> usize {
         let pages = len / page_size();
-        let mut v = vec![0 as libc::c_char; pages];
-        let rc = unsafe { libc::mincore(addr.cast(), len, v.as_mut_ptr()) };
+        let mut v = vec![0u8; pages];
+        let rc = unsafe { libc::mincore(addr.cast(), len, v.as_mut_ptr().cast()) };
         assert_eq!(rc, 0);
-        v.iter().filter(|&&b| b & libc::MINCORE_INCORE as libc::c_char != 0).count()
+        // Bit 0 is the residency bit on both macOS and Linux `mincore`.
+        v.iter().filter(|&&b| b & 1 != 0).count()
     }
 
     #[test]

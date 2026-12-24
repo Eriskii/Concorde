@@ -382,7 +382,10 @@ pub mod pool {
     /// The arena of the std graph with every body, which the steps below were measured on.
     pub const STD_NODES: u64 = 2_506_657;
     /// Steps the threads of each kernel took on the std graph (prepaid).
-    pub const SEL: u64 = 0;
+    /// The std graph's harness arena carries dead nodes (`cfg`), so its selection walks parent chains: 6.6M steps
+    /// prepaid, unlike the front's dead-less input. `MARGIN` over the measured 4M raw steps keeps it under the cap's
+    /// command-buffer room while paying for the walks.
+    pub const SEL: u64 = 4_000_000;
     pub const CLASSIFY: u64 = 337_180;
     pub const DEF_SCATTER: u64 = 841_055;
     pub const DEF_PARENT: u64 = 5_103_304;
@@ -493,6 +496,56 @@ pub fn msl_header() -> String {
     defs!("SLOT_", slot: NODES, BLOCKS, ITEMS, PATHS, DEFS, CONTS, IMPORTS, GLOBS, ENTRIES, SEGS, STRIDE, IMP_REAL);
     for (name, k) in ast::ALL {
         let _ = writeln!(s, "#define K_{name} {}u", *k as u64);
+    }
+    defs!(
+        "A_", ast:
+        VIS_MASK, VIS_PRIV, VIS_PUB, VIS_CRATE, VIS_SELF, VIS_SUPER, VIS_IN,
+        F_GLOBAL, F_QSELF, F_GLOB, F_GROUP, F_NAMED, F_TUPLE, F_TRAIT, F_ALIAS, F_INLINE,
+        F_HAS_DEFAULT, F_HAS_BODY, F_PAT_REF, F_PAT_MUT, F_HAS_SUB, F_SHORTHAND, F_FI_SHORTHAND,
+    );
+    defs!(
+        SYM_CRATE = concorde_lex::sym::KW_CRATE,
+        SYM_SELF_LOWER = concorde_lex::sym::KW_SELF_LOWER,
+        SYM_SELF_UPPER = concorde_lex::sym::KW_SELF_UPPER,
+        SYM_SUPER = concorde_lex::sym::KW_SUPER,
+        SYM_UNDERSCORE = concorde_lex::sym::UNDERSCORE,
+    );
+    s
+}
+
+/// WGSL constants equivalent to [`msl_header`]'s `#define`s, from the same Rust constants.
+pub fn wgsl_header() -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    macro_rules! defs {
+        ($pfx:literal, $m:path : $($name:ident),+ $(,)?) => {
+            $(let _ = writeln!(s, "const {}{}: u32 = {}u;", $pfx, stringify!($name), { use $m as _m; _m::$name as u64 });)+
+        };
+        ($($name:ident = $val:expr),+ $(,)?) => {
+            $(let _ = writeln!(s, "const {}: u32 = {}u;", stringify!($name), $val as u64);)+
+        };
+    }
+    defs!(NONE = NONE, PUBLIC = PUBLIC, NS_TYPE = NS_TYPE, NS_VALUE = NS_VALUE, NS_MACRO = NS_MACRO, ABSENT = ABSENT, RES_SHIFT = res::SHIFT, RES_MASK = res::MASK);
+    defs!("RC_", res: DEF, PRIM, SELF_TY_PARAM, SELF_TY_ALIAS, LOCAL, ERR, SELF_CTOR);
+    for (i, n) in dk::NAMES.iter().enumerate().skip(1) {
+        let _ = writeln!(s, "const DK_{}: u32 = {}u;", n.to_uppercase(), i);
+    }
+    defs!("DA_", da: MACRO_EXPORT, MACRO_USE, PRELUDE_IMPORT, NON_EXHAUSTIVE, NO_IMPLICIT_PRELUDE, BUILTIN_MACRO, HAS_CTOR, IN_TABLE);
+    defs!("SEG_", seg: SPECIAL, ROOT, CRATE, SELF_MOD, SUPER, SELF_TY, DOLLAR);
+    defs!("PF_", pf: REST_MASK, UNRESOLVED, PRIVATE, AMBIGUOUS, QSELF, IN_BODY);
+    defs!("IMP_", imp: GLOB, SELF_IMPORT, PRELUDE, UNDERSCORE, EDITION_2015, INACTIVE);
+    defs!("WK_", wk: MACRO_EXPORT, MACRO_USE, PRELUDE_IMPORT, NON_EXHAUSTIVE, NO_IMPLICIT_PRELUDE, BUILTIN_MACRO, DOLLAR_CRATE, UNDERSCORE, PRIM0);
+    defs!("ST_", st: OVERFLOW, CHANGED0, UNRESOLVED, AMBIGUOUS, DUPLICATES, DEPTH_OVERFLOW, PRIVATE, DYN_EXT, FUEL, PEND0, FIN_PASS, FIN_NEXT, FIN_ANY, FIN_DONE, POOL0, ONE);
+    defs!("FUEL_", fuel: UP, KIDS, WALK, DEFS, CONTS, LOOK, SEGS, LOCALS);
+    defs!(RES_CHUNK = cap::CHUNK);
+    for (n, v, w) in cap::ALL {
+        let _ = writeln!(s, "const RES_CAP_{}: u32 = {}u;\nconst RES_WIDE_{}: u32 = {}u;", n, v, n, w);
+    }
+    defs!(OVF_DEPTH = ovf::DEPTH, OVF_FUEL = ovf::FUEL);
+    defs!("BST_", bst: LOCALS, BLOCKS, DEPTH, FUEL, OUT, OWNER);
+    defs!("SLOT_", slot: NODES, BLOCKS, ITEMS, PATHS, DEFS, CONTS, IMPORTS, GLOBS, ENTRIES, SEGS, IMP_REAL, STRIDE);
+    for (name, k) in ast::ALL {
+        let _ = writeln!(s, "const K_{}: u32 = {}u;", name, *k as u64);
     }
     defs!(
         "A_", ast:

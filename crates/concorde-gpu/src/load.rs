@@ -95,6 +95,7 @@ impl MetalContext {
             handles.into_iter().map(|h| h.join().expect("loader thread panicked")).collect()
         });
         results.into_iter().collect::<Result<Vec<()>, String>>()?;
+        raw.touch_host();
         Ok(LoadedFiles { bytes: GpuBuffer::from_raw(raw, total), file_start })
     }
 }

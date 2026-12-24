@@ -354,18 +354,25 @@ impl Fx<'_, '_, '_> {
                 Ok(St::P(pl2, target))
             }
             Adj::Borrow { mutable } => {
-                // An immutable autoref (`NAME.as_str()`, `const { .. }.method()`) in a const/static initializer (or a
-                // promotable rvalue during const evaluation) promotes its rvalue into the data image, matching
-                // explicit `&rvalue` (`expr_cast.rs::ref_operand`), so the returned reference does not dangle into the
-                // initializer's stack frame.
+                // An immutable autoref of a promotable rvalue (`[A, B].iter()`, `NAME.as_str()`) uses static data, as
+                // does the same rvalue behind an explicit `&` (`expr_cast.rs::ref_expr`); const/static initializers
+                // keep the existing in-initializer placement path.
                 let (pl, t) = match st {
-                    St::Vl(v, t)
-                        if !mutable
-                            && !self.expr_needs_drop(n)?
-                            && (self.promote || (self.cx.ceval.mode && self.promotable(n)?)) =>
-                    {
+                    St::Vl(v, t) if !mutable && !self.expr_needs_drop(n)? => {
                         let min_align = self.promoted_proj_align(n)?;
-                        (self.promoted_place_aligned(v, t, min_align)?, t)
+                        if self.promote {
+                            (self.promoted_place_aligned(v, t, min_align)?, t)
+                        } else if self.promotable(n)? {
+                            if self.cx.ceval.mode {
+                                (self.promoted_place_aligned(v, t, min_align)?, t)
+                            } else if let Some(x) = self.promoted_const_raw(n, t, min_align)? {
+                                x
+                            } else {
+                                self.into_place(st)?
+                            }
+                        } else {
+                            self.into_place(st)?
+                        }
                     }
                     _ => self.into_place(st)?,
                 };
@@ -383,14 +390,24 @@ impl Fx<'_, '_, '_> {
                 // const/static initializer when followed by an immutable borrow.
                 let st = match st {
                     St::Vl(v, t) if self.cx.tkind(t) == tk::ARRAY => {
-                        let promote = rest.iter().any(|x| matches!(x, Adj::Borrow { mutable: false }))
-                            && !self.expr_needs_drop(n)?
-                            && (self.promote || (self.cx.ceval.mode && self.promotable(n)?));
-                        let (pl, t) = if promote {
+                        let borrow = rest.iter().any(|x| matches!(x, Adj::Borrow { mutable: false }));
+                        let (pl, t) = if borrow && !self.expr_needs_drop(n)? {
                             let min_align = self.promoted_proj_align(n)?;
-                            (self.promoted_place_aligned(v, t, min_align)?, t)
+                            if self.promote {
+                                (self.promoted_place_aligned(v, t, min_align)?, t)
+                            } else if self.promotable(n)? {
+                                if self.cx.ceval.mode {
+                                    (self.promoted_place_aligned(v, t, min_align)?, t)
+                                } else if let Some(x) = self.promoted_const_raw(n, t, min_align)? {
+                                    x
+                                } else {
+                                    self.into_place(St::Vl(v, t))?
+                                }
+                            } else {
+                                self.into_place(St::Vl(v, t))?
+                            }
                         } else {
-                            self.into_place(st)?
+                            self.into_place(St::Vl(v, t))?
                         };
                         St::P(pl, t)
                     }

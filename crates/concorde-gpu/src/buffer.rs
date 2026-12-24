@@ -5,10 +5,14 @@ use std::any::Any;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
+#[cfg(target_vendor = "apple")]
 use objc2::rc::Retained;
+#[cfg(target_vendor = "apple")]
 use objc2::runtime::ProtocolObject;
+#[cfg(target_vendor = "apple")]
 use objc2_metal::MTLBuffer;
 
 enum HostBacking {
@@ -18,11 +22,27 @@ enum HostBacking {
     External(#[allow(dead_code)] Box<dyn Any + Send>),
 }
 
+/// Callback from a persistent WebGPU mirror: copies the GPU buffer back into host memory if the host copy is stale.
+pub(crate) trait HostSync: Send + Sync {
+    fn sync_host(&self) -> Result<(), String>;
+    /// Records that the CPU handed out a pointer/slice into this host allocation while GPU writes may be pending.
+    /// The mirror can then refresh the host copy when the pending submission completes.
+    fn expose(&self) {}
+}
+
 /// Host-memory backing used when no Metal device is available (e.g. headless CI VM).
 pub(crate) struct HostBuf {
     ptr: NonNull<u8>,
     len: usize,
     backing: HostBacking,
+    /// Incremented by every host-side mutation (`as_mut_slice`, `zero`, ...), so a persistent GPU mirror knows
+    /// when it must upload the host copy again.
+    generation: AtomicU64,
+    /// Set when a submitted GPU batch that writes this host allocation completes; cleared once the host copy has
+    /// been synchronized.
+    stale: AtomicBool,
+    /// Persistent mirror that can read the GPU copy back before the host reads or writes it.
+    sync: Mutex<Option<Weak<dyn HostSync>>>,
 }
 
 // SAFETY: `HostBuf` owns or pins plain memory (`External` is `Send`); sharing via `Arc` and dropping from any thread
@@ -43,6 +63,7 @@ impl Drop for HostBuf {
 /// when running without a Metal device.
 #[derive(Clone)]
 pub(crate) enum RawBuffer {
+    #[cfg(target_vendor = "apple")]
     Metal(Retained<ProtocolObject<dyn MTLBuffer>>),
     Host(Arc<HostBuf>),
 }
@@ -72,17 +93,32 @@ impl RawBuffer {
             return Err(format!("host mmap failed for {map_len} bytes: {}", std::io::Error::last_os_error()));
         }
         let ptr = NonNull::new(ptr.cast::<u8>()).ok_or("host mmap returned null")?;
-        Ok(Self::Host(Arc::new(HostBuf { ptr, len: map_len, backing: HostBacking::Mmap })))
+        Ok(Self::Host(Arc::new(HostBuf {
+            ptr,
+            len: map_len,
+            backing: HostBacking::Mmap,
+            generation: AtomicU64::new(0),
+            stale: AtomicBool::new(false),
+            sync: Mutex::new(None),
+        })))
     }
 
     pub(crate) fn wrap_host(ptr: *mut c_void, map_len: usize, keepalive: impl Send + 'static) -> Result<Self, String> {
         let ptr = NonNull::new(ptr.cast::<u8>()).ok_or("null memory")?;
-        Ok(Self::Host(Arc::new(HostBuf { ptr, len: map_len, backing: HostBacking::External(Box::new(keepalive)) })))
+        Ok(Self::Host(Arc::new(HostBuf {
+            ptr,
+            len: map_len,
+            backing: HostBacking::External(Box::new(keepalive)),
+            generation: AtomicU64::new(0),
+            stale: AtomicBool::new(false),
+            sync: Mutex::new(None),
+        })))
     }
 
     #[inline]
     pub(crate) fn length(&self) -> usize {
         match self {
+            #[cfg(target_vendor = "apple")]
             Self::Metal(b) => b.length(),
             Self::Host(h) => h.len,
         }
@@ -91,11 +127,118 @@ impl RawBuffer {
     #[inline]
     pub(crate) fn contents_ptr(&self) -> *mut c_void {
         match self {
+            #[cfg(target_vendor = "apple")]
             Self::Metal(b) => b.contents().as_ptr(),
             Self::Host(h) => h.ptr.as_ptr().cast::<c_void>(),
         }
     }
 
+    #[inline]
+    pub(crate) fn host_generation(&self) -> u64 {
+        match self {
+            Self::Host(h) => h.generation.load(Ordering::Relaxed),
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => 0,
+        }
+    }
+
+    /// True only for a freshly allocated anonymous host mapping that no host write has touched: both the host
+    /// mapping and a new WebGPU storage buffer are zero-filled, so a new mirror can skip uploading it.
+    #[inline]
+    pub(crate) fn is_untouched_zero(&self) -> bool {
+        match self {
+            Self::Host(h) => {
+                matches!(h.backing, HostBacking::Mmap) && h.generation.load(Ordering::Relaxed) == 0
+            }
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn touch_host(&self) {
+        match self {
+            Self::Host(h) => {
+                h.generation.fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn host_strong_count(&self) -> usize {
+        match self {
+            Self::Host(h) => Arc::strong_count(h),
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_host_sync(&self, sync: Weak<dyn HostSync>) {
+        match self {
+            Self::Host(h) => *h.sync.lock().unwrap() = Some(sync),
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_stale(&self) {
+        match self {
+            Self::Host(h) => h.stale.store(true, Ordering::Release),
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_stale(&self) {
+        match self {
+            Self::Host(h) => h.stale.store(false, Ordering::Release),
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => {}
+        }
+    }
+
+    pub(crate) fn expose_host(&self) {
+        match self {
+            Self::Host(h) => {
+                let sync = h.sync.lock().unwrap().clone();
+                if let Some(sync) = sync
+                    && let Some(sync) = sync.upgrade()
+                {
+                    sync.expose();
+                }
+            }
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => {}
+        }
+    }
+
+    pub(crate) fn sync_host(&self) -> Result<(), String> {
+        match self {
+            Self::Host(h) => {
+                if !h.stale.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let sync = h.sync.lock().unwrap().clone();
+                if let Some(sync) = sync
+                    && let Some(sync) = sync.upgrade()
+                {
+                    sync.sync_host()?;
+                } else {
+                    h.stale.store(false, Ordering::Release);
+                }
+                Ok(())
+            }
+            #[cfg(target_vendor = "apple")]
+            Self::Metal(_) => Ok(()),
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
     #[inline]
     pub(crate) fn as_metal(&self) -> Option<&ProtocolObject<dyn MTLBuffer>> {
         match self {
@@ -147,6 +290,21 @@ impl<T: Copy> GpuBuffer<T> {
 
     pub(crate) fn retained(&self) -> RawBuffer {
         self.raw.clone()
+    }
+
+    /// Base address of the backing allocation (page- or 16-byte-aligned on host-memory buffers).
+    pub(crate) fn backing_ptr(&self) -> *mut u8 {
+        self.ptr as *mut u8
+    }
+
+    /// Byte length of the backing allocation (not just this view).
+    pub(crate) fn backing_len(&self) -> usize {
+        self.raw.length()
+    }
+
+    /// Whether this view came from a read-only mapping (`map_file`).
+    pub(crate) fn read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Consumes `self` and returns an exclusively-owned view of the same backing memory as elements of type `U`
@@ -222,22 +380,34 @@ impl<T: Copy> GpuBuffer<T> {
     /// Direct pointer to element 0 (works identically for Metal shared buffers and host-memory fallback buffers).
     #[inline]
     pub fn as_ptr(&self) -> *const T {
+        self.raw.expose_host();
+        self.sync_host().expect("GpuBuffer::as_ptr: host mirror sync failed");
         self.ptr as *const T
     }
 
     /// Direct mutable pointer to element 0 (works identically for Metal shared buffers and host-memory buffers).
     #[inline]
     pub fn as_mut_ptr(&self) -> *mut T {
+        self.sync_host().expect("GpuBuffer::as_mut_ptr: host mirror sync failed");
+        self.raw.touch_host();
         self.ptr as *mut T
     }
 
     /// The underlying `MTLBuffer` (panics on a host-only buffer created without a Metal device).
+    #[cfg(target_vendor = "apple")]
     pub fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
         self.raw.as_metal().expect("GpuBuffer::raw() called on a host-only buffer (no Metal device)")
     }
 
+    /// Copies a stale GPU-written host mirror back into host memory before a CPU read.
+    pub fn sync_host(&self) -> Result<(), String> {
+        self.raw.sync_host()
+    }
+
     /// CPU view. Only read while no uncompleted batch writes this buffer.
     pub fn as_slice(&self) -> &[T] {
+        self.raw.expose_host();
+        self.sync_host().expect("GpuBuffer::as_slice: host mirror sync failed");
         if self.len == 0 {
             return &[];
         }
@@ -249,6 +419,8 @@ impl<T: Copy> GpuBuffer<T> {
     /// buffer or concurrently with an overlapping `reinterpret` slice.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         assert!(!self.read_only, "GpuBuffer::as_mut_slice called on a read-only mapping");
+        self.sync_host().expect("GpuBuffer::as_mut_slice: host mirror sync failed");
+        self.raw.touch_host();
         if self.len == 0 {
             return &mut [];
         }
@@ -258,9 +430,11 @@ impl<T: Copy> GpuBuffer<T> {
 
     pub fn zero(&mut self) {
         assert!(!self.read_only, "GpuBuffer::zero called on a read-only mapping");
+        self.sync_host().expect("GpuBuffer::zero: host mirror sync failed");
         if self.len == 0 {
             return;
         }
+        self.raw.touch_host();
         let ptr = self.ptr as *mut u8;
         unsafe {
             std::ptr::write_bytes(ptr, 0, self.byte_len());

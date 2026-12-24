@@ -485,6 +485,9 @@ impl Chk<'_> {
             self.fresh()
         };
         let st = self.solve_trait(bi, tr, &[hl, rv], true);
+        // Apply the selected candidate's bindings now: the right operand's expected type (`rv`) must be known to
+        // its coercion/expected-input analysis in this same firing (`== Some(&b)` coerces `&String` to `&str`).
+        self.inf.drain_own(&mut self.s.tcx);
         if st != Status::Ok {
             // Several impls (`&u32: Mul<u32>` and `Mul<&u32>`): the right operand's type is the argument, and the
             // obligation stays registered, as in rustc, so `&u32 * {integer}` selects `Mul<u32>` and binds the

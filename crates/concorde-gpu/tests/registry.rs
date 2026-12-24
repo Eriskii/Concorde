@@ -1,3 +1,4 @@
+#![cfg(target_vendor = "apple")]
 mod common;
 
 use concorde_gpu::MetalContext;

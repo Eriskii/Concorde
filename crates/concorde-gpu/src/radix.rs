@@ -8,7 +8,7 @@
 //! passes is `ceil(key_bits / 8)` rounded up to an even number, with the bits spread evenly over the passes, so
 //! the data always ends in the output buffers without a copy. Fewer `key_bits` means fewer passes.
 
-use crate::build::LibrarySpec;
+use crate::LibrarySpec;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
 use crate::len::{Len, need_len, plan_chain};
 use crate::ops::{self, encode_elementwise};
@@ -141,7 +141,7 @@ fn encode_sort<K: Copy>(
     need_len("radix output values", output.1, cap)?;
     if key_bits == 0 || cap <= 1 {
         n.validate()?;
-        if !std::ptr::eq(input.0.raw(), output.0.raw()) {
+        if !std::ptr::eq(input.0.backing_ptr(), output.0.backing_ptr()) {
             encode_copy_pairs(ctx, batch, v, input, output, n)?;
         }
         return Ok(());

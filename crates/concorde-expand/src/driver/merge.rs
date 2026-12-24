@@ -142,6 +142,9 @@ impl Expander {
         let mut all_chunks: Vec<(usize, usize)> = vec![];
         let mut attr_cands: Vec<u32> = vec![];
         let check_attrs = self.any_attr_names();
+        // Alias names indexed so far (never triggers a renames scan during `kill_scan`). Attributes using an alias
+        // added later are caught by the full `attr_scan` below when `alias_rev` changed.
+        let cached_aliases = if check_attrs { self.cached_use_aliases(|al| al.clone()) } else { Default::default() };
         let mut macro_nodes: Vec<u32> = vec![];
         let initial_scan = self.renames_upto_is_zero();
         let mut initial_uses: Vec<u32> = vec![];
@@ -163,9 +166,11 @@ impl Expander {
             // `self.dead` updates.
             let collect_uses = initial_scan || (!linked_wave && ranges.len() == 1);
             let results: Vec<ScanResult> = if n < PAR_CHUNKS || total_nodes < PAR_CHUNKS * CHUNK {
-                chunks.iter().map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses, check_attrs)).collect()
+                chunks.iter().map(|&(lo, hi)| self.scan_chunk(lo, hi, collect_uses, check_attrs, &cached_aliases)).collect()
             } else {
-                self.par_map_blocks(n, 1, 256, |c| self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses, check_attrs))
+                self.par_map_blocks(n, 1, 256, |c| {
+                    self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses, check_attrs, &cached_aliases)
+                })
             };
             let mut any_kills = false;
             let (mut n_evs, mut n_uses, mut n_ac) = (0usize, 0usize, 0usize);
@@ -290,7 +295,10 @@ impl Expander {
         // Scan attribute macros after all reachable submodule files have been linked and cfg-evaluated, so
         // `resolve_path` / `with_renames` never scans unlinked preloaded files. When no new `macro_attr` rules were
         // compiled in this wave, inspect only the matching `k::ATTR` candidates collected during `scan_chunk`.
-        if self.attr_rule_names.len() != self.attr_names_scanned || !check_attrs {
+        if self.attr_rule_names.len() != self.attr_names_scanned
+            || !check_attrs
+            || self.use_aliases_rev() != self.attr_alias_rev_scanned
+        {
             self.attr_scan(&all_chunks);
         } else {
             self.attr_scan_cands(&attr_cands);
@@ -308,7 +316,14 @@ impl Expander {
 
     /// Fused `#[cfg]` evaluation, node classification, optional `EXTERN_CRATE`/`USE_TREE` collection, and optional
     /// attribute-macro candidate collection over `lo..hi`, in node order.
-    fn scan_chunk(&self, lo: usize, hi: usize, collect_uses: bool, check_attrs: bool) -> ScanResult {
+    fn scan_chunk(
+        &self,
+        lo: usize,
+        hi: usize,
+        collect_uses: bool,
+        check_attrs: bool,
+        cached_aliases: &concorde_cpu::FxSet<u32>,
+    ) -> ScanResult {
         let (mut kills, mut diags, mut evs, mut uses, mut attr_cands) = (vec![], vec![], vec![], vec![], vec![]);
         let a = &self.arena;
         // Consecutive `#[cfg]` attributes in an 8K-node chunk usually share an enclosing `FILE` or `MOD`; cache its
@@ -348,7 +363,9 @@ impl Expander {
                     if self.dead[i] != 0 {
                         continue;
                     }
-                    if check_attrs && self.attr_maybe_matches(i, |s| self.attr_name(s)) {
+                    if check_attrs
+                        && self.attr_maybe_matches(i, |s| self.attr_name(s) || cached_aliases.contains(&s))
+                    {
                         attr_cands.push(i as u32);
                     }
                     // A doc comment a `macro_rules!` call's arguments held, transcribed as the `#[doc = r".."]`

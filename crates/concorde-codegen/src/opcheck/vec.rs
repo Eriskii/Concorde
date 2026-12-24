@@ -2,7 +2,28 @@
 //! fed by `VLd`/`Arg` and read back by `VSt`/`RetVal`, with expected values from Rust's own `core::arch` intrinsics.
 
 use super::*;
-use core::arch::aarch64::*;
+
+/// Per-byte wrapping add (NEON `add v0.16b, v1.16b, v2.16b`), in little-endian lane order.
+fn wrapping_add_bytes(a: u128, b: u128) -> u128 {
+    let mut out = 0u128;
+    for i in 0..16 {
+        let v = (a >> (8 * i)) as u8;
+        let w = (b >> (8 * i)) as u8;
+        out |= u128::from(v.wrapping_add(w)) << (8 * i);
+    }
+    out
+}
+
+/// Per-byte signed saturating add (NEON `sqadd v0.8b, v3.8b, v4.8b`), in little-endian lane order.
+fn saturating_add_s8(a: u64, b: u64) -> u64 {
+    let mut out = 0u64;
+    for i in 0..8 {
+        let v = (a >> (8 * i)) as u8 as i8;
+        let w = (b >> (8 * i)) as u8 as i8;
+        out |= u64::from(v.saturating_add(w) as u8) << (8 * i);
+    }
+    out
+}
 
 pub(super) fn vec_tests(c: &mut Ck) {
     let (src, dst) = (c.b.slot_bytes(64, 16), c.b.slot_bytes(64, 16));
@@ -31,14 +52,8 @@ pub(super) fn vec_tests(c: &mut Ck) {
     }
     // `add v0.16b, v1.16b, v2.16b` and `sqadd v0.8b, v3.8b, v4.8b` on registers loaded by `VLd`.
     let (a, b) = (0x7F80_FF01_0203_7E7F_8081_C0D0_E0F0_FF00u128, 0x0101_0101_8080_7F7F_FEFE_0102_0304_FFFFu128);
-    let add = unsafe {
-        let r = vaddq_u8(core::mem::transmute::<u128, uint8x16_t>(a), core::mem::transmute::<u128, uint8x16_t>(b));
-        core::mem::transmute::<uint8x16_t, u128>(r)
-    };
-    let sqa = unsafe {
-        let (x, y) = (core::mem::transmute::<u64, int8x8_t>(a as u64), core::mem::transmute::<u64, int8x8_t>(b as u64));
-        core::mem::transmute::<int8x8_t, u64>(vqadd_s8(x, y))
-    };
+    let add = wrapping_add_bytes(a, b);
+    let sqa = saturating_add_s8(a as u64, b as u64);
     for (w, v) in [(0u32, a), (2, b)] {
         for h in 0..2u32 {
             let x = c.put(TY_I64, 0, v >> (64 * h));
@@ -67,7 +82,15 @@ pub(super) fn vec_tests(c: &mut Ck) {
         c.b.insn(0x1AC1_5000);
         let d = c.s(TY_I32, 2);
         c.b.op(OP_RETVAL, TY_I32, 0, d, 0, 0);
-        let e = unsafe { __crc32cb(crc, byte) };
+        // CRC-32C (Castagnoli) byte update, as the aarch64 `crc32cb` instruction computes it: no initial/final
+        // complement, the byte is XORed into the running state's low byte.
+        let e = {
+            let mut c = crc ^ u32::from(byte);
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
+            }
+            c
+        };
         c.check(format!("crc32cb {crc:#x} {byte:#x}"), TY_I32, d, e as u128);
     }
 }

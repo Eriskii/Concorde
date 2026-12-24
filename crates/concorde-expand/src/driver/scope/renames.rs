@@ -53,6 +53,8 @@ pub struct Renames {
     pub(super) externs: concorde_cpu::FxMap<(u16, u32), u32>,
     /// All alias symbol names introduced by `use ... as alias;` across loaded crates.
     pub(super) alias_names: concorde_cpu::FxSet<u32>,
+    /// Bumped whenever a new alias name enters `alias_names`.
+    pub(super) alias_rev: u64,
     /// `#[macro_use] extern crate name;` declarations by crate, in declaration order.
     pub(super) macro_use_externs: concorde_cpu::FxMap<u16, Vec<MacroUseExtern>>,
     /// Candidates collected ahead by `kill_scan` over `upto..ahead`.
@@ -343,7 +345,9 @@ impl Expander {
                 record_anchor(r, anchor);
                 r.map.entry((cr, name)).or_default().push(node);
                 r.scoped_ren.entry((cr, anchor, name)).or_default().push(node);
-                r.alias_names.insert(name);
+                if r.alias_names.insert(name) {
+                    r.alias_rev = r.alias_rev.wrapping_add(1);
+                }
             }
             UseEntry::Plain { cr, anchor, name, node } => {
                 record_anchor(r, anchor);

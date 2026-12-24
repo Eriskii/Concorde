@@ -87,7 +87,7 @@ pub const KERNELS: &[(&str, u32, u32)] = &[
     ("ty_step_a", 1 << 9, FLAT),
     ("ty_pred_count", 1 << 12, NESTED),
     ("ty_pred_emit", 1 << 12, NESTED),
-    ("ix_rec", 1 << 10, NESTED),
+    ("ix_rec", NESTED, NESTED),
     ("ix_spec", 1 << 12, NESTED),
     ("ty_binder", 1 << 9, NESTED),
 ];
@@ -229,7 +229,10 @@ pub struct FuelOpts {
 
 impl FuelOpts {
     pub fn from_env() -> FuelOpts {
-        FuelOpts::default()
+        FuelOpts {
+            stats: std::env::var_os("CONCORDE_TY_FUEL_STATS").is_some_and(|v| v != "0"),
+            ..FuelOpts::default()
+        }
     }
 
     pub fn budget(&self, class: Class) -> u32 {

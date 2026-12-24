@@ -76,6 +76,18 @@ fn slots_for(cap: usize) -> usize {
     (cap * 2).next_power_of_two().max(1024)
 }
 
+
+/// Worst case in ms of a command buffer with `caps` plus `group`'s kernels and the pool of `shares + share`.
+fn group_ms(caps: &[u64], shares: u64, wide: bool, nodes: u64, group: &fuel::Group) -> (f64, bool) {
+    let mut latency: f64 = caps.iter().map(|&c| c as f64 * safety::BRANCHY_STEP_NS / 1e6).sum();
+    for k in group.kernels {
+        latency += fuel::cap(k, wide) as f64 * safety::BRANCHY_STEP_NS / 1e6;
+    }
+    let pool = (shares + group.share(nodes, wide)).min(fuel::POOL_MAX);
+    let ms = latency + pool as f64 * safety::BRANCHY_DERATE / safety::STEPS_PER_US / 1e3;
+    (ms, !caps.is_empty())
+}
+
 impl Interner {
     pub fn new(ctx: &MetalContext, caps: Caps) -> Result<Self, String> {
         Interner::new_in(&mut crate::reserve::TyAlloc::Fresh(ctx), caps)
@@ -123,6 +135,13 @@ impl Interner {
     /// empty when the buffer before it ran out). Every command buffer that runs a kernel of this crate that loops, the
     /// interning rounds included, begins with this, and is checked with `end_buffer` before it is committed.
     pub fn begin_buffer(&self, ctx: &MetalContext, b: &CommandBatch) {
+        self.begin_buffer_pool(ctx, b, fuel::DEFAULT_POOL);
+    }
+
+    /// Begins a command buffer whose pool is known before its first kernel binds the fuel buffer. The WebGPU host
+    /// bridge uploads a buffer mirror when a binding is first encoded, so `end_buffer`'s later write would be too late
+    /// for `ty_fuel_init`; `Submit` plans the cuts and their pools and passes the pool here.
+    pub(crate) fn begin_buffer_pool(&self, ctx: &MetalContext, b: &CommandBatch, pool: u64) {
         let mut m = self.meter();
         let k = m.buffers;
         m.buffers += 1;
@@ -135,9 +154,7 @@ impl Interner {
         for (i, kd) in fuel::KERNELS.iter().enumerate() {
             words.as_mut_slice()[at + fuel::W_CAPS + i] = if m.wide { kd.2 } else { kd.1 };
         }
-        // The pool until `end_buffer` writes the one of its groups (a command buffer committed without it, as the
-        // interner's own tests do, gets this one).
-        words.as_mut_slice()[at + fuel::W_POOLV] = fuel::DEFAULT_POOL as u32;
+        words.as_mut_slice()[at + fuel::W_POOLV] = pool.min(fuel::POOL_MAX) as u32;
         let prev = if k == 0 { u32::MAX } else { ((k - 1) % fuel::REGIONS * fuel::REGION) as u32 };
         b.bind_pipeline(ctx.pipeline("ty_fuel_init"));
         b.set_buffer(0, &self.fuel);
@@ -149,13 +166,48 @@ impl Interner {
     /// dispatch yet (`Submit::fit`).
     pub fn with_group(&self, group: &fuel::Group) -> (f64, bool) {
         let m = self.meter();
-        let mut latency: f64 = m.caps.iter().map(|&c| c as f64 * safety::BRANCHY_STEP_NS / 1e6).sum();
-        for k in group.kernels {
-            latency += fuel::cap(k, m.wide) as f64 * safety::BRANCHY_STEP_NS / 1e6;
+        group_ms(&m.caps, m.shares, m.wide, m.nodes, group)
+    }
+
+    /// Plans the command-buffer cuts and pools for a sequence of groups whose kernels' cap lists are exactly each
+    /// group's `kernels` (`Submit::plan`). Returns `(cut_before, pool)` per group, where `pool` is the pool of the
+    /// buffer the group belongs to.
+    pub(crate) fn plan_groups(&self, groups: &[&fuel::Group]) -> Vec<(bool, u64)> {
+        let m = self.meter();
+        let (nodes, wide) = (m.nodes, m.wide);
+        let mut caps: Vec<u64> = Vec::new();
+        let mut shares = 0u64;
+        let mut cuts = vec![false; groups.len()];
+        for (i, g) in groups.iter().enumerate() {
+            let (ms, loops) = group_ms(&caps, shares, wide, nodes, g);
+            if loops && ms > safety::TARGET_MS {
+                cuts[i] = true;
+                caps.clear();
+                shares = 0;
+            }
+            shares = shares.saturating_add(g.share(nodes, wide));
+            caps.extend(g.kernels.iter().map(|k| fuel::cap(k, wide) as u64));
         }
-        let pool = (m.shares + group.share(m.nodes, m.wide)).min(fuel::POOL_MAX);
-        let ms = latency + pool as f64 * safety::BRANCHY_DERATE / safety::STEPS_PER_US / 1e3;
-        (ms, !m.caps.is_empty())
+        let mut out = Vec::with_capacity(groups.len());
+        let mut start = 0usize;
+        while start < groups.len() {
+            let mut end = start + 1;
+            while end < groups.len() && !cuts[end] {
+                end += 1;
+            }
+            let mut sum = 0u64;
+            let mut buf_caps = Vec::new();
+            for g in &groups[start..end] {
+                sum = sum.saturating_add(g.share(nodes, wide));
+                buf_caps.extend(g.kernels.iter().map(|k| fuel::cap(k, wide) as u64));
+            }
+            let pool = sum.min(fuel::room(&buf_caps)).max(1);
+            for i in start..end {
+                out.push((i != 0 && cuts[i], pool));
+            }
+            start = end;
+        }
+        out
     }
 
     /// Adds `group`'s share to the pool of the command buffer being encoded (`Submit::fit`).
@@ -179,8 +231,26 @@ impl Interner {
     /// the shares of its groups, which this writes into its region for `ty_fuel_init`); `Err` if it is over
     /// `safety::TARGET_MS` (GPU safety rule 2): the buffer must not be committed.
     pub fn end_buffer(&self) -> Result<f64, String> {
+        self.end_buffer_check(None)
+    }
+
+    /// Like `end_buffer`, but verifies the pool matches the prewritten plan (and keeps the same `W_POOLV`).
+    pub(crate) fn end_buffer_for(&self, expected: u64) -> Result<f64, String> {
+        self.end_buffer_check(Some(expected))
+    }
+
+    fn end_buffer_check(&self, expected: Option<u64>) -> Result<f64, String> {
         let m = self.meter();
         let pool = m.shares.min(fuel::room(&m.caps)).max(1);
+        if let Some(e) = expected
+            && e != pool
+        {
+            return Err(format!(
+                "concorde-ty: command buffer {} pool plan mismatch: planned {e}, actual {pool} ({} caps)",
+                m.buffers.saturating_sub(1),
+                m.caps.len()
+            ));
+        }
         let ms = fuel::buffer_ms(&m.caps, pool);
         if ms > safety::TARGET_MS {
             return Err(format!(
@@ -209,7 +279,7 @@ impl Interner {
         batch.set_buffer(2, &self.l_tab);
         batch.set_buffer(3, &self.l_min);
         batch.set_bytes(4, &self.params);
-        batch.dispatch_threads(self.ty_tab.len().max(self.l_tab.len()), 256);
+        batch.dispatch_threads_strided(self.ty_tab.len().max(self.l_tab.len()), 256);
         let seeds = crate::header::preseeded();
         assert!(seeds.len() <= 64);
         let mut seed_arr = [[0u32; 4]; 64];

@@ -9,7 +9,7 @@
 //! - Dispatches run in encode order, so a later primitive in the same batch sees all earlier results.
 //! - Distinct buffer arguments must not alias unless the function says so.
 
-use crate::build::LibrarySpec;
+use crate::LibrarySpec;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
 use crate::len::{Len, need_len, plan_chain};
 
@@ -103,6 +103,9 @@ pub fn encode_copy_u32<'a>(
     let n = n.into();
     need_len("copy src", src, n.capacity())?;
     need_len("copy dst", dst, n.capacity())?;
+    if std::ptr::eq(src.backing_ptr(), dst.backing_ptr()) {
+        return Ok(());
+    }
     encode_elementwise(ctx, batch, n, "ops_copy_u32", |b| {
         b.set_buffer(0, src);
         b.set_buffer(1, dst);

@@ -19,6 +19,7 @@ mod rounds;
 mod submit;
 mod tables;
 pub mod twin;
+mod wgsl;
 
 use concorde_gpu::{LibrarySpec, MetalContext};
 
@@ -123,6 +124,7 @@ pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
         sources.extend_from_slice(lib.shaders);
         ctx.declare_libraries(&[LibrarySpec { label: lib.label, sources: &sources, kernels: lib.kernels }])?;
     }
+    wgsl::register(ctx)?;
     Ok(())
 }
 

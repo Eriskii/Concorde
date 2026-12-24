@@ -21,12 +21,16 @@ use objc2_metal::{
 
 use crate::boot::{self, BootGpu};
 pub use crate::buffer::GpuBuffer;
-use crate::build::{Libraries, LibrarySpec};
+use crate::build::Libraries;
+use crate::LibrarySpec;
 use crate::device::{GpuCaps, select_device};
 use crate::flight::{self, MarkPool, StartMark};
 use crate::guard;
 use crate::registry::{LibraryReport, format_report};
 use crate::scratch::{BatchLeases, RawBuffer, SharedPool};
+
+/// A compiled compute pipeline (a `MTLComputePipelineState` on the Metal backend).
+pub type Pipeline = ProtocolObject<dyn MTLComputePipelineState>;
 
 /// One-time costs paid when the context is created.
 #[derive(Debug, Clone, Copy, Default)]
@@ -146,6 +150,11 @@ impl CommandBatch {
         }
     }
 
+    /// Aliased logical binding on the WebGPU offset table; Apple MSL binds the same buffer at this slot as well.
+    pub fn set_alias_offset<T: Copy>(&self, index: usize, buf: &GpuBuffer<T>, byte_offset: usize) {
+        self.set_buffer_offset(index, buf, byte_offset);
+    }
+
     /// Binds a copy of `val` (at most 4 KiB) at buffer slot `index`; a kernel reads it as `constant T&`.
     pub fn set_bytes<T: Copy>(&self, index: usize, val: &T) {
         let ptr = NonNull::from(val).cast::<c_void>();
@@ -170,6 +179,12 @@ impl CommandBatch {
             MTLSize { width: total_threads, height: 1, depth: 1 },
             MTLSize { width: tg, height: 1, depth: 1 },
         );
+    }
+
+    /// Dispatch `total_threads` threads for a kernel that loops over the whole grid with a grid-size stride, clamped
+    /// to the device's maximum workgroup count. Metal has no workgroup limit here, so this is `dispatch_threads`.
+    pub fn dispatch_threads_strided(&self, total_threads: usize, tg_size: usize) {
+        self.dispatch_threads(total_threads, tg_size);
     }
 
     /// Dispatch exact number of threadgroups (for block scans / threadgroup-cooperative kernels). Does nothing for
@@ -408,6 +423,11 @@ impl MetalContext {
         self.libs.set_salt(salt);
     }
 
+    /// Registers WGSL source for kernel `kernel`; a no-op on the Metal backend.
+    pub fn register_wgsl(&mut self, _kernel: &str, _source: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Registers libraries **lazily**: records the source and kernel names, compiles nothing (see `build`).
     ///
     /// Idempotent per label (a registered label is skipped). Kernel names are global: a name already used, or
@@ -526,9 +546,14 @@ impl MetalContext {
 
     /// The compute pipeline of kernel `name`, built on first use if it was not prewarmed. Panics if the kernel is
     /// not registered, does not build, or no Metal device is available.
-    pub fn pipeline(&self, name: &str) -> &ProtocolObject<dyn MTLComputePipelineState> {
+    pub fn pipeline(&self, name: &str) -> &Pipeline {
         let device = self.device.as_deref().unwrap_or_else(|| panic!("{NO_METAL_DEVICE_MSG} (kernel '{name}')"));
         self.libs.pipeline(device, name)
+    }
+
+    /// Threadgroup size a pipeline was compiled with (capped at 256 threads).
+    pub fn pipeline_threads(&self, pipeline: &Pipeline) -> usize {
+        pipeline.maxTotalThreadsPerThreadgroup().min(256)
     }
 
     /// Allocates a raw shared buffer of at least `bytes` bytes (or a 16-KiB page-aligned host mapping without Metal).

@@ -164,12 +164,24 @@ impl Expander {
     pub(crate) fn attr_macro_of_with(
         &self,
         n: usize,
+        memo: Option<&mut super::scope::ResolveCtxMemo<'_>>,
+    ) -> Option<(u32, Custom, (usize, usize))> {
+        self.with_use_aliases(|aliases| self.attr_macro_of_in(n, memo, aliases))
+    }
+
+    /// [`Expander::attr_macro_of_with`] with the `use ... as alias;` names supplied by the caller (parallel scans
+    /// snapshot them once; calling `is_use_alias` per attribute would lock and could scan renames during `kill_scan`).
+    fn attr_macro_of_in(
+        &self,
+        n: usize,
         mut memo: Option<&mut super::scope::ResolveCtxMemo<'_>>,
+        aliases: &concorde_cpu::FxSet<u32>,
     ) -> Option<(u32, Custom, (usize, usize))> {
         let a = &self.arena;
         if a.size[n] <= 1 {
             return None;
         }
+        let is_attr_name = |s: u32| self.attr_name(s) || aliases.contains(&s);
         let mut found = None;
         for c in a.children(n) {
             if a.kind(c) != k::ATTR {
@@ -178,7 +190,7 @@ impl Expander {
             if a.flags(c) & 1 != 0 || self.dead[c] != 0 {
                 continue;
             }
-            if !self.attr_maybe_matches(c, |s| self.attr_name(s)) {
+            if !self.attr_maybe_matches(c, is_attr_name) {
                 continue;
             }
             self.for_each_attr_effective(c, |lo, hi| {
@@ -187,7 +199,7 @@ impl Expander {
                 }
                 let (segs, global, _) = self.pm_attr_path(lo, hi);
                 let Some(&(last, _)) = segs.last() else { return };
-                if !self.attr_name(last) {
+                if !is_attr_name(last) {
                     return;
                 }
                 if segs.len() == 1 && !global && self.is_derive_helper_of(n, last, memo.as_deref_mut()) {
@@ -251,9 +263,11 @@ impl Expander {
         if chunks.is_empty() {
             return;
         }
-        if chunks.len() >= 4 {
-            self.prescan_uses();
-        }
+        // Renames (and their alias-name set) are settled once cfg/links are done; snapshot them before parallel scans
+        // so workers never scan or lock renames.
+        self.prescan_uses();
+        let aliases = self.with_use_aliases(|al| al.clone());
+        self.attr_alias_rev_scanned = self.use_aliases_rev();
         let slots = self.with_renames_read(|ren| {
             let scan_one =
                 |memo: &mut super::scope::ResolveCtxMemo<'_>, (lo, hi): (usize, usize)| -> (Vec<u32>, Vec<u32>) {
@@ -271,7 +285,7 @@ impl Expander {
                             if n + 1 >= a.len() || a.kind(n + 1) != k::ATTR || self.dead[n] != 0 {
                                 continue;
                             }
-                            if self.attr_macro_of_with(n, Some(memo)).is_some() {
+                            if self.attr_macro_of_in(n, Some(memo), &aliases).is_some() {
                                 found.push(n as u32);
                             }
                         } else if kd == k::ATTR
@@ -319,6 +333,9 @@ impl Expander {
         if !self.any_attr_names() || cands.is_empty() {
             return;
         }
+        self.prescan_uses();
+        let aliases = self.with_use_aliases(|al| al.clone());
+        self.attr_alias_rev_scanned = self.use_aliases_rev();
         let a = &self.arena;
         let pm_attrs = self.pm.as_ref().filter(|p| !p.attr_names.is_empty()).map(|p| &p.attr_names);
         let mut item_cands: Vec<u32> = vec![];
@@ -345,14 +362,11 @@ impl Expander {
         if item_cands.is_empty() && body_cands.is_empty() {
             return;
         }
-        if item_cands.len() + body_cands.len() >= 4 {
-            self.prescan_uses();
-        }
         let (found, targets) = self.with_renames_read(|ren| {
             let mut memo = super::scope::ResolveCtxMemo::with_renames(ren);
             let mut found: Vec<u32> = vec![];
             for n in item_cands {
-                if self.attr_macro_of_with(n as usize, Some(&mut memo)).is_some() {
+                if self.attr_macro_of_in(n as usize, Some(&mut memo), &aliases).is_some() {
                     found.push(n);
                 }
             }

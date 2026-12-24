@@ -21,8 +21,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 const CLOCK_UPTIME_RAW: u32 = 8;
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn clock_gettime_nsec_np(clock: u32) -> u64;
     fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
@@ -83,13 +85,27 @@ fn init() -> bool {
     on
 }
 
-/// `CLOCK_UPTIME_RAW` nanoseconds (the clock of `mach_absolute_time`), whether tracing is on or not.
+/// Monotonic nanoseconds since boot, whether tracing is on or not.
+#[cfg(target_os = "macos")]
 pub fn uptime_ns() -> u64 {
+    // SAFETY: `clock_gettime_nsec_np` has no preconditions.
     unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 }
 
-/// The process's start in `CLOCK_UPTIME_RAW` nanoseconds: the kernel's start time (wall clock) moved onto the
-/// uptime clock by the current offset between the two. Falls back to now.
+/// Monotonic nanoseconds since boot, whether tracing is on or not.
+#[cfg(target_os = "linux")]
+pub fn uptime_ns() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out-pointer; `CLOCK_MONOTONIC` is supported on Linux.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+}
+
+/// The process's start on the monotonic clock, estimated from its start time. Falls back to now.
+#[cfg(target_os = "macos")]
 fn exec_time() -> u64 {
     let now = uptime_ns();
     unsafe {
@@ -105,6 +121,22 @@ fn exec_time() -> u64 {
         let wall_start = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
         let ago_ns = wall_now.saturating_sub(wall_start) * 1000;
         if ago_ns > 10_000_000_000 { now } else { now - ago_ns }
+    }
+}
+
+/// The process's start on the monotonic clock, from field 22 (`starttime`) of `/proc/self/stat`. Falls back to now.
+#[cfg(target_os = "linux")]
+fn exec_time() -> u64 {
+    let now = uptime_ns();
+    let ticks = std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| {
+        let rest = &s[s.rfind(')')? + 2..];
+        rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+    });
+    // SAFETY: plain POSIX `sysconf` query.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    match (ticks, hz) {
+        (Some(t), h) if h > 0 => now.saturating_sub(t.saturating_mul(1_000_000_000) / h as u64),
+        _ => now,
     }
 }
 
@@ -138,6 +170,7 @@ fn push_cpu(kind: &'static str, tid: u32, name: String, start: u64, end: u64, cp
 }
 
 /// The calling thread's user and system time so far, in microseconds.
+#[cfg(target_os = "macos")]
 #[allow(deprecated)] // `mach_thread_self`, `mach_task_self`: libc points at the `mach2` crate, not worth a dependency.
 fn thread_times() -> (u64, u64) {
     unsafe {
@@ -152,6 +185,19 @@ fn thread_times() -> (u64, u64) {
         let us = |t: libc::time_value_t| t.seconds as u64 * 1_000_000 + t.microseconds as u64;
         (us(info.user_time), us(info.system_time))
     }
+}
+
+/// The calling thread's user and system time so far, in microseconds.
+#[cfg(target_os = "linux")]
+fn thread_times() -> (u64, u64) {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out-pointer; Linux supports `RUSAGE_THREAD`.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
+    if rc != 0 {
+        return (0, 0);
+    }
+    let us = |t: libc::timeval| (t.tv_sec as u64).saturating_mul(1_000_000).saturating_add(t.tv_usec as u64);
+    (us(ru.ru_utime), us(ru.ru_stime))
 }
 
 /// Names the calling thread in the trace (threads made with `pthread_create` have no name).
@@ -216,6 +262,7 @@ pub fn current() -> String {
 
 /// Like [`current`], but usable anywhere, the allocator included: "-" when the thread's span stack is being
 /// changed or already gone (thread exit).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // crash report only (macOS)
 pub(crate) fn current_quiet() -> String {
     OPEN.try_with(|o| o.try_borrow().ok().and_then(|o| o.last().cloned())).ok().flatten().unwrap_or_else(|| "-".into())
 }

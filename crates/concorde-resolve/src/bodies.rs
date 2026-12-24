@@ -171,6 +171,10 @@ pub(crate) fn body_nodes(bodies: &[u32], sizes: &[u32]) -> u64 {
     bodies.iter().map(|&b| sizes[b as usize] as u64).sum()
 }
 
+/// `res_body_merge`'s worst-case steps per record: its binary search over `pnode` has at most `BIN_STEPS` (40)
+/// iterations (`wgsl/core.wgsl`). Unlike the calibrated std-graph estimate this cannot run out on a denser path table.
+pub(crate) const MERGE_STEPS: u64 = 40;
+
 /// A body pass's share of a pool: `MARGIN` times what it took on the std graph (`steps`, over `pool::BODY_NODES` body
 /// nodes) for `nodes` body nodes.
 pub(crate) fn body_share(steps: u64, nodes: u64) -> u64 {
@@ -411,11 +415,18 @@ impl Resolved {
         let n = b.recs.len();
         let recs = pack_recs(&b.recs);
         let bout = ctx.upload_slice(&recs)?;
-        // About 2.2 steps a record on the std graph; split into <= TARGET_MS parts on large graphs.
-        let share = (pool::MARGIN * pool::MERGE).saturating_mul(n as u64).div_ceil(pool::BODY_RECS).max(pool::MIN);
-        let k = Gpu::parts_for(cap::MERGE, share);
-        let per = n.div_ceil(k as usize).max(1);
-        let p = pool_of(share.div_ceil(k as u64), self.limits.pool_max).max(1);
+        // At most `BIN_STEPS` per record; split into <= TARGET_MS parts on large graphs.
+        let share = (n as u64).saturating_mul(MERGE_STEPS).max(pool::MIN);
+        let mut k = Gpu::parts_for(cap::MERGE, share);
+        let (per, p) = loop {
+            let per = n.div_ceil(k as usize).max(1);
+            let p = pool_of((per as u64).saturating_mul(MERGE_STEPS).max(pool::MIN), self.limits.pool_max).max(1);
+            let need = Gpu::parts_for(cap::MERGE, p as u64);
+            if need <= k {
+                break (per, p);
+            }
+            k = need;
+        };
         let mut bm = Bound::new("merge");
         bm.cap(cap::MERGE);
         bm.pool(p as u64);
@@ -539,8 +550,14 @@ pub(crate) fn count_bufs(
     let (capv, share) = if heads.is_some() {
         // Proc-macro crates (`serde_derive` `const _: () = { impl ... }`) can pack dense non-`NOT_HEADER` subtrees
         // into `head_leaves`, exceeding `std`'s `HEAD_COUNT` density; floor by `BODY_COUNT` density over the actual
-        // `head_leaves` node count so `res_head_count` never starves its pool.
-        (cap::HEAD_COUNT, body_share(pool::HEAD_COUNT, nodes).max(body_share(pool::BODY_COUNT, head_nodes)))
+        // `head_leaves` node count so `res_head_count` never starves its pool. `res_head_count` walks disjoint header
+        // subtrees, at most one step per arena node, so the arena size is a hard upper bound for any input.
+        (
+            cap::HEAD_COUNT,
+            body_share(pool::HEAD_COUNT, nodes)
+                .max(body_share(pool::BODY_COUNT, head_nodes))
+                .max(arena.head.len() as u64),
+        )
     } else {
         (cap::BODY_COUNT, body_share(pool::BODY_COUNT, nodes))
     };
@@ -571,15 +588,13 @@ pub(crate) fn encode_count(
 ) -> Result<(), String> {
     let nb = b.leaves.len() / 2;
     if j > 0 {
-        batch.bind_pipeline(ctx.pipeline("res_arm"));
-        batch.set_buffer_offset(0, &b.cstat, 4);
-        batch.set_buffer_offset(1, &b.cstat, 4);
-        batch.set_bytes(2, &b.value);
-        batch.dispatch_threads(1, 1);
+        crate::gpu::arm_same(ctx, batch, &b.cstat, 4, b.value);
     }
     batch.bind_pipeline(ctx.pipeline(if heads.is_some() { "res_head_count" } else { "res_body_count" }));
     batch.set_buffer(0, arena.head);
-    batch.set_buffer(1, arena.parent);
+    if heads.is_none() {
+        batch.set_buffer(1, arena.parent);
+    }
     batch.set_buffer(2, arena.size);
     batch.set_buffer(3, &b.leaves);
     batch.set_buffer(4, &b.counts);

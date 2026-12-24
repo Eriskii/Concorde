@@ -89,7 +89,13 @@ pub(crate) fn encode_rounds(
     }
     drop(cached_wl);
     if !in_main {
-        ops::encode_copy_u32(ctx, b, &act_tmp, &l.active, Len::device(&c_tmp, cap))?;
+        // Copy the compacted active list back through our own plan (never a split `ops_plan_chain` scratch that
+        // could share its scratch backing with a later plan buffer on the WebGPU bridge).
+        let nw = Launch::plan(ctx, b, Len::device(&c_tmp, cap))?;
+        nw.run(ctx, b, "ops_copy_u32", 2, |b| {
+            b.set_buffer(0, &act_tmp);
+            b.set_buffer(1, &l.active);
+        });
         ops::encode_copy_u32(ctx, b, &c_tmp, &l.cact, 1usize)?;
     }
     Ok(())

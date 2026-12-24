@@ -299,10 +299,48 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
 /// one of its body `leaves` (ascending local numbers) and are not flagged `NOT_HEADER`: returns `(total_paths,
 /// active_global_leaves)` where `active_global_leaves` lists only the leaves that contain at least one such node
 /// (matching `res_head_count`'s walk exactly, skipping nested `FN_BODY`/`CONST_INIT` and `NOT_HEADER` subtrees).
-pub(super) fn head_paths(head: &[u32], size: &[u32], flags: &[u32], leaves: &[u32], base: u32) -> (usize, Vec<u32>) {
+/// Also sets `flag::NO_HEAD_PATH` on every subtree with no such node, so the kernels skip it in one step.
+pub(super) fn head_paths(
+    head: &[u32],
+    size: &[u32],
+    flags: &mut [u32],
+    leaves: &[u32],
+    base: u32,
+) -> (usize, Vec<u32>) {
     use concorde_syntax::ast::{CONST_INIT, FN_BODY, TRAIT_BOUND, TY_PATH};
     if leaves.is_empty() {
         return (0, Vec::new());
+    }
+    // Bottom-up: does this subtree's header walk contain a TY_PATH/TRAIT_BOUND? Nested bodies and `NOT_HEADER`
+    // subtrees are skipped by the walk, so they carry nothing to the parent; each node's own children were computed.
+    let n = head.len();
+    let skip = flag::NOT_HEADER | flag::NO_HEAD_PATH;
+    let mut has = vec![false; n];
+    for i in (0..n).rev() {
+        let kd = (head[i] & 0xFFFF) as u16;
+        if kd == FN_BODY || kd == CONST_INIT || (flags[i] & flag::NOT_HEADER) != 0 {
+            continue;
+        }
+        if kd == TY_PATH || kd == TRAIT_BOUND {
+            has[i] = true;
+            continue;
+        }
+        let end = (i + size[i] as usize).min(n);
+        let mut c = i + 1;
+        while c < end {
+            if has[c] {
+                has[i] = true;
+                break;
+            }
+            c += (size[c] as usize).max(1);
+        }
+    }
+    for i in 0..n {
+        if has[i] {
+            flags[i] &= !flag::NO_HEAD_PATH;
+        } else {
+            flags[i] |= flag::NO_HEAD_PATH;
+        }
     }
     let mut total = 0usize;
     let mut active = Vec::new();
@@ -317,7 +355,7 @@ pub(super) fn head_paths(head: &[u32], size: &[u32], flags: &[u32], leaves: &[u3
                 continue;
             }
             let kd = (head[j] & 0xFFFF) as u16;
-            if kd == FN_BODY || kd == CONST_INIT {
+            if kd == FN_BODY || kd == CONST_INIT || (flags[j] & skip) != 0 {
                 j += (size[j] as usize).max(1);
                 continue;
             }

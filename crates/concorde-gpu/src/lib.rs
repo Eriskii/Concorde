@@ -7,13 +7,39 @@
 //! Startup: a driver binary invokes `boot_at_start!` to create the device on a thread from a constructor, before
 //! `main` (see `boot`); `MetalContext::wrap_pages` wraps CPU-written page-aligned memory without a copy.
 
+#[cfg(target_vendor = "apple")]
 pub mod awake;
+#[cfg(not(target_vendor = "apple"))]
+#[path = "awake_host.rs"]
+pub mod awake;
+#[cfg(target_vendor = "apple")]
+pub mod boot;
+#[cfg(not(target_vendor = "apple"))]
+#[path = "boot_host.rs"]
 pub mod boot;
 mod buffer;
+#[cfg(target_vendor = "apple")]
 mod build;
+mod library;
 pub mod compact;
+#[cfg(target_vendor = "apple")]
 mod context;
+#[cfg(not(target_vendor = "apple"))]
+#[path = "context_host.rs"]
+mod context;
+// Keep the WebGPU host backend compiled under unit tests on Apple hosts so its bridge can be exercised locally.
+#[cfg(all(test, target_vendor = "apple"))]
+#[path = "context_host.rs"]
+mod context_host_for_tests;
+#[cfg(target_vendor = "apple")]
 pub mod device;
+#[cfg(not(target_vendor = "apple"))]
+#[path = "device_host.rs"]
+pub mod device;
+#[cfg(target_vendor = "apple")]
+mod flight;
+#[cfg(not(target_vendor = "apple"))]
+#[path = "flight_host.rs"]
 mod flight;
 mod guard;
 pub mod len;
@@ -30,8 +56,8 @@ mod sendable;
 mod wrap;
 
 pub use buffer::{GpuBuffer, ensure_cap};
-pub use build::LibrarySpec;
-pub use context::{CommandBatch, MAX_IN_FLIGHT, MetalContext, PendingBatch, StartupReport};
+pub use library::LibrarySpec;
+pub use context::{CommandBatch, MAX_IN_FLIGHT, MetalContext, PendingBatch, Pipeline, StartupReport};
 pub use device::{DeviceDiagnostics, GpuCaps, all_device_diagnostics};
 pub use guard::{WaitWatch, lock_wait_ms, quiet_lock_wait, release_lock_when_idle};
 pub use len::Len;
@@ -41,6 +67,7 @@ pub use scratch::{IdleScratch, Scratch, ScratchStats};
 /// Registers a command buffer made outside `CommandBatch` (e.g. [`awake::Awake`]) in the record of command buffers in
 /// flight under `label`, right before its commit, so the watchdog's report names it. It counts against
 /// `flight::MAX_LIVE` like any other (a commit beyond it waits for the oldest). Returns the id `WaitWatch::start` takes.
+#[cfg(target_vendor = "apple")]
 pub fn register_command_buffer(
     cmd: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>,
     label: &'static str,
@@ -71,6 +98,7 @@ macro_rules! boot_at_start {
         $crate::boot_at_start!(@ctor $specs, None);
     };
     (@ctor $specs:expr, $when:expr) => {
+        #[cfg(target_vendor = "apple")]
         const _: () = {
             extern "C" fn __concorde_boot_ctor() {
                 $crate::boot::__ctor($specs, $when);
@@ -79,6 +107,9 @@ macro_rules! boot_at_start {
             #[unsafe(link_section = "__DATA,__mod_init_func")]
             static __CONCORDE_BOOT_CTOR: extern "C" fn() = __concorde_boot_ctor;
         };
+        // Non-Apple hosts have no Metal boot thread yet; the WebGPU runtime will replace this stub.
+        #[cfg(not(target_vendor = "apple"))]
+        const _: () = ();
     };
     () => {
         $crate::boot_at_start!(@ctor None);

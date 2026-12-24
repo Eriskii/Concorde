@@ -241,7 +241,10 @@ impl Parser {
             // The trees' command buffer is dropped uncommitted: nothing runs.
             return Ok((trees, None, vec![]));
         }
-        let mut pending = vec![first.commit()];
+        let mut pending = Vec::new();
+        if let Some(p) = commit_batch(first)? {
+            pending.push(p);
+        }
         let lb = ParseLimits::for_bodies(0, 0, 0).levels;
         match self.deep_attempt(ctx, tokens, entries, &trees, lim, lb, scratch) {
             Ok((att, more)) => {
@@ -379,6 +382,8 @@ impl Parser {
             ));
         };
         (pass.path_budget, pass.pool_budget) = (DEEP_PATH, DEEP_UNITS_POOL);
+        // Arm before the first dispatch that binds `ctl` (see `run_pass`).
+        pass.arm_fuel();
         let inp = Inputs { trees, tokens, lim: &lim };
         let params = self.params(&inp, pool.cap);
         let mut bp = params;
@@ -420,7 +425,9 @@ impl Parser {
                 encode_queue(ctx, &b, &pass, &pool, lim.unit_cap, true);
                 self.encode_relocate(ctx, &b, &pass, &pool, &pass.ast, lim.nodes_cap);
             }
-            pending.push(b.commit());
+            if let Some(p) = commit_batch(b)? {
+                pending.push(p);
+            }
         }
         // The pool the last command buffer starts with (`check_fuel` reads what is left of it).
         pass.pool_budget = groups.last().map_or(DEEP_UNITS_POOL, |g| g.1);
@@ -488,6 +495,21 @@ impl Parser {
         }
         res.errors.sort_by_key(|e| (e.file, e.token));
         Ok(Ok((res, ran)))
+    }
+}
+
+/// Commits `b`. Apple's unified memory lets queued command buffers share buffers without host waits; the WebGPU
+/// host bridge copies host buffers into each command batch's mirrors on bind and copies them back on wait, so on
+/// non-Apple hosts a batch whose results the next batch reads must complete (and copy back) first.
+fn commit_batch(b: CommandBatch) -> Result<Option<PendingBatch>, String> {
+    #[cfg(target_vendor = "apple")]
+    {
+        Ok(Some(b.commit()))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        b.commit_and_wait()?;
+        Ok(None)
     }
 }
 

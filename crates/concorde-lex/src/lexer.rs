@@ -116,6 +116,9 @@ impl Lexer {
     /// Like `new` with a custom chunk size in bytes (at least 1). Output does not depend on it; tests use tiny
     /// chunks to exercise tokens that cross chunk boundaries.
     pub fn with_chunk_bytes(ctx: &mut MetalContext, chunk_bytes: u32) -> Result<Self, String> {
+        for (kernel, source) in crate::wgsl::sources() {
+            ctx.register_wgsl(kernel, &source)?;
+        }
         // Declare lazily, then build both libraries in parallel (a no-op if already built).
         ctx.add_libraries(&specs())?;
         let mut text = Vec::new();

@@ -285,13 +285,18 @@ impl Fx<'_, '_, '_> {
         // of a shared reference (`&*"x"`: a string literal coerced in `&["x"]`).
         if let Some(a) = tb.adj.get(&n) {
             // (A deref alone, autoderef to a field of `*S`, makes a place in the referent, not a constant.)
-            let shared = tcx.kind(tb.ty[n as usize]) == tk::REF;
+            let base_kind = tcx.kind(tb.ty[n as usize]);
+            let shared = base_kind == tk::REF;
+            let is_array = base_kind == tk::ARRAY;
             let mut derefs = 0u32;
             for x in a {
                 match x {
                     Adj::Reify | Adj::Unsize => {}
                     Adj::Deref { overloaded: false } if shared => derefs += 1,
+                    // Array receiver's pseudo-step towards a slice (`[A, B].iter()`); `Unsize` follows it.
+                    Adj::Deref { overloaded: false } if is_array => {}
                     Adj::Borrow { mutable: false } if derefs > 0 => derefs -= 1,
+                    Adj::Borrow { mutable: false } => {}
                     _ => return false,
                 }
             }

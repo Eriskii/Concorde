@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 //! Reusable scratch buffers.
 //!
 //! `MetalContext::scratch` leases a buffer to one `CommandBatch`. Contents are **undefined** (stale data from an

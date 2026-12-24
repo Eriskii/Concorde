@@ -19,7 +19,7 @@ use objc2_metal::{
 };
 
 use crate::buffer::GpuBuffer;
-use crate::build::LibrarySpec;
+use crate::LibrarySpec;
 use crate::context::MetalContext;
 use crate::guard::{self, WaitWatch};
 use crate::safety;

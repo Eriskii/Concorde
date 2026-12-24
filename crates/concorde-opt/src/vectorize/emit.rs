@@ -6,6 +6,7 @@
 //!   first         invariants, start values                     │
 //!   main loop     VF * UF lanes per round                      │
 //!   second loop   VF lanes per round                           │
+//!   tail          the last VF iterations, those left of them   │
 //!   end           reductions; all iterations done ─> landing   │
 //!   resume        start values of the loop  <──────────────────┘
 //!   the loop as it was ─> landing ─> its exit
@@ -14,6 +15,10 @@
 //! VF is what one vector holds of the narrowest lanes, so wider values take several vectors ("parts"). The second loop
 //! is generated first: its instructions are the cost estimate, and if they are too many, or the target lacks one, the
 //! function is put back as it was.
+//!
+//! The tail is one more round that ends exactly at the last iteration. Lanes whose iterations are done already (there
+//! are at least VF iterations in all) add nothing and store what is there. It is only made for eight lanes and more:
+//! what is left over is short otherwise.
 
 use concorde_cpu::FxMap;
 
@@ -54,6 +59,9 @@ struct Gen<'a> {
     /// Lanes of the loop being generated.
     lanes: u32,
     st: State,
+    /// In the tail: the first lane that is still to do, as a mask of `active_elem` lanes.
+    active: Option<Val>,
+    active_elem: VecElem,
     /// The target has no way to do something.
     bad: bool,
 }
@@ -159,6 +167,8 @@ fn generate(
         ivs: Vec::new(),
         lanes: vf,
         st: State { ptrs: Vec::new(), ivs: Vec::new(), accs: Vec::new() },
+        active: None,
+        active_elem: int_of(128 / vf),
         bad: false,
     };
     let (n, total) = g.iterations();
@@ -188,6 +198,8 @@ fn generate(
     };
     let vl = vf * uf;
 
+    // The second loop leaves to the tail, or to the end.
+    let tail = (vf >= 8 || force.is_some()) && can_tail(p, &seen, target, int_of(128 / vf));
     let end = new_block(g.f);
     let guard2;
     if uf > 1 {
@@ -215,16 +227,34 @@ fn generate(
         g.f.blocks[second.index()].term = br_imm(ICmpOp::Eq, left, 0, end, l);
         into_end.push((second, &merged));
     }
-    let done_st = g.merge_state(end, &into_end);
+    let mut done_st = g.merge_state(end, &into_end);
+    g.cur = end;
+    let mut end = end;
+    if tail {
+        let left = g.int_imm(IntBinOp::And, n, vf as u64 - 1);
+        let (more, join) = (new_block(g.f), new_block(g.f));
+        g.f.blocks[end.index()].term = br_imm(ICmpOp::Eq, left, 0, join, more);
+        g.cur = more;
+        let accs = g.tail(vf, left, &done_st);
+        let last = g.cur;
+        g.f.blocks[last.index()].term = Terminator::Jump(join);
+        g.cur = join;
+        for (v, w) in done_st.accs.iter_mut().zip(accs) {
+            let ty = g.f.val_ty(w);
+            let dst = g.f.new_val(ty);
+            g.f.blocks[join.index()].phis.push(Phi { dst, ty, args: vec![(end, *v), (last, w)] });
+            *v = dst;
+        }
+        end = join;
+    }
 
     // ── The end ──
-    g.cur = end;
     let inits: Vec<Val> = p.reds.iter().map(|r| g.entry_value(r.phi, &outside)).collect();
     let results: Vec<Val> = p.reds.iter().enumerate().map(|(i, r)| g.finish(r, done_st.accs[i], inits[i])).collect();
     if g.bad {
         return Err("a reduction the target cannot finish");
     }
-    let done = g.int_imm(IntBinOp::And, n, !(vf as u64 - 1));
+    let done = if tail { n } else { g.int_imm(IntBinOp::And, n, !(vf as u64 - 1)) };
 
     let resume = new_block(g.f);
     match (p.direct, total) {
@@ -317,6 +347,19 @@ fn generate(
         }
     }
     Ok(())
+}
+
+/// Whether the target can switch lanes off, which starts from a mask for lanes of `e`.
+fn can_tail(p: &Plan, seen: &[bool], target: OptTarget, e: VecElem) -> bool {
+    let widest = p.graph.nodes.iter().zip(seen).filter(|n| *n.1).filter_map(|n| elem_of(*n.0)).map(|e| e.bits()).max();
+    let has = |op, e| supports(target, op, e);
+    let mut ok = has(VecOp::Const, e) && has(VecOp::Bin(VecBinOp::CmGtS), e) && has(VecOp::Un(VecUnOp::Not), e);
+    let mut e = e;
+    while Some(e.bits()) < widest {
+        ok &= has(VecOp::Un(VecUnOp::ExtLoS), e) && has(VecOp::Un(VecUnOp::ExtHiS), e);
+        e = e.widen().expect("a wider type exists");
+    }
+    ok && !p.reds.iter().any(|r| matches!(r.kind, RedKind::Ordered(_)))
 }
 
 fn br_imm(op: ICmpOp, lhs: Val, imm: u64, then_bb: BlockId, else_bb: BlockId) -> Terminator {
@@ -715,14 +758,7 @@ impl Gen<'_> {
         let head_phis = self.f.blocks[head.index()].phis.len();
         let mut accs: Vec<Vec<Val>> = self.st.accs.iter().map(|&a| vec![a]).collect();
 
-        for i in 0..self.p.accesses.len() {
-            let a = &self.p.accesses[i];
-            if a.used && a.store {
-                self.store(a);
-            } else if a.used && a.stride != Stride::Same {
-                self.load(a, i as u32);
-            }
-        }
+        self.accesses();
         // Accumulators beyond the first get phis of their own.
         let mut extra: Vec<(usize, Val)> = Vec::new();
         for (r, red) in self.p.reds.iter().enumerate() {
@@ -804,6 +840,84 @@ impl Gen<'_> {
             next.accs[r] = v[0];
         }
         (next, after)
+    }
+
+    /// All loads and stores of a round, in program order.
+    fn accesses(&mut self) {
+        for i in 0..self.p.accesses.len() {
+            let a = &self.p.accesses[i];
+            if a.used && a.store {
+                self.store(a);
+            } else if a.used && a.stride != Stride::Same {
+                self.load(a, i as u32);
+            }
+        }
+    }
+
+    /// One round for the last `vf` iterations, after `s`; the last `left` of them, 1 to `vf - 1`, are not done yet.
+    /// Leaves from [`Gen::cur`]. Returns the accumulators.
+    fn tail(&mut self, vf: u32, left: Val, s: &State) -> Vec<Val> {
+        self.lanes = vf;
+        self.memo.clear();
+        self.raw.clear();
+        // Everything moves back by the iterations that are done twice.
+        let vfs = self.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: vf as u64 });
+        let back = self.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: vfs, rhs: left });
+        self.st = s.clone();
+        for (g, i) in self.p.groups.iter().zip(0..) {
+            if s.ptrs[i] != Val::INVALID {
+                let by = self.int_imm(IntBinOp::Mul, back, g.step as u64);
+                let lhs = s.ptrs[i];
+                self.st.ptrs[i] =
+                    self.push(Ty::Ptr, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs, rhs: by });
+            }
+        }
+        for (i, &(iv, e)) in self.ivs.clone().iter().enumerate() {
+            let zero = self.push(e.scalar_ty(), |dst| Inst::Const { dst, ty: e.scalar_ty(), val: 0 });
+            let rec = self.p.ivs[iv as usize];
+            let by = self.advance(zero, &Rec { step: rec.step.trunc(e.bits()), ..rec }, back);
+            let by = self.splat(e, by);
+            self.st.ivs[i] = self.bin(e, VecBinOp::Sub, s.ivs[i], by);
+        }
+        let e = self.active_elem;
+        let lane = self.lanes_const(e, |i| i);
+        let ty = e.scalar_ty();
+        let first = match ty {
+            Ty::I64 => back,
+            _ => self.push(ty, |dst| Inst::Trunc { dst, dst_ty: ty, src_ty: Ty::I64, src: back }),
+        };
+        let first = self.splat(e, first);
+        // Lane numbers are small, so a signed comparison does.
+        let done = self.bin(e, VecBinOp::CmGtS, first, lane);
+        self.active = Some(self.un(e, VecUnOp::Not, done));
+
+        self.accesses();
+        let mut accs = self.st.accs.clone();
+        for (r, red) in self.p.reds.iter().enumerate() {
+            let op = match red.kind {
+                RedKind::Int(op) => op,
+                _ => VecBinOp::Or,
+            };
+            for (v, minus) in self.collect(red) {
+                accs[r] = self.bin(red.elem, if minus { VecBinOp::Sub } else { op }, accs[r], v);
+            }
+        }
+        self.active = None;
+        accs
+    }
+
+    /// In the tail, the mask of the lanes to do, as part `k` for lanes of `e`.
+    fn active(&mut self, e: VecElem, k: u32) -> Option<Val> {
+        let m = self.active?;
+        Some(self.resize_mask(self.active_elem, e.to_int(), k, &mut |_, _| m))
+    }
+
+    /// `m` without the lanes that are done.
+    fn only_active(&mut self, m: Val, e: VecElem, k: u32) -> Val {
+        match self.active(e, k) {
+            Some(a) => self.bin(e.to_int(), VecBinOp::And, m, a),
+            None => m,
+        }
     }
 
     fn phi(&mut self, b: BlockId, from: BlockId, v: Val) -> Val {
@@ -924,7 +1038,10 @@ impl Gen<'_> {
         let always = self.p.graph.at(a.mask) == Node::True;
         let mut masks = Vec::new();
         if !always {
-            masks = (0..parts).map(|k| self.mask(a.mask, a.elem.to_int(), k)).collect();
+            for k in 0..parts {
+                let m = self.mask(a.mask, a.elem.to_int(), k);
+                masks.push(self.only_active(m, a.elem, k));
+            }
             let mut any = masks.clone();
             while any.len() > 1 {
                 any = any
@@ -941,6 +1058,13 @@ impl Gen<'_> {
             for (k, v) in vals.iter_mut().enumerate() {
                 let old = self.vload(a, k as u32);
                 *v = self.bsl(masks[k], *v, old);
+            }
+        } else if self.active.is_some() && self.p.accesses.iter().any(|a| a.used && !a.store) {
+            // What the lanes done before would store now may differ: their loads see later stores.
+            for (k, v) in vals.iter_mut().enumerate() {
+                let old = self.vload(a, k as u32);
+                let m = self.active(a.elem, k as u32).expect("in the tail");
+                *v = self.bsl(m, *v, old);
             }
         }
         for (k, mut v) in vals.into_iter().enumerate() {
@@ -1020,6 +1144,12 @@ impl Gen<'_> {
                 let m = self.bin(elem, cm, lhs, rhs);
                 if matches!(op, B::MaxS | B::MaxU) { self.bsl(m, lhs, rhs) } else { self.bsl(m, rhs, lhs) }
             }
+            B::AbsDiffS | B::AbsDiffU => {
+                let cm = if op == B::AbsDiffS { B::CmGtS } else { B::CmGtU };
+                let (m, x, y) =
+                    (self.bin(elem, cm, lhs, rhs), self.bin(elem, B::Sub, lhs, rhs), self.bin(elem, B::Sub, rhs, lhs));
+                self.bsl(m, x, y)
+            }
             _ => {
                 self.bad = true;
                 lhs
@@ -1057,7 +1187,15 @@ impl Gen<'_> {
         use VecBinOp as B;
         use VecUnOp as U;
         match self.p.graph.at(n) {
-            Node::Splat { val, .. } => self.splat(elem, val),
+            Node::Splat { val, .. } => {
+                let (ty, own) = (elem.scalar_ty(), self.f.val_ty(val));
+                let val = if own.bits() > ty.bits() {
+                    self.push(ty, |dst| Inst::Trunc { dst, dst_ty: ty, src_ty: own, src: val })
+                } else {
+                    val
+                };
+                self.splat(elem, val)
+            }
             Node::Const { bits, .. } => self.splat_const(elem, bits),
             Node::Iv { iv, .. } => {
                 let i = self.ivs.iter().position(|x| *x == (iv, elem)).expect("found before");
@@ -1262,19 +1400,30 @@ impl Gen<'_> {
         match r.kind {
             RedKind::Ordered(_) => Vec::new(),
             RedKind::Int(VecBinOp::Add) => self.sums(r),
-            RedKind::Int(_) => {
+            RedKind::Int(op) => {
                 let parts = self.parts(r.elem);
-                let terms = r.terms.iter().flat_map(|t| (0..parts).map(move |k| (t.0, k)));
-                terms.collect::<Vec<_>>().into_iter().map(|(n, k)| (self.value(n, k), false)).collect()
+                let mut out = Vec::new();
+                for (n, k) in r.terms.iter().flat_map(|t| (0..parts).map(move |k| (t.0, k))) {
+                    let mut v = self.value(n, k);
+                    if let Some(m) = self.active(r.elem, k) {
+                        let id = self.splat_const(r.elem, identity(r.elem, op));
+                        v = self.bsl(m, v, id);
+                    }
+                    out.push((v, false));
+                }
+                out
             }
             _ => {
                 let mut all: Vec<Val> = Vec::new();
                 for &(m, _) in &r.terms {
                     // A constant mask has no lane type, and one part says it all.
-                    let e = self.p.graph.elem(m);
-                    let (e, parts) = e.map_or((VecElem::I8, 1), |e| (e, self.parts(e)));
+                    let (e, parts) = match self.p.graph.elem(m) {
+                        Some(e) => (e, self.parts(e)),
+                        None => (self.active_elem, 1),
+                    };
                     for k in 0..parts {
-                        all.push(self.mask(m, e, k));
+                        let m = self.mask(m, e, k);
+                        all.push(self.only_active(m, e, k));
                     }
                 }
                 while all.len() > 1 {
@@ -1314,13 +1463,23 @@ impl Gen<'_> {
                 // One per lane where the mask is set; a mask is -1 there.
                 Node::Select { elem, mask, t, f } if (g.as_konst(t), g.as_konst(f)) == (Some(1), Some(0)) => {
                     let e = g.elem(mask).filter(|e| e.bits() < elem.bits()).unwrap_or(elem.to_int());
-                    (e, !neg, true, (0..self.parts(e)).map(|k| (self.mask(mask, e, k), 1)).collect())
+                    let mut v = Vec::new();
+                    for k in 0..self.parts(e) {
+                        let m = self.mask(mask, e, k);
+                        v.push((self.only_active(m, e, k), 1));
+                    }
+                    (e, !neg, true, v)
                 }
                 _ => {
                     let e = g.elem(n).expect("a value");
                     let s = signed.unwrap_or(false);
                     let max = if s { 1 << (e.bits() - 1) } else { g.umax(n) };
-                    (e, neg, s, (0..self.parts(e)).map(|k| (self.value(n, k), max)).collect())
+                    let mut v = Vec::new();
+                    for k in 0..self.parts(e) {
+                        let x = self.value(n, k);
+                        v.push((self.only_active(x, e, k), max));
+                    }
+                    (e, neg, s, v)
                 }
             };
             match pools.iter_mut().find(|p| (p.elem, p.signed, p.minus) == (elem, signed, minus)) {
@@ -1447,6 +1606,15 @@ impl Gen<'_> {
         };
         let c = self.push(Ty::I8, |dst| Inst::ICmp { dst, ty, op: cmp, lhs, rhs });
         self.push(ty, |dst| Inst::Select { dst, ty, cond: c, tval: lhs, fval: rhs })
+    }
+}
+
+fn int_of(bits: u32) -> VecElem {
+    match bits {
+        8 => VecElem::I8,
+        16 => VecElem::I16,
+        32 => VecElem::I32,
+        _ => VecElem::I64,
     }
 }
 

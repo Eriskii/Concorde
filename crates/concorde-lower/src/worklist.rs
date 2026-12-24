@@ -98,6 +98,40 @@ impl OptPolicy {
         inline_size_only: false, compact_eh: false, mid_opt: crate::opt::OptCfg::NONE,
     };
 
+    /// This policy without the passes `CONCORDE_OPT_SKIP` names, for finding the one that breaks a program:
+    /// `lower.inline`, `lower.peephole`, `lower.nounwind`, `lower.icf`, `lower.vfe`, `lower.opt` (all of `opt`), or one
+    /// of its passes: `lower.sroa`, `lower.cfg`, `lower.tco`, `lower.gvn`, `lower.magic_div`, `lower.select`,
+    /// `lower.licm`, `lower.bce`, `lower.size`.
+    pub fn without_skipped(mut self) -> Self {
+        static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let skip = SKIP.get_or_init(|| {
+            let all = std::env::var("CONCORDE_OPT_SKIP").unwrap_or_default();
+            all.split(',').filter_map(|s| s.trim().strip_prefix("lower.")).map(String::from).collect()
+        });
+        for s in skip {
+            let o = &mut self.mid_opt;
+            match s.as_str() {
+                "inline" => self.inline_max_depth = 0,
+                "peephole" => self.peephole = false,
+                "nounwind" => self.nounwind_lsda = false,
+                "icf" => self.icf = false,
+                "vfe" => self.vfe = false,
+                "opt" => *o = crate::opt::OptCfg::NONE,
+                "sroa" => o.enable_sroa = false,
+                "cfg" => o.enable_cfg = false,
+                "tco" => o.enable_tco = false,
+                "gvn" => o.enable_gvn = false,
+                "magic_div" => o.enable_magic_div = false,
+                "select" => o.enable_select = false,
+                "licm" => o.enable_licm = false,
+                "bce" => o.enable_bce = false,
+                "size" => o.enable_size_opt = false,
+                _ => {}
+            }
+        }
+        self
+    }
+
     /// Derives the pass policy for `(mode, is_pm_host)`.
     pub const fn for_mode(mode: u8, is_pm_host: bool) -> Self {
         if is_pm_host {

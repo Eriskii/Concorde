@@ -2,7 +2,8 @@
 //! `unswitch`, `lsr`, the vectorizer) starts from.
 //!
 //! Loops are listed inner before outer; [`Loop::blocks`] is in reverse post-order, header first. Cycles with several
-//! entries (irreducible ones) are not loops here: their blocks belong to the loop around them, if any.
+//! entries (irreducible ones) are not loops here: their blocks belong to the loop around them, if any, which is then not
+//! [`Loop::innermost`].
 
 use crate::ir::{BlockId, DomTree, Inst, SsaFn, Terminator};
 
@@ -20,7 +21,8 @@ pub struct Loop {
     pub parent: Option<u32>,
     /// 1 for an outermost loop.
     pub depth: u16,
-    /// No other loop inside.
+    /// No other loop inside, and no cycle with several entries: every block runs at most once per iteration, and in
+    /// [`Loop::blocks`] comes after all that lead to it.
     pub innermost: bool,
     /// Edges that leave the loop, `(from inside, to outside)`: branches and unwinding calls.
     pub exits: Vec<(BlockId, BlockId)>,
@@ -92,6 +94,19 @@ impl LoopForest {
             }
         }
         let mut forest = LoopForest { loops, of_block };
+        // An edge back to a block that is not above it closes a cycle with several entries.
+        for &b in &dom.rpo {
+            let back = |p: &&BlockId| dom.is_reachable(**p) && dom.rpo_idx[p.index()] >= dom.rpo_idx[b.index()];
+            for &p in preds[b.index()].iter().filter(back).filter(|&&p| !dom.dominates(b, p)) {
+                let mut l = forest.of_block[b.index()];
+                while l != NONE {
+                    if forest.contains(l as usize, p) {
+                        forest.loops[l as usize].innermost = false;
+                    }
+                    l = forest.loops[l as usize].parent.unwrap_or(NONE);
+                }
+            }
+        }
         for l in 0..forest.loops.len() {
             let mut exits = Vec::new();
             for &b in &forest.loops[l].blocks {
@@ -208,5 +223,20 @@ mod tests {
         // 1 <-> 2 entered at both.
         let lf = forest(&cfg(&[&[1, 2], &[2], &[1, 3], &[]]));
         assert!(lf.is_empty());
+    }
+
+    #[test]
+    fn a_loop_around_a_cycle_with_two_entries_is_not_innermost() {
+        // 1 { 2 <-> 3, entered at both } 4.
+        let lf = forest(&cfg(&[&[1], &[2, 3], &[3], &[2, 4], &[1, 5], &[]]));
+        assert_eq!(lf.loops.len(), 1);
+        assert!(!lf.loops[0].innermost && lf.loops[0].blocks.len() == 4);
+        // 1 { 2 <-> 3, entered at both, where 3 is a loop of its own }.
+        let lf = forest(&cfg(&[&[1], &[2, 3], &[3], &[3, 4], &[2, 5], &[1, 6], &[]]));
+        let innermost: Vec<(u32, bool)> = lf.loops.iter().map(|l| (l.header.0, l.innermost)).collect();
+        assert_eq!(innermost, [(3, true), (1, false)]);
+        // The cycle beside the loop.
+        let lf = forest(&cfg(&[&[1], &[1, 2], &[3, 4], &[4], &[3, 5], &[]]));
+        assert!(lf.loops.len() == 1 && lf.loops[0].innermost);
     }
 }

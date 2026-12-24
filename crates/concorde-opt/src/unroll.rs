@@ -828,6 +828,39 @@ mod tests {
         testgen::same(before, f, seed).unwrap_or_else(|e| panic!("{e}\n{}", texts()));
     }
 
+    /// `v = 3; loop { A: if v == p { goto C } B: v = q >> 3; if n == 0 { goto C } n -= 1; goto A; C: v += 1; if v >= 3
+    /// { return v } }`, begun in A or in B: in one pass over the blocks, A only sees the 3.
+    #[test]
+    fn a_cycle_with_two_entries_is_not_tried() {
+        for (first, second) in [(2, 3), (3, 2)] {
+            let (mut b, p) = Build::new(3, 6);
+            let (three, one) = (b.konst(3), b.konst(1));
+            b.jump(1);
+            b.to(1);
+            let v = b.phi(&[(0, three)]);
+            b.br_imm(ICmpOp::ULt, p[0], 5, first, second);
+            b.to(3);
+            let nb = b.phi(&[(1, one)]);
+            let w = b.imm(IntBinOp::LShr, p[2], 3);
+            let left = b.imm(IntBinOp::Sub, nb, 1);
+            b.br_imm(ICmpOp::Ne, nb, 0, 2, 4);
+            b.to(2);
+            let (va, na) = (b.phi(&[(1, v), (3, w)]), b.phi(&[(1, one), (3, left)]));
+            b.br(ICmpOp::Eq, va, p[1], 4, 3);
+            b.arg(nb, 2, na);
+            b.to(4);
+            let r = b.phi(&[(2, va), (3, w)]);
+            let next = b.imm(IntBinOp::Add, r, 1);
+            b.arg(v, 4, next);
+            b.br_imm(ICmpOp::ULt, next, 3, 1, 5);
+            b.to(5);
+            b.ret(&[next]);
+            let mut f = b.f.clone();
+            f.verify().unwrap();
+            assert_eq!(full(&mut f, 3) + partial(&mut f, 3, &mut Vec::new()), 0);
+        }
+    }
+
     #[test]
     fn random_functions_do_the_same() {
         let (mut whole, mut some) = (0, 0);

@@ -77,6 +77,8 @@ fn main() {
         c.arg(root.join(p.script)).args(&p.args).env("PATH", &path);
         c.env("CONCORDE_TEST_OPT", &p.mode).env("CONCORDE_BIN", &concorde);
         concorde_bench::no_gpu_for_superopt(&mut c, &p.mode);
+        // Broken IR fails the build, also where the program would print the right thing by luck.
+        c.env("CONCORDE_OPT_VERIFY", "1");
         let ssh = format!("{}/.colima/ssh_config:colima", std::env::var("HOME").expect("HOME"));
         match p.target.as_str() {
             "x64" => drop(c.env("CONCORDE_TEST_TARGET", "x86_64-apple-darwin")),
